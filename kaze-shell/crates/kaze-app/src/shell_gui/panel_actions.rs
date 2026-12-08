@@ -683,6 +683,7 @@ impl ShellGuiState {
                         self.pending_media_net
                             .push(LiveMediaNetCommand::WifiConnect {
                                 ap_path,
+                                username: prompt.is_enterprise.then_some(username),
                                 password: Some(password),
                             });
                     } else if !prompt.id.is_empty() {
@@ -909,27 +910,37 @@ impl ShellGuiState {
                         if ap.connected {
                             self.pending_media_net
                                 .push(LiveMediaNetCommand::WifiDisconnect);
-                        } else if ap.secure {
-                            let mut pw_input = TextInput::new("");
-                            pw_input.focus(true, self.motion_elapsed_ms());
-                            self.cc_network_prompt = Some(CcNetworkPrompt {
-                                id: String::new(),
-                                title: ap.ssid.clone(),
-                                subtitle: "Enter Wi-Fi password".to_owned(),
-                                ap_path: Some(ap.id.clone()),
-                                is_enterprise: false,
-                                username: TextInput::new(""),
-                                password: pw_input,
-                                revealed: false,
-                                error: String::new(),
-                                focus_identity: false,
-                            });
-                        } else {
+                        } else if ap.saved || !ap.secure {
                             self.pending_media_net
                                 .push(LiveMediaNetCommand::WifiConnect {
                                     ap_path: ap_id.to_owned(),
+                                    username: None,
                                     password: None,
                                 });
+                        } else {
+                            let mut pw_input = TextInput::new("");
+                            let mut un_input = TextInput::new("");
+                            if ap.enterprise {
+                                un_input.focus(true, self.motion_elapsed_ms());
+                            } else {
+                                pw_input.focus(true, self.motion_elapsed_ms());
+                            }
+                            self.cc_network_prompt = Some(CcNetworkPrompt {
+                                id: String::new(),
+                                title: ap.ssid.clone(),
+                                subtitle: if ap.enterprise {
+                                    "Enter enterprise Wi-Fi credentials".to_owned()
+                                } else {
+                                    "Enter Wi-Fi password".to_owned()
+                                },
+                                ap_path: Some(ap.id.clone()),
+                                is_enterprise: ap.enterprise,
+                                username: un_input,
+                                password: pw_input,
+                                revealed: false,
+                                error: String::new(),
+                                focus_identity: ap.enterprise,
+                            });
                         }
                     }
                     self.dirty = true;
@@ -1168,7 +1179,12 @@ impl ShellGuiState {
                             self.panel_manager.open(PanelId::Custom("settings".into()));
                         }
                         "screenshot" => {
-                            self.pending_screenshot = Some("region".to_owned());
+                            self.panel_manager.close();
+                            if self.live_mode {
+                                self.pending_region_capture = true;
+                            } else {
+                                self.pending_screenshot = Some("region".to_owned());
+                            }
                         }
                         _ => {}
                     }
@@ -1307,14 +1323,20 @@ impl ShellGuiState {
                     match shot {
                         "full" => {
                             self.panel_manager.close();
+                            self.pending_screenshot_delay_ms = 180;
                             self.pending_screenshot = Some("fullscreen".to_owned());
                         }
                         "region" => {
                             self.panel_manager.close();
-                            self.pending_screenshot = Some("region".to_owned());
+                            if self.live_mode {
+                                self.pending_region_capture = true;
+                            } else {
+                                self.pending_screenshot = Some("region".to_owned());
+                            }
                         }
                         "window" => {
                             self.panel_manager.close();
+                            self.pending_screenshot_delay_ms = 180;
                             self.pending_screenshot = Some("window".to_owned());
                         }
                         "color" => {

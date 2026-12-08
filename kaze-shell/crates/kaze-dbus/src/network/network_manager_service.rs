@@ -1,11 +1,13 @@
 use super::{
-    enterprise_credentials::EnterpriseCredentials, network_manager_security::KeyManagement,
-    network_types::take, owned, AccessPoint, Connectivity, NetworkSnapshot, NetworkState, Settings,
-    VpnConnection,
+    enterprise_credentials::EnterpriseCredentials,
+    network_manager_security::{KeyManagement, SecurityFlags},
+    network_types::take,
+    owned, AccessPoint, Connectivity, NetworkSnapshot, NetworkState, Settings, VpnConnection,
 };
 use crate::{all_properties, call, get, property, proxy, set_property, Properties, SystemBus};
 use futures_util::{Stream, StreamExt};
 use kaze_security::SecureBuffer;
+use std::collections::HashSet;
 use std::time::Duration;
 use zbus::{
     zvariant::{ObjectPath, OwnedObjectPath, Value},
@@ -25,6 +27,7 @@ const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const SECURITY: &str = "802-11-wireless-security";
 const WIFI: &str = "802-11-wireless";
 
+#[derive(Clone, Copy)]
 pub enum WifiCredential<'a> {
     None,
     Personal(&'a SecureBuffer),
@@ -43,6 +46,7 @@ pub fn wifi_profile(ap: &AccessPoint, credentials: WifiCredential<'_>) -> zbus::
             Properties::from([
                 ("id".into(), owned(ap.label())?),
                 ("type".into(), owned(WIFI)?),
+                ("autoconnect".into(), owned(true)?),
             ]),
         ),
         (
@@ -99,6 +103,19 @@ pub fn wifi_profile(ap: &AccessPoint, credentials: WifiCredential<'_>) -> zbus::
     Ok(settings)
 }
 
+pub fn key_mgmt_matches_ap(mode: Option<&str>, point: &AccessPoint) -> bool {
+    if !point.secured {
+        return matches!(mode, None | Some("none"));
+    }
+    match point.key_management {
+        KeyManagement::Owe => matches!(mode, None | Some("none" | "owe")),
+        KeyManagement::Psk | KeyManagement::Sae => matches!(mode, Some("wpa-psk" | "sae")),
+        KeyManagement::Enterprise | KeyManagement::EnterpriseSuiteB => {
+            matches!(mode, Some("wpa-eap" | "wpa-eap-suite-b-192"))
+        }
+    }
+}
+
 pub struct NetworkManagerService(SystemBus);
 
 impl NetworkManagerService {
@@ -125,6 +142,27 @@ impl NetworkManagerService {
     pub async fn profile(&self, path: &str) -> zbus::Result<Settings> {
         call(&self.target(path, PROFILE).await?, "GetSettings", &()).await
     }
+    pub async fn saved_wifi_ssids(&self) -> zbus::Result<HashSet<Vec<u8>>> {
+        let mut ssids = HashSet::new();
+        for path in self.settings_paths().await? {
+            let Ok(mut profile) = self.profile(path.as_str()).await else {
+                continue;
+            };
+            let Some(mut wifi) = profile.remove(WIFI) else {
+                continue;
+            };
+            if matches!(get::<&str>(&wifi, "mode"), Some("ap" | "adhoc" | "mesh")) {
+                continue;
+            }
+            if let Some(ssid) = take::<Vec<u8>>(&mut wifi, "ssid") {
+                if !ssid.is_empty() {
+                    ssids.insert(ssid);
+                }
+            }
+        }
+        Ok(ssids)
+    }
+
     pub async fn saved_wifi_profiles(&self, ssid: &[u8]) -> zbus::Result<Vec<OwnedObjectPath>> {
         let mut profiles = Vec::new();
         for path in self.settings_paths().await? {
@@ -149,27 +187,11 @@ impl NetworkManagerService {
         Ok(profiles.into_iter().map(|(_, path)| path).collect())
     }
 
-    pub async fn connect_wifi(
+    async fn add_activate_and_wait(
         &self,
         point: &AccessPoint,
         credentials: WifiCredential<'_>,
-        remember: bool,
-    ) -> zbus::Result<OwnedObjectPath> {
-        if matches!(credentials, WifiCredential::None) {
-            for path in self.saved_wifi_profiles(&point.ssid).await? {
-                let Ok(settings) = self.profile(path.as_str()).await else {
-                    continue;
-                };
-                let mode = settings
-                    .get(SECURITY)
-                    .and_then(|properties| get::<&str>(properties, "key-mgmt"));
-                if mode == point.secured.then(|| point.key_management.nm_name()) {
-                    return self
-                        .activate(path.as_str(), point.device.as_str(), point.path.as_str())
-                        .await;
-                }
-            }
-        }
+    ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)> {
         let (profile, active) = self
             .add_and_activate(
                 wifi_profile(point, credentials)?,
@@ -179,7 +201,7 @@ impl NetworkManagerService {
             )
             .await?;
         let activation = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_secs(45),
             self.wait_for_activation(active.as_str()),
         )
         .await
@@ -189,8 +211,70 @@ impl NetworkManagerService {
             let _result = self.forget(profile.as_str()).await;
             return Err(error);
         }
+        Ok((profile, active))
+    }
+
+    pub async fn connect_wifi(
+        &self,
+        point: &AccessPoint,
+        credentials: WifiCredential<'_>,
+        remember: bool,
+    ) -> zbus::Result<OwnedObjectPath> {
+        let existing_profiles = self
+            .saved_wifi_profiles(&point.ssid)
+            .await
+            .unwrap_or_default();
+        if matches!(credentials, WifiCredential::None) {
+            for path in &existing_profiles {
+                let Ok(settings) = self.profile(path.as_str()).await else {
+                    continue;
+                };
+                let mode = settings
+                    .get(SECURITY)
+                    .and_then(|properties| get::<&str>(properties, "key-mgmt"));
+                if key_mgmt_matches_ap(mode, point) {
+                    let active = self
+                        .activate(path.as_str(), point.device.as_str(), point.path.as_str())
+                        .await?;
+                    tokio::time::timeout(
+                        Duration::from_secs(45),
+                        self.wait_for_activation(active.as_str()),
+                    )
+                    .await
+                    .map_err(|_| zbus::Error::Failure("Network activation timed out".into()))
+                    .and_then(|result| result)?;
+                    return Ok(active);
+                }
+            }
+            if point.requires_credentials() {
+                return Err(zbus::Error::Failure(
+                    "Authentication required for this network".into(),
+                ));
+            }
+        }
+        let result = match self.add_activate_and_wait(point, credentials).await {
+            Ok(pair) => Ok(pair),
+            Err(first_err)
+                if point.key_management == KeyManagement::Sae
+                    && point.supports_psk
+                    && matches!(credentials, WifiCredential::Personal(_)) =>
+            {
+                let mut fallback = point.clone();
+                fallback.key_management = KeyManagement::Psk;
+                self.add_activate_and_wait(&fallback, credentials)
+                    .await
+                    .map_err(|_| first_err)
+            }
+            Err(err) => Err(err),
+        };
+        let (profile, active) = result?;
         if remember {
             self.persist(profile.as_str()).await?;
+            for old in existing_profiles {
+                if old != profile {
+                    let _ = self.forget(old.as_str()).await;
+                }
+            }
         }
         Ok(active)
     }
@@ -326,6 +410,7 @@ impl NetworkManagerService {
             }
             let rsn = get::<u32>(&props, "RsnFlags").unwrap_or_default();
             let wpa = get::<u32>(&props, "WpaFlags").unwrap_or_default();
+            let sec_bits = rsn | wpa;
             points.push(AccessPoint {
                 active: active == Some(&path),
                 path,
@@ -336,7 +421,9 @@ impl NetworkManagerService {
                 secured: rsn != 0
                     || wpa != 0
                     || get::<u32>(&props, "Flags").is_some_and(|flags| flags & 1 != 0),
-                key_management: KeyManagement::from_rsn(rsn | wpa),
+                key_management: KeyManagement::from_rsn(sec_bits),
+                supports_psk: SecurityFlags::from_bits_truncate(sec_bits)
+                    .contains(SecurityFlags::PSK),
             });
         }
         points.sort_by(|a, b| {
@@ -492,5 +579,50 @@ impl NetworkManagerService {
             state,
             access_points,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ap_with(secured: bool, key_management: KeyManagement, supports_psk: bool) -> AccessPoint {
+        AccessPoint {
+            path: OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/AccessPoint/1")
+                .expect("ap path"),
+            device: OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Devices/1")
+                .expect("dev path"),
+            ssid: b"HomeWifi".to_vec(),
+            strength: 80,
+            frequency_mhz: 5180,
+            secured,
+            key_management,
+            supports_psk,
+            active: false,
+        }
+    }
+
+    #[test]
+    fn saved_profile_key_mgmt_matches_wpa2_wpa3_transition_and_security_modes() {
+        let sae_transition = ap_with(true, KeyManagement::Sae, true);
+        assert!(key_mgmt_matches_ap(Some("wpa-psk"), &sae_transition));
+        assert!(key_mgmt_matches_ap(Some("sae"), &sae_transition));
+        assert!(!key_mgmt_matches_ap(None, &sae_transition));
+        assert!(!key_mgmt_matches_ap(Some("wpa-eap"), &sae_transition));
+
+        let open = ap_with(false, KeyManagement::Psk, false);
+        assert!(key_mgmt_matches_ap(None, &open));
+        assert!(key_mgmt_matches_ap(Some("none"), &open));
+        assert!(!key_mgmt_matches_ap(Some("wpa-psk"), &open));
+
+        let enterprise = ap_with(true, KeyManagement::Enterprise, false);
+        assert!(key_mgmt_matches_ap(Some("wpa-eap"), &enterprise));
+        assert!(!key_mgmt_matches_ap(Some("wpa-psk"), &enterprise));
+
+        let secret = SecureBuffer::from_bytes(b"supersecret");
+        let settings =
+            wifi_profile(&sae_transition, WifiCredential::Personal(&secret)).expect("wifi profile");
+        let conn = settings.get("connection").expect("connection section");
+        assert_eq!(get::<bool>(conn, "autoconnect"), Some(true));
     }
 }

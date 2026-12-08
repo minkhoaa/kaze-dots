@@ -95,6 +95,9 @@ fn dropdown_panels_use_on_demand_keyboard_mode() {
 #[test]
 fn shield_excludes_bar_strip_and_panel_bleed_uses_input_rect() {
     let mut state = ShellGuiState::new();
+    for bar in &mut state.settings.config.bars {
+        bar.position = "top".to_owned();
+    }
     state.panel_manager.open(PanelId::ControlCenter);
     let surfaces = state.render_surface_specs(1920, 1080);
     let shield = surfaces
@@ -4469,4 +4472,129 @@ fn multi_monitor_bar_snapshot_filters_workspaces_per_output_when_only_monitor_en
         .map(|item| item.id)
         .collect();
     assert_eq!(hdmi_ids, vec!["ws:3", "ws:4"]);
+}
+
+#[test]
+fn wifi_password_input_never_double_types_and_saved_ap_auto_connects() {
+    let mut state = ShellGuiState::new();
+    state.access_points = vec![
+        LiveAccessPoint {
+            id: "/org/freedesktop/NetworkManager/AccessPoint/saved".to_owned(),
+            ssid: "HomeSaved".to_owned(),
+            signal: 88,
+            secure: true,
+            saved: true,
+            enterprise: false,
+            connected: false,
+            device_path: "/org/freedesktop/NetworkManager/Devices/1".to_owned(),
+        },
+        LiveAccessPoint {
+            id: "/org/freedesktop/NetworkManager/AccessPoint/new".to_owned(),
+            ssid: "CafeGuest".to_owned(),
+            signal: 72,
+            secure: true,
+            saved: false,
+            enterprise: false,
+            connected: false,
+            device_path: "/org/freedesktop/NetworkManager/Devices/1".to_owned(),
+        },
+        LiveAccessPoint {
+            id: "/org/freedesktop/NetworkManager/AccessPoint/corp".to_owned(),
+            ssid: "Corp8021X".to_owned(),
+            signal: 65,
+            secure: true,
+            saved: false,
+            enterprise: true,
+            connected: false,
+            device_path: "/org/freedesktop/NetworkManager/Devices/1".to_owned(),
+        },
+    ];
+    state.panel_manager.open(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Network;
+    state.rendered_panel = Some(PanelId::ControlCenter);
+
+    let _ = state.parity_control_action("ap:/org/freedesktop/NetworkManager/AccessPoint/saved");
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::WifiConnect {
+            ap_path,
+            username: None,
+            password: None,
+        } if ap_path == "/org/freedesktop/NetworkManager/AccessPoint/saved"
+    )));
+    state.pending_media_net.clear();
+
+    let _ = state.parity_control_action("ap:/org/freedesktop/NetworkManager/AccessPoint/new");
+    assert!(state.cc_network_prompt.is_some());
+    assert!(state.ime_state().0);
+    assert!(state.ime_state().1);
+
+    for (ch, key_name) in [("p", "p"), ("a", "a"), (" ", "space"), ("m", "m")] {
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::TextInput(TextEvent::Commit(ch.to_owned()))
+        ));
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::KeyPress {
+                key: key_name.to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            }
+        ));
+    }
+    assert_eq!(
+        state
+            .cc_network_prompt
+            .as_ref()
+            .expect("wifi prompt")
+            .password
+            .value(),
+        "pa m"
+    );
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Network);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".to_owned(),
+            modifiers: kaze_ui::input::Modifiers::default(),
+        }
+    ));
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Network);
+
+    let _ = state.parity_control_action("network-password-cancel");
+    assert!(state.cc_network_prompt.is_none());
+
+    let _ = state.parity_control_action("ap:/org/freedesktop/NetworkManager/AccessPoint/corp");
+    let corp = state.cc_network_prompt.as_ref().expect("enterprise prompt");
+    assert!(corp.is_enterprise);
+    assert!(corp.focus_identity);
+    assert!(state.ime_state().0);
+    assert!(!state.ime_state().1);
+}
+
+#[test]
+fn control_center_screenshot_buttons_use_native_region_overlay_and_close_panel() {
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.panel_manager.open(PanelId::ControlCenter);
+    state.rendered_panel = Some(PanelId::ControlCenter);
+
+    let _ = state.parity_control_action("cap-shot:region");
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.pending_region_capture);
+    assert!(state.pending_screenshot.is_none());
+
+    state.pending_region_capture = false;
+    state.panel_manager.open(PanelId::ControlCenter);
+    let _ = state.parity_control_action("shortcut:screenshot");
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.pending_region_capture);
+    assert!(state.pending_screenshot.is_none());
+
+    state.panel_manager.open(PanelId::ControlCenter);
+    let _ = state.parity_control_action("cap-shot:full");
+    assert!(state.panel_manager.active().is_none());
+    assert_eq!(state.pending_screenshot.as_deref(), Some("fullscreen"));
+    assert!(state.pending_screenshot_delay_ms >= 100);
 }

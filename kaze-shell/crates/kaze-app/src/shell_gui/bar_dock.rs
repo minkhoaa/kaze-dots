@@ -265,7 +265,7 @@ impl ShellGuiState {
             battery_plugged: self.battery_plugged,
             battery_time_remaining: self.battery_time_remaining.clone(),
             power_profile: self.power_profile.clone(),
-            network_connected: self.network_connected || self.wifi_enabled,
+            network_connected: self.network_connected,
             network_kind: if !self.network_kind.is_empty() {
                 self.network_kind.clone()
             } else if self.wifi_enabled {

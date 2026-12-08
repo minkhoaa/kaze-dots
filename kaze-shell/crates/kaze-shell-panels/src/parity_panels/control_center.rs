@@ -160,6 +160,7 @@ pub struct NetworkAccessPoint<'a> {
     pub ssid: &'a str,
     pub signal: u8,
     pub secure: bool,
+    pub saved: bool,
     pub connected: bool,
 }
 
@@ -1136,7 +1137,7 @@ fn focus_timer_card(
             },
         );
         let mut cursor_x = dnd_x;
-        let pill_w = painter.px(42.0);
+        let pill_w = painter.px(48.0);
         let min_left_w = painter.px(76.0);
         for (id, label) in [
             ("timer-preset:45", "45m"),
@@ -2472,12 +2473,14 @@ fn network(
                         };
                         let metric = if ap.connected {
                             format!("Connected  {signal}")
+                        } else if ap.saved {
+                            format!("Saved  {signal}")
                         } else if ap.secure {
                             format!("Secure  {signal}")
                         } else {
                             signal
                         };
-                        let trailing = if ap.connected || ap.secure {
+                        let trailing = if ap.connected || ap.saved {
                             button + gap
                         } else {
                             0.0
@@ -2494,7 +2497,7 @@ fn network(
                             ap.connected,
                             trailing,
                         );
-                        if ap.connected || ap.secure {
+                        if ap.connected || ap.saved {
                             let forget_id = format!("ap-forget:{}", ap.id);
                             let forget_rect = rect(
                                 right(row) - pad - button,

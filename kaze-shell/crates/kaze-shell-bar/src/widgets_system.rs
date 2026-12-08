@@ -12,6 +12,7 @@ use kaze_config::config_types::{BarConfig, WidgetConfig};
 struct SystemWidget {
     name: String,
     kind: String,
+    vertical: bool,
     options: CommonWidgetOptions,
     bindings: WidgetActionBindings,
     setting: SystemSettings,
@@ -33,7 +34,7 @@ struct SystemSettings {
     always_show: bool,
 }
 
-pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
+fn format_strftime_inner(format: &str, unix_seconds: i64) -> String {
     let days = unix_seconds.div_euclid(86_400);
     let secs_of_day = unix_seconds.rem_euclid(86_400);
     let hour24 = (secs_of_day / 3_600) as u32;
@@ -76,15 +77,50 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
     let mut out = String::with_capacity(format.len() + 8);
     let mut chars = format.chars().peekable();
     while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'n') {
+            chars.next();
+            out.push('\n');
+            continue;
+        }
         if ch == '%' {
+            let no_pad = if chars.peek() == Some(&'-') {
+                chars.next();
+                true
+            } else {
+                false
+            };
             if let Some(spec) = chars.next() {
                 match spec {
-                    'H' => out.push_str(&format!("{hour24:02}")),
-                    'I' => out.push_str(&format!("{hour12:02}")),
+                    'H' => {
+                        if no_pad {
+                            out.push_str(&format!("{hour24}"));
+                        } else {
+                            out.push_str(&format!("{hour24:02}"));
+                        }
+                    }
+                    'I' => {
+                        if no_pad {
+                            out.push_str(&format!("{hour12}"));
+                        } else {
+                            out.push_str(&format!("{hour12:02}"));
+                        }
+                    }
                     'k' => out.push_str(&format!("{hour24:2}")),
                     'l' => out.push_str(&format!("{hour12:2}")),
-                    'M' => out.push_str(&format!("{minute:02}")),
-                    'S' => out.push_str(&format!("{second:02}")),
+                    'M' => {
+                        if no_pad {
+                            out.push_str(&format!("{minute}"));
+                        } else {
+                            out.push_str(&format!("{minute:02}"));
+                        }
+                    }
+                    'S' => {
+                        if no_pad {
+                            out.push_str(&format!("{second}"));
+                        } else {
+                            out.push_str(&format!("{second:02}"));
+                        }
+                    }
                     'R' => out.push_str(&format!("{hour24:02}:{minute:02}")),
                     'T' => out.push_str(&format!("{hour24:02}:{minute:02}:{second:02}")),
                     'F' => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
@@ -92,8 +128,20 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
                     'P' => out.push_str(if hour24 < 12 { "am" } else { "pm" }),
                     'Y' => out.push_str(&format!("{year:04}")),
                     'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
-                    'm' => out.push_str(&format!("{month:02}")),
-                    'd' => out.push_str(&format!("{day:02}")),
+                    'm' => {
+                        if no_pad {
+                            out.push_str(&format!("{month}"));
+                        } else {
+                            out.push_str(&format!("{month:02}"));
+                        }
+                    }
+                    'd' => {
+                        if no_pad {
+                            out.push_str(&format!("{day}"));
+                        } else {
+                            out.push_str(&format!("{day:02}"));
+                        }
+                    }
                     'e' => out.push_str(&format!("{day:2}")),
                     'a' => out.push_str(weekdays_short[weekday]),
                     'A' => out.push_str(weekdays_long[weekday]),
@@ -104,14 +152,53 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
                     '%' => out.push('%'),
                     other => {
                         out.push('%');
+                        if no_pad {
+                            out.push('-');
+                        }
                         out.push(other);
                     }
                 }
             } else {
                 out.push('%');
+                if no_pad {
+                    out.push('-');
+                }
             }
         } else {
             out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
+    if !format.contains('{') {
+        return format_strftime_inner(format, unix_seconds);
+    }
+    let mut out = String::with_capacity(format.len() + 8);
+    let mut rest = format;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix("{{") {
+            out.push('{');
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("}}") {
+            out.push('}');
+            rest = tail;
+        } else if let Some(field) = rest.strip_prefix('{') {
+            if let Some((inner, after)) = field.split_once('}') {
+                if let Some((_, spec)) = inner.split_once(':') {
+                    out.push_str(&format_strftime_inner(spec, unix_seconds));
+                    rest = after;
+                    continue;
+                }
+            }
+            out.push('{');
+            rest = field;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
         }
     }
     out
@@ -220,6 +307,7 @@ impl BarWidget for SystemWidget {
                     } else {
                         formatted
                     };
+                    let mut activity_tip: Option<String> = None;
                     if s.timer_active {
                         let mins = s.timer_remaining_secs / 60;
                         let secs = s.timer_remaining_secs % 60;
@@ -230,7 +318,10 @@ impl BarWidget for SystemWidget {
                         } else {
                             format!("{mins:02}:{secs:02}")
                         };
-                        base = format!("{base}  {tag}");
+                        if !self.vertical {
+                            base = format!("{base}  {tag}");
+                        }
+                        activity_tip = Some(tag);
                         v.active = true;
                         v.accent_override = Some(ColorSpec::Role(if s.timer_paused {
                             ColorRole::Tertiary
@@ -242,15 +333,24 @@ impl BarWidget for SystemWidget {
                             && !a.label.is_empty()
                     }) {
                         let trimmed: String = act.label.chars().take(24).collect();
-                        base = format!("{base}  {trimmed}");
+                        if !self.vertical {
+                            base = format!("{base}  {trimmed}");
+                        }
+                        activity_tip = Some(trimmed);
                         v.active = true;
                         v.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
                     }
                     v.label = Some(base);
-                    v.tooltip = if !self.setting.tooltip_format.is_empty() && s.unix_seconds > 0 {
+                    let base_tip = if !self.setting.tooltip_format.is_empty() && s.unix_seconds > 0
+                    {
                         format_unix_strftime(&self.setting.tooltip_format, s.unix_seconds)
                     } else {
                         s.date.clone()
+                    };
+                    v.tooltip = match (base_tip.is_empty(), activity_tip) {
+                        (false, Some(tag)) => format!("{base_tip}  {tag}"),
+                        (true, Some(tag)) => tag,
+                        (_, None) => base_tip,
                     };
                     v.wants_second_ticks = self.setting.show_seconds
                         || self.setting.format.contains("%S")
@@ -427,10 +527,11 @@ impl BarWidget for SystemWidget {
                 }
             }
             "network" => {
+                let is_wired = matches!(s.network_kind.as_str(), "ethernet" | "wired");
                 v.icon = Some(
                     if !s.network_connected {
                         "wifi-off"
-                    } else if s.network_kind == "ethernet" {
+                    } else if is_wired {
                         "ethernet"
                     } else if s.network_signal >= 67 {
                         "wifi-high"
@@ -442,7 +543,7 @@ impl BarWidget for SystemWidget {
                     .into(),
                 );
                 if s.network_connected && self.setting.show_ssid {
-                    v.label = Some(if s.network_kind == "ethernet" {
+                    v.label = Some(if is_wired {
                         "Ethernet".into()
                     } else {
                         s.network_ssid.clone()
@@ -623,6 +724,7 @@ pub fn create_system_widget(
     Some(Box::new(SystemWidget {
         name: name.into(),
         kind: widget_type.into(),
+        vertical: matches!(bar.position.as_str(), "left" | "right"),
         options,
         bindings,
         setting: SystemSettings {
@@ -917,5 +1019,43 @@ mod tests {
         snap.bluetooth_device_name = "WH-1000XM5".into();
         let bt_named = widget("bluetooth", None).view(&snap);
         assert_eq!(bt_named.tooltip, "WH-1000XM5 (1 connected)");
+    }
+
+    #[test]
+    fn clock_braced_format_wired_network_and_vertical_activity_isolation() {
+        let ts = 1_704_100_145;
+        assert_eq!(format_unix_strftime("{:%H\n%M}", ts), "09\n09");
+        assert_eq!(format_unix_strftime("{:%H\\n%M}", ts), "09\n09");
+        assert_eq!(
+            format_unix_strftime("{:%a %d %b | %H:%M}", ts),
+            "Mon 01 Jan | 09:09"
+        );
+        assert_eq!(format_unix_strftime("{:%-H:%M}", ts), "9:09");
+
+        let wired_snap = BarSnapshot {
+            network_connected: true,
+            network_kind: "wired".into(),
+            ..BarSnapshot::default()
+        };
+        let net_view = widget("network", None).view(&wired_snap);
+        assert_eq!(net_view.icon.as_deref(), Some("ethernet"));
+        assert_eq!(net_view.label.as_deref(), Some("Ethernet"));
+
+        let vbar = BarConfig {
+            position: "left".into(),
+            ..BarConfig::default()
+        };
+        let vclock = create_system_widget("vclock", "clock", &vbar, None).expect("vertical clock");
+        let busy_snap = BarSnapshot {
+            clock: "09:09".into(),
+            date: "Mon 01 Jan".into(),
+            timer_active: true,
+            timer_remaining_secs: 90,
+            timer_label: "Deep Focus Session".into(),
+            ..BarSnapshot::default()
+        };
+        let view = vclock.view(&busy_snap);
+        assert_eq!(view.label.as_deref(), Some("09:09"));
+        assert!(view.tooltip.contains("Deep Focus Session"));
     }
 }

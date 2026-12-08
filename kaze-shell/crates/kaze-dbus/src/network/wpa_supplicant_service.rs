@@ -102,6 +102,7 @@ impl WpaSupplicantService {
                     frequency_mhz,
                     secured: !algorithms.is_empty() || get(&properties, "Privacy").unwrap_or(false),
                     key_management: management,
+                    supports_psk: algorithms.iter().any(|kind| kind.contains("psk")),
                     active,
                 });
             }

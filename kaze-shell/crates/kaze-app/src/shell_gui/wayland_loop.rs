@@ -1895,6 +1895,45 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 });
                                 state.mark_panel_dirty();
                             }
+                            LiveMediaNetEvent::WifiConnectFailed {
+                                ap_path,
+                                ssid,
+                                error,
+                                needs_password,
+                                is_enterprise,
+                            } => {
+                                if let Some(ref mut prompt) = state.cc_network_prompt {
+                                    if prompt.title == ssid {
+                                        prompt.error = error;
+                                        state.mark_panel_dirty();
+                                    }
+                                } else if needs_password {
+                                    let mut pw = TextInput::new("");
+                                    let mut un = TextInput::new("");
+                                    if is_enterprise {
+                                        un.focus(true, state.motion_elapsed_ms());
+                                    } else {
+                                        pw.focus(true, state.motion_elapsed_ms());
+                                    }
+                                    state.cc_network_prompt = Some(CcNetworkPrompt {
+                                        id: String::new(),
+                                        title: ssid,
+                                        subtitle: if is_enterprise {
+                                            "Enter enterprise Wi-Fi credentials".to_owned()
+                                        } else {
+                                            "Enter Wi-Fi password".to_owned()
+                                        },
+                                        ap_path: Some(ap_path),
+                                        is_enterprise,
+                                        username: un,
+                                        password: pw,
+                                        revealed: false,
+                                        error,
+                                        focus_identity: is_enterprise,
+                                    });
+                                    state.mark_panel_dirty();
+                                }
+                            }
                             LiveMediaNetEvent::BluetoothPairingRequested {
                                 id,
                                 device: _,
@@ -2625,6 +2664,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if capture_eyedropper {
+            if presenter.surface_configured_size("kaze-panel").is_some() {
+                presenter.remove_surface("kaze-panel");
+                presenter.remove_surface("kaze-panel-shield");
+                let _ = presenter.flush();
+                std::thread::sleep(Duration::from_millis(60));
+            }
             let mut frames = Vec::new();
             let mut out_map = Vec::new();
             if let Ok(mut services) = backends.try_borrow_mut() {
@@ -2664,24 +2709,27 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if frames.is_empty() {
-                if let Ok(mut services) = backends.try_borrow_mut() {
-                    services.aux_wayland_idle = aux_wayland.is_some();
-                }
-                if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                    if let Some(img) = capture_output_for_annotation(core, &shell.state, None) {
-                        let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
-                        out_map.push((String::new(), 1, monitor_w, monitor_h));
-                        frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
-                            output: oid,
-                            image: kaze_capture::screenshot_image::ScreenshotImage {
-                                image: img,
-                                alternative: None,
-                                cursor_visible: false,
-                                cursor_status:
-                                    kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
-                            },
-                        });
-                    }
+                let fallback_img = aux_wayland
+                    .as_mut()
+                    .and_then(|(core, shell, _)| {
+                        capture_output_for_annotation(core, &shell.state, None)
+                    })
+                    .or_else(|| {
+                        crate::live_features::capture_wayland_image(None, None, false).ok()
+                    });
+                if let Some(img) = fallback_img {
+                    let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
+                    out_map.push((String::new(), 1, monitor_w, monitor_h));
+                    frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
+                        output: oid,
+                        image: kaze_capture::screenshot_image::ScreenshotImage {
+                            image: img,
+                            alternative: None,
+                            cursor_visible: false,
+                            cursor_status:
+                                kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
+                        },
+                    });
                 }
             }
             if !frames.is_empty() {
@@ -2698,6 +2746,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if capture_region {
+            if presenter.surface_configured_size("kaze-panel").is_some() {
+                presenter.remove_surface("kaze-panel");
+                presenter.remove_surface("kaze-panel-shield");
+                let _ = presenter.flush();
+                std::thread::sleep(Duration::from_millis(60));
+            }
             let (freeze, confirm, remember, last_reg, desktop) = gui
                 .lock()
                 .map(|s| {
@@ -2766,12 +2820,22 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 .ok()
                 .and_then(|state| state.focused_output.clone());
             let frozen = if freeze {
-                aux_wayland.as_mut().and_then(|(core, shell, _)| {
-                    shell.synchronize(core);
-                    let _ = core.roundtrip();
-                    let _ = shell.dispatch_pending();
-                    capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
-                })
+                aux_wayland
+                    .as_mut()
+                    .and_then(|(core, shell, _)| {
+                        shell.synchronize(core);
+                        let _ = core.roundtrip();
+                        let _ = shell.dispatch_pending();
+                        capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
+                    })
+                    .or_else(|| {
+                        crate::live_features::capture_wayland_image(
+                            focused_out.as_deref(),
+                            None,
+                            false,
+                        )
+                        .ok()
+                    })
             } else {
                 None
             };
@@ -2816,16 +2880,28 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if capture_annotate {
+            if presenter.surface_configured_size("kaze-panel").is_some() {
+                presenter.remove_surface("kaze-panel");
+                presenter.remove_surface("kaze-panel-shield");
+                let _ = presenter.flush();
+                std::thread::sleep(Duration::from_millis(60));
+            }
             let focused_out = gui
                 .lock()
                 .ok()
                 .and_then(|state| state.focused_output.clone());
-            let captured = aux_wayland.as_mut().and_then(|(core, shell, _)| {
-                shell.synchronize(core);
-                let _ = core.roundtrip();
-                let _ = shell.dispatch_pending();
-                capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
-            });
+            let captured = aux_wayland
+                .as_mut()
+                .and_then(|(core, shell, _)| {
+                    shell.synchronize(core);
+                    let _ = core.roundtrip();
+                    let _ = shell.dispatch_pending();
+                    capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
+                })
+                .or_else(|| {
+                    crate::live_features::capture_wayland_image(focused_out.as_deref(), None, false)
+                        .ok()
+                });
             if let Ok(mut state) = gui.lock() {
                 state.open_annotation_overlay(captured);
             }

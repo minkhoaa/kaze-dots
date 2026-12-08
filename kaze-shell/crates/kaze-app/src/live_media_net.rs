@@ -10,6 +10,7 @@ use kaze_dbus::{
         select_player, Control, LoopStatus, MprisService, PlaybackStatus, PlayerState,
     },
     network::{
+        enterprise_credentials::{EapMethod, EnterpriseCredentials, Phase2Auth},
         network_manager_service::{NetworkManagerService, WifiCredential},
         network_secret_agent::{NetworkSecretAgent, SecretRequest},
         network_secret_keyring::Secrets,
@@ -43,6 +44,8 @@ pub struct LiveAccessPoint {
     pub ssid: String,
     pub signal: u8,
     pub secure: bool,
+    pub saved: bool,
+    pub enterprise: bool,
     pub connected: bool,
     pub device_path: String,
 }
@@ -118,6 +121,13 @@ pub enum LiveMediaNetEvent {
         subtitle: String,
         is_enterprise: bool,
     },
+    WifiConnectFailed {
+        ap_path: String,
+        ssid: String,
+        error: String,
+        needs_password: bool,
+        is_enterprise: bool,
+    },
     BluetoothPairingRequested {
         id: String,
         device: String,
@@ -167,6 +177,7 @@ pub enum LiveMediaNetCommand {
     WifiScan,
     WifiConnect {
         ap_path: String,
+        username: Option<String>,
         password: Option<String>,
     },
     RespondNetworkSecret {
@@ -309,6 +320,7 @@ impl LiveMediaNet {
                 | LiveMediaNetEvent::PolkitAttemptFailed { .. }
                 | LiveMediaNetEvent::PolkitClosed { .. }
                 | LiveMediaNetEvent::NetworkSecretRequested { .. }
+                | LiveMediaNetEvent::WifiConnectFailed { .. }
                 | LiveMediaNetEvent::BluetoothPairingRequested { .. }
                 | LiveMediaNetEvent::BluetoothPairingCancelled => {}
             }
@@ -493,10 +505,14 @@ async fn refresh_network(
                 by_ssid.insert(ssid, ap);
             }
         }
+        let saved_ssids = network.saved_wifi_ssids().await.unwrap_or_default();
         let mut aps: Vec<AccessPoint> = by_ssid.into_values().collect();
         aps.sort_by(|a, b| {
+            let a_saved = saved_ssids.contains(&a.ssid);
+            let b_saved = saved_ssids.contains(&b.ssid);
             b.active
                 .cmp(&a.active)
+                .then_with(|| b_saved.cmp(&a_saved))
                 .then_with(|| b.strength.cmp(&a.strength))
                 .then_with(|| a.label().cmp(&b.label()))
         });
@@ -504,11 +520,15 @@ async fn refresh_network(
             .into_iter()
             .map(|ap| {
                 let id = ap.path.to_string();
+                let saved = saved_ssids.contains(&ap.ssid);
+                let enterprise = ap.key_management.enterprise();
                 let item = LiveAccessPoint {
                     id: id.clone(),
                     ssid: ap.label(),
                     signal: ap.strength,
                     secure: ap.requires_credentials(),
+                    saved,
+                    enterprise,
                     connected: ap.active,
                     device_path: ap.device.to_string(),
                 };
@@ -689,7 +709,7 @@ async fn run_async(
         false
     };
     let network_notify = Arc::new(tokio::sync::Notify::new());
-    let has_network_changes = if let Some(network) = &network {
+    if let Some(network) = &network {
         if let Ok(stream) = network.changes().await {
             let notify = Arc::clone(&network_notify);
             pump_tasks.push(tokio::spawn(async move {
@@ -698,13 +718,8 @@ async fn run_async(
                     notify.notify_one();
                 }
             }));
-            true
-        } else {
-            false
         }
-    } else {
-        false
-    };
+    }
     let bluetooth_notify = Arc::new(tokio::sync::Notify::new());
     let has_bluetooth_changes = if let Some(bluetooth) = &bluetooth {
         if let Ok(stream) = bluetooth.changes().await {
@@ -858,10 +873,12 @@ async fn run_async(
                     }
                     LiveMediaNetCommand::SetWifiEnabled(value) => {
                         if let Some(system) = system.clone() {
+                            let notify = Arc::clone(&network_notify);
                             tokio::spawn(async move {
                                 let _ = NetworkManagerService::new(system)
                                     .set_wireless_enabled(value)
                                     .await;
+                                notify.notify_one();
                             });
                         }
                     }
@@ -869,25 +886,83 @@ async fn run_async(
                         if let (Some(system), Some(device)) =
                             (system.clone(), snapshot.wifi_device_path.clone())
                         {
+                            let notify = Arc::clone(&network_notify);
                             tokio::spawn(async move {
                                 let _ = NetworkManagerService::new(system)
                                     .scan(&device, Vec::new())
                                     .await;
+                                notify.notify_one();
                             });
                         }
                     }
-                    LiveMediaNetCommand::WifiConnect { ap_path, password } => {
+                    LiveMediaNetCommand::WifiConnect {
+                        ap_path,
+                        username,
+                        password,
+                    } => {
                         if let (Some(system), Some(ap)) =
                             (system.clone(), raw_aps.get(&ap_path).cloned())
                         {
+                            let sender_clone = sender.clone();
+                            let wake_clone = wake.clone();
+                            let notify = Arc::clone(&network_notify);
                             tokio::spawn(async move {
                                 let service = NetworkManagerService::new(system);
-                                let secret = password.as_deref().map(|p| SecureBuffer::from_bytes(p.as_bytes()));
-                                let cred = match &secret {
-                                    Some(buf) => WifiCredential::Personal(buf),
-                                    None => WifiCredential::None,
+                                let is_enterprise = ap.key_management.enterprise();
+                                let res = if is_enterprise {
+                                    if let Some(pass) = password.as_deref() {
+                                        let creds = EnterpriseCredentials {
+                                            eap: EapMethod::Peap,
+                                            phase2: Phase2Auth::MsChapV2,
+                                            identity: username.unwrap_or_default(),
+                                            anonymous_identity: String::new(),
+                                            password: SecureBuffer::from_bytes(pass.as_bytes()),
+                                            ca_certificate: String::new(),
+                                            domain_suffix: String::new(),
+                                        };
+                                        service
+                                            .connect_wifi(&ap, WifiCredential::Enterprise(&creds), true)
+                                            .await
+                                    } else {
+                                        service
+                                            .connect_wifi(&ap, WifiCredential::None, true)
+                                            .await
+                                    }
+                                } else {
+                                    let secret = password
+                                        .as_deref()
+                                        .map(|p| SecureBuffer::from_bytes(p.as_bytes()));
+                                    let cred = match &secret {
+                                        Some(buf) => WifiCredential::Personal(buf),
+                                        None => WifiCredential::None,
+                                    };
+                                    service.connect_wifi(&ap, cred, true).await
                                 };
-                                let _ = service.connect_wifi(&ap, cred, true).await;
+                                if let Err(err) = res {
+                                    let raw = err.to_string();
+                                    let msg = raw
+                                        .strip_prefix("Failure: ")
+                                        .unwrap_or(&raw)
+                                        .trim()
+                                        .to_owned();
+                                    let error = if msg.is_empty() {
+                                        "Failed to connect to Wi-Fi network".to_owned()
+                                    } else {
+                                        msg
+                                    };
+                                    emit(
+                                        &sender_clone,
+                                        wake_clone.as_ref(),
+                                        LiveMediaNetEvent::WifiConnectFailed {
+                                            ap_path,
+                                            ssid: ap.label(),
+                                            error,
+                                            needs_password: ap.requires_credentials(),
+                                            is_enterprise,
+                                        },
+                                    );
+                                }
+                                notify.notify_one();
                             });
                         }
                     }
@@ -895,15 +970,18 @@ async fn run_async(
                         if let (Some(system), Some(device)) =
                             (system.clone(), snapshot.wifi_device_path.clone())
                         {
+                            let notify = Arc::clone(&network_notify);
                             tokio::spawn(async move {
                                 let _ = NetworkManagerService::new(system)
                                     .disconnect(&device)
                                     .await;
+                                notify.notify_one();
                             });
                         }
                     }
                     LiveMediaNetCommand::WifiForget { ssid } => {
                         if let Some(system) = system.clone() {
+                            let notify = Arc::clone(&network_notify);
                             tokio::spawn(async move {
                                 let service = NetworkManagerService::new(system);
                                 if let Ok(paths) = service.saved_wifi_profiles(ssid.as_bytes()).await {
@@ -911,11 +989,13 @@ async fn run_async(
                                         let _ = service.forget(path.as_str()).await;
                                     }
                                 }
+                                notify.notify_one();
                             });
                         }
                     }
                     LiveMediaNetCommand::VpnToggle { path, active } => {
                         if let Some(system) = system.clone() {
+                            let notify = Arc::clone(&network_notify);
                             tokio::spawn(async move {
                                 let service = NetworkManagerService::new(system);
                                 if active {
@@ -923,6 +1003,7 @@ async fn run_async(
                                 } else {
                                     let _ = service.activate(&path, "/", "/").await;
                                 }
+                                notify.notify_one();
                             });
                         }
                     }
@@ -1293,7 +1374,7 @@ async fn run_async(
                     None => bluetooth_agent = None,
                 }
             }
-            _ = network_notify.notified(), if has_network_changes => {
+            _ = network_notify.notified(), if network.is_some() => {
                 if let Some(network) = &network {
                     refresh_network(network, &mut snapshot, &mut raw_aps).await;
                     if let Some(modem_mgr) = &modem_mgr {

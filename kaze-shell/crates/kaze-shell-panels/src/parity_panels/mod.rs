@@ -592,6 +592,7 @@ mod tests {
                             ssid: "Network",
                             signal: 80,
                             secure: true,
+                            saved: true,
                             connected: true,
                         }]
                     } else {
@@ -751,6 +752,7 @@ mod tests {
             ssid: "Office",
             signal: 80,
             secure: true,
+            saved: true,
             connected: true,
         }];
         let vpns = [VpnConnection {

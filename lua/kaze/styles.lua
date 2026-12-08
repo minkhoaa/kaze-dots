@@ -346,6 +346,35 @@ M.PRESETS = {
             drop = { show_icons = true, separator = true },
         },
         widgets = {
+            ["widget.vclock"] = {
+                order = { "type", "vertical_format" },
+                values = {
+                    type = "clock",
+                    vertical_format = "{:%H\n%M}",
+                },
+            },
+            ["widget.net"] = {
+                order = { "type", "show_label" },
+                values = {
+                    type = "network",
+                    show_label = false,
+                },
+            },
+            ["widget.vol"] = {
+                order = { "type", "hide_label_when_muted", "hide_when_inactive" },
+                values = {
+                    type = "volume",
+                    hide_label_when_muted = true,
+                    hide_when_inactive = true,
+                },
+            },
+            ["widget.bat"] = {
+                order = { "type", "show_label" },
+                values = {
+                    type = "battery",
+                    show_label = false,
+                },
+            },
             ["widget.record"] = {
                 order = { "type", "enabled", "glyph", "icon_color", "label", "tooltip" },
                 values = {

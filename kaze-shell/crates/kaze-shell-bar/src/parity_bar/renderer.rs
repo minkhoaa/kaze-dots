@@ -383,11 +383,13 @@ fn build_cached_bar_layout(
         let capsule_cross = (cross * config.capsule_thickness)
             .round()
             .clamp(1.0, cross.max(1.0));
+        let usable_cross = (cross - 2.0 * config.border_width.max(0.0)).max(1.0);
         let state = PaintState {
             axes,
             config,
             resources,
             capsule_cross,
+            usable_cross,
             hovered,
             motion,
         };
@@ -435,7 +437,7 @@ fn build_cached_bar_layout(
             Lane::new(members, spacing, hovered, resources.palette)
         };
         let mut start_lane = build(start, &config.start_widgets, 0);
-        let center_lane = build(center, &config.center_widgets, start.len());
+        let mut center_lane = build(center, &config.center_widgets, start.len());
         let mut end_lane = build(end, &config.end_widgets, start.len() + center.len());
         let content_start = body_main + main_pad;
         let content_end = body_main + body_len - main_pad;
@@ -447,6 +449,8 @@ fn build_cached_bar_layout(
             content_end
         };
         let mid = body_main + body_len * 0.5;
+        let center_len = center_lane.len.min(span);
+        center_lane.shrink_to_fit(center_len, axes);
         let center_len = center_lane.len.min(span);
         let center_origin = if let Some(anchor) = center_lane.anchor() {
             (mid - anchor)
@@ -474,6 +478,8 @@ fn build_cached_bar_layout(
                 (content_end - (center_origin + center_len).ceil()).max(0.0),
             )
         };
+        start_lane.shrink_to_fit(start_space, axes);
+        end_lane.shrink_to_fit(end_space, axes);
         start_lane.stretch(start_space);
         end_lane.stretch(end_space);
         let lanes = [
@@ -670,11 +676,13 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
     let capsule_cross = (cross * config.capsule_thickness)
         .round()
         .clamp(1.0, cross.max(1.0));
+    let usable_cross = (cross - 2.0 * config.border_width.max(0.0)).max(1.0);
     let state = PaintState {
         axes,
         config,
         resources,
         capsule_cross,
+        usable_cross,
         hovered,
         motion,
     };
@@ -707,7 +715,7 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
         Lane::new(members, spacing, hovered, resources.palette)
     };
     let mut start_lane = build(start, &config.start_widgets, 0);
-    let center_lane = build(center, &config.center_widgets, start.len());
+    let mut center_lane = build(center, &config.center_widgets, start.len());
     let mut end_lane = build(end, &config.end_widgets, start.len() + center.len());
     let content_start = body_main + main_pad;
     let content_end = body_main + body_len - main_pad;
@@ -719,6 +727,8 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
         content_end
     };
     let mid = body_main + body_len * 0.5;
+    let center_len = center_lane.len.min(span);
+    center_lane.shrink_to_fit(center_len, axes);
     let center_len = center_lane.len.min(span);
     let center_origin = if let Some(anchor) = center_lane.anchor() {
         (mid - anchor)
@@ -746,6 +756,8 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
             (content_end - (center_origin + center_len).ceil()).max(0.0),
         )
     };
+    start_lane.shrink_to_fit(start_space, axes);
+    end_lane.shrink_to_fit(end_space, axes);
     start_lane.stretch(start_space);
     end_lane.stretch(end_space);
     let lanes = [
@@ -1106,11 +1118,32 @@ pub(super) struct Settings<'a> {
 
 impl Settings<'_> {
     pub(super) fn text(&self, text: &str, nominal_size: f32, color: ColorF) -> BarText {
+        self.text_with_limit(text, nominal_size, color, None)
+    }
+
+    pub(super) fn text_ellipsized(
+        &self,
+        text: &str,
+        nominal_size: f32,
+        color: ColorF,
+        max_width: f32,
+    ) -> BarText {
+        self.text_with_limit(text, nominal_size, color, Some(max_width.max(1.0)))
+    }
+
+    fn text_with_limit(
+        &self,
+        text: &str,
+        nominal_size: f32,
+        color: ColorF,
+        max_width: Option<f32>,
+    ) -> BarText {
         let mut label = Label::new(text);
         label.family = self.font_family;
         label.size = nominal_size * self.font_scale;
         label.weight = self.font_weight;
-        let mut spec = label.spec(1.0, None);
+        label.ellipsis = max_width.is_some();
+        let mut spec = label.spec(1.0, max_width);
         let m = with_exact_text(|engine| {
             let mut metrics = engine.measure_text(&spec);
             if metrics.line_count == 0 && metrics.ink_width <= 0.0 && !text.is_empty() {
@@ -1136,8 +1169,12 @@ impl Settings<'_> {
         } else {
             (m.width, m.height)
         };
+        let clamped_width = match max_width {
+            Some(limit) => width.ceil().min(limit.ceil().max(1.0)),
+            None => width.ceil(),
+        };
         BarText {
-            size: (width.ceil(), height.round()),
+            size: (clamped_width, height.round()),
             extent: ext,
             payload: TextPayload {
                 text: spec.text,
@@ -1413,6 +1450,7 @@ struct PaintState<'a> {
     config: &'a BarConfig,
     resources: &'a BarPaintResources<'a>,
     capsule_cross: f32,
+    usable_cross: f32,
     hovered: Option<&'a (usize, Option<String>)>,
     motion: BarMotion,
 }
@@ -1777,7 +1815,20 @@ impl<'a> Member<'a> {
             });
             let icon_name = icon_name
                 .filter(|_| kind != "battery" || cfg_text("display_mode", "icon") != "none");
-            let default_show_label = options.show_label && kind != "bluetooth";
+            let vertical_icon_only_default = axes.vertical
+                && matches!(
+                    kind,
+                    "network"
+                        | "bluetooth"
+                        | "battery"
+                        | "volume"
+                        | "brightness"
+                        | "power_profile"
+                        | "privacy"
+                        | "weather"
+                );
+            let default_show_label =
+                options.show_label && kind != "bluetooth" && !vertical_icon_only_default;
             let label = if flag("show_label", default_show_label) {
                 let custom = cfg_text(
                     "custom_label",
@@ -1848,18 +1899,18 @@ impl<'a> Member<'a> {
                 .and_then(|c| c.find_setting("max_length"))
                 .and_then(|v| v.as_f64())
                 .map(|v| (v as f32) * scale);
-            let effective_max_len = if matches!(kind, "active_window" | "media") {
-                configured_max_len.or_else(|| {
-                    (title_scroll != "none").then(|| {
-                        if kind == "active_window" {
-                            260.0 * scale
-                        } else {
-                            220.0 * scale
-                        }
-                    })
-                })
+            let effective_max_len = configured_max_len.or(match kind {
+                "active_window" => Some(240.0 * scale),
+                "media" => Some(200.0 * scale),
+                "network" => Some(160.0 * scale),
+                "bluetooth" => Some(140.0 * scale),
+                "privacy" => Some(160.0 * scale),
+                _ => None,
+            });
+            let max_cross_w = if cap.enabled {
+                (state.capsule_cross - 4.0).max(12.0)
             } else {
-                None
+                (state.usable_cross - 4.0).max(12.0)
             };
             let icon_reserved = icon_slot.as_ref().map_or(0.0, |((w, _), _)| *w + gap);
             let max_text_len = effective_max_len.map(|len| (len - icon_reserved).max(1.0));
@@ -1882,6 +1933,11 @@ impl<'a> Member<'a> {
                     .into_iter()
                     .map(|part| {
                         let text = settings.text(&part, font_size, label_color);
+                        let text = if text.size.0 > max_cross_w {
+                            settings.text_ellipsized(&part, font_size, label_color, max_cross_w)
+                        } else {
+                            text
+                        };
                         (text.size, Ink::Text(text))
                     })
                     .collect()
@@ -1922,14 +1978,32 @@ impl<'a> Member<'a> {
                     .filter(|s| !s.is_empty())
                     .map(|label| {
                         let text = settings.text(label, font_size, label_color);
-                        if let Some(max_w) = max_text_len.filter(|m| text.size.0 > *m) {
-                            let overflow = (text.size.0 - max_w).max(0.0);
-                            let offset_px = if scrolling_active && overflow > 0.5 {
-                                marquee_offset_px(snapshot.marquee_time_ms, overflow)
+                        if axes.vertical {
+                            if text.size.0 > max_cross_w {
+                                let ellipsized = settings.text_ellipsized(
+                                    label,
+                                    font_size,
+                                    label_color,
+                                    max_cross_w,
+                                );
+                                (ellipsized.size, Ink::Text(ellipsized))
                             } else {
-                                0.0
-                            };
-                            ((max_w, text.size.1), Ink::ScrolledText { text, offset_px })
+                                (text.size, Ink::Text(text))
+                            }
+                        } else if let Some(max_w) = max_text_len.filter(|m| text.size.0 > *m) {
+                            if scrolling_active {
+                                let overflow = (text.size.0 - max_w).max(0.0);
+                                let offset_px = if overflow > 0.5 {
+                                    marquee_offset_px(snapshot.marquee_time_ms, overflow)
+                                } else {
+                                    0.0
+                                };
+                                ((max_w, text.size.1), Ink::ScrolledText { text, offset_px })
+                            } else {
+                                let ellipsized =
+                                    settings.text_ellipsized(label, font_size, label_color, max_w);
+                                (ellipsized.size, Ink::Text(ellipsized))
+                            }
                         } else {
                             (text.size, Ink::Text(text))
                         }
@@ -2072,7 +2146,18 @@ impl<'a> Member<'a> {
                                     && !axes.vertical
                                     && !item.label.is_empty()
                                 {
+                                    let max_task_w = 160.0 * scale;
                                     let text = settings.text(&item.label, font_size, tint);
+                                    let text = if text.size.0 > max_task_w {
+                                        settings.text_ellipsized(
+                                            &item.label,
+                                            font_size,
+                                            tint,
+                                            max_task_w,
+                                        )
+                                    } else {
+                                        text
+                                    };
                                     inline_slot(
                                         &mut slots,
                                         axes,
@@ -2361,6 +2446,84 @@ impl<'a> Lane<'a> {
 
     fn grows(&self) -> bool {
         self.runs.iter().any(|(_, run)| run.grow())
+    }
+
+    fn shrink_to_fit(&mut self, max_space: f32, axes: Axes) {
+        if axes.vertical || max_space <= 0.0 || self.len <= max_space {
+            return;
+        }
+        let excess = self.len - max_space;
+        let mut total_avail = 0.0_f32;
+        for (_, run) in &self.runs {
+            for (_, member) in &run.members {
+                let min_w = 24.0 * member.scale;
+                if let Content::Inline(slots) = &member.content {
+                    for slot in slots {
+                        if matches!(
+                            slot.ink,
+                            Ink::Text(_) | Ink::ScrolledText { offset_px: 0.0, .. }
+                        ) {
+                            total_avail += (slot.size.0 - min_w).max(0.0);
+                        }
+                    }
+                }
+            }
+        }
+        if total_avail <= 0.5 {
+            return;
+        }
+        let ratio = (excess / total_avail).min(1.0);
+        let mut run_shift = 0.0_f32;
+        for (run_start, run) in &mut self.runs {
+            *run_start -= run_shift;
+            let mut member_shift = 0.0_f32;
+            for (member_offset, member) in &mut run.members {
+                *member_offset -= member_shift;
+                let min_w = 24.0 * member.scale;
+                if let Content::Inline(slots) = &mut member.content {
+                    let mut slot_shift = 0.0_f32;
+                    for slot in slots.iter_mut() {
+                        slot.start -= slot_shift;
+                        let shrinkable = matches!(
+                            slot.ink,
+                            Ink::Text(_) | Ink::ScrolledText { offset_px: 0.0, .. }
+                        );
+                        if !shrinkable {
+                            continue;
+                        }
+                        let avail = (slot.size.0 - min_w).max(0.0);
+                        let cut = (avail * ratio).ceil().min(avail);
+                        if cut <= 0.0 {
+                            continue;
+                        }
+                        let next_w = (slot.size.0 - cut).max(1.0);
+                        let actual_cut = slot.size.0 - next_w;
+                        slot.size.0 = next_w;
+                        match &mut slot.ink {
+                            Ink::Text(bt) => {
+                                bt.size.0 = next_w;
+                                bt.payload.ellipsis = true;
+                            }
+                            Ink::ScrolledText { text, .. } => {
+                                text.size.0 = next_w;
+                                text.payload.ellipsis = true;
+                            }
+                            _ => {}
+                        }
+                        slot_shift += actual_cut;
+                    }
+                    if slot_shift > 0.0 {
+                        member.len = (member.len - slot_shift).max(0.0);
+                        member_shift += slot_shift;
+                    }
+                }
+            }
+            if member_shift > 0.0 {
+                run.width = (run.width - member_shift).max(0.0);
+                run_shift += member_shift;
+            }
+        }
+        self.len = (self.len - run_shift).max(0.0);
     }
 
     fn stretch(&mut self, space: f32) {
@@ -3236,5 +3399,130 @@ mod tests {
         );
         assert_eq!(dot[0].0.y, tray[2].rect.y);
         assert_eq!(dot[0].0.width, TRAY_ATTENTION_DOT_SIZE);
+    }
+
+    #[test]
+    fn vertical_rail_and_narrow_horizontal_bar_never_overflow_text() {
+        let vbar = BarConfig {
+            position: "left".into(),
+            thickness: 42,
+            padding: 6,
+            widget_spacing: 6,
+            border_width: 2.0,
+            background_opacity: 1.0,
+            ..BarConfig::default()
+        };
+        let mut explicit_lbl = WidgetConfig::default();
+        put(
+            &mut explicit_lbl,
+            "show_label",
+            WidgetSettingValue::Bool(true),
+        );
+        let start = [
+            create_system_widget("vclock", "clock", &vbar, None).expect("vclock"),
+            create_system_widget("net", "network", &vbar, None).expect("net"),
+            create_system_widget("vol", "volume", &vbar, None).expect("vol"),
+            create_system_widget("bat", "battery", &vbar, None).expect("bat"),
+            create_system_widget("net_verbose", "network", &vbar, Some(&explicit_lbl))
+                .expect("verbose net"),
+        ];
+        let snap = BarSnapshot {
+            clock: "12:34".into(),
+            network_connected: true,
+            network_kind: "wifi".into(),
+            network_ssid: "VeryLongHomeNetworkName5GHz".into(),
+            network_signal: 85,
+            volume_percent: 100,
+            battery_percent: Some(85),
+            active_window_title:
+                "Mozilla Firefox - Extremely Long Document Title That Would Overflow Any Bar".into(),
+            active_window_class: "firefox".into(),
+            media_has_player: true,
+            media_playing: true,
+            media_artist: "Very Long Artist Name".into(),
+            media_title: "Very Long Track Title (Remastered Edition 2026)".into(),
+            ..BarSnapshot::default()
+        };
+        let cfgs = BTreeMap::from([("net_verbose".into(), explicit_lbl)]);
+        let (vscene, _) = paint_configured_bar_scene(
+            &vbar,
+            (42, 900),
+            &start,
+            &[],
+            &[],
+            &snap,
+            &ThemeStyle::dark_default(),
+            None,
+            &cfgs,
+        );
+        let vops = &vscene.paint_scene.as_ref().expect("vscene").ops;
+        let text_ops: Vec<_> = vops
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::Text { rect, payload, .. } => Some((rect, payload)),
+                _ => None,
+            })
+            .collect();
+        assert!(text_ops.iter().any(|(_, p)| p.text == "12"));
+        assert!(text_ops.iter().any(|(_, p)| p.text == "34"));
+        assert!(!text_ops.iter().any(|(_, p)| p.text == "100%"));
+        assert!(!text_ops.iter().any(|(_, p)| p.text == "85%"));
+        for (rect, payload) in &text_ops {
+            assert!(
+                rect.x >= 0.0 && rect.x + rect.width <= 42.0,
+                "vertical text '{}' overflowed 42px rail: {:?}",
+                payload.text,
+                rect
+            );
+        }
+        assert!(text_ops
+            .iter()
+            .any(|(_, p)| p.text == "VeryLongHomeNetworkName5GHz" && p.ellipsis));
+
+        let hbar = BarConfig {
+            position: "top".into(),
+            thickness: 38,
+            padding: 6,
+            widget_spacing: 6,
+            background_opacity: 1.0,
+            ..BarConfig::default()
+        };
+        let h_start =
+            [create_shell_widget("active_window", "active_window", &hbar, None).expect("aw")];
+        let h_center = [
+            create_system_widget("clock", "clock", &hbar, None).expect("clock"),
+            create_rich_widget("media", "media", &hbar, None).expect("media"),
+        ];
+        let h_end = [
+            create_system_widget("net", "network", &hbar, None).expect("net"),
+            create_system_widget("vol", "volume", &hbar, None).expect("vol"),
+        ];
+        let (hscene, _) = paint_configured_bar_scene(
+            &hbar,
+            (420, 38),
+            &h_start,
+            &h_center,
+            &h_end,
+            &snap,
+            &ThemeStyle::dark_default(),
+            None,
+            &BTreeMap::new(),
+        );
+        let hops = &hscene.paint_scene.as_ref().expect("hscene").ops;
+        let mut saw_ellipsized = false;
+        for op in hops {
+            if let PaintOp::Text { rect, payload, .. } = op {
+                assert!(
+                    rect.x >= 0.0 && rect.x + rect.width <= 420.5,
+                    "horizontal text '{}' overflowed 420px bar: {:?}",
+                    payload.text,
+                    rect
+                );
+                if payload.ellipsis {
+                    saw_ellipsized = true;
+                }
+            }
+        }
+        assert!(saw_ellipsized);
     }
 }

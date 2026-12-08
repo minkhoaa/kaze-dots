@@ -79,6 +79,7 @@ impl IwdService {
                         } else {
                             KeyManagement::Psk
                         },
+                        supports_psk: kind != "open" && kind != "8021x",
                         active,
                     });
                 }

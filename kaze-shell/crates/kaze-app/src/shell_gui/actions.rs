@@ -1048,6 +1048,7 @@ impl ShellGuiState {
                     self.pending_media_net
                         .push(LiveMediaNetCommand::WifiConnect {
                             ap_path: ap.id,
+                            username: None,
                             password: pw,
                         });
                 } else {

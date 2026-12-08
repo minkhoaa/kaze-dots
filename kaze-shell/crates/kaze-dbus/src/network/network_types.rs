@@ -11,6 +11,7 @@ pub struct AccessPoint {
     pub frequency_mhz: u32,
     pub secured: bool,
     pub key_management: KeyManagement,
+    pub supports_psk: bool,
     pub active: bool,
 }
 

@@ -47,6 +47,20 @@ impl ShellGuiState {
                     text_focused.then_some((240, 64, 300, 36)),
                 )
             }
+            Some(PanelId::ControlCenter) | Some(PanelId::Notifications) => {
+                if let Some(prompt) = &self.cc_network_prompt {
+                    (true, !prompt.focus_identity, Some((40, 140, 280, 36)))
+                } else if self.cc_bluetooth_pairing.is_some() {
+                    (true, false, Some((40, 140, 280, 36)))
+                } else if self.cc_reply_state.is_some() {
+                    (true, false, Some((40, 180, 280, 36)))
+                } else {
+                    (false, false, None)
+                }
+            }
+            Some(PanelId::Custom(name)) if name == "theme-hub" => {
+                (true, false, Some((24, 64, 340, 36)))
+            }
             Some(PanelId::Custom(name)) if name == "color-picker" => (
                 self.color_picker_state.focused_field.is_some(),
                 false,
@@ -55,6 +69,7 @@ impl ShellGuiState {
                     .is_some()
                     .then_some((24, 300, 200, 32)),
             ),
+            _ if self.toast_reply_state.is_some() => (true, false, Some((24, 60, 280, 36))),
             _ => (false, false, None),
         }
     }
@@ -1232,8 +1247,15 @@ impl ShellGuiState {
                                     return true;
                                 }
                                 if changed {
+                                    prompt.error.clear();
                                     self.mark_panel_dirty();
                                 }
+                                return true;
+                            }
+                            if matches!(
+                                &event,
+                                InputEvent::KeyPress { .. } | InputEvent::TextInput(_)
+                            ) {
                                 return true;
                             }
                         }
@@ -1251,6 +1273,12 @@ impl ShellGuiState {
                                 if changed {
                                     self.mark_panel_dirty();
                                 }
+                                return true;
+                            }
+                            if matches!(
+                                &event,
+                                InputEvent::KeyPress { .. } | InputEvent::TextInput(_)
+                            ) {
                                 return true;
                             }
                         }
@@ -1295,6 +1323,12 @@ impl ShellGuiState {
                                     }
                                     return true;
                                 }
+                            }
+                            if matches!(
+                                &event,
+                                InputEvent::KeyPress { .. } | InputEvent::TextInput(_)
+                            ) {
+                                return true;
                             }
                         }
                         match &event {

@@ -54,11 +54,19 @@ if [[ -r "$XDG_CONFIG_HOME/zsh/user.zsh" ]]; then
 fi
 
 kaze-switch-reskin() {
-    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --profile full --style omarchy-rail --yes "$@"
+    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --dir "$HOME/kaze-dots-reskin" --profile full --style omarchy-rail --yes "$@" || return $?
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user stop kaze-noctalia.service >/dev/null 2>&1 || true
+    systemctl --user restart kaze-shell.service >/dev/null 2>&1 || true
+    command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
 }
 
 kaze-switch-legacy() {
-    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/legacy-noctalia/scripts/bootstrap.sh) --branch legacy-noctalia --profile full --style omarchy-rail --yes "$@"
+    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/legacy-noctalia/scripts/bootstrap.sh) --branch legacy-noctalia --dir "$HOME/kaze-dots-legacy" --profile full --style omarchy-rail --yes "$@" || return $?
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user stop kaze-shell.service >/dev/null 2>&1 || true
+    systemctl --user restart kaze-noctalia.service >/dev/null 2>&1 || true
+    command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
 }
 
 if [[ -r /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then

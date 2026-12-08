@@ -328,9 +328,38 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
             input.set_preedit(text);
             Some(true)
         }
+        InputEvent::TextInput(TextEvent::DeleteSurrounding {
+            before_bytes,
+            after_bytes,
+        }) => {
+            let value = input.value().to_owned();
+            let caret = input.cursor().min(value.len());
+            let mut start = caret.saturating_sub(*before_bytes);
+            while start > 0 && !value.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = caret.saturating_add(*after_bytes).min(value.len());
+            while end < value.len() && !value.is_char_boundary(end) {
+                end += 1;
+            }
+            if start < end {
+                let mut next = value;
+                next.replace_range(start..end, "");
+                input.set_value(next);
+                input.set_selection(start, start);
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
         InputEvent::TextInput(TextEvent::Commit(text)) => {
             input.set_preedit("");
             let res = input.handle_key(TextKey::Text(text), TextModifiers::default(), now_ms);
+            Some(res.changed || res.handled)
+        }
+        InputEvent::TextInput(TextEvent::Paste(text)) => {
+            input.set_preedit("");
+            let res = input.handle_key(TextKey::Paste(text), TextModifiers::default(), now_ms);
             Some(res.changed || res.handled)
         }
         InputEvent::KeyPress { key, modifiers } => {
@@ -340,6 +369,9 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 alt: modifiers.alt,
                 logo: modifiers.super_key,
             };
+            if mods.ctrl && matches!(key.as_str(), "u" | "U") {
+                return Some(input.clear(now_ms));
+            }
             let tkey = match key.as_str() {
                 "BackSpace" | "Backspace" => TextKey::Backspace,
                 "Delete" => TextKey::Delete,
@@ -362,10 +394,6 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                     }
                 }
                 "y" | "Y" if mods.ctrl => TextKey::Redo,
-                other if !mods.ctrl && !mods.alt && !mods.logo && other.chars().count() == 1 => {
-                    TextKey::Text(other)
-                }
-                "space" => TextKey::Text(" "),
                 _ => return None,
             };
             let res = input.handle_key(tkey, mods, now_ms);
@@ -635,6 +663,7 @@ pub struct ShellGuiState {
     pending_workspace_alerts: Vec<String>,
     pending_media_net: Vec<LiveMediaNetCommand>,
     pending_screenshot: Option<String>,
+    pending_screenshot_delay_ms: u64,
     password_verifier: fn(&str) -> Result<bool, String>,
     session_runner: fn(SessionAction) -> Result<(), String>,
     pub motion: crate::motion::ShellMotion,
@@ -1182,6 +1211,7 @@ impl ShellGuiState {
             pending_workspace_alerts: Vec::new(),
             pending_media_net: Vec::new(),
             pending_screenshot: None,
+            pending_screenshot_delay_ms: 0,
             password_verifier: live_session::verify_user_password,
             session_runner: live_session::run_session_action,
             motion: crate::motion::ShellMotion::new(),
@@ -3350,12 +3380,16 @@ impl ShellGuiState {
         }
         self.resolve_needed_icons(backends);
         if let Some(mode) = self.pending_screenshot.take() {
+            let delay_ms = std::mem::take(&mut self.pending_screenshot_delay_ms);
             let cfg_snap = self.settings.config.clone();
             let tx = self.capture_job_tx.clone();
             let wakeup = self.wallpaper_scan_wakeup.clone();
             let _ = std::thread::Builder::new()
                 .name("kaze-screenshot".to_owned())
                 .spawn(move || {
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
                     let res =
                         LiveFeatures::take_screenshot_with_config(&cfg_snap, &mode).map(|path| {
                             if path.as_os_str().is_empty() {

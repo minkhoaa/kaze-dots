@@ -388,6 +388,7 @@ impl ShellGuiState {
                 ssid: &ap.ssid,
                 signal: ap.signal,
                 secure: ap.secure,
+                saved: ap.saved,
                 connected: ap.connected,
             })
             .collect();
