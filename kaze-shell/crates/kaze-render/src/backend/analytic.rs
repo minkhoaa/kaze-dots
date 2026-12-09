@@ -24,6 +24,33 @@ fn finite_nonneg(v: f32) -> f32 {
     }
 }
 
+fn sanitize_color(color: ColorF) -> ColorF {
+    ColorF::rgba(
+        clamp01(color.r),
+        clamp01(color.g),
+        clamp01(color.b),
+        clamp01(color.a),
+    )
+}
+
+fn sanitize_radii(radii: Radii) -> Radii {
+    Radii {
+        tl: finite_nonneg(radii.tl),
+        tr: finite_nonneg(radii.tr),
+        br: finite_nonneg(radii.br),
+        bl: finite_nonneg(radii.bl),
+    }
+}
+
+fn sanitize_insets(insets: RectInsets) -> RectInsets {
+    RectInsets {
+        left: finite_nonneg(insets.left),
+        top: finite_nonneg(insets.top),
+        right: finite_nonneg(insets.right),
+        bottom: finite_nonneg(insets.bottom),
+    }
+}
+
 fn rect_finite(rect: Rect) -> bool {
     rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
@@ -67,12 +94,13 @@ pub fn rounded_box_sdf(
     corners: CornerShapes,
     insets: RectInsets,
 ) -> f32 {
-    let left = insets.left.max(0.0).min(rect.width);
-    let top = insets.top.max(0.0).min(rect.height);
+    let insets = sanitize_insets(insets);
+    let left = insets.left.min(rect.width);
+    let top = insets.top.min(rect.height);
     let min_x = left;
     let min_y = top;
-    let max_x = min_x.max(rect.width - insets.right.max(0.0));
-    let max_y = min_y.max(rect.height - insets.bottom.max(0.0));
+    let max_x = min_x.max(rect.width - insets.right);
+    let max_y = min_y.max(rect.height - insets.bottom);
     let size_x = (max_x - min_x).max(0.0);
     let size_y = (max_y - min_y).max(0.0);
     let limit = (size_x.min(size_y) * 0.5).max(0.0);
@@ -332,6 +360,22 @@ pub fn draw_rect_sdf(
     let mut style = style;
     style.border_width = border_width;
     style.softness = softness;
+    style.border_color = sanitize_color(style.border_color);
+    style.radii = sanitize_radii(style.radii);
+    style.insets = sanitize_insets(style.insets);
+    style.cutout = style.cutout.filter(|c| rect_finite(c.rect)).map(|mut c| {
+        c.radii = sanitize_radii(c.radii);
+        c.insets = sanitize_insets(c.insets);
+        c
+    });
+    style.exclusion = style
+        .exclusion
+        .filter(|c| style.cutout.is_some() && rect_finite(c.rect))
+        .map(|mut c| {
+            c.radii = sanitize_radii(c.radii);
+            c.insets = sanitize_insets(c.insets);
+            c
+        });
     let pad = (border_width + softness + 2.0).max(2.0);
     let bounds = Rect::new(
         rect.x - pad,
@@ -339,6 +383,9 @@ pub fn draw_rect_sdf(
         rect.width + 2.0 * pad,
         rect.height + 2.0 * pad,
     );
+    if !rect_finite(bounds) {
+        return;
+    }
     let (x0, y0, x1, y1) = pixel_bounds(width, height, scale, bounds, transform, clip_scissor);
     let grad_direction = match &mut style.fill {
         FillStyle::LinearGradient(g) => {
@@ -382,8 +429,8 @@ pub fn draw_rect_sdf(
             let outer = coverage(d, aa, style.hard_edges);
             let fill = match style.fill {
                 FillStyle::None => ColorF::transparent(),
-                FillStyle::Solid(c) | FillStyle::Inverted(c) => c,
-                FillStyle::LinearGradient(g) => gradient_at(
+                FillStyle::Solid(c) | FillStyle::Inverted(c) => sanitize_color(c),
+                FillStyle::LinearGradient(g) => sanitize_color(gradient_at(
                     &g,
                     gradient_pos(
                         lx,
@@ -393,7 +440,7 @@ pub fn draw_rect_sdf(
                         grad_direction.0,
                         grad_direction.1,
                     ),
-                ),
+                )),
             };
             let inverted = matches!(style.fill, FillStyle::Inverted(_));
             let outer = if inverted { 1.0 - outer } else { outer };
@@ -541,6 +588,9 @@ pub fn draw_ring_sdf(
     let Some(inverse) = transform.inverse() else {
         return;
     };
+    let mut style = style;
+    style.fill_color = sanitize_color(style.fill_color);
+    style.track_color = sanitize_color(style.track_color);
     let pad = 1.5;
     let bounds = Rect::new(
         rect.x - pad,
@@ -619,6 +669,9 @@ pub fn draw_spinner_sdf(
     let Some(inverse) = transform.inverse() else {
         return;
     };
+    let mut style = style;
+    style.fill_color = sanitize_color(style.fill_color);
+    style.track_color = sanitize_color(style.track_color);
     let sw = finite_nonneg(style.thickness).max(0.5);
     let pad = sw * 2.5 + 2.0;
     let bounds = Rect::new(
@@ -627,6 +680,9 @@ pub fn draw_spinner_sdf(
         rect.width + 2.0 * pad,
         rect.height + 2.0 * pad,
     );
+    if !rect_finite(bounds) {
+        return;
+    }
     let (x0, y0, x1, y1) = pixel_bounds(width, height, scale, bounds, transform, clip_scissor);
     let radius = (rect.width.min(rect.height) * 0.5 - sw * 0.5).max(sw * 0.5);
     let aa = 0.75_f32.max(1.25_f32.min(sw * 0.35));
@@ -717,6 +773,8 @@ pub fn draw_image_exact(
     }
     let mut style = style;
     style.opacity = opacity;
+    style.tint = sanitize_color(style.tint);
+    style.border_color = sanitize_color(style.border_color);
     style.border_width = finite_nonneg(style.border_width);
     style.radius = finite_nonneg(style.radius);
     if !style.saturation.is_finite() {
@@ -725,9 +783,11 @@ pub fn draw_image_exact(
     let Some(inverse) = transform.inverse() else {
         return;
     };
-    let (x0, y0, x1, y1) = pixel_bounds(width, height, scale, rect, transform, clip_scissor);
     let ar = rect.width / rect.height;
     let tr = texture.width as f32 / texture.height.max(1) as f32;
+    if !ar.is_finite() || ar <= 0.0 || !tr.is_finite() || tr <= 0.0 {
+        return;
+    }
     let (su, sv) = match style.fit_mode {
         ImageFitMode::Stretch => (1.0, 1.0),
         ImageFitMode::Cover if tr > ar => (ar / tr, 1.0),
@@ -735,6 +795,10 @@ pub fn draw_image_exact(
         ImageFitMode::Contain if tr > ar => (1.0, tr / ar),
         ImageFitMode::Contain => (ar / tr, 1.0),
     };
+    if !su.is_finite() || !sv.is_finite() {
+        return;
+    }
+    let (x0, y0, x1, y1) = pixel_bounds(width, height, scale, rect, transform, clip_scissor);
     let ou = (1.0 - su) * 0.5;
     let ov = (1.0 - sv) * 0.5;
     let radius = style.radius.max(0.0).min(rect.width.min(rect.height) * 0.5);
@@ -1042,7 +1106,14 @@ pub fn draw_rgba_blit(
 }
 
 pub fn gaussian_blur_rgba(src: &[u8], width: u32, height: u32, radius: f32) -> Vec<u8> {
-    if !radius.is_finite() || radius <= 0.0 || width == 0 || height == 0 {
+    if !radius.is_finite()
+        || radius <= 0.0
+        || width == 0
+        || height == 0
+        || width > i32::MAX as u32
+        || height > i32::MAX as u32
+        || !buf_valid(src, width, height)
+    {
         return src.to_vec();
     }
     let radius = radius.min(20.0);
@@ -1305,5 +1376,70 @@ mod tests {
         );
         draw_rgba_blit(&mut clip_buf, 8, 8, 0, 0, 4, 4, &[255; 64], 1.0, nan_clip);
         assert!(clip_buf.iter().all(|&b| b == 0));
+
+        let mut border_buf = canvas(12, 12);
+        draw_rect_sdf(
+            &mut border_buf,
+            12,
+            12,
+            1.0,
+            Rect::new(1.0, 1.0, 10.0, 10.0),
+            RectStyle {
+                fill: FillStyle::Solid(ColorF::rgba(1.0, 0.0, 0.0, f32::NAN)),
+                border_color: ColorF::rgba(0.0, 1.0, 0.0, 1.0),
+                border_width: 2.0,
+                ..RectStyle::default()
+            },
+            Mat3::identity(),
+            None,
+            1.0,
+        );
+        assert!(border_buf[(12 + 5) * 4 + 1] > 200);
+        assert_eq!(border_buf[(6 * 12 + 6) * 4 + 3], 0);
+
+        let mut ring_buf = canvas(20, 20);
+        draw_ring_sdf(
+            &mut ring_buf,
+            20,
+            20,
+            1.0,
+            Rect::new(2.0, 2.0, 16.0, 16.0),
+            RingStyle {
+                fill_color: ColorF::rgba(1.0, 0.0, 0.0, f32::NAN),
+                track_color: ColorF::rgba(0.0, 0.0, 1.0, 1.0),
+                thickness: 3.0,
+                progress: 0.5,
+                opacity: 1.0,
+            },
+            Mat3::identity(),
+            None,
+            1.0,
+        );
+        assert!(ring_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[2] > 200 && px[3] > 200));
+
+        let short = vec![1, 2, 3, 4];
+        assert_eq!(gaussian_blur_rgba(&short, 3_000_000_000, 1, 2.0), short);
+
+        let tex = Texture::new(2, 2, vec![255; 16]).expect("tex");
+        let mut extreme_img = canvas(8, 8);
+        draw_image_exact(
+            &mut extreme_img,
+            8,
+            8,
+            1.0,
+            Rect::new(0.0, 0.0, 1.0e38, 1.0e-10),
+            &tex,
+            ImageStyle {
+                fit_mode: ImageFitMode::Contain,
+                ..ImageStyle::default()
+            },
+            Mat3::identity(),
+            None,
+        );
+        assert!(extreme_img.iter().all(|&b| b == 0));
     }
 }

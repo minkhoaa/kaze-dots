@@ -38,8 +38,27 @@ pub fn trim_exact_text_caches() {
     }
 }
 
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn rect_finite(rect: Rect) -> bool {
     rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
+fn scale_clip_to_buffer(clip: Rect, scale: f32, width: u32, height: u32) -> Rect {
+    if !rect_finite(clip) || clip.is_empty() || !scale.is_finite() || scale <= 0.0 {
+        return Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let x0 = (clip.x * scale).clamp(0.0, width as f32);
+    let y0 = (clip.y * scale).clamp(0.0, height as f32);
+    let x1 = (clip.right() * scale).clamp(0.0, width as f32);
+    let y1 = (clip.bottom() * scale).clamp(0.0, height as f32);
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
 fn intersect_rect(a: Rect, b: Rect) -> Rect {
@@ -275,12 +294,18 @@ fn convert_scene_commands(
                 {
                     return Err(RenderError::InvalidDimensions);
                 }
-                transforms.push((
-                    tx + translate.x * sx,
-                    ty + translate.y * sy,
-                    sx * sc.x,
-                    sy * sc.y,
-                ));
+                let next_tx = tx + translate.x * sx;
+                let next_ty = ty + translate.y * sy;
+                let next_sx = sx * sc.x;
+                let next_sy = sy * sc.y;
+                if !next_tx.is_finite()
+                    || !next_ty.is_finite()
+                    || !next_sx.is_finite()
+                    || !next_sy.is_finite()
+                {
+                    return Err(RenderError::InvalidDimensions);
+                }
+                transforms.push((next_tx, next_ty, next_sx, next_sy));
             }
             RenderCommand::TransformPop => {
                 if transforms.len() > 1 {
@@ -576,8 +601,7 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
 
     for op in &scene.ops {
         let active_clip = clip_stack.last().copied();
-        let scaled_clip = active_clip
-            .map(|c| Rect::new(c.x * scale, c.y * scale, c.width * scale, c.height * scale));
+        let scaled_clip = active_clip.map(|c| scale_clip_to_buffer(c, scale, width, height));
         let active_opacity = opacity_stack.last().copied().unwrap_or(1.0);
         match op {
             PaintOp::PushClip { rect, radius } => {
@@ -645,7 +669,7 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                     *style,
                     *transform,
                     active_clip,
-                    active_opacity * style.opacity,
+                    clamp01(active_opacity * clamp01(style.opacity)),
                 );
             }
             PaintOp::Spinner {
@@ -662,7 +686,7 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                     *style,
                     *transform,
                     active_clip,
-                    active_opacity * style.opacity,
+                    clamp01(active_opacity * clamp01(style.opacity)),
                 );
             }
             PaintOp::Image {
@@ -703,6 +727,9 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                     continue;
                 }
                 let (tx, ty) = transform.transform_point(rect.x, rect.y);
+                if !tx.is_finite() || !ty.is_finite() {
+                    continue;
+                }
                 let align = match payload.align {
                     TextAlign::Start => 0,
                     TextAlign::Center => 1,
@@ -735,14 +762,10 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                     single_pua_ink_center: payload.single_pua_ink_center,
                 };
                 let color = ColorF::rgba(
-                    payload.color.r,
-                    payload.color.g,
-                    payload.color.b,
-                    if payload.color.a.is_finite() {
-                        (payload.color.a * active_opacity).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    },
+                    clamp01(payload.color.r),
+                    clamp01(payload.color.g),
+                    clamp01(payload.color.b),
+                    clamp01(clamp01(payload.color.a) * active_opacity),
                 );
                 let run = with_exact_text(|engine| {
                     engine.rasterize_text(
@@ -811,20 +834,19 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                         continue;
                     }
                     let color = ColorF::rgba(
-                        payload.color.r,
-                        payload.color.g,
-                        payload.color.b,
-                        if payload.color.a.is_finite() {
-                            (payload.color.a * active_opacity).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        },
+                        clamp01(payload.color.r),
+                        clamp01(payload.color.g),
+                        clamp01(payload.color.b),
+                        clamp01(clamp01(payload.color.a) * active_opacity),
                     );
                     if transform.is_unit_axis_aligned()
                         && transform.m[0] > 0.0
                         && transform.m[4] > 0.0
                     {
                         let (tx, ty) = transform.transform_point(rect.x, rect.y);
+                        if !tx.is_finite() || !ty.is_finite() {
+                            continue;
+                        }
                         let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
                         let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
                         draw_glyph_mask(
@@ -1345,5 +1367,65 @@ mod tests {
             None,
         );
         assert!(buf.iter().all(|&b| b == 0));
+
+        let huge_clip_scene = PaintScene {
+            width: 32,
+            height: 32,
+            scale: 2.0,
+            ops: vec![
+                PaintOp::PushClip {
+                    rect: Rect::new(0.0, 0.0, 1.0e38, 1.0e38),
+                    radius: 0.0,
+                },
+                PaintOp::Glyph {
+                    rect: Rect::new(4.0, 4.0, 20.0, 20.0),
+                    payload: GlyphPayload {
+                        name: "close".to_owned(),
+                        size: 16.0,
+                        color: ColorF::rgba(1.0, 1.0, 1.0, 1.0),
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopClip,
+            ],
+        };
+        let huge_pm = render_paint_scene(&huge_clip_scene).expect("huge finite clip");
+        assert!(huge_pm
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 100));
+
+        let ring_scene = PaintScene {
+            width: 32,
+            height: 32,
+            scale: 1.0,
+            ops: vec![
+                PaintOp::PushOpacity(0.5),
+                PaintOp::Ring {
+                    rect: Rect::new(2.0, 2.0, 28.0, 28.0),
+                    style: crate::core::styles::RingStyle {
+                        fill_color: ColorF::white(),
+                        track_color: ColorF::white(),
+                        thickness: 6.0,
+                        progress: 1.0,
+                        opacity: 2.0,
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopOpacity,
+            ],
+        };
+        let ring_pm = render_paint_scene(&ring_scene).expect("clamped ring opacity");
+        let max_alpha = ring_pm
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .max()
+            .unwrap_or(0);
+        assert!((120..=135).contains(&max_alpha));
     }
 }

@@ -38,6 +38,9 @@ impl LogicalRect {
 }
 
 pub fn device_bounds(lo: f64, hi: f64, scale: f64, extent: u32) -> (u32, u32) {
+    if !lo.is_finite() || !hi.is_finite() || !scale.is_finite() || scale <= 0.0 || hi <= lo {
+        return (0, 0);
+    }
     (
         ((lo * scale).floor() as u32).min(extent),
         ((hi * scale).ceil() as u32).min(extent),

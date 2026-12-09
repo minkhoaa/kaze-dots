@@ -658,6 +658,18 @@ mod tests {
         assert!(cache.get_rgba_entry(2).is_none());
         assert_eq!(cache.get_rgba_entry(3).map(|e| e.0), Some(t3));
         assert!(super::super::loader::mock::deleted_textures() >= 1);
+        assert_eq!(
+            super::super::loader::mock::last_filters(),
+            (GL_NEAREST, GL_NEAREST)
+        );
+        let t1_linear = cache
+            .get_or_upload_rgba(&gl, 1, 1024, 1024, 0, 0, &tile, true)
+            .expect("t1 linear hit");
+        assert_eq!(t1_linear, t1);
+        assert_eq!(
+            super::super::loader::mock::last_filters(),
+            (GL_LINEAR, GL_LINEAR)
+        );
         let _ = t2;
         cache.destroy(&gl);
     }

@@ -176,7 +176,17 @@ impl Default for Opacity {
 }
 impl Opacity {
     pub fn combined(self, other: Self) -> Self {
-        Self((self.0 * other.0).clamp(0.0, 1.0))
+        let a = if self.0.is_finite() {
+            self.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let b = if other.0.is_finite() {
+            other.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self((a * b).clamp(0.0, 1.0))
     }
 }
 

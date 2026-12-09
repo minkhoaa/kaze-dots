@@ -286,6 +286,13 @@ impl Gradient4 {
         if !self.angle_rad.is_finite() {
             self.angle_rad = 0.0;
         }
+        let clamp_ch = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         let count = usize::from(self.count.min(4));
         self.count = count as u8;
         let mut previous = 0.0_f32;
@@ -296,6 +303,12 @@ impl Gradient4 {
                 previous
             };
             stop.position = pos.max(previous);
+            stop.color = ColorF::rgba(
+                clamp_ch(stop.color.r),
+                clamp_ch(stop.color.g),
+                clamp_ch(stop.color.b),
+                clamp_ch(stop.color.a),
+            );
             previous = stop.position;
         }
     }
@@ -635,6 +648,23 @@ mod tests {
             [0.7, 0.7, 1.0, 1.0]
         );
         assert_eq!(gradient.evaluate(0.7), ColorF::black());
+
+        let mut nan_grad = Gradient4 {
+            stops: [
+                GradientStop {
+                    color: ColorF::rgba(f32::NAN, 2.0, -1.0, f32::INFINITY),
+                    position: f32::NAN,
+                },
+                GradientStop::default(),
+                GradientStop::default(),
+                GradientStop::default(),
+            ],
+            count: 1,
+            angle_rad: f32::NAN,
+        };
+        nan_grad.sanitize();
+        assert_eq!(nan_grad.angle_rad, 0.0);
+        assert_eq!(nan_grad.stops[0].color, ColorF::rgba(0.0, 1.0, 0.0, 0.0));
     }
 
     #[test]

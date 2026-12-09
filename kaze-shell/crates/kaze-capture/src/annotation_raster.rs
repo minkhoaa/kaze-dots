@@ -173,10 +173,11 @@ pub(crate) fn draw_bitmap_text(
     {
         return;
     }
-    let unit = px_height.clamp(1.0, 2048.0) / 7.0;
+    let px_height = px_height.clamp(1.0, 2048.0);
+    let unit = px_height / 7.0;
     let (text_w, text_h) = measure_bitmap_text(text, px_height);
-    let x0 = (x.floor() as i64).max(0) as u32;
-    let y0 = (y.floor() as i64).max(0) as u32;
+    let x0 = (x.floor() as i64).clamp(0, i64::from(w)) as u32;
+    let y0 = (y.floor() as i64).clamp(0, i64::from(h)) as u32;
     let x1 = ((x + text_w).ceil() as i64).clamp(0, i64::from(w)) as u32;
     let y1 = ((y + text_h).ceil() as i64).clamp(0, i64::from(h)) as u32;
     for py in y0..y1 {

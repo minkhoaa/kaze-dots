@@ -947,5 +947,145 @@ fn backdrop_nan_annotation_bounds_and_save_only_delivery_are_safe() -> Result<()
     assert!(service
         .open_file(&bomb_path, OutputOptions::default())
         .is_err());
+
+    #[cfg(unix)]
+    {
+        let fifo_path = temp.path().join("shot.fifo");
+        let c_fifo =
+            std::ffi::CString::new(fifo_path.to_str().expect("fifo utf8")).expect("fifo cstring");
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(service
+            .open_file(&fifo_path, OutputOptions::default())
+            .is_err());
+    }
+
+    crate::annotation_raster::draw_bitmap_text(
+        &mut img,
+        "HI",
+        4_294_967_296.0,
+        0.0,
+        1.0e308,
+        Rgba([255, 255, 255, 255]),
+    );
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    assert_eq!(
+        crate::screenshot_geometry::device_bounds(f64::NAN, 10.0, 1.0, 100),
+        (0, 0)
+    );
+    assert_eq!(
+        crate::screenshot_geometry::device_bounds(-2.0, -10.0, -1.0, 100),
+        (0, 0)
+    );
+    assert!(compose_global_region(
+        rect(0, 0, 10, 10),
+        vec![CapturePiece {
+            rect: rect(0, 0, 10, 10),
+            scale: (1.0, 1.0),
+            frame: ScreenshotImage::default(),
+        }],
+        false,
+    )
+    .is_err());
+
+    let bad_view = ViewTransform {
+        zoom: f64::NAN,
+        pan: Point::new(f64::NAN, f64::INFINITY),
+    };
+    let clamped = bad_view.clamp_pan(
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -10.0,
+            height: 0.0,
+        },
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -5.0,
+            height: f64::NAN,
+        },
+    );
+    assert!(clamped.zoom.is_finite() && clamped.pan.finite());
+
+    let neg_editor = AnnotationOverlay::new(
+        AnnotationMode::Live,
+        (-10.0, f64::NAN),
+        None,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -10.0,
+            height: -10.0,
+        },
+    );
+    assert_eq!(neg_editor.display_rect().width, 0.0);
+
+    let mut resize_drag_editor = AnnotationOverlay::new(
+        AnnotationMode::Live,
+        (20.0, 20.0),
+        None,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        },
+    );
+    resize_drag_editor.press(Point::new(5.0, 5.0), false);
+    resize_drag_editor.resize(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    });
+    resize_drag_editor.motion(Point::new(10.0, 10.0), true);
+    assert!(resize_drag_editor
+        .document
+        .annotations()
+        .iter()
+        .all(|a| a.points.iter().all(|p| p.finite())));
+
+    let drag = crate::screenshot_region_gesture::RegionDrag {
+        mode: crate::screenshot_region_gesture::DragMode::Move,
+        start: Point::new(0.0, 0.0),
+        original: rect(1, 1, 5, 5).as_rect(),
+    };
+    assert_eq!(
+        drag.update(
+            Point::new(5.0, 5.0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: -10.0,
+                height: 10.0,
+            },
+        ),
+        rect(1, 1, 5, 5).as_rect()
+    );
+
+    let huge_bg = solid(4, 4, [1, 2, 3, 255]);
+    let overlay = ScreenshotRegionOverlay::new(rect(0, 0, 100, 100), None, true, false);
+    assert!(overlay
+        .paint_output(
+            rect(0, 0, 50_000, 50_000),
+            16.0,
+            Some(&huge_bg),
+            false,
+            None
+        )
+        .is_err());
+    let picker = ColorPickerOverlay::new(
+        vec![FrozenScreenshot {
+            output: OutputId(1),
+            image: ScreenshotImage {
+                image: huge_bg,
+                ..Default::default()
+            },
+        }],
+        Some(OutputId(1)),
+    );
+    assert!(picker
+        .paint_output(OutputId(1), (50_000, 50_000), 16.0)
+        .is_none());
     Ok(())
 }

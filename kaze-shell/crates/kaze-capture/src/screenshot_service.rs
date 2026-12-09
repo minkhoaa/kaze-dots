@@ -33,9 +33,11 @@ use kaze_core::{
     },
 };
 use kaze_wayland::core_wl::wayland_connection::{OutputId, WaylandConnection, WaylandOutput};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeSet, VecDeque},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{BufReader, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -322,6 +324,9 @@ pub fn compose_global_region(
     }
     if pieces.len() == 1 {
         let mut frame = pieces.swap_remove(0).frame;
+        if frame.image.width() == 0 || frame.image.height() == 0 {
+            return Err(CaptureError::Geometry);
+        }
         frame.select_cursor(show_cursor);
         return Ok(frame);
     }
@@ -778,11 +783,11 @@ impl<B: CaptureBackend, H: DeliveryHost> ScreenshotService<B, H> {
         }
     }
     pub fn open_file(&self, path: &Path, options: OutputOptions) -> Result<InteractiveCapture> {
-        let meta = fs::metadata(path)?;
-        if !meta.is_file() || meta.len() > MAX_OPEN_IMAGE_FILE_BYTES {
-            return Err(CaptureError::Geometry);
-        }
-        let file = File::open(path)?;
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        open_opts.custom_flags(libc::O_NONBLOCK);
+        let file = open_opts.open(path)?;
         let opened_meta = file.metadata()?;
         if !opened_meta.is_file() || opened_meta.len() > MAX_OPEN_IMAGE_FILE_BYTES {
             return Err(CaptureError::Geometry);

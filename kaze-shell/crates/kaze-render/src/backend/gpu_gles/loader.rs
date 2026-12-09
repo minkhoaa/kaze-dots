@@ -343,7 +343,7 @@ impl Drop for GlesApi {
 #[cfg(test)]
 pub(super) mod mock {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     pub(crate) static TEST_GL_LOCK: Mutex<()> = Mutex::new(());
@@ -354,6 +354,9 @@ pub(super) mod mock {
     static TEX0_UPLOADS: AtomicUsize = AtomicUsize::new(0);
     static DRAW_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DELETED_TEXTURES: AtomicUsize = AtomicUsize::new(0);
+    static NON_FINITE_UNIFORMS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_MIN_FILTER: AtomicI32 = AtomicI32::new(0);
+    static LAST_MAG_FILTER: AtomicI32 = AtomicI32::new(0);
 
     pub(crate) fn reset(fail_gen_textures: bool) {
         FAIL_GEN_TEXTURES.store(fail_gen_textures, Ordering::SeqCst);
@@ -363,6 +366,9 @@ pub(super) mod mock {
         TEX0_UPLOADS.store(0, Ordering::SeqCst);
         DRAW_CALLS.store(0, Ordering::SeqCst);
         DELETED_TEXTURES.store(0, Ordering::SeqCst);
+        NON_FINITE_UNIFORMS.store(0, Ordering::SeqCst);
+        LAST_MIN_FILTER.store(0, Ordering::SeqCst);
+        LAST_MAG_FILTER.store(0, Ordering::SeqCst);
     }
 
     pub(crate) fn tex0_uploads() -> usize {
@@ -375,6 +381,17 @@ pub(super) mod mock {
 
     pub(crate) fn deleted_textures() -> usize {
         DELETED_TEXTURES.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn non_finite_uniforms() -> usize {
+        NON_FINITE_UNIFORMS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_filters() -> (GLint, GLint) {
+        (
+            LAST_MIN_FILTER.load(Ordering::SeqCst),
+            LAST_MAG_FILTER.load(Ordering::SeqCst),
+        )
     }
 
     unsafe extern "C" fn stub_viewport(_: GLint, _: GLint, _: GLsizei, _: GLsizei) {}
@@ -455,10 +472,35 @@ pub(super) mod mock {
         0
     }
     unsafe extern "C" fn stub_uniform1i(_: GLint, _: GLint) {}
-    unsafe extern "C" fn stub_uniform1f(_: GLint, _: GLfloat) {}
-    unsafe extern "C" fn stub_uniform2f(_: GLint, _: GLfloat, _: GLfloat) {}
-    unsafe extern "C" fn stub_uniform4f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
-    unsafe extern "C" fn stub_uniform4fv(_: GLint, _: GLsizei, _: *const GLfloat) {}
+    unsafe extern "C" fn stub_uniform1f(_: GLint, v0: GLfloat) {
+        if !v0.is_finite() {
+            NON_FINITE_UNIFORMS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn stub_uniform2f(_: GLint, v0: GLfloat, v1: GLfloat) {
+        if !v0.is_finite() || !v1.is_finite() {
+            NON_FINITE_UNIFORMS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn stub_uniform4f(
+        _: GLint,
+        v0: GLfloat,
+        v1: GLfloat,
+        v2: GLfloat,
+        v3: GLfloat,
+    ) {
+        if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !v3.is_finite() {
+            NON_FINITE_UNIFORMS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn stub_uniform4fv(_: GLint, count: GLsizei, ptr: *const GLfloat) {
+        if !ptr.is_null() && count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize * 4) };
+            if slice.iter().any(|v| !v.is_finite()) {
+                NON_FINITE_UNIFORMS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
     unsafe extern "C" fn stub_enable_vertex_attrib_array(_: GLuint) {}
     unsafe extern "C" fn stub_disable_vertex_attrib_array(_: GLuint) {}
     unsafe extern "C" fn stub_vertex_attrib_pointer(
@@ -498,7 +540,13 @@ pub(super) mod mock {
         BOUND_TEX.store(tex, Ordering::SeqCst);
     }
     unsafe extern "C" fn stub_active_texture(_: GLenum) {}
-    unsafe extern "C" fn stub_tex_parameteri(_: GLenum, _: GLenum, _: GLint) {}
+    unsafe extern "C" fn stub_tex_parameteri(_: GLenum, pname: GLenum, param: GLint) {
+        if pname == GL_TEXTURE_MIN_FILTER {
+            LAST_MIN_FILTER.store(param, Ordering::SeqCst);
+        } else if pname == GL_TEXTURE_MAG_FILTER {
+            LAST_MAG_FILTER.store(param, Ordering::SeqCst);
+        }
+    }
     unsafe extern "C" fn stub_tex_image_2d(
         _: GLenum,
         _: GLint,

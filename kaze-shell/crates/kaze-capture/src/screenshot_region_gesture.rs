@@ -151,6 +151,16 @@ pub struct RegionDrag {
 impl RegionDrag {
     pub fn update(self, p: Point, desktop: Rect) -> Rect {
         use DragMode::*;
+        if !p.finite()
+            || !desktop.x.is_finite()
+            || !desktop.y.is_finite()
+            || !desktop.width.is_finite()
+            || !desktop.height.is_finite()
+            || desktop.width <= 0.0
+            || desktop.height <= 0.0
+        {
+            return self.original;
+        }
         let p = Point::new(
             p.x.clamp(desktop.x, desktop.right()),
             p.y.clamp(desktop.y, desktop.bottom()),

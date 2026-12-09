@@ -1,10 +1,13 @@
+use crate::codecs::image_codec::open_regular_file_nonblocking;
 use crate::codecs::{decode_dynamic_image_oriented, decode_image, CodecError};
 use crate::core::Texture;
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -94,11 +97,7 @@ impl ThumbnailService {
     }
 
     pub fn load_cached_thumbnail(cache_path: &Path) -> Option<Texture> {
-        let meta = fs::metadata(cache_path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_THUMBNAIL_FILE_BYTES as u64 {
-            return None;
-        }
-        let file = File::open(cache_path).ok()?;
+        let file = open_regular_file_nonblocking(cache_path, MAX_THUMBNAIL_FILE_BYTES as u64)?;
         let mut bytes = Vec::new();
         file.take((MAX_THUMBNAIL_FILE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
@@ -128,12 +127,32 @@ impl ThumbnailService {
         {
             return false;
         }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".thumb-{}-{seq}.tmp", std::process::id()));
-        if fs::write(&tmp_path, &encoded).is_err() {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".thumb-{}-{seq}.tmp", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+        }
+        let Some((tmp_path, mut file)) = created else {
+            return false;
+        };
+        if file.write_all(&encoded).is_err() {
+            drop(file);
             let _ = fs::remove_file(&tmp_path);
             return false;
         }
+        drop(file);
         if fs::rename(&tmp_path, cache_path).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return false;
@@ -292,5 +311,14 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(svc.get_or_decode_cover(dir.path(), 16, 16).is_err());
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("thumb.fifo");
+            let c_fifo =
+                std::ffi::CString::new(fifo.to_str().expect("fifo utf8")).expect("fifo cstring");
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(ThumbnailService::load_cached_thumbnail(&fifo).is_none());
+        }
     }
 }

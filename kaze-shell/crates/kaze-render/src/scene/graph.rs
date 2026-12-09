@@ -185,7 +185,7 @@ impl PaintOp {
 }
 
 pub fn translate_paint_ops(ops: &mut [PaintOp], dx: f32, dy: f32) {
-    if dx.abs() <= 0.001 && dy.abs() <= 0.001 {
+    if !dx.is_finite() || !dy.is_finite() || (dx.abs() <= 0.001 && dy.abs() <= 0.001) {
         return;
     }
     for op in ops {
@@ -546,6 +546,9 @@ impl SceneGraph {
             _ => return,
         };
         let world = multiply(parent, local_transform(node));
+        if try_inverse(world).is_none() {
+            return;
+        }
         let mut clips = self.ancestor_clips(id);
         if node.clip_children {
             clips.push((node.rect, world));
@@ -638,26 +641,7 @@ fn local_transform(node: &NodeState) -> Mat3 {
 }
 
 fn try_inverse(matrix: Mat3) -> Option<Mat3> {
-    let m = matrix.m;
-    let det = m[0] * (m[4] * m[8] - m[7] * m[5]) - m[3] * (m[1] * m[8] - m[7] * m[2])
-        + m[6] * (m[1] * m[5] - m[4] * m[2]);
-    if !det.is_finite() || det.abs() <= 0.000001 {
-        return None;
-    }
-    let d = 1.0 / det;
-    Some(Mat3 {
-        m: [
-            (m[4] * m[8] - m[7] * m[5]) * d,
-            (m[7] * m[2] - m[1] * m[8]) * d,
-            (m[1] * m[5] - m[4] * m[2]) * d,
-            (m[6] * m[5] - m[3] * m[8]) * d,
-            (m[0] * m[8] - m[6] * m[2]) * d,
-            (m[3] * m[2] - m[0] * m[5]) * d,
-            (m[3] * m[7] - m[6] * m[4]) * d,
-            (m[6] * m[1] - m[0] * m[7]) * d,
-            (m[0] * m[4] - m[3] * m[1]) * d,
-        ],
-    })
+    matrix.inverse()
 }
 
 fn transform_point(matrix: Mat3, x: f32, y: f32) -> (f32, f32) {
@@ -839,5 +823,23 @@ mod tests {
         }
         let paint = graph.flatten(100, 100, 1.0);
         assert!(paint.ops.is_empty());
+
+        let overflow = graph.create_node(NodeKind::Rect(RectStyle::default()));
+        graph.set_rect(overflow, Rect::new(1.0e38, 0.0, 20.0, 20.0));
+        graph.set_transform(overflow, 1.0e-2, 1.0e-2, 0.0);
+        graph.set_hit_id(overflow, Some(String::from("overflow")), false);
+        assert!(graph.hit_test(1.0e38, 10.0).is_none());
+        assert!(graph.flatten(100, 100, 1.0).ops.is_empty());
+
+        let mut ops = vec![PaintOp::Rect {
+            rect: Rect::new(5.0, 6.0, 10.0, 10.0),
+            style: RectStyle::default(),
+            transform: Mat3::identity(),
+        }];
+        translate_paint_ops(&mut ops, f32::NAN, f32::INFINITY);
+        match &ops[0] {
+            PaintOp::Rect { rect, .. } => assert_eq!(*rect, Rect::new(5.0, 6.0, 10.0, 10.0)),
+            _ => panic!("expected rect op"),
+        }
     }
 }

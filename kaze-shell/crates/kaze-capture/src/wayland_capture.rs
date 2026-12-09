@@ -278,7 +278,7 @@ impl CaptureQueue {
                     }
                     Ok(_) => {}
                     Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
-                        if fd.revents & libc::POLLERR != 0 {
+                        if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
                             return Err(CaptureError::Unavailable);
                         }
                     }
@@ -539,3 +539,22 @@ impl Dispatch<ImageFrame, ()> for CaptureEvents {
 wayland_client::delegate_noop!(CaptureEvents: ignore WlBuffer);
 wayland_client::delegate_noop!(CaptureEvents: ignore WlShmPool);
 wayland_client::delegate_noop!(CaptureEvents: ignore Source);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[test]
+    fn capture_queue_exits_immediately_on_peer_hangup_without_spinning() {
+        let (client, server) = UnixStream::pair().expect("unix socket pair");
+        let connection = Connection::from_socket(client).expect("wayland connection from socket");
+        let mut queue = CaptureQueue::new(&connection);
+        drop(server);
+        let started = Instant::now();
+        let result: Result<Option<()>> = queue.next(started + Duration::from_secs(5), |_| None);
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}

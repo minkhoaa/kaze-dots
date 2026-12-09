@@ -242,7 +242,7 @@ pub fn is_software_renderer_name(name: &str) -> bool {
 
 pub fn egl_damage_rect(damage: (i32, i32, i32, i32), height: u32) -> [EGLint; 4] {
     let (bx, by, bw, bh) = damage;
-    let h = height as i32;
+    let h = height.min(i32::MAX as u32) as i32;
     let egl_y = h.saturating_sub(by.saturating_add(bh)).clamp(0, h);
     [bx.max(0), egl_y, bw.max(0), bh.max(0)]
 }
@@ -636,6 +636,10 @@ mod tests {
         ));
         assert_eq!(egl_damage_rect((10, 5, 100, 20), 44), [10, 19, 100, 20]);
         assert_eq!(egl_damage_rect((0, 0, 1920, 44), 44), [0, 0, 1920, 44]);
+        assert_eq!(
+            egl_damage_rect((0, 0, 10, 10), u32::MAX),
+            [0, i32::MAX - 10, 10, 10]
+        );
     }
 
     #[test]

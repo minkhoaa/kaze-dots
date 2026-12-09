@@ -21,7 +21,11 @@ pub enum Easing {
 
 impl Easing {
     pub fn sample(self, t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         match self {
             Self::Linear => t,
             Self::EaseIn | Self::EaseInQuad => t * t,
@@ -57,7 +61,11 @@ impl Easing {
 }
 
 pub fn cubic_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    let target = t.clamp(0.0, 1.0);
+    let target = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut low = 0.0;
     let mut high = 1.0;
     for _ in 0..20 {

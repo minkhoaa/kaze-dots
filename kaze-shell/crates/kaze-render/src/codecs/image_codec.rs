@@ -2,9 +2,11 @@ use crate::codecs::thumbnail::ThumbnailService;
 use crate::core::Texture;
 use image::{GenericImageView, ImageDecoder, ImageReader, Limits};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
 use std::io::{BufReader, Cursor, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -25,12 +27,21 @@ pub(crate) fn decode_limits() -> Limits {
     limits
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let metadata = fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+pub(crate) fn open_regular_file_nonblocking(path: &Path, max_bytes: u64) -> Option<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
         return None;
     }
-    let file = File::open(path).ok()?;
+    Some(file)
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = open_regular_file_nonblocking(path, max_bytes as u64)?;
     let mut bytes = Vec::new();
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
@@ -500,21 +511,8 @@ pub fn load_image_file_conformance(path_or_data_uri: &str) -> Result<(i32, i32, 
             decoded
         }
     } else {
-        let metadata =
-            fs::metadata(path_or_data_uri).map_err(|_| "path is not a regular file".to_owned())?;
-        if !metadata.is_file() || metadata.len() > MAX_IMAGE_FILE_BYTES as u64 {
-            return Err("path is not a regular file".to_owned());
-        }
-        let file =
-            File::open(path_or_data_uri).map_err(|_| "path is not a regular file".to_owned())?;
-        let mut bytes = Vec::new();
-        file.take((MAX_IMAGE_FILE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "path is not a regular file".to_owned())?;
-        if bytes.len() > MAX_IMAGE_FILE_BYTES {
-            return Err("path is not a regular file".to_owned());
-        }
-        bytes
+        read_regular_file_bounded(Path::new(path_or_data_uri), MAX_IMAGE_FILE_BYTES)
+            .ok_or_else(|| "path is not a regular file".to_owned())?
     };
     let image = match decode_memory_limited(&bytes) {
         Ok(image) => image,
@@ -1098,15 +1096,7 @@ pub fn set_async_image_wakeup(wakeup: Option<AsyncWakeup>) {
 }
 
 pub fn decode_dynamic_image_oriented(path: &Path) -> Option<image::DynamicImage> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_BYTES as u64 {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let opened_meta = file.metadata().ok()?;
-    if !opened_meta.is_file() || opened_meta.len() > MAX_IMAGE_FILE_BYTES as u64 {
-        return None;
-    }
+    let file = open_regular_file_nonblocking(path, MAX_IMAGE_FILE_BYTES as u64)?;
     let mut reader = ImageReader::new(BufReader::new(file));
     if let Ok(format) = image::ImageFormat::from_path(path) {
         reader.set_format(format);
@@ -1266,6 +1256,16 @@ fn enqueue_async_decode(key: ScaledCacheKey) -> bool {
         } else {
             dec.cv.notify_one();
         }
+    } else if !guard.worker_running && !guard.queue.is_empty() {
+        guard.worker_running = true;
+        if std::thread::Builder::new()
+            .name("kaze-img-dec".to_owned())
+            .spawn(run_async_decode_worker)
+            .is_err()
+        {
+            guard.worker_running = false;
+            return false;
+        }
     }
     true
 }
@@ -1299,6 +1299,16 @@ where
             process: Box::new(process),
         });
         dec.cv.notify_one();
+    } else if !guard.worker_running && !guard.queue.is_empty() {
+        guard.worker_running = true;
+        if std::thread::Builder::new()
+            .name("kaze-img-dec".to_owned())
+            .spawn(run_async_decode_worker)
+            .is_err()
+        {
+            guard.worker_running = false;
+            return Err(process);
+        }
     }
     Ok(())
 }
@@ -1332,6 +1342,16 @@ where
             process: Box::new(process),
         });
         dec.cv.notify_one();
+    } else if !guard.worker_running && !guard.queue.is_empty() {
+        guard.worker_running = true;
+        if std::thread::Builder::new()
+            .name("kaze-img-dec".to_owned())
+            .spawn(run_async_decode_worker)
+            .is_err()
+        {
+            guard.worker_running = false;
+            return Err(process);
+        }
     }
     Ok(())
 }
@@ -1433,7 +1453,7 @@ fn run_async_decode_worker() {
             }
         };
         if let Some(cb) = wakeup {
-            cb();
+            let _ = catch_unwind(AssertUnwindSafe(|| cb()));
         }
     }
 }
@@ -1458,6 +1478,8 @@ fn load_scaled_internal(
     if max_w == 0 || max_h == 0 {
         return None;
     }
+    let max_w = max_w.min(MAX_SCALED_TARGET_DIM);
+    let max_h = max_h.min(MAX_SCALED_TARGET_DIM);
     let (modified, len) = file_stat_key(path)?;
     let key = ScaledCacheKey(path.to_owned(), modified, len, max_w, max_h, cover);
     let cache = SCALED_IMAGE_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
@@ -1810,5 +1832,47 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(guard.worker_running);
         guard.worker_running = prev_running;
+        drop(guard);
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_ref = Arc::clone(&cb_calls);
+        set_async_image_wakeup(Some(Arc::new(move || {
+            let n = cb_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                panic!("simulated wakeup callback panic");
+            }
+        })));
+        assert!(load_processed_image_async(good_str, 903, 4, 4, |src| Some(src.clone())).is_none());
+        assert!(load_processed_image_async(good_str, 904, 4, 4, |src| Some(src.clone())).is_none());
+        let mut after_cb_panic = None;
+        for _ in 0..200 {
+            if let Some(tex) =
+                load_processed_image_async(good_str, 904, 4, 4, |src| Some(src.clone()))
+            {
+                after_cb_panic = Some(tex);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            after_cb_panic
+                .expect("worker drained queue after panicking wakeup callback")
+                .pixels[0],
+            5
+        );
+        assert!(cb_calls.load(Ordering::SeqCst) >= 2);
+        set_async_image_wakeup(None);
+
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.path().join("trap.fifo");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().expect("fifo utf8"))
+                .expect("fifo cstring");
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let fifo_str = fifo_path.to_str().expect("fifo str");
+            assert!(decode_dynamic_image_oriented(&fifo_path).is_none());
+            assert!(read_svg_string(fifo_str).is_none());
+            assert!(load_image_file_conformance(fifo_str).is_err());
+        }
     }
 }

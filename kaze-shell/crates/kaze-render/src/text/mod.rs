@@ -216,25 +216,18 @@ impl TextEngine {
                 let source = glyph_color.as_rgba();
                 for row in 0..h {
                     for column in 0..w {
-                        let px = position
-                            .0
-                            .saturating_add(x)
-                            .saturating_add(i32::try_from(column).unwrap_or(i32::MAX));
-                        let py = position
-                            .1
-                            .saturating_add(y)
-                            .saturating_add(i32::try_from(row).unwrap_or(i32::MAX));
+                        let px = i64::from(position.0) + i64::from(x) + i64::from(column);
+                        let py = i64::from(position.1) + i64::from(y) + i64::from(row);
                         if px < 0
                             || py < 0
-                            || px >= i32::try_from(pixmap_width).unwrap_or(i32::MAX)
-                            || py >= i32::try_from(pixmap_height).unwrap_or(i32::MAX)
+                            || px >= i64::from(pixmap_width)
+                            || py >= i64::from(pixmap_height)
                         {
                             continue;
                         }
-                        let offset = usize::try_from(py)
-                            .unwrap_or(0)
+                        let offset = (py as usize)
                             .saturating_mul(stride)
-                            .saturating_add(usize::try_from(px).unwrap_or(0).saturating_mul(4));
+                            .saturating_add((px as usize).saturating_mul(4));
                         if let Some(target) = data.get_mut(offset..offset.saturating_add(4)) {
                             let alpha = u16::from(source[3]);
                             for channel in 0..3 {
@@ -259,6 +252,9 @@ impl TextEngine {
         rect: crate::core::Rect,
         color: crate::core::Color,
     ) {
+        if !rect.is_finite() || rect.is_empty() {
+            return;
+        }
         if crate::icons::draw_icon_pixmap(pixmap, name, rect, color, 1.0) {
             return;
         }
