@@ -481,6 +481,9 @@ impl LibsecretBackend {
         if cancellation.cancelled() {
             return SecretStoreBackendResult::cancelled();
         }
+        if let Err(err) = crate::secret_store::passive_default_collection_guard(cancellation) {
+            return err;
+        }
         let Some(api) = Api::get() else {
             return SecretStoreBackendResult::unavailable();
         };

@@ -1,10 +1,10 @@
 use super::{network_types::take, owned, Settings};
-use crate::{call, get, property, proxy, Properties, SessionBus};
+use crate::{all_properties, call, get, property, proxy, Properties, SessionBus};
 use kaze_security::SecureBuffer;
 use std::collections::{BTreeMap, HashMap};
 use zbus::{
     fdo::DBusProxy,
-    names::OwnedUniqueName,
+    names::{BusName, OwnedUniqueName},
     zvariant::{OwnedObjectPath, OwnedValue, Value},
     Proxy,
 };
@@ -43,10 +43,12 @@ impl NetworkSecretKeyring {
     }
 
     async fn owner(&self) -> zbus::Result<OwnedUniqueName> {
-        Ok(DBusProxy::new(self.0.connection())
-            .await?
-            .get_name_owner(NAME.try_into()?)
-            .await?)
+        let dbus = DBusProxy::new(self.0.connection()).await?;
+        let name: BusName<'_> = NAME.try_into()?;
+        if !dbus.name_has_owner(name.clone()).await? {
+            return Err(zbus::Error::Failure("Secret Service is not running".into()));
+        }
+        Ok(dbus.get_name_owner(name).await?)
     }
 
     async fn target<'a>(
@@ -73,13 +75,11 @@ impl NetworkSecretKeyring {
     }
 
     async fn open(&self, owner: &OwnedUniqueName) -> zbus::Result<OwnedObjectPath> {
-        let (_, session): (OwnedValue, OwnedObjectPath) = call(
-            &self.target(owner, PATH, SERVICE).await?,
-            "OpenSession",
-            &("plain", Value::from("")),
-        )
-        .await?;
-        if session.as_str() == "/" {
+        let service = self.target(owner, PATH, SERVICE).await?;
+        let _ = all_properties(&service).await;
+        let (_, session): (OwnedValue, OwnedObjectPath) =
+            call(&service, "OpenSession", &("plain", Value::from(""))).await?;
+        if session.as_str().is_empty() || session.as_str() == "/" {
             return Err(zbus::Error::Failure(
                 "Secret Service did not open a session".into(),
             ));
@@ -98,16 +98,16 @@ impl NetworkSecretKeyring {
             return Ok(Secrets::new());
         }
         let owner = self.owner().await?;
-        let paths = self
-            .search(&owner, attributes(uuid, Some(setting), None))
-            .await?;
-        if paths.is_empty() {
-            return Ok(Secrets::new());
-        }
         let session = self.open(&owner).await?;
         let result = async {
+            let paths = self
+                .search(&owner, attributes(uuid, Some(setting), None))
+                .await?;
             let mut secrets = Secrets::new();
             for path in paths {
+                if path.as_str().is_empty() || path.as_str() == "/" {
+                    continue;
+                }
                 let target = self.target(&owner, path.as_str(), ITEM).await?;
                 let attrs: Attributes = property(&target, "Attributes").await?;
                 if let Some(key) = attrs.get("setting-key") {
@@ -138,16 +138,21 @@ impl NetworkSecretKeyring {
             return Ok(());
         }
         let owner = self.owner().await?;
-        let service = self.target(&owner, PATH, SERVICE).await?;
-        let path: OwnedObjectPath = call(&service, "ReadAlias", &("default",)).await?;
-        let collection = self.target(&owner, path.as_str(), COLLECTION).await?;
-        if path.as_str() == "/" || property::<bool>(&collection, "Locked").await? {
-            return Err(zbus::Error::Failure(
-                "Default keyring unavailable or locked".into(),
-            ));
-        }
         let session = self.open(&owner).await?;
         let result = async {
+            let service = self.target(&owner, PATH, SERVICE).await?;
+            let path: OwnedObjectPath = call(&service, "ReadAlias", &("default",)).await?;
+            if path.as_str().is_empty() || path.as_str() == "/" {
+                return Err(zbus::Error::Failure(
+                    "Default keyring unavailable or locked".into(),
+                ));
+            }
+            let collection = self.target(&owner, path.as_str(), COLLECTION).await?;
+            if property::<bool>(&collection, "Locked").await? {
+                return Err(zbus::Error::Failure(
+                    "Default keyring unavailable or locked".into(),
+                ));
+            }
             let properties = Properties::from([
                 (
                     "org.freedesktop.Secret.Item.Label".into(),
@@ -180,7 +185,7 @@ impl NetworkSecretKeyring {
         owner: &OwnedUniqueName,
         prompt: &OwnedObjectPath,
     ) -> zbus::Result<()> {
-        if prompt.as_str() != "/" {
+        if !prompt.as_str().is_empty() && prompt.as_str() != "/" {
             let target = self.target(owner, prompt.as_str(), PROMPT).await?;
             let _result = call::<_, ()>(&target, "Dismiss", &()).await;
             return Err(zbus::Error::Failure(
@@ -200,16 +205,25 @@ impl NetworkSecretKeyring {
             return Ok(());
         }
         let owner = self.owner().await?;
-        for path in self.search(&owner, attributes(uuid, setting, key)).await? {
-            let prompt: OwnedObjectPath = call(
-                &self.target(&owner, path.as_str(), ITEM).await?,
-                "Delete",
-                &(),
-            )
-            .await?;
-            self.no_prompt(&owner, &prompt).await?;
+        let session = self.open(&owner).await?;
+        let result = async {
+            for path in self.search(&owner, attributes(uuid, setting, key)).await? {
+                if path.as_str().is_empty() || path.as_str() == "/" {
+                    continue;
+                }
+                let prompt: OwnedObjectPath = call(
+                    &self.target(&owner, path.as_str(), ITEM).await?,
+                    "Delete",
+                    &(),
+                )
+                .await?;
+                self.no_prompt(&owner, &prompt).await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        self.close(&owner, &session).await;
+        result
     }
 }
 

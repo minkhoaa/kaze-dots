@@ -20,6 +20,14 @@ use crate::secure_buffer::{SecureBuffer, SecureKey};
 const LOG: Logger<'static> = Logger::new("secret-store");
 const REPEATED_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_FALLBACK_STORE_BYTES: usize = 4 * 1024 * 1024;
+const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
+const SECRET_SERVICE_PATH: &str = "/org/freedesktop/secrets";
+const SECRET_SERVICE_INTERFACE: &str = "org.freedesktop.Secret.Service";
+const SECRET_COLLECTION_INTERFACE: &str = "org.freedesktop.Secret.Collection";
+const SECRET_SESSION_INTERFACE: &str = "org.freedesktop.Secret.Session";
+const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+const PASSIVE_GUARD_TIMEOUT: Duration = Duration::from_secs(2);
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub const SECRET_STORE_SCHEMA_NAME: &str = "dev.kaze.Secret";
 
@@ -573,108 +581,295 @@ impl SecretToolBackend {
         if self.binary != "secret-tool" {
             return Ok(());
         }
+        passive_default_collection_guard(cancellation)
+    }
+}
+
+fn is_bus_service_unavailable(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.Spawn.ServiceNotFound"
+        ),
+        zbus::Error::FDO(fdo) => matches!(
+            fdo.as_ref(),
+            zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::ServiceUnknown(_)
+        ),
+        zbus::Error::InputOutput(_) | zbus::Error::Address(_) => true,
+        _ => false,
+    }
+}
+
+async fn dbus_call_no_autostart<B, R>(
+    connection: &zbus::Connection,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    body: &B,
+) -> zbus::Result<R>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+{
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
+        .destination(destination)?
+        .path(path)?
+        .interface(interface)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    proxy
+        .call_with_flags(method, zbus::proxy::MethodFlags::NoAutoStart.into(), body)
+        .await?
+        .ok_or_else(|| zbus::Error::Failure("D-Bus reply missing".into()))
+}
+
+async fn probe_default_collection_unlocked(address: &str) -> Result<(), SecretStoreBackendResult> {
+    let builder = zbus::connection::Builder::address(address)
+        .map_err(|_| SecretStoreBackendResult::unavailable())?;
+    let connection = builder
+        .build()
+        .await
+        .map_err(|_| SecretStoreBackendResult::unavailable())?;
+
+    let result = async {
+        let dbus = zbus::fdo::DBusProxy::new(&connection)
+            .await
+            .map_err(|_| SecretStoreBackendResult::unavailable())?;
+        let service_name: zbus::names::BusName<'_> = SECRET_SERVICE_NAME
+            .try_into()
+            .map_err(|_| SecretStoreBackendResult::unavailable())?;
+        let has_owner = dbus
+            .name_has_owner(service_name.clone())
+            .await
+            .map_err(|_| SecretStoreBackendResult::unavailable())?;
+        if !has_owner {
+            return Err(SecretStoreBackendResult::unavailable());
+        }
+        let owner = dbus
+            .get_name_owner(service_name)
+            .await
+            .map_err(|_| SecretStoreBackendResult::unavailable())?;
+
+        let _ = dbus_call_no_autostart::<
+            _,
+            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        >(
+            &connection,
+            owner.as_str(),
+            SECRET_SERVICE_PATH,
+            DBUS_PROPERTIES_INTERFACE,
+            "GetAll",
+            &(SECRET_SERVICE_INTERFACE,),
+        )
+        .await;
+
+        let (_, session): (zbus::zvariant::OwnedValue, zbus::zvariant::OwnedObjectPath) =
+            dbus_call_no_autostart(
+                &connection,
+                owner.as_str(),
+                SECRET_SERVICE_PATH,
+                SECRET_SERVICE_INTERFACE,
+                "OpenSession",
+                &("plain", zbus::zvariant::Value::from("")),
+            )
+            .await
+            .map_err(|err| {
+                if is_bus_service_unavailable(&err) {
+                    SecretStoreBackendResult::unavailable()
+                } else {
+                    SecretStoreBackendResult {
+                        status: SecretStoreStatus::DeniedOrLocked,
+                        error_category: SecretStoreErrorCategory::Locked,
+                        default_collection_state: SecretStoreCollectionState::Unknown,
+                        value: SecureBuffer::default(),
+                    }
+                }
+            })?;
+
+        if session.as_str().is_empty() || session.as_str() == "/" {
+            return Err(SecretStoreBackendResult {
+                status: SecretStoreStatus::DeniedOrLocked,
+                error_category: SecretStoreErrorCategory::Locked,
+                default_collection_state: SecretStoreCollectionState::Unknown,
+                value: SecureBuffer::default(),
+            });
+        }
+
+        let check = async {
+            let collection_path: zbus::zvariant::OwnedObjectPath = dbus_call_no_autostart(
+                &connection,
+                owner.as_str(),
+                SECRET_SERVICE_PATH,
+                SECRET_SERVICE_INTERFACE,
+                "ReadAlias",
+                &("default",),
+            )
+            .await
+            .map_err(|err| {
+                if is_bus_service_unavailable(&err) {
+                    SecretStoreBackendResult::unavailable()
+                } else {
+                    SecretStoreBackendResult {
+                        status: SecretStoreStatus::DeniedOrLocked,
+                        error_category: SecretStoreErrorCategory::Locked,
+                        default_collection_state: SecretStoreCollectionState::Missing,
+                        value: SecureBuffer::default(),
+                    }
+                }
+            })?;
+
+            if collection_path.as_str().is_empty() || collection_path.as_str() == "/" {
+                return Err(SecretStoreBackendResult {
+                    status: SecretStoreStatus::DeniedOrLocked,
+                    error_category: SecretStoreErrorCategory::Locked,
+                    default_collection_state: SecretStoreCollectionState::Missing,
+                    value: SecureBuffer::default(),
+                });
+            }
+
+            let locked_value: zbus::zvariant::OwnedValue = dbus_call_no_autostart(
+                &connection,
+                owner.as_str(),
+                collection_path.as_str(),
+                DBUS_PROPERTIES_INTERFACE,
+                "Get",
+                &(SECRET_COLLECTION_INTERFACE, "Locked"),
+            )
+            .await
+            .map_err(|err| {
+                if is_bus_service_unavailable(&err) {
+                    SecretStoreBackendResult::unavailable()
+                } else {
+                    SecretStoreBackendResult {
+                        status: SecretStoreStatus::DeniedOrLocked,
+                        error_category: SecretStoreErrorCategory::Locked,
+                        default_collection_state: SecretStoreCollectionState::Locked,
+                        value: SecureBuffer::default(),
+                    }
+                }
+            })?;
+
+            let locked = bool::try_from(locked_value).unwrap_or(true);
+            if locked {
+                return Err(SecretStoreBackendResult {
+                    status: SecretStoreStatus::DeniedOrLocked,
+                    error_category: SecretStoreErrorCategory::Locked,
+                    default_collection_state: SecretStoreCollectionState::Locked,
+                    value: SecureBuffer::default(),
+                });
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = tokio::time::timeout(
+            SESSION_CLOSE_TIMEOUT,
+            dbus_call_no_autostart::<_, ()>(
+                &connection,
+                owner.as_str(),
+                session.as_str(),
+                SECRET_SESSION_INTERFACE,
+                "Close",
+                &(),
+            ),
+        )
+        .await;
+
+        check
+    }
+    .await;
+
+    let _ = connection.close().await;
+    result
+}
+
+fn passive_default_collection_guard_blocking(
+    address: &str,
+    cancellation: &SecretStoreCancellation,
+) -> Result<(), SecretStoreBackendResult> {
+    if cancellation.cancelled() {
+        return Err(SecretStoreBackendResult::cancelled());
+    }
+    if address.is_empty() {
+        return Err(SecretStoreBackendResult::unavailable());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| SecretStoreBackendResult::unavailable())?;
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&notify);
+    cancellation.set_cancel_callback(move || {
+        signal.notify_one();
+    });
+    let result = runtime.block_on(async {
         if cancellation.cancelled() {
             return Err(SecretStoreBackendResult::cancelled());
         }
-        let has_bus =
-            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
-        if !has_bus {
-            return Err(SecretStoreBackendResult::unavailable());
+        tokio::select! {
+            biased;
+            _ = notify.notified() => Err(SecretStoreBackendResult::cancelled()),
+            res = tokio::time::timeout(
+                PASSIVE_GUARD_TIMEOUT,
+                probe_default_collection_unlocked(address),
+            ) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(SecretStoreBackendResult {
+                    status: SecretStoreStatus::DeniedOrLocked,
+                    error_category: SecretStoreErrorCategory::Locked,
+                    default_collection_state: SecretStoreCollectionState::Locked,
+                    value: SecureBuffer::default(),
+                }),
+            },
         }
-        let Ok(owner) = Command::new("busctl")
-            .args([
-                "--user",
-                "--timeout=1s",
-                "call",
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "NameHasOwner",
-                "s",
-                "org.freedesktop.secrets",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Ok(());
-        };
-        if !owner.status.success() {
-            return Err(SecretStoreBackendResult::unavailable());
-        }
-        let owner_text = String::from_utf8_lossy(&owner.stdout);
-        if owner_text.trim() != "b true" {
-            return Err(SecretStoreBackendResult::unavailable());
-        }
-        let Ok(alias) = Command::new("busctl")
-            .args([
-                "--user",
-                "--timeout=1s",
-                "call",
-                "org.freedesktop.secrets",
-                "/org/freedesktop/secrets",
-                "org.freedesktop.Secret.Service",
-                "ReadAlias",
-                "s",
-                "default",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Ok(());
-        };
-        if !alias.status.success() {
-            return Err(SecretStoreBackendResult {
-                status: SecretStoreStatus::DeniedOrLocked,
-                error_category: SecretStoreErrorCategory::Locked,
-                default_collection_state: SecretStoreCollectionState::Missing,
-                value: SecureBuffer::default(),
-            });
-        }
-        let alias_stdout = String::from_utf8_lossy(&alias.stdout);
-        let collection_path = alias_stdout
-            .trim()
-            .strip_prefix("o ")
-            .map(|s| s.trim().trim_matches('"'))
-            .unwrap_or("/");
-        if collection_path.is_empty() || collection_path == "/" {
-            return Err(SecretStoreBackendResult {
-                status: SecretStoreStatus::DeniedOrLocked,
-                error_category: SecretStoreErrorCategory::Locked,
-                default_collection_state: SecretStoreCollectionState::Missing,
-                value: SecureBuffer::default(),
-            });
-        }
-        let Ok(locked) = Command::new("busctl")
-            .args([
-                "--user",
-                "--timeout=1s",
-                "get-property",
-                "org.freedesktop.secrets",
-                collection_path,
-                "org.freedesktop.Secret.Collection",
-                "Locked",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Ok(());
-        };
-        if !locked.status.success() || String::from_utf8_lossy(&locked.stdout).trim() != "b false" {
-            return Err(SecretStoreBackendResult {
-                status: SecretStoreStatus::DeniedOrLocked,
-                error_category: SecretStoreErrorCategory::Locked,
-                default_collection_state: SecretStoreCollectionState::Locked,
-                value: SecureBuffer::default(),
-            });
-        }
-        Ok(())
+    });
+    cancellation.clear_cancel_callback();
+    if cancellation.cancelled() {
+        return Err(SecretStoreBackendResult::cancelled());
     }
+    result
+}
+
+pub(crate) fn passive_default_collection_guard_at(
+    address: &str,
+    cancellation: &SecretStoreCancellation,
+) -> Result<(), SecretStoreBackendResult> {
+    if cancellation.cancelled() {
+        return Err(SecretStoreBackendResult::cancelled());
+    }
+    if address.is_empty() {
+        return Err(SecretStoreBackendResult::unavailable());
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| passive_default_collection_guard_blocking(address, cancellation))
+                .join()
+                .unwrap_or_else(|_| Err(SecretStoreBackendResult::default()))
+        })
+    } else {
+        passive_default_collection_guard_blocking(address, cancellation)
+    }
+}
+
+pub(crate) fn passive_default_collection_guard(
+    cancellation: &SecretStoreCancellation,
+) -> Result<(), SecretStoreBackendResult> {
+    if cancellation.cancelled() {
+        return Err(SecretStoreBackendResult::cancelled());
+    }
+    let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
+        return Err(SecretStoreBackendResult::unavailable());
+    };
+    if address.is_empty() {
+        return Err(SecretStoreBackendResult::unavailable());
+    }
+    passive_default_collection_guard_at(&address, cancellation)
 }
 
 impl SecretStoreBackend for SecretToolBackend {
@@ -1728,5 +1923,472 @@ mod tests {
         });
         dispatch_completion(&mut store);
         assert_eq!(done.load(Ordering::SeqCst), 2);
+    }
+
+    struct TestPrivateBus {
+        daemon: std::process::Child,
+        _dir: tempfile::TempDir,
+        address: String,
+    }
+
+    impl TestPrivateBus {
+        fn start(servicedir: &std::path::Path) -> Self {
+            use std::io::{BufRead, BufReader};
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock = dir.path().join("bus");
+            let conf = dir.path().join("dbus.conf");
+            std::fs::write(
+                &conf,
+                format!(
+                    "<busconfig><type>session</type><listen>unix:path={}</listen><servicedir>{}</servicedir><auth>EXTERNAL</auth><policy context='default'><allow send_destination='*' eavesdrop='true'/><allow receive_sender='*' eavesdrop='true'/><allow own='*'/></policy></busconfig>",
+                    sock.display(),
+                    servicedir.display()
+                ),
+            )
+            .expect("write dbus.conf");
+            let mut daemon = Command::new("dbus-daemon")
+                .args([
+                    "--nofork",
+                    "--nopidfile",
+                    "--print-address=1",
+                    "--config-file",
+                ])
+                .arg(&conf)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dbus-daemon");
+            let stdout = daemon.stdout.take().expect("dbus-daemon stdout");
+            let mut address = String::new();
+            BufReader::new(stdout)
+                .read_line(&mut address)
+                .expect("read bus address");
+            let address = address.trim().to_owned();
+            assert!(address.starts_with("unix:path="));
+            Self {
+                daemon,
+                _dir: dir,
+                address,
+            }
+        }
+    }
+
+    impl Drop for TestPrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    #[derive(Default)]
+    struct GuardMockState {
+        default_alias: String,
+        locked: bool,
+        stall_open_session: bool,
+        warmed_senders: std::collections::HashSet<String>,
+        active_sessions: std::collections::HashMap<String, String>,
+        opened_sessions: usize,
+        closed_sessions: usize,
+        next_session_id: usize,
+        collection_locked_gets: usize,
+        violations: Vec<String>,
+    }
+
+    impl GuardMockState {
+        fn has_session(&self, sender: &str) -> bool {
+            self.active_sessions.values().any(|owner| owner == sender)
+        }
+    }
+
+    fn spawn_guard_mock_server(
+        conn: zbus::Connection,
+        state: Arc<Mutex<GuardMockState>>,
+        stall_release: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use std::future::poll_fn;
+            use zbus::export::futures_core::Stream;
+            let mut stream = std::pin::pin!(zbus::MessageStream::from(&conn));
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let err_name: zbus::names::ErrorName<'static> =
+                    zbus::names::ErrorName::from_static_str("org.freedesktop.DBus.Error.Failed")
+                        .expect("error name");
+                let header = msg.header();
+                let sender = header
+                    .sender()
+                    .map(|s| s.as_str().to_owned())
+                    .unwrap_or_default();
+                let path = header
+                    .path()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default();
+                let iface = header
+                    .interface()
+                    .map(|i| i.as_str().to_owned())
+                    .unwrap_or_default();
+                let member = header
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+
+                match (path.as_str(), iface.as_str(), member.as_str()) {
+                    ("/org/freedesktop/secrets", "org.freedesktop.DBus.Properties", "GetAll") => {
+                        let iface_arg: String = match msg.body().deserialize() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e.to_string()).await;
+                                continue;
+                            }
+                        };
+                        let props = {
+                            let mut guard = state.lock().expect("mock lock");
+                            if iface_arg == "org.freedesktop.Secret.Service" {
+                                guard.warmed_senders.insert(sender);
+                            }
+                            std::collections::HashMap::<String, zbus::zvariant::OwnedValue>::new()
+                        };
+                        let _ = conn.reply(&header, &(props,)).await;
+                    }
+                    (
+                        "/org/freedesktop/secrets",
+                        "org.freedesktop.Secret.Service",
+                        "OpenSession",
+                    ) => {
+                        let stall = state.lock().expect("mock lock").stall_open_session;
+                        if stall {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                stall_release.notified(),
+                            )
+                            .await;
+                            continue;
+                        }
+                        let outcome: Result<String, String> = {
+                            let mut guard = state.lock().expect("mock lock");
+                            if !guard.warmed_senders.contains(&sender) {
+                                let v = format!(
+                                    "OpenSession before Service GetAll barrier from {sender}"
+                                );
+                                guard.violations.push(v.clone());
+                                Err(v)
+                            } else {
+                                guard.next_session_id += 1;
+                                let sp = format!(
+                                    "/org/freedesktop/secrets/session/s{}",
+                                    guard.next_session_id
+                                );
+                                guard.active_sessions.insert(sp.clone(), sender);
+                                guard.opened_sessions += 1;
+                                Ok(sp)
+                            }
+                        };
+                        match outcome {
+                            Ok(sp) => {
+                                let op = zbus::zvariant::OwnedObjectPath::try_from(sp)
+                                    .expect("session path");
+                                let _ = conn
+                                    .reply(&header, &(zbus::zvariant::Value::from(""), op))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e).await;
+                            }
+                        }
+                    }
+                    ("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias") => {
+                        let alias: String = match msg.body().deserialize() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e.to_string()).await;
+                                continue;
+                            }
+                        };
+                        let outcome: Result<String, String> = {
+                            let mut guard = state.lock().expect("mock lock");
+                            if !guard.has_session(&sender) {
+                                let v = format!("ReadAlias without OpenSession from {sender}");
+                                guard.violations.push(v.clone());
+                                Err(v)
+                            } else if alias == "default" {
+                                Ok(guard.default_alias.clone())
+                            } else {
+                                Ok("/".to_owned())
+                            }
+                        };
+                        match outcome {
+                            Ok(target) => {
+                                let op = zbus::zvariant::OwnedObjectPath::try_from(target)
+                                    .expect("alias path");
+                                let _ = conn.reply(&header, &(op,)).await;
+                            }
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e).await;
+                            }
+                        }
+                    }
+                    (
+                        "/org/freedesktop/secrets/collection/login",
+                        "org.freedesktop.DBus.Properties",
+                        "Get",
+                    ) => {
+                        let (iface_arg, prop): (String, String) = match msg.body().deserialize() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e.to_string()).await;
+                                continue;
+                            }
+                        };
+                        let outcome: Result<bool, String> = {
+                            let mut guard = state.lock().expect("mock lock");
+                            if !guard.has_session(&sender) {
+                                let v = format!(
+                                    "Collection.Properties.Get without OpenSession from {sender}"
+                                );
+                                guard.violations.push(v.clone());
+                                Err(v)
+                            } else if iface_arg == "org.freedesktop.Secret.Collection"
+                                && prop == "Locked"
+                            {
+                                guard.collection_locked_gets += 1;
+                                Ok(guard.locked)
+                            } else {
+                                Err(format!("unknown property {iface_arg}.{prop}"))
+                            }
+                        };
+                        match outcome {
+                            Ok(locked) => {
+                                let _ = conn
+                                    .reply(&header, &(zbus::zvariant::Value::from(locked),))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e).await;
+                            }
+                        }
+                    }
+                    (p, "org.freedesktop.Secret.Session", "Close")
+                        if p.starts_with("/org/freedesktop/secrets/session/") =>
+                    {
+                        let outcome: Result<(), String> = {
+                            let mut guard = state.lock().expect("mock lock");
+                            if guard.active_sessions.get(p) != Some(&sender) {
+                                let v = format!("Session.Close wrong sender {sender} for {p}");
+                                guard.violations.push(v.clone());
+                                Err(v)
+                            } else {
+                                guard.active_sessions.remove(p);
+                                guard.closed_sessions += 1;
+                                Ok(())
+                            }
+                        };
+                        match outcome {
+                            Ok(()) => {
+                                let _ = conn.reply(&header, &()).await;
+                            }
+                            Err(e) => {
+                                let _ = conn.reply_error(&header, err_name, &e).await;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = conn
+                            .reply_error(
+                                &header,
+                                err_name,
+                                &format!("unhandled {path} {iface}.{member}"),
+                            )
+                            .await;
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn passive_collection_guard_enforces_session_protocol_and_handles_all_states() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let service_dir = tempfile::tempdir().expect("servicedir");
+        let canary_marker = service_dir.path().join("activated.marker");
+        let canary_script = service_dir.path().join("activate-canary.sh");
+        std::fs::write(
+            &canary_script,
+            format!("#!/bin/sh\ntouch '{}'\n", canary_marker.display()),
+        )
+        .expect("write canary");
+        std::fs::set_permissions(&canary_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod canary");
+        std::fs::write(
+            service_dir.path().join("org.freedesktop.secrets.service"),
+            format!(
+                "[D-BUS Service]\nName=org.freedesktop.secrets\nExec={}\n",
+                canary_script.display()
+            ),
+        )
+        .expect("write service file");
+
+        let bus = TestPrivateBus::start(service_dir.path());
+
+        let cancel = SecretStoreCancellation::new();
+        let empty = passive_default_collection_guard_at("", &cancel)
+            .expect_err("empty address must be unavailable");
+        assert_eq!(empty.status, SecretStoreStatus::Unavailable);
+
+        let absent = passive_default_collection_guard_at(&bus.address, &cancel)
+            .expect_err("absent service must be unavailable");
+        assert_eq!(absent.status, SecretStoreStatus::Unavailable);
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !canary_marker.exists(),
+            "passive guard must never activate org.freedesktop.secrets"
+        );
+
+        let pre_cancelled = SecretStoreCancellation::new();
+        pre_cancelled.cancel();
+        let cancelled = passive_default_collection_guard_at(&bus.address, &pre_cancelled)
+            .expect_err("pre-cancelled guard must return Cancelled");
+        assert_eq!(cancelled.status, SecretStoreStatus::Cancelled);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let state = Arc::new(Mutex::new(GuardMockState {
+            default_alias: "/org/freedesktop/secrets/collection/login".to_owned(),
+            locked: false,
+            ..GuardMockState::default()
+        }));
+
+        let stall_release = Arc::new(tokio::sync::Notify::new());
+        let (server_conn, server_task) = rt.block_on(async {
+            let conn = zbus::connection::Builder::address(bus.address.as_str())
+                .expect("builder")
+                .name("org.freedesktop.secrets")
+                .expect("name")
+                .build()
+                .await
+                .expect("connect");
+            let task = spawn_guard_mock_server(
+                conn.clone(),
+                Arc::clone(&state),
+                Arc::clone(&stall_release),
+            );
+            (conn, task)
+        });
+
+        assert!(passive_default_collection_guard_at(&bus.address, &cancel).is_ok());
+        {
+            let guard = state.lock().expect("mock lock");
+            assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+            assert_eq!(guard.opened_sessions, 1);
+            assert_eq!(guard.closed_sessions, 1);
+            assert!(guard.active_sessions.is_empty());
+            assert_eq!(guard.collection_locked_gets, 1);
+        }
+
+        rt.block_on(async {
+            assert!(passive_default_collection_guard_at(&bus.address, &cancel).is_ok());
+        });
+        {
+            let guard = state.lock().expect("mock lock");
+            assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+            assert_eq!(guard.opened_sessions, 2);
+            assert_eq!(guard.closed_sessions, 2);
+            assert!(guard.active_sessions.is_empty());
+        }
+
+        state.lock().expect("mock lock").locked = true;
+        let locked_err = passive_default_collection_guard_at(&bus.address, &cancel)
+            .expect_err("locked collection must fail guard");
+        assert_eq!(locked_err.status, SecretStoreStatus::DeniedOrLocked);
+        assert_eq!(locked_err.error_category, SecretStoreErrorCategory::Locked);
+        assert_eq!(
+            locked_err.default_collection_state,
+            SecretStoreCollectionState::Locked
+        );
+        {
+            let guard = state.lock().expect("mock lock");
+            assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+            assert_eq!(guard.opened_sessions, 3);
+            assert_eq!(guard.closed_sessions, 3);
+            assert!(guard.active_sessions.is_empty());
+        }
+
+        let gets_before_missing = {
+            let mut guard = state.lock().expect("mock lock");
+            guard.locked = false;
+            guard.default_alias = "/".to_owned();
+            guard.collection_locked_gets
+        };
+        let missing_err = passive_default_collection_guard_at(&bus.address, &cancel)
+            .expect_err("missing default alias must fail guard");
+        assert_eq!(missing_err.status, SecretStoreStatus::DeniedOrLocked);
+        assert_eq!(missing_err.error_category, SecretStoreErrorCategory::Locked);
+        assert_eq!(
+            missing_err.default_collection_state,
+            SecretStoreCollectionState::Missing
+        );
+        {
+            let guard = state.lock().expect("mock lock");
+            assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+            assert_eq!(guard.opened_sessions, 4);
+            assert_eq!(guard.closed_sessions, 4);
+            assert!(guard.active_sessions.is_empty());
+            assert_eq!(guard.collection_locked_gets, gets_before_missing);
+        }
+
+        {
+            let mut guard = state.lock().expect("mock lock");
+            guard.default_alias = "/org/freedesktop/secrets/collection/login".to_owned();
+            guard.stall_open_session = true;
+        }
+        let inflight_cancel = Arc::new(SecretStoreCancellation::new());
+        let cancel_trigger = Arc::clone(&inflight_cancel);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let cancelled_inflight =
+            passive_default_collection_guard_at(&bus.address, &inflight_cancel)
+                .expect_err("stalled guard must cancel cleanly");
+        killer.join().expect("join cancel thread");
+        assert_eq!(cancelled_inflight.status, SecretStoreStatus::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        state.lock().expect("mock lock").stall_open_session = false;
+        stall_release.notify_waiters();
+        rt.block_on(async {
+            let rogue = zbus::connection::Builder::address(bus.address.as_str())
+                .expect("builder")
+                .build()
+                .await
+                .expect("rogue connect");
+            let err = dbus_call_no_autostart::<_, zbus::zvariant::OwnedValue>(
+                &rogue,
+                SECRET_SERVICE_NAME,
+                "/org/freedesktop/secrets/collection/login",
+                DBUS_PROPERTIES_INTERFACE,
+                "Get",
+                &(SECRET_COLLECTION_INTERFACE, "Locked"),
+            )
+            .await;
+            assert!(err.is_err());
+            let _ = rogue.close().await;
+        });
+        assert!(
+            !state.lock().expect("mock lock").violations.is_empty(),
+            "strict mock must catch Properties.Get before OpenSession"
+        );
+
+        server_task.abort();
+        rt.block_on(async {
+            let _ = server_conn.close().await;
+        });
     }
 }
