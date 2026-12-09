@@ -66,9 +66,19 @@ pub struct RegionPieceRatio {
 }
 
 pub fn region_canvas_scale(pieces: &[RegionPieceRatio]) -> f64 {
-    pieces
-        .iter()
-        .fold(1.0_f64, |s, p| s.max(p.scale.0).max(p.scale.1))
+    pieces.iter().fold(1.0_f64, |s, p| {
+        let sx = if p.scale.0.is_finite() && p.scale.0 > 0.0 {
+            p.scale.0
+        } else {
+            1.0
+        };
+        let sy = if p.scale.1.is_finite() && p.scale.1 > 0.0 {
+            p.scale.1
+        } else {
+            1.0
+        };
+        s.max(sx).max(sy)
+    })
 }
 
 pub fn region_canvas_size(width: i32, height: i32, pieces: &[RegionPieceRatio]) -> (u32, u32) {

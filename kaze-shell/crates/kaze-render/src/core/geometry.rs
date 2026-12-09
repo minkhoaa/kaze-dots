@@ -81,9 +81,18 @@ impl Rect {
         self.y + self.height
     }
     pub fn is_empty(self) -> bool {
-        self.width <= 0.0 || self.height <= 0.0
+        !(self.width > 0.0 && self.height > 0.0)
+    }
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
     }
     pub fn intersect(self, other: Self) -> Option<Self> {
+        if self.is_empty() || other.is_empty() || !self.is_finite() || !other.is_finite() {
+            return None;
+        }
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
         let right = self.right().min(other.right());
@@ -203,7 +212,7 @@ impl DamageRegion {
         }
     }
     pub fn add(&mut self, rect: Rect) {
-        if rect.is_empty() {
+        if rect.is_empty() || !rect.is_finite() {
             return;
         }
         self.bounds = Some(self.bounds.map_or(rect, |bound| bound.union(rect)));

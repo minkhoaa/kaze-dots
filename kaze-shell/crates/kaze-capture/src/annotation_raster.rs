@@ -55,7 +55,13 @@ impl TextRasterizer for BitmapText {
             return false;
         };
         let unit = a.width / 7.0;
-        if unit <= 0.0 || p.x < anchor.x || p.y < anchor.y - a.width {
+        if !unit.is_finite()
+            || unit <= 0.0
+            || !p.finite()
+            || !anchor.finite()
+            || p.x < anchor.x
+            || p.y < anchor.y - a.width
+        {
             return false;
         }
         let x = ((p.x - anchor.x) / unit) as usize;
@@ -157,11 +163,17 @@ pub(crate) fn draw_bitmap_text(
     px_height: f64,
     color: Rgba<u8>,
 ) {
-    let unit = px_height.max(1.0) / 7.0;
     let (w, h) = image.dimensions();
-    if w == 0 || h == 0 || color[3] == 0 {
+    if w == 0
+        || h == 0
+        || color[3] == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !px_height.is_finite()
+    {
         return;
     }
+    let unit = px_height.clamp(1.0, 2048.0) / 7.0;
     let (text_w, text_h) = measure_bitmap_text(text, px_height);
     let x0 = (x.floor() as i64).max(0) as u32;
     let y0 = (y.floor() as i64).max(0) as u32;
@@ -202,7 +214,16 @@ pub(crate) fn draw_bitmap_text(
 
 pub(crate) fn fill_rect_alpha(image: &mut ScreencopyImage, rect: Rect, color: Rgba<u8>) {
     let (w, h) = image.dimensions();
-    if w == 0 || h == 0 || color[3] == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+    if w == 0
+        || h == 0
+        || color[3] == 0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
         return;
     }
     let x0 = (rect.x.floor() as i64).clamp(0, i64::from(w)) as u32;
@@ -223,10 +244,24 @@ pub(crate) fn fill_rounded_rect(
     color: Rgba<u8>,
 ) {
     let (w, h) = image.dimensions();
-    if w == 0 || h == 0 || color[3] == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+    if w == 0
+        || h == 0
+        || color[3] == 0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
         return;
     }
-    let r = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+    let max_r = (rect.width.min(rect.height) * 0.5).max(0.0);
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, max_r)
+    } else {
+        0.0
+    };
     let x0 = (rect.x.floor() as i64).clamp(0, i64::from(w)) as u32;
     let y0 = (rect.y.floor() as i64).clamp(0, i64::from(h)) as u32;
     let x1 = (rect.right().ceil() as i64).clamp(0, i64::from(w)) as u32;
@@ -256,7 +291,15 @@ pub(crate) fn stroke_rect(
     thickness: f64,
     color: Rgba<u8>,
 ) {
-    if thickness <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+    if !thickness.is_finite()
+        || thickness <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
         return;
     }
     let t = thickness.min(rect.width * 0.5).min(rect.height * 0.5);
@@ -339,8 +382,12 @@ fn draw_path(image: &mut ScreencopyImage, a: &Annotation, scale: (f64, f64), bou
             scale,
             image.dimensions(),
         );
-        for y in local.y0..local.y1 {
-            for x in local.x0..local.x1 {
+        let y0 = local.y0.max(bounds.y0);
+        let y1 = local.y1.min(bounds.y1);
+        let x0 = local.x0.max(bounds.x0);
+        let x1 = local.x1.min(bounds.x1);
+        for y in y0..y1 {
+            for x in x0..x1 {
                 let index = (y - bounds.y0) as usize * w + (x - bounds.x0) as usize;
                 for (i, (dx, dy)) in SAMPLES.into_iter().enumerate() {
                     let p =
@@ -374,11 +421,26 @@ fn blur_rect(
     bounds: RasterBounds,
     sigma: f32,
 ) {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return;
+    }
+    let sigma = sigma.min(64.0);
     let pad = (3.0 * sigma).ceil() as u32;
-    let x = bounds.x0.saturating_sub(pad);
-    let y = bounds.y0.saturating_sub(pad);
-    let w = bounds.x1.saturating_add(pad).min(background.width()) - x;
-    let h = bounds.y1.saturating_add(pad).min(background.height()) - y;
+    let x = bounds.x0.saturating_sub(pad).min(background.width());
+    let y = bounds.y0.saturating_sub(pad).min(background.height());
+    let w = bounds
+        .x1
+        .saturating_add(pad)
+        .min(background.width())
+        .saturating_sub(x);
+    let h = bounds
+        .y1
+        .saturating_add(pad)
+        .min(background.height())
+        .saturating_sub(y);
+    if w == 0 || h == 0 {
+        return;
+    }
     let blurred = imageops::blur(
         &imageops::crop_imm(background, x, y, w, h).to_image(),
         sigma,
@@ -424,6 +486,7 @@ fn paint(
 }
 
 fn pixelate(image: &mut ScreencopyImage, bounds: RasterBounds, step: u32) {
+    let step = step.max(1);
     let mut top = bounds.y0;
     while top < bounds.y1 {
         let bottom = top.saturating_add(step).min(bounds.y1);

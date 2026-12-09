@@ -38,7 +38,14 @@ pub fn trim_exact_text_caches() {
     }
 }
 
+fn rect_finite(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
 fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    if !rect_finite(a) || !rect_finite(b) || a.is_empty() || b.is_empty() {
+        return Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = a.right().min(b.right());
@@ -69,10 +76,23 @@ fn save_rounded_clip_layer(
     radius: f32,
     scissor: Rect,
 ) -> Option<RoundedClipLayer> {
-    if !radius.is_finite() || radius <= 0.0 || scissor.is_empty() || clip_rect.is_empty() {
+    if !radius.is_finite()
+        || radius <= 0.0
+        || scissor.is_empty()
+        || clip_rect.is_empty()
+        || !clip_rect.x.is_finite()
+        || !clip_rect.y.is_finite()
+        || !clip_rect.width.is_finite()
+        || !clip_rect.height.is_finite()
+        || !scissor.x.is_finite()
+        || !scissor.y.is_finite()
+        || !scissor.width.is_finite()
+        || !scissor.height.is_finite()
+    {
         return None;
     }
-    let r = radius.clamp(0.0, clip_rect.width.min(clip_rect.height) * 0.5);
+    let max_r = (clip_rect.width.min(clip_rect.height) * 0.5).max(0.0);
+    let r = radius.clamp(0.0, max_r);
     if r <= 0.0 {
         return None;
     }
@@ -311,7 +331,11 @@ fn convert_scene_commands(
                 color,
                 width,
             } => {
-                if !valid_rect(*rect) || !valid_radius(*radius) {
+                if !valid_rect(*rect)
+                    || !valid_radius(*radius)
+                    || !width.is_finite()
+                    || *width < 0.0
+                {
                     return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::Rect {
@@ -557,9 +581,13 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
         let active_opacity = opacity_stack.last().copied().unwrap_or(1.0);
         match op {
             PaintOp::PushClip { rect, radius } => {
-                let next = match active_clip {
-                    Some(prev) => intersect_rect(prev, *rect),
-                    None => *rect,
+                let next = if !rect_finite(*rect) || rect.is_empty() {
+                    Rect::new(0.0, 0.0, 0.0, 0.0)
+                } else {
+                    match active_clip {
+                        Some(prev) => intersect_rect(prev, *rect),
+                        None => *rect,
+                    }
                 };
                 clip_stack.push(next);
                 rounded_clips.push(save_rounded_clip_layer(
@@ -573,7 +601,12 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                 }
             }
             PaintOp::PushOpacity(value) => {
-                opacity_stack.push((active_opacity * value.clamp(0.0, 1.0)).clamp(0.0, 1.0));
+                let v = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                opacity_stack.push((active_opacity * v).clamp(0.0, 1.0));
             }
             PaintOp::PopOpacity => {
                 if opacity_stack.len() > 1 {
@@ -639,7 +672,12 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                 transform,
             } => {
                 let mut adjusted = *style;
-                adjusted.opacity = (adjusted.opacity * active_opacity).clamp(0.0, 1.0);
+                let base_opacity = if adjusted.opacity.is_finite() {
+                    adjusted.opacity.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                adjusted.opacity = (base_opacity * active_opacity).clamp(0.0, 1.0);
                 draw_image_exact(
                     &mut buf,
                     width,
@@ -657,6 +695,13 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                 payload,
                 transform,
             } => {
+                if active_opacity <= 0.0
+                    || !rect.x.is_finite()
+                    || !rect.y.is_finite()
+                    || transform.inverse().is_none()
+                {
+                    continue;
+                }
                 let (tx, ty) = transform.transform_point(rect.x, rect.y);
                 let align = match payload.align {
                     TextAlign::Start => 0,
@@ -693,7 +738,11 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                     payload.color.r,
                     payload.color.g,
                     payload.color.b,
-                    (payload.color.a * active_opacity).clamp(0.0, 1.0),
+                    if payload.color.a.is_finite() {
+                        (payload.color.a * active_opacity).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                 );
                 let run = with_exact_text(|engine| {
                     engine.rasterize_text(
@@ -708,8 +757,8 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                 if run.width == 0 || run.height == 0 {
                     continue;
                 }
-                let dst_x = (tx * scale).round() as i32 + run.offset_x;
-                let dst_y = (ty * scale).round() as i32 + run.offset_y;
+                let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
+                let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
                 if run.is_rgba {
                     draw_rgba_blit(
                         &mut buf,
@@ -743,6 +792,13 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                 payload,
                 transform,
             } => {
+                if active_opacity <= 0.0
+                    || !rect.x.is_finite()
+                    || !rect.y.is_finite()
+                    || transform.inverse().is_none()
+                {
+                    continue;
+                }
                 let run = crate::icons::rasterize_icon_mask(
                     &payload.name,
                     payload.size,
@@ -758,15 +814,19 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                         payload.color.r,
                         payload.color.g,
                         payload.color.b,
-                        (payload.color.a * active_opacity).clamp(0.0, 1.0),
+                        if payload.color.a.is_finite() {
+                            (payload.color.a * active_opacity).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        },
                     );
                     if transform.is_unit_axis_aligned()
                         && transform.m[0] > 0.0
                         && transform.m[4] > 0.0
                     {
                         let (tx, ty) = transform.transform_point(rect.x, rect.y);
-                        let dst_x = (tx * scale).round() as i32 + run.offset_x;
-                        let dst_y = (ty * scale).round() as i32 + run.offset_y;
+                        let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
+                        let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
                         draw_glyph_mask(
                             &mut buf,
                             width,
@@ -803,11 +863,20 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
                 }
             }
             PaintOp::BlurRegion { rect, radius } => {
-                let effective = match active_clip {
-                    Some(c) => intersect_rect(*rect, c),
-                    None => *rect,
+                let effective = if !rect_finite(*rect) || rect.is_empty() {
+                    Rect::new(0.0, 0.0, 0.0, 0.0)
+                } else {
+                    match active_clip {
+                        Some(c) => intersect_rect(*rect, c),
+                        None => *rect,
+                    }
                 };
-                if *radius > 0.0 && !effective.is_empty() && active_opacity > 0.0 {
+                if radius.is_finite()
+                    && *radius > 0.0
+                    && rect_finite(effective)
+                    && !effective.is_empty()
+                    && active_opacity > 0.0
+                {
                     let x0 = (effective.x * scale).floor().clamp(0.0, width as f32) as u32;
                     let y0 = (effective.y * scale).floor().clamp(0.0, height as f32) as u32;
                     let x1 = (effective.right() * scale).ceil().clamp(0.0, width as f32) as u32;
@@ -1119,5 +1188,162 @@ mod tests {
         let inside = pm.pixel(18, 50).expect("droplet interior");
         assert_eq!(inside.alpha(), 255);
         assert!(inside.blue() > 180);
+    }
+
+    #[test]
+    fn nan_opacity_nan_clip_singular_text_and_extreme_blit_offsets_are_safe() {
+        let scene = PaintScene {
+            width: 40,
+            height: 40,
+            scale: 1.0,
+            ops: vec![
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(0.0, 1.0, 0.0, 1.0)),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PushClip {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    radius: 0.0,
+                },
+                PaintOp::PushClip {
+                    rect: Rect::new(0.0, 0.0, f32::NAN, f32::NAN),
+                    radius: 8.0,
+                },
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(1.0, 0.0, 0.0, 1.0)),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::Text {
+                    rect: Rect::new(2.0, 2.0, 36.0, 20.0),
+                    payload: TextPayload {
+                        text: "LEAK".to_owned(),
+                        font_family: String::new(),
+                        font_size: 16.0,
+                        font_weight: 700,
+                        italic: false,
+                        color: ColorF::rgba(1.0, 0.0, 0.0, 1.0),
+                        align: TextAlign::Start,
+                        wrap: TextWrap::None,
+                        max_lines: 1,
+                        ellipsis: false,
+                        baseline_mode: TextBaselineMode::CapCentered,
+                        single_pua_ink_center: false,
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::Glyph {
+                    rect: Rect::new(4.0, 4.0, 20.0, 20.0),
+                    payload: GlyphPayload {
+                        name: "close".to_owned(),
+                        size: 16.0,
+                        color: ColorF::rgba(1.0, 0.0, 0.0, 1.0),
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopClip,
+                PaintOp::PopClip,
+                PaintOp::Text {
+                    rect: Rect::new(1.0e12, 1.0e12, 36.0, 20.0),
+                    payload: TextPayload {
+                        text: "FAR".to_owned(),
+                        font_family: String::new(),
+                        font_size: 16.0,
+                        font_weight: 700,
+                        italic: false,
+                        color: ColorF::rgba(1.0, 0.0, 0.0, 1.0),
+                        align: TextAlign::Start,
+                        wrap: TextWrap::None,
+                        max_lines: 1,
+                        ellipsis: false,
+                        baseline_mode: TextBaselineMode::CapCentered,
+                        single_pua_ink_center: false,
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PushOpacity(f32::NAN),
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(1.0, 0.0, 0.0, 1.0)),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopOpacity,
+                PaintOp::Text {
+                    rect: Rect::new(2.0, 2.0, 36.0, 20.0),
+                    payload: TextPayload {
+                        text: "MMMM".to_owned(),
+                        font_family: String::new(),
+                        font_size: 16.0,
+                        font_weight: 700,
+                        italic: false,
+                        color: ColorF::rgba(1.0, 0.0, 0.0, 1.0),
+                        align: TextAlign::Start,
+                        wrap: TextWrap::None,
+                        max_lines: 1,
+                        ellipsis: false,
+                        baseline_mode: TextBaselineMode::CapCentered,
+                        single_pua_ink_center: false,
+                    },
+                    transform: Mat3::scale_about(0.0, 0.0, 0.0, 1.0),
+                },
+            ],
+        };
+        let baseline_scene = PaintScene {
+            width: 40,
+            height: 40,
+            scale: 1.0,
+            ops: vec![PaintOp::Rect {
+                rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                style: RectStyle {
+                    fill: FillStyle::Solid(ColorF::rgba(0.0, 1.0, 0.0, 1.0)),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            }],
+        };
+        let baseline = render_paint_scene(&baseline_scene).expect("render baseline");
+        let pm = render_paint_scene(&scene).expect("render edge cases");
+        assert_eq!(pm.data(), baseline.data());
+        let center = pm.pixel(20, 20).expect("center pixel");
+        assert_eq!(
+            (center.red(), center.green(), center.blue(), center.alpha()),
+            (0, 255, 0, 255)
+        );
+        let mut buf = vec![0u8; 8 * 8 * 4];
+        draw_glyph_mask(
+            &mut buf,
+            8,
+            8,
+            i32::MIN,
+            i32::MIN,
+            4,
+            4,
+            &[255; 16],
+            [1.0; 4],
+            None,
+        );
+        draw_rgba_blit(
+            &mut buf,
+            8,
+            8,
+            i32::MAX,
+            i32::MAX,
+            4,
+            4,
+            &[255; 64],
+            1.0,
+            None,
+        );
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

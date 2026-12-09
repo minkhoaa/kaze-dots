@@ -120,9 +120,19 @@ impl TextEngine {
         }
     }
     pub fn measure(&mut self, text: &str, size: f32, max_width: f32) -> TextMetrics {
-        let metrics = Metrics::new(size.max(1.0), (size * 1.25).max(1.0));
+        let size = if size.is_finite() {
+            size.clamp(1.0, 512.0)
+        } else {
+            14.0
+        };
+        let max_width = if max_width.is_finite() {
+            max_width.clamp(1.0, 1_000_000.0)
+        } else {
+            1_000_000.0
+        };
+        let metrics = Metrics::new(size, (size * 1.25).max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(max_width.max(1.0)), None);
+        buffer.set_size(Some(max_width), None);
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
         let lines: Vec<_> = buffer.layout_runs().collect();
         let width = lines.iter().map(|line| line.line_w).fold(0.0_f32, f32::max);
@@ -179,9 +189,19 @@ impl TextEngine {
         color: crate::core::Color,
         attrs: Attrs<'_>,
     ) {
-        let metrics = Metrics::new(size.max(1.0), (size * 1.25).max(1.0));
+        let size = if size.is_finite() {
+            size.clamp(1.0, 512.0)
+        } else {
+            14.0
+        };
+        let width = if width.is_finite() {
+            width.clamp(1.0, 1_000_000.0)
+        } else {
+            1_000_000.0
+        };
+        let metrics = Metrics::new(size, (size * 1.25).max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(width.max(1.0)), None);
+        buffer.set_size(Some(width), None);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         let base = cosmic_text::Color::rgba(color.r, color.g, color.b, color.a);
         let pixmap_width = pixmap.width();

@@ -341,6 +341,288 @@ impl Drop for GlesApi {
 }
 
 #[cfg(test)]
+pub(super) mod mock {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    pub(crate) static TEST_GL_LOCK: Mutex<()> = Mutex::new(());
+    static FAIL_GEN_TEXTURES: AtomicBool = AtomicBool::new(false);
+    static NEXT_TEX_ID: AtomicU32 = AtomicU32::new(1);
+    static NEXT_FBO_ID: AtomicU32 = AtomicU32::new(1);
+    static BOUND_TEX: AtomicU32 = AtomicU32::new(0);
+    static TEX0_UPLOADS: AtomicUsize = AtomicUsize::new(0);
+    static DRAW_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static DELETED_TEXTURES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset(fail_gen_textures: bool) {
+        FAIL_GEN_TEXTURES.store(fail_gen_textures, Ordering::SeqCst);
+        NEXT_TEX_ID.store(1, Ordering::SeqCst);
+        NEXT_FBO_ID.store(1, Ordering::SeqCst);
+        BOUND_TEX.store(0, Ordering::SeqCst);
+        TEX0_UPLOADS.store(0, Ordering::SeqCst);
+        DRAW_CALLS.store(0, Ordering::SeqCst);
+        DELETED_TEXTURES.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn tex0_uploads() -> usize {
+        TEX0_UPLOADS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn draw_calls() -> usize {
+        DRAW_CALLS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn deleted_textures() -> usize {
+        DELETED_TEXTURES.load(Ordering::SeqCst)
+    }
+
+    unsafe extern "C" fn stub_viewport(_: GLint, _: GLint, _: GLsizei, _: GLsizei) {}
+    unsafe extern "C" fn stub_scissor(_: GLint, _: GLint, _: GLsizei, _: GLsizei) {}
+    unsafe extern "C" fn stub_enable(_: GLenum) {}
+    unsafe extern "C" fn stub_disable(_: GLenum) {}
+    unsafe extern "C" fn stub_blend_func(_: GLenum, _: GLenum) {}
+    unsafe extern "C" fn stub_blend_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn stub_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn stub_clear(_: GLbitfield) {}
+    unsafe extern "C" fn stub_get_error() -> GLenum {
+        GL_NO_ERROR
+    }
+    unsafe extern "C" fn stub_get_string(_: GLenum) -> *const c_uchar {
+        c"mock-gles".as_ptr().cast::<c_uchar>()
+    }
+    unsafe extern "C" fn stub_create_shader(_: GLenum) -> GLuint {
+        1
+    }
+    unsafe extern "C" fn stub_shader_source(
+        _: GLuint,
+        _: GLsizei,
+        _: *const *const c_char,
+        _: *const GLint,
+    ) {
+    }
+    unsafe extern "C" fn stub_compile_shader(_: GLuint) {}
+    unsafe extern "C" fn stub_get_shaderiv(_: GLuint, pname: GLenum, params: *mut GLint) {
+        if !params.is_null() {
+            unsafe {
+                *params = if pname == GL_COMPILE_STATUS { 1 } else { 0 };
+            }
+        }
+    }
+    unsafe extern "C" fn stub_get_shader_info_log(
+        _: GLuint,
+        _: GLsizei,
+        len: *mut GLsizei,
+        _: *mut c_char,
+    ) {
+        if !len.is_null() {
+            unsafe {
+                *len = 0;
+            }
+        }
+    }
+    unsafe extern "C" fn stub_delete_shader(_: GLuint) {}
+    unsafe extern "C" fn stub_create_program() -> GLuint {
+        1
+    }
+    unsafe extern "C" fn stub_attach_shader(_: GLuint, _: GLuint) {}
+    unsafe extern "C" fn stub_link_program(_: GLuint) {}
+    unsafe extern "C" fn stub_get_programiv(_: GLuint, pname: GLenum, params: *mut GLint) {
+        if !params.is_null() {
+            unsafe {
+                *params = if pname == GL_LINK_STATUS { 1 } else { 0 };
+            }
+        }
+    }
+    unsafe extern "C" fn stub_get_program_info_log(
+        _: GLuint,
+        _: GLsizei,
+        len: *mut GLsizei,
+        _: *mut c_char,
+    ) {
+        if !len.is_null() {
+            unsafe {
+                *len = 0;
+            }
+        }
+    }
+    unsafe extern "C" fn stub_delete_program(_: GLuint) {}
+    unsafe extern "C" fn stub_use_program(_: GLuint) {}
+    unsafe extern "C" fn stub_get_attrib_location(_: GLuint, _: *const c_char) -> GLint {
+        0
+    }
+    unsafe extern "C" fn stub_get_uniform_location(_: GLuint, _: *const c_char) -> GLint {
+        0
+    }
+    unsafe extern "C" fn stub_uniform1i(_: GLint, _: GLint) {}
+    unsafe extern "C" fn stub_uniform1f(_: GLint, _: GLfloat) {}
+    unsafe extern "C" fn stub_uniform2f(_: GLint, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn stub_uniform4f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+    unsafe extern "C" fn stub_uniform4fv(_: GLint, _: GLsizei, _: *const GLfloat) {}
+    unsafe extern "C" fn stub_enable_vertex_attrib_array(_: GLuint) {}
+    unsafe extern "C" fn stub_disable_vertex_attrib_array(_: GLuint) {}
+    unsafe extern "C" fn stub_vertex_attrib_pointer(
+        _: GLuint,
+        _: GLint,
+        _: GLenum,
+        _: GLboolean,
+        _: GLsizei,
+        _: *const c_void,
+    ) {
+    }
+    unsafe extern "C" fn stub_draw_arrays(_: GLenum, _: GLint, _: GLsizei) {
+        DRAW_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn stub_gen_textures(n: GLsizei, out: *mut GLuint) {
+        if out.is_null() || n <= 0 {
+            return;
+        }
+        let fail = FAIL_GEN_TEXTURES.load(Ordering::SeqCst);
+        for i in 0..n as usize {
+            let id = if fail {
+                0
+            } else {
+                NEXT_TEX_ID.fetch_add(1, Ordering::SeqCst)
+            };
+            unsafe {
+                *out.add(i) = id;
+            }
+        }
+    }
+    unsafe extern "C" fn stub_delete_textures(n: GLsizei, ids: *const GLuint) {
+        if !ids.is_null() && n > 0 {
+            DELETED_TEXTURES.fetch_add(n as usize, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn stub_bind_texture(_: GLenum, tex: GLuint) {
+        BOUND_TEX.store(tex, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn stub_active_texture(_: GLenum) {}
+    unsafe extern "C" fn stub_tex_parameteri(_: GLenum, _: GLenum, _: GLint) {}
+    unsafe extern "C" fn stub_tex_image_2d(
+        _: GLenum,
+        _: GLint,
+        _: GLint,
+        _: GLsizei,
+        _: GLsizei,
+        _: GLint,
+        _: GLenum,
+        _: GLenum,
+        _: *const c_void,
+    ) {
+        if BOUND_TEX.load(Ordering::SeqCst) == 0 {
+            TEX0_UPLOADS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn stub_tex_sub_image_2d(
+        _: GLenum,
+        _: GLint,
+        _: GLint,
+        _: GLint,
+        _: GLsizei,
+        _: GLsizei,
+        _: GLenum,
+        _: GLenum,
+        _: *const c_void,
+    ) {
+        if BOUND_TEX.load(Ordering::SeqCst) == 0 {
+            TEX0_UPLOADS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe extern "C" fn stub_pixel_storei(_: GLenum, _: GLint) {}
+    unsafe extern "C" fn stub_copy_tex_sub_image_2d(
+        _: GLenum,
+        _: GLint,
+        _: GLint,
+        _: GLint,
+        _: GLint,
+        _: GLint,
+        _: GLsizei,
+        _: GLsizei,
+    ) {
+    }
+    unsafe extern "C" fn stub_gen_framebuffers(n: GLsizei, out: *mut GLuint) {
+        if out.is_null() || n <= 0 {
+            return;
+        }
+        for i in 0..n as usize {
+            unsafe {
+                *out.add(i) = NEXT_FBO_ID.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    unsafe extern "C" fn stub_delete_framebuffers(_: GLsizei, _: *const GLuint) {}
+    unsafe extern "C" fn stub_bind_framebuffer(_: GLenum, _: GLuint) {}
+    unsafe extern "C" fn stub_framebuffer_texture_2d(
+        _: GLenum,
+        _: GLenum,
+        _: GLenum,
+        _: GLuint,
+        _: GLint,
+    ) {
+    }
+    unsafe extern "C" fn stub_check_framebuffer_status(_: GLenum) -> GLenum {
+        GL_FRAMEBUFFER_COMPLETE
+    }
+    unsafe extern "C" fn stub_finish() {}
+
+    pub(crate) fn api() -> GlesApi {
+        GlesApi {
+            handle: std::ptr::null_mut(),
+            viewport: stub_viewport,
+            scissor: stub_scissor,
+            enable: stub_enable,
+            disable: stub_disable,
+            blend_func: stub_blend_func,
+            blend_color: stub_blend_color,
+            clear_color: stub_clear_color,
+            clear: stub_clear,
+            get_error: stub_get_error,
+            get_string: stub_get_string,
+            create_shader: stub_create_shader,
+            shader_source: stub_shader_source,
+            compile_shader: stub_compile_shader,
+            get_shaderiv: stub_get_shaderiv,
+            get_shader_info_log: stub_get_shader_info_log,
+            delete_shader: stub_delete_shader,
+            create_program: stub_create_program,
+            attach_shader: stub_attach_shader,
+            link_program: stub_link_program,
+            get_programiv: stub_get_programiv,
+            get_program_info_log: stub_get_program_info_log,
+            delete_program: stub_delete_program,
+            use_program: stub_use_program,
+            get_attrib_location: stub_get_attrib_location,
+            get_uniform_location: stub_get_uniform_location,
+            uniform1i: stub_uniform1i,
+            uniform1f: stub_uniform1f,
+            uniform2f: stub_uniform2f,
+            uniform4f: stub_uniform4f,
+            uniform4fv: stub_uniform4fv,
+            enable_vertex_attrib_array: stub_enable_vertex_attrib_array,
+            disable_vertex_attrib_array: stub_disable_vertex_attrib_array,
+            vertex_attrib_pointer: stub_vertex_attrib_pointer,
+            draw_arrays: stub_draw_arrays,
+            gen_textures: stub_gen_textures,
+            delete_textures: stub_delete_textures,
+            bind_texture: stub_bind_texture,
+            active_texture: stub_active_texture,
+            tex_parameteri: stub_tex_parameteri,
+            tex_image_2d: stub_tex_image_2d,
+            tex_sub_image_2d: stub_tex_sub_image_2d,
+            pixel_storei: stub_pixel_storei,
+            copy_tex_sub_image_2d: stub_copy_tex_sub_image_2d,
+            gen_framebuffers: stub_gen_framebuffers,
+            delete_framebuffers: stub_delete_framebuffers,
+            bind_framebuffer: stub_bind_framebuffer,
+            framebuffer_texture_2d: stub_framebuffer_texture_2d,
+            check_framebuffer_status: stub_check_framebuffer_status,
+            finish: stub_finish,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

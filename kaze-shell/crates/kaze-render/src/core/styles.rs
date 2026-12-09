@@ -154,13 +154,16 @@ impl Mat3 {
 
     pub fn inverse(self) -> Option<Self> {
         let m = self.m;
+        if !m.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let det = m[0] * (m[4] * m[8] - m[7] * m[5]) - m[3] * (m[1] * m[8] - m[7] * m[2])
             + m[6] * (m[1] * m[5] - m[4] * m[2]);
         if !det.is_finite() || det.abs() <= 0.000001 {
             return None;
         }
         let d = 1.0 / det;
-        Some(Self {
+        let inv = Self {
             m: [
                 (m[4] * m[8] - m[7] * m[5]) * d,
                 (m[7] * m[2] - m[1] * m[8]) * d,
@@ -172,7 +175,8 @@ impl Mat3 {
                 (m[6] * m[1] - m[0] * m[7]) * d,
                 (m[0] * m[4] - m[3] * m[1]) * d,
             ],
-        })
+        };
+        inv.m.iter().all(|v| v.is_finite()).then_some(inv)
     }
 
     pub fn is_unit_axis_aligned(self) -> bool {
@@ -279,11 +283,19 @@ pub struct Gradient4 {
 
 impl Gradient4 {
     pub fn sanitize(&mut self) {
+        if !self.angle_rad.is_finite() {
+            self.angle_rad = 0.0;
+        }
         let count = usize::from(self.count.min(4));
         self.count = count as u8;
         let mut previous = 0.0_f32;
         for stop in self.stops.iter_mut().take(count) {
-            stop.position = stop.position.clamp(0.0, 1.0).max(previous);
+            let pos = if stop.position.is_finite() {
+                stop.position.clamp(0.0, 1.0)
+            } else {
+                previous
+            };
+            stop.position = pos.max(previous);
             previous = stop.position;
         }
     }
@@ -585,6 +597,12 @@ mod tests {
         assert!(restored
             .is_some_and(|value| (value.0 - 5.0).abs() < 0.0001 && (value.1 - 8.0).abs() < 0.0001));
         assert!(Mat3 { m: [0.0; 9] }.inverse().is_none());
+        assert!(Mat3 {
+            m: [1.0e-2, 0.0, 0.0, 0.0, 1.0e-2, 0.0, 1.0e38, 0.0, 1.0]
+        }
+        .inverse()
+        .is_none());
+        assert!(Mat3::translate(f32::NAN, 0.0).inverse().is_none());
     }
 
     #[test]

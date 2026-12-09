@@ -1,14 +1,51 @@
 use crate::codecs::thumbnail::ThumbnailService;
 use crate::core::Texture;
-use image::{GenericImageView, ImageDecoder, ImageReader};
+use image::{GenericImageView, ImageDecoder, ImageReader, Limits};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::Hash;
-use std::io::Read;
+use std::io::{BufReader, Cursor, Read};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
+
+const MAX_IMAGE_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SVG_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DECODE_DIM: u32 = 16_384;
+const MAX_DECODE_ALLOC_BYTES: u64 = 160 * 1024 * 1024;
+const MAX_SCALED_TARGET_DIM: u32 = 8192;
+
+pub(crate) fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn decode_memory_limited(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(decode_limits());
+    reader.decode()
+}
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -479,11 +516,11 @@ pub fn load_image_file_conformance(path_or_data_uri: &str) -> Result<(i32, i32, 
         }
         bytes
     };
-    let image = match image::load_from_memory(&bytes) {
+    let image = match decode_memory_limited(&bytes) {
         Ok(image) => image,
         Err(original) => {
             let repaired = repair_png_checksums(&bytes).ok_or_else(|| original.to_string())?;
-            image::load_from_memory(&repaired).map_err(|error| error.to_string())?
+            decode_memory_limited(&repaired).map_err(|error| error.to_string())?
         }
     };
     let decoded = image.to_rgba8();
@@ -493,7 +530,7 @@ pub fn load_image_file_conformance(path_or_data_uri: &str) -> Result<(i32, i32, 
 }
 
 pub fn decode_image(bytes: &[u8]) -> Result<Texture, CodecError> {
-    let decoded = image::load_from_memory(bytes)?.to_rgba8();
+    let decoded = decode_memory_limited(bytes)?.to_rgba8();
     Texture::new(decoded.width(), decoded.height(), decoded.into_raw())
         .ok_or(CodecError::InvalidDimensions)
 }
@@ -840,7 +877,7 @@ fn decompress_gzip(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn read_svg_string(path: &str) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_regular_file_bounded(Path::new(path), MAX_SVG_FILE_BYTES)?;
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let decompressed = decompress_gzip(&bytes)?;
         String::from_utf8(decompressed).ok()
@@ -859,6 +896,8 @@ pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture>
     if width == 0 || height == 0 {
         return None;
     }
+    let width = width.min(MAX_SCALED_TARGET_DIM);
+    let height = height.min(MAX_SCALED_TARGET_DIM);
     let key = CacheKey(path.to_owned(), width, height);
     let cache = ICON_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
     if let Ok(mut cache) = cache.lock() {
@@ -882,8 +921,7 @@ pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture>
         let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
         rasterize_svg_size(&tree, width, height).ok()?
     } else {
-        let image = image::open(path)
-            .ok()?
+        let image = decode_dynamic_image_oriented(Path::new(path))?
             .resize_exact(width, height, image::imageops::FilterType::Triangle)
             .to_rgba8();
         Texture::new(width, height, image.into_raw())?
@@ -1060,12 +1098,22 @@ pub fn set_async_image_wakeup(wakeup: Option<AsyncWakeup>) {
 }
 
 pub fn decode_dynamic_image_oriented(path: &Path) -> Option<image::DynamicImage> {
-    let mut decoder = ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > MAX_IMAGE_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut reader = ImageReader::new(BufReader::new(file));
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let mut reader = reader.with_guessed_format().ok()?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok();
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     if let Some(orientation) = orientation {
@@ -1113,6 +1161,8 @@ fn decode_svg_scaled(path: &str, max_w: u32, max_h: u32, cover: bool) -> Option<
 }
 
 fn decode_scaled_now(path: &str, max_w: u32, max_h: u32, cover: bool) -> Option<Texture> {
+    let max_w = max_w.clamp(1, MAX_SCALED_TARGET_DIM);
+    let max_h = max_h.clamp(1, MAX_SCALED_TARGET_DIM);
     let disk_path = if cover {
         ThumbnailService::disk_cache_path(Path::new(path), max_w, max_h, true)
     } else {
@@ -1127,27 +1177,16 @@ fn decode_scaled_now(path: &str, max_w: u32, max_h: u32, cover: bool) -> Option<
     let texture = if is_svg_path(path) {
         decode_svg_scaled(path, max_w, max_h, cover)?
     } else {
-        let mut decoder = ImageReader::open(path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .into_decoder()
-            .ok()?;
-        let orientation = decoder.orientation().ok();
-        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-        if let Some(orientation) = orientation {
-            image.apply_orientation(orientation);
-        }
+        let image = decode_dynamic_image_oriented(Path::new(path))?;
         let resized = if cover {
             image
-                .resize_to_fill(
-                    max_w.max(1),
-                    max_h.max(1),
-                    image::imageops::FilterType::Triangle,
-                )
+                .resize_to_fill(max_w, max_h, image::imageops::FilterType::Triangle)
                 .to_rgba8()
         } else {
             let (width, height) = image.dimensions();
+            if width == 0 || height == 0 {
+                return None;
+            }
             let scale = (max_w as f64 / width as f64)
                 .min(max_h as f64 / height as f64)
                 .min(1.0);
@@ -1211,12 +1250,19 @@ fn enqueue_async_decode(key: ScaledCacheKey) -> bool {
         return false;
     }
     if guard.in_flight_scaled.insert(key.clone()) {
-        guard.queue.push_back(AsyncJob::Scaled(key));
+        guard.queue.push_back(AsyncJob::Scaled(key.clone()));
         if !guard.worker_running {
             guard.worker_running = true;
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("kaze-img-dec".to_owned())
-                .spawn(run_async_decode_worker);
+                .spawn(run_async_decode_worker)
+                .is_err()
+            {
+                guard.worker_running = false;
+                guard.queue.pop_back();
+                guard.in_flight_scaled.remove(&key);
+                return false;
+            }
         } else {
             dec.cv.notify_one();
         }
@@ -1236,18 +1282,23 @@ where
         return Err(process);
     }
     if guard.in_flight_processed.insert(key.clone()) {
+        if !guard.worker_running {
+            guard.worker_running = true;
+            if std::thread::Builder::new()
+                .name("kaze-img-dec".to_owned())
+                .spawn(run_async_decode_worker)
+                .is_err()
+            {
+                guard.worker_running = false;
+                guard.in_flight_processed.remove(&key);
+                return Err(process);
+            }
+        }
         guard.queue.push_back(AsyncJob::Processed {
             key,
             process: Box::new(process),
         });
-        if !guard.worker_running {
-            guard.worker_running = true;
-            let _ = std::thread::Builder::new()
-                .name("kaze-img-dec".to_owned())
-                .spawn(run_async_decode_worker);
-        } else {
-            dec.cv.notify_one();
-        }
+        dec.cv.notify_one();
     }
     Ok(())
 }
@@ -1264,24 +1315,55 @@ where
         return Err(process);
     }
     if guard.in_flight_processed.insert(key.clone()) {
+        if !guard.worker_running {
+            guard.worker_running = true;
+            if std::thread::Builder::new()
+                .name("kaze-img-dec".to_owned())
+                .spawn(run_async_decode_worker)
+                .is_err()
+            {
+                guard.worker_running = false;
+                guard.in_flight_processed.remove(&key);
+                return Err(process);
+            }
+        }
         guard.queue.push_back(AsyncJob::ProcessedDynamic {
             key,
             process: Box::new(process),
         });
-        if !guard.worker_running {
-            guard.worker_running = true;
-            let _ = std::thread::Builder::new()
-                .name("kaze-img-dec".to_owned())
-                .spawn(run_async_decode_worker);
-        } else {
-            dec.cv.notify_one();
-        }
+        dec.cv.notify_one();
     }
     Ok(())
 }
 
+struct WorkerRunningGuard {
+    active: bool,
+}
+
+impl WorkerRunningGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for WorkerRunningGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut guard) = async_decoder().state.lock() {
+            guard.worker_running = false;
+        }
+    }
+}
+
 fn run_async_decode_worker() {
     let dec = async_decoder();
+    let mut running_guard = WorkerRunningGuard::new();
     loop {
         let next = {
             let Ok(mut guard) = dec.state.lock() else {
@@ -1298,6 +1380,7 @@ fn run_async_decode_worker() {
                 Some(job) => job,
                 None => {
                     guard.worker_running = false;
+                    running_guard.disarm();
                     drop(guard);
                     trim_glibc_heap();
                     return;
@@ -1306,7 +1389,11 @@ fn run_async_decode_worker() {
         };
         let wakeup = match next {
             AsyncJob::Scaled(key) => {
-                let texture = decode_scaled_now(&key.0, key.3, key.4, key.5);
+                let texture = catch_unwind(AssertUnwindSafe(|| {
+                    decode_scaled_now(&key.0, key.3, key.4, key.5)
+                }))
+                .ok()
+                .flatten();
                 store_scaled_cache(key.clone(), texture);
                 let Ok(mut guard) = dec.state.lock() else {
                     return;
@@ -1315,10 +1402,12 @@ fn run_async_decode_worker() {
                 guard.wakeup.clone()
             }
             AsyncJob::Processed { key, process } => {
-                let texture = {
+                let texture = catch_unwind(AssertUnwindSafe(|| {
                     decode_image_file_oriented(Path::new(&key.0))
                         .and_then(|source| process(&source))
-                };
+                }))
+                .ok()
+                .flatten();
                 store_processed_cache(key.clone(), texture);
                 trim_glibc_heap();
                 let Ok(mut guard) = dec.state.lock() else {
@@ -1328,10 +1417,12 @@ fn run_async_decode_worker() {
                 guard.wakeup.clone()
             }
             AsyncJob::ProcessedDynamic { key, process } => {
-                let texture = {
+                let texture = catch_unwind(AssertUnwindSafe(|| {
                     decode_dynamic_image_oriented(Path::new(&key.0))
                         .and_then(|image| process(&image))
-                };
+                }))
+                .ok()
+                .flatten();
                 store_processed_cache(key.clone(), texture);
                 trim_glibc_heap();
                 let Ok(mut guard) = dec.state.lock() else {
@@ -1629,5 +1720,95 @@ mod tests {
             let guard = cache.lock().expect("lock processed after trim");
             assert_eq!(guard.0.len(), 0);
         }
+    }
+
+    fn png_header_bomb(width: u32, height: u32) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&crc32_ieee(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn oversized_png_dimensions_are_rejected_and_async_worker_survives_job_panic() {
+        let _test_guard = TEST_ASYNC_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bomb_bytes = png_header_bomb(32_768, 32_768);
+        assert!(decode_image(&bomb_bytes).is_err());
+
+        let bomb_path = dir.path().join("bomb.png");
+        fs::write(&bomb_path, &bomb_bytes).expect("write bomb");
+        let bomb_str = bomb_path.to_str().expect("bomb path");
+        assert!(load_image_file_conformance(bomb_str).is_err());
+        assert!(decode_dynamic_image_oriented(&bomb_path).is_none());
+        assert!(load_icon_texture(bomb_str, 32, 32).is_none());
+        assert!(read_svg_string(dir.path().to_str().expect("dir path")).is_none());
+
+        let good_path = dir.path().join("good.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([5, 6, 7, 255]))
+            .save(&good_path)
+            .expect("save good");
+        let good_str = good_path.to_str().expect("good path");
+
+        let woke = Arc::new(AtomicUsize::new(0));
+        let woke_ref = Arc::clone(&woke);
+        set_async_image_wakeup(Some(Arc::new(move || {
+            woke_ref.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(load_processed_image_async(good_str, 901, 4, 4, |_| {
+            panic!("simulated async processor panic");
+        })
+        .is_none());
+        for _ in 0..200 {
+            if woke.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(woke.load(Ordering::SeqCst) >= 1);
+
+        assert!(load_processed_image_async(good_str, 902, 4, 4, |src| Some(src.clone())).is_none());
+        let mut recovered = None;
+        for _ in 0..200 {
+            if let Some(tex) =
+                load_processed_image_async(good_str, 902, 4, 4, |src| Some(src.clone()))
+            {
+                recovered = Some(tex);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tex = recovered.expect("async decode worker recovered after job panic");
+        assert_eq!(tex.pixels[0], 5);
+        set_async_image_wakeup(None);
+
+        let dec = async_decoder();
+        let mut guard = dec
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_running = guard.worker_running;
+        guard.worker_running = true;
+        drop(guard);
+        let mut disarmed = WorkerRunningGuard::new();
+        disarmed.disarm();
+        drop(disarmed);
+        let mut guard = dec
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(guard.worker_running);
+        guard.worker_running = prev_running;
     }
 }

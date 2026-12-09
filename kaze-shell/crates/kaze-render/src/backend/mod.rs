@@ -38,17 +38,18 @@ impl SoftwareRenderer {
         scene: &Scene,
         damage: Option<&DamageRegion>,
     ) -> Result<Pixmap, RenderError> {
-        let width = ((scene.width as f32) * self.scale)
-            .ceil()
-            .clamp(1.0, 16384.0) as u32;
-        let height = ((scene.height as f32) * self.scale)
-            .ceil()
-            .clamp(1.0, 16384.0) as u32;
+        let (base_w, base_h) = scene
+            .paint_scene
+            .as_ref()
+            .map_or((scene.width, scene.height), |ps| (ps.width, ps.height));
         if let Some(transition) = &scene.transition {
             if !transition.is_identity() {
-                if !self.scale.is_finite() || self.scale <= 0.0 {
+                if !self.scale.is_finite() || self.scale <= 0.0 || base_w == 0 || base_h == 0 {
                     return Err(RenderError::InvalidDimensions);
                 }
+                let scale = self.scale.clamp(0.01, 16.0);
+                let width = ((base_w as f32) * scale).ceil().clamp(1.0, 16384.0) as u32;
+                let height = ((base_h as f32) * scale).ceil().clamp(1.0, 16384.0) as u32;
                 let cached = transition
                     .cached_frame
                     .as_ref()
@@ -70,9 +71,7 @@ impl SoftwareRenderer {
                 } else {
                     None
                 };
-                return composite_transition(
-                    source, prev_frame, width, height, self.scale, transition,
-                );
+                return composite_transition(source, prev_frame, width, height, scale, transition);
             }
         }
         self.render_base(scene, damage)
@@ -83,33 +82,35 @@ impl SoftwareRenderer {
         damage: Option<&DamageRegion>,
     ) -> Result<Pixmap, RenderError> {
         if let Some(paint_scene) = &scene.paint_scene {
-            if !self.scale.is_finite() || self.scale <= 0.0 {
+            if !self.scale.is_finite()
+                || self.scale <= 0.0
+                || paint_scene.width == 0
+                || paint_scene.height == 0
+            {
                 return Err(RenderError::InvalidDimensions);
             }
+            let scale = self.scale.clamp(0.01, 16.0);
             if damage.is_some_and(DamageRegion::is_empty) {
-                let width = ((paint_scene.width as f32) * self.scale)
+                let width = ((paint_scene.width as f32) * scale)
                     .ceil()
                     .clamp(1.0, 16384.0) as u32;
-                let height = ((paint_scene.height as f32) * self.scale)
+                let height = ((paint_scene.height as f32) * scale)
                     .ceil()
                     .clamp(1.0, 16384.0) as u32;
                 return Pixmap::new(width, height).ok_or(RenderError::InvalidDimensions);
             }
             let mut scaled = paint_scene.clone();
-            scaled.scale = self.scale;
+            scaled.scale = scale;
             return paint_scene::render_paint_scene(&scaled);
         }
         if !self.scale.is_finite() || self.scale <= 0.0 || scene.width == 0 || scene.height == 0 {
             return Err(RenderError::InvalidDimensions);
         }
-        let converted = paint_scene::try_scene_commands_to_paint_scene(scene, self.scale)?;
+        let scale = self.scale.clamp(0.01, 16.0);
+        let converted = paint_scene::try_scene_commands_to_paint_scene(scene, scale)?;
         if damage.is_some_and(DamageRegion::is_empty) {
-            let width = ((scene.width as f32) * self.scale)
-                .ceil()
-                .clamp(1.0, 16384.0) as u32;
-            let height = ((scene.height as f32) * self.scale)
-                .ceil()
-                .clamp(1.0, 16384.0) as u32;
+            let width = ((scene.width as f32) * scale).ceil().clamp(1.0, 16384.0) as u32;
+            let height = ((scene.height as f32) * scale).ceil().clamp(1.0, 16384.0) as u32;
             return Pixmap::new(width, height).ok_or(RenderError::InvalidDimensions);
         }
         paint_scene::render_paint_scene(&converted)
@@ -147,7 +148,11 @@ fn composite_transition(
 ) -> Result<Pixmap, RenderError> {
     let mut out = Pixmap::new(width, height).ok_or(RenderError::InvalidDimensions)?;
     if let Some(prev) = prev_frame {
-        let prev_alpha = transition.crossfade_alpha.clamp(0.0, 1.0);
+        let prev_alpha = if transition.crossfade_alpha.is_finite() {
+            transition.crossfade_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if prev_alpha > 0.001 && prev.width() == width && prev.height() == height {
             out.draw_pixmap(
                 0,
@@ -163,14 +168,46 @@ fn composite_transition(
             );
         }
     }
-    let opacity = transition.opacity.clamp(0.0, 1.0);
+    let opacity = if transition.opacity.is_finite() {
+        transition.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if opacity > 0.001 {
-        let sx = transition.scale_x.clamp(0.05, 4.0);
-        let sy = transition.scale_y.clamp(0.05, 4.0);
-        let px = transition.pivot_x * scale;
-        let py = transition.pivot_y * scale;
-        let tx = transition.translate_x * scale + px * (1.0 - sx);
-        let ty = transition.translate_y * scale + py * (1.0 - sy);
+        let sx = if transition.scale_x.is_finite() {
+            transition.scale_x.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        let sy = if transition.scale_y.is_finite() {
+            transition.scale_y.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        let pivot_x = if transition.pivot_x.is_finite() {
+            transition.pivot_x
+        } else {
+            0.0
+        };
+        let pivot_y = if transition.pivot_y.is_finite() {
+            transition.pivot_y
+        } else {
+            0.0
+        };
+        let translate_x = if transition.translate_x.is_finite() {
+            transition.translate_x
+        } else {
+            0.0
+        };
+        let translate_y = if transition.translate_y.is_finite() {
+            transition.translate_y
+        } else {
+            0.0
+        };
+        let px = pivot_x * scale;
+        let py = pivot_y * scale;
+        let tx = translate_x * scale + px * (1.0 - sx);
+        let ty = translate_y * scale + py * (1.0 - sy);
         let transform = Transform::from_row(sx, 0.0, 0.0, sy, tx, ty);
         out.draw_pixmap(
             0,
@@ -185,16 +222,19 @@ fn composite_transition(
             None,
         );
     }
-    if let Some(mask) = transition.clip_rect {
+    if let Some(mask) = transition.clip_rect.filter(|m| {
+        m.x.is_finite() && m.y.is_finite() && m.width.is_finite() && m.height.is_finite()
+    }) {
         let safe_scale = scale.max(0.01);
         let full_w = width as f32 / safe_scale;
         let full_h = height as f32 / safe_scale;
         let full_rect = Rect::new(0.0, 0.0, full_w, full_h);
+        let nonneg_finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         let radii = Radii {
-            tl: transition.clip_radii[0],
-            tr: transition.clip_radii[1],
-            br: transition.clip_radii[2],
-            bl: transition.clip_radii[3],
+            tl: nonneg_finite(transition.clip_radii[0]),
+            tr: nonneg_finite(transition.clip_radii[1]),
+            br: nonneg_finite(transition.clip_radii[2]),
+            bl: nonneg_finite(transition.clip_radii[3]),
         };
         let insets = RectInsets {
             left: mask.x.clamp(0.0, full_w),
@@ -226,8 +266,10 @@ fn composite_transition(
                 }
             }
         }
+        let clip_border_width = nonneg_finite(transition.clip_border_width);
         if let Some(bc) = transition.clip_border_color {
-            if transition.clip_border_width > 0.0
+            if clip_border_width > 0.0
+                && bc.a.is_finite()
                 && bc.a > 0.001
                 && !mask.is_empty()
                 && opacity > 0.001
@@ -235,7 +277,7 @@ fn composite_transition(
                 let border_style = RectStyle {
                     fill: FillStyle::None,
                     border_color: bc,
-                    border_width: transition.clip_border_width,
+                    border_width: clip_border_width,
                     radii,
                     ..RectStyle::default()
                 };
@@ -312,5 +354,32 @@ mod tests {
             })
         });
         assert!(!outside_lit);
+    }
+
+    #[test]
+    fn non_finite_transition_clip_and_rect_intersect_damage_are_safe() {
+        assert!(Rect::new(0.0, 0.0, 10.0, 10.0)
+            .intersect(Rect::new(f32::NAN, 0.0, 10.0, 10.0))
+            .is_none());
+        let mut damage = DamageRegion::new();
+        damage.add(Rect::new(f32::NAN, 0.0, 10.0, 10.0));
+        assert!(damage.is_empty());
+
+        let mut scene = Scene::new(16, 16);
+        scene.push(RenderCommand::Rect {
+            rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+            color: Color::rgba(0, 255, 0, 255),
+        });
+        scene.transition = Some(SurfaceTransition {
+            opacity: 1.0,
+            clip_rect: Some(Rect::new(f32::NAN, 0.0, 8.0, 8.0)),
+            clip_radii: [f32::NAN; 4],
+            clip_border_width: f32::NAN,
+            ..SurfaceTransition::default()
+        });
+        let pm = SoftwareRenderer::new(1.0)
+            .render(&scene, None)
+            .expect("render with nan transition clip");
+        assert_eq!(pm.pixel(8, 8).expect("pixel").green(), 255);
     }
 }

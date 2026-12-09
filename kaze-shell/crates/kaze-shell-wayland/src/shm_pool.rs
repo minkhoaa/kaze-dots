@@ -73,38 +73,45 @@ impl ShmSlot {
         self.map.fill(0);
     }
     pub fn render(&mut self, scene: &Scene, scale: f32) -> Result<(), ShmPoolError> {
-        let pixels = SoftwareRenderer::new(scale).render_argb8888(scene, None)?;
-        let scene_w = scene
-            .paint_scene
-            .as_ref()
-            .map_or(scene.width, |ps| ps.width);
-        let effective_scale = if scene.paint_scene.is_some() {
-            scale.clamp(0.01, 16.0)
-        } else {
-            scale
-        };
-        let src_w = ((scene_w as f32) * effective_scale)
-            .ceil()
-            .clamp(1.0, 16384.0) as usize;
+        let pixmap = SoftwareRenderer::new(scale).render(scene, None)?;
+        let src_w = pixmap.width() as usize;
+        let src_h = pixmap.height() as usize;
+        let src_data = pixmap.data();
         let dst_w = self.width as usize;
         let dst_h = self.height as usize;
-        if src_w == dst_w && pixels.len() == self.map.len() {
-            self.map.copy_from_slice(&pixels);
+        if src_w == dst_w && src_h == dst_h && src_data.len() == self.map.len() {
+            for (src, dst) in src_data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(self.map.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
             return Ok(());
         }
-        let src_h = if src_w > 0 {
-            pixels.len() / (src_w * 4)
-        } else {
-            0
-        };
         self.map.fill(0);
-        let copy_w = src_w.min(dst_w) * 4;
+        let copy_px = src_w.min(dst_w);
         let copy_h = src_h.min(dst_h);
         for y in 0..copy_h {
             let s0 = y * src_w * 4;
             let d0 = y * dst_w * 4;
-            if s0 + copy_w <= pixels.len() && d0 + copy_w <= self.map.len() {
-                self.map[d0..d0 + copy_w].copy_from_slice(&pixels[s0..s0 + copy_w]);
+            let row_bytes = copy_px * 4;
+            if s0 + row_bytes <= src_data.len() && d0 + row_bytes <= self.map.len() {
+                for (src, dst) in src_data[s0..s0 + row_bytes].as_chunks::<4>().0.iter().zip(
+                    self.map[d0..d0 + row_bytes]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut(),
+                ) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = src[3];
+                }
             }
         }
         Ok(())
@@ -141,6 +148,25 @@ mod tests {
             let inside = row * stride + 24 * 4;
             assert_eq!(bytes[left + 3], 0);
             assert_eq!(bytes[inside + 3], 255);
+        }
+    }
+
+    #[test]
+    fn render_clamped_high_scale_uses_actual_pixmap_stride_without_skew() {
+        let mut slot = ShmSlot::new(64, 32).expect("shm slot");
+        let mut scene = Scene::new(4, 2);
+        scene.push(kaze_render::RenderCommand::Rect {
+            rect: kaze_render::Rect::new(2.0, 0.0, 2.0, 2.0),
+            color: kaze_render::Color::rgba(255, 0, 0, 255),
+        });
+        assert!(slot.render(&scene, 20.0).is_ok());
+        let bytes = slot.bytes();
+        let stride = 64 * 4;
+        for row in [0usize, 15, 31] {
+            let left = row * stride + 4 * 4;
+            let right = row * stride + 40 * 4;
+            assert_eq!(bytes[left + 3], 0);
+            assert_eq!(&bytes[right..right + 4], &[0, 0, 255, 255]);
         }
     }
 }

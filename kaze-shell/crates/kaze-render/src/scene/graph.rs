@@ -422,7 +422,7 @@ impl SceneGraph {
             _ => return,
         };
         let world = multiply(parent, local_transform(node));
-        if node.opacity <= 0.0 {
+        if !node.opacity.is_finite() || node.opacity <= 0.0 || try_inverse(world).is_none() {
             return;
         }
         if node.opacity < 1.0 {
@@ -510,9 +510,17 @@ impl SceneGraph {
             };
             let point = transform_point(inv, x, y);
             let inside = if node.hit_circle {
-                let dx = point.0 - node.rect.width * 0.5;
-                let dy = point.1 - node.rect.height * 0.5;
-                dx * dx + dy * dy <= (node.rect.width.min(node.rect.height) * 0.5).powi(2)
+                if !node.rect.width.is_finite()
+                    || !node.rect.height.is_finite()
+                    || node.rect.width <= 0.0
+                    || node.rect.height <= 0.0
+                {
+                    false
+                } else {
+                    let dx = point.0 - node.rect.width * 0.5;
+                    let dy = point.1 - node.rect.height * 0.5;
+                    dx * dx + dy * dy <= (node.rect.width.min(node.rect.height) * 0.5).powi(2)
+                }
             } else {
                 point.0 >= 0.0
                     && point.0 < node.rect.width
@@ -534,7 +542,7 @@ impl SceneGraph {
         result: &mut Vec<(NodeId, Mat3, Vec<(Rect, Mat3)>)>,
     ) {
         let node = match self.nodes.get(&id) {
-            Some(node) if node.visible && node.opacity > 0.0 => node,
+            Some(node) if node.visible && node.opacity.is_finite() && node.opacity > 0.0 => node,
             _ => return,
         };
         let world = multiply(parent, local_transform(node));
@@ -797,5 +805,39 @@ mod tests {
         graph.clear_dirty();
         graph.set_clip(id, true, -8.0);
         assert_eq!(graph.node(id).map(|n| n.dirty), Some(0));
+    }
+
+    #[test]
+    fn negative_hit_circle_nan_opacity_and_singular_subtree_are_excluded() {
+        let mut graph = SceneGraph::default();
+        let circle = graph.create_node(NodeKind::Group);
+        graph.set_rect(circle, Rect::new(0.0, 0.0, -20.0, -20.0));
+        graph.set_hit_id(circle, Some(String::from("neg-circle")), true);
+        assert!(graph.hit_test(-10.0, -10.0).is_none());
+
+        let collapsed = graph.create_node(NodeKind::Text(TextPayload {
+            text: "Collapsed".to_owned(),
+            font_family: String::new(),
+            font_size: 14.0,
+            font_weight: 400,
+            italic: false,
+            color: ColorF::white(),
+            align: TextAlign::Start,
+            wrap: TextWrap::None,
+            max_lines: 1,
+            ellipsis: false,
+            baseline_mode: TextBaselineMode::CapCentered,
+            single_pua_ink_center: false,
+        }));
+        graph.set_rect(collapsed, Rect::new(0.0, 0.0, 80.0, 24.0));
+        graph.set_transform(collapsed, 0.0, 1.0, 0.0);
+
+        let nan_node = graph.create_node(NodeKind::Rect(RectStyle::default()));
+        graph.set_rect(nan_node, Rect::new(0.0, 0.0, 40.0, 40.0));
+        if let Some(node) = graph.node_mut(nan_node) {
+            node.opacity = f32::NAN;
+        }
+        let paint = graph.flatten(100, 100, 1.0);
+        assert!(paint.ops.is_empty());
     }
 }

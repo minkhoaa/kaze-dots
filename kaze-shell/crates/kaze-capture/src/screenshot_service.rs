@@ -21,7 +21,10 @@ use crate::{
     screenshot_region_overlay::{ConfirmAction, RegionOutcome, ScreenshotRegionOverlay},
     CaptureError, Result, ScreencopyImage,
 };
-use image::imageops::{self, FilterType};
+use image::{
+    imageops::{self, FilterType},
+    ImageDecoder, ImageReader, Limits,
+};
 use kaze_core::{
     time::time_format::format_local_unix_time,
     util::{
@@ -32,11 +35,17 @@ use kaze_core::{
 use kaze_wayland::core_wl::wayland_connection::{OutputId, WaylandConnection, WaylandOutput};
 use std::{
     collections::{BTreeSet, VecDeque},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_OPEN_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OPEN_IMAGE_DIM: u32 = 16_384;
+const MAX_OPEN_IMAGE_ALLOC_BYTES: u64 = 160 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct OutputOptions {
@@ -464,16 +473,60 @@ pub fn deliver(
             options.format.extension()
         ))
     };
-    if options.save_to_file {
+    if options.save_to_file || options.save_only_path.is_some() {
         let save = (|| -> Result<PathBuf> {
-            fs::create_dir_all(&dir)?;
             let mut jpeg = Vec::new();
             let bytes = if options.format == ScreenshotFormat::Png {
+                if png.is_empty() {
+                    encode(&image, ScreenshotFormat::Png, options.quality, &mut png)?;
+                }
                 &png
             } else {
                 encode(&image, options.format, options.quality, &mut jpeg)?;
                 &jpeg
             };
+            if let Some(explicit) = options.save_only_path.as_ref() {
+                if let Some(parent) = explicit.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let parent = explicit
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut created = None;
+                for _ in 0..64 {
+                    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let candidate =
+                        parent.join(format!(".kaze-shot-{}-{seq}.tmp", std::process::id()));
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate)
+                    {
+                        Ok(file) => {
+                            created = Some((candidate, file));
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                let (tmp, mut file) = created.ok_or_else(|| {
+                    CaptureError::Protocol("screenshot temporary file collision".into())
+                })?;
+                if let Err(err) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+                drop(file);
+                if let Err(err) = fs::rename(&tmp, explicit) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+                return Ok(explicit.clone());
+            }
+            fs::create_dir_all(&dir)?;
             for suffix in 0..=10000 {
                 let dest = path(suffix);
                 match OpenOptions::new().write(true).create_new(true).open(&dest) {
@@ -725,7 +778,35 @@ impl<B: CaptureBackend, H: DeliveryHost> ScreenshotService<B, H> {
         }
     }
     pub fn open_file(&self, path: &Path, options: OutputOptions) -> Result<InteractiveCapture> {
-        let image = image::open(path)?.into_rgba8();
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() || meta.len() > MAX_OPEN_IMAGE_FILE_BYTES {
+            return Err(CaptureError::Geometry);
+        }
+        let file = File::open(path)?;
+        let opened_meta = file.metadata()?;
+        if !opened_meta.is_file() || opened_meta.len() > MAX_OPEN_IMAGE_FILE_BYTES {
+            return Err(CaptureError::Geometry);
+        }
+        let mut reader = ImageReader::new(BufReader::new(file));
+        if let Ok(format) = image::ImageFormat::from_path(path) {
+            reader.set_format(format);
+        }
+        let mut reader = reader.with_guessed_format()?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_OPEN_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_OPEN_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_OPEN_IMAGE_ALLOC_BYTES);
+        reader.limits(limits);
+        let mut decoder = reader.into_decoder()?;
+        let orientation = decoder.orientation().ok();
+        let mut decoded = image::DynamicImage::from_decoder(decoder)?;
+        if let Some(orientation) = orientation {
+            decoded.apply_orientation(orientation);
+        }
+        let image = decoded.into_rgba8();
+        if image.width() == 0 || image.height() == 0 {
+            return Err(CaptureError::Geometry);
+        }
         let label = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -832,6 +913,9 @@ impl<B: CaptureBackend, H: DeliveryHost> ScreenshotService<B, H> {
                 let desktop = desktop_bounds(&self.outputs).ok_or(CaptureError::Unavailable)?;
                 let mut pieces = Vec::new();
                 for out in self.outputs.clone() {
+                    if out.rect.width <= 0 || out.rect.height <= 0 {
+                        continue;
+                    }
                     let frame = match frozen(out.id) {
                         Some(im) => im,
                         None => self.frame(&out, &options, options.annotate, None)?,

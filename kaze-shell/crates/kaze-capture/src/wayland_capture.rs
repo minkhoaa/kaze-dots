@@ -268,15 +268,22 @@ impl CaptureQueue {
             if rc == 0 {
                 continue;
             }
-            if fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
-                match read.read() {
-                    Ok(_) => {}
-                    Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(err) => return Err(protocol_error(err)),
-                }
-            }
             if fd.revents & libc::POLLNVAL != 0 {
                 return Err(CaptureError::Unavailable);
+            }
+            if fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                match read.read() {
+                    Ok(0) if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 => {
+                        return Err(CaptureError::Unavailable);
+                    }
+                    Ok(_) => {}
+                    Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if fd.revents & libc::POLLERR != 0 {
+                            return Err(CaptureError::Unavailable);
+                        }
+                    }
+                    Err(err) => return Err(protocol_error(err)),
+                }
             }
         }
     }
@@ -296,16 +303,12 @@ fn wire_buffer(
     }
     let spec = buffer.spec();
     let format = Format::try_from(spec.format).map_err(|_| CaptureError::Format(spec.format))?;
-    let pool = shm.create_pool(buffer.fd(), buffer.len() as i32, qh, ());
-    let buffer = pool.create_buffer(
-        0,
-        spec.width as i32,
-        spec.height as i32,
-        spec.stride as i32,
-        format,
-        qh,
-        (),
-    );
+    let pool_len = i32::try_from(buffer.len()).map_err(|_| CaptureError::Geometry)?;
+    let width = i32::try_from(spec.width).map_err(|_| CaptureError::Geometry)?;
+    let height = i32::try_from(spec.height).map_err(|_| CaptureError::Geometry)?;
+    let stride = i32::try_from(spec.stride).map_err(|_| CaptureError::Geometry)?;
+    let pool = shm.create_pool(buffer.fd(), pool_len, qh, ());
+    let buffer = pool.create_buffer(0, width, height, stride, format, qh, ());
     pool.destroy();
     if !buffer.is_alive() {
         return Err(CaptureError::Unavailable);
@@ -325,6 +328,9 @@ impl FrameTransport for WaylandOutputFrame {
     fn copy(&mut self, buffer: &ShmBuffer) -> Result<()> {
         let frame = alive(&self.frame)?;
         let proxy = wire_buffer(&self.shm, buffer, &self.queue.queue.handle())?;
+        if let Some(prev) = self.buffer.take().filter(Proxy::is_alive) {
+            prev.destroy();
+        }
         frame.copy(&proxy);
         self.buffer = Some(proxy);
         Ok(())
@@ -384,14 +390,22 @@ impl SessionTransport for WaylandImageCopy {
         let session = alive(&self.session)?;
         let qh = self.queue.queue.handle();
         let proxy = wire_buffer(&self.shm, buffer, &qh)?;
+        if let Some(prev_frame) = self.frame.take().filter(Proxy::is_alive) {
+            prev_frame.destroy();
+        }
+        if let Some(prev_buf) = self.buffer.take().filter(Proxy::is_alive) {
+            prev_buf.destroy();
+        }
         self.buffer = Some(proxy.clone());
         let frame = session.create_frame(&qh, ());
         if !frame.is_alive() {
             return Err(CaptureError::Unavailable);
         }
         let spec = buffer.spec();
+        let width = i32::try_from(spec.width).map_err(|_| CaptureError::Geometry)?;
+        let height = i32::try_from(spec.height).map_err(|_| CaptureError::Geometry)?;
         frame.attach_buffer(&proxy);
-        frame.damage_buffer(0, 0, spec.width as i32, spec.height as i32);
+        frame.damage_buffer(0, 0, width, height);
         frame.capture();
         self.frame = Some(frame);
         Ok(())
