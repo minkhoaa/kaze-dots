@@ -53,28 +53,33 @@ package.loaded["kaze._ctx"] = {
 }
 
 local monitors = cfg.monitors
+local applied_monitor = false
 if type(monitors) == "table" and #monitors > 0 then
     for _, mon in ipairs(monitors) do
-        local spec = {
-            output = mon.output or "",
-            mode = mon.mode or "preferred",
-            position = mon.position or "auto",
-            scale = mon.scale or 1,
-        }
-        if mon.disabled == true then
-            spec.disabled = true
-        else
-            spec.disabled = false
-            spec.mirror = ""
-        end
-        for _, k in ipairs({ "mirror", "bitdepth", "transform", "vrr", "cm", "sdrbrightness", "sdrsaturation", "reserved", "reserved_area" }) do
-            if mon[k] ~= nil then
-                spec[k] = mon[k]
+        if type(mon) == "table" then
+            local spec = {
+                output = mon.output or "",
+                mode = mon.mode or "preferred",
+                position = mon.position or "auto",
+                scale = mon.scale or 1,
+            }
+            if mon.disabled == true then
+                spec.disabled = true
+            else
+                spec.disabled = false
+                spec.mirror = ""
             end
+            for _, k in ipairs({ "mirror", "bitdepth", "transform", "vrr", "cm", "sdrbrightness", "sdrsaturation", "reserved", "reserved_area" }) do
+                if mon[k] ~= nil then
+                    spec[k] = mon[k]
+                end
+            end
+            hl.monitor(spec)
+            applied_monitor = true
         end
-        hl.monitor(spec)
     end
-else
+end
+if not applied_monitor then
     hl.monitor({
         output = "",
         mode = "preferred",

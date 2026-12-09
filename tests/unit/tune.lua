@@ -344,4 +344,187 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
         rm_rf(tmp)
         if not ok_all then error(err_all, 0) end
     end)
+
+    test("kaze.json, toml_diff, fs, capture, popups, mirror: parser and security edge cases", function()
+        local toml_diff = require("kaze.toml_diff")
+        local capture = require("kaze.capture")
+        local popups = require("kaze.popups")
+        local mirror_tui = require("kaze.mirror_tui")
+        local hypr_user = require("kaze.hypr_user")
+
+        for _, bad in ipairs({
+            '"\\u-001"',
+            '"\\u+041"',
+            '"\\u 041"',
+            '"\\uD800"',
+            '"\\uDC00"',
+            '"\\uD800\\u0041"',
+            '"a\001b"',
+            '01',
+            '-01',
+            '1.',
+            '1e500',
+            '-1e500',
+            string.rep("[", 600) .. string.rep("]", 600),
+        }) do
+            local ok_d = pcall(json.decode, bad)
+            assert_true(not ok_d, "json.decode must reject malformed input: " .. bad:sub(1, 32))
+        end
+
+        local compact = json.encode({ b = 2, a = 1 }, { indent = false })
+        assert_eq(compact, '{"a":1,"b":2}', "json.encode indent=false must emit compact JSON")
+        local pretty_true = json.encode({ a = 1 }, { indent = true })
+        assert_contains(pretty_true, '\n  "a": 1\n', "json.encode indent=true must indent with default 2 spaces")
+        assert_true(not pcall(json.encode, { a = 1 }, { indent = -1 }), "json.encode must reject negative indent")
+        assert_true(not pcall(json.encode, { a = 1 }, { indent = math.huge }), "json.encode must reject infinite indent")
+
+        local cyc = {}
+        cyc.self = cyc
+        local ok_cyc = pcall(json.encode, cyc)
+        assert_true(not ok_cyc, "json.encode must reject cyclic tables")
+
+        local shared = { k = 1 }
+        local ok_shared, shared_out = pcall(json.encode, { a = shared, b = shared }, { indent = false })
+        assert_true(ok_shared, "json.encode must allow shared non-cyclic subtables")
+        assert_eq(shared_out, '{"a":{"k":1},"b":{"k":1}}')
+
+        local parsed_toml = toml_diff.parse('= [\n"a"\n]\n[sec]\nkey = 1\n')
+        assert_true(parsed_toml.sections[""].keys[""] == nil, "toml_diff.parse must not record empty key from malformed multiline header")
+        assert_eq(parsed_toml.sections["sec"].keys["key"], "1")
+        local rep = toml_diff.format_report({})
+        assert_eq(type(rep), "string")
+        local rep_missing = toml_diff.format_report({
+            has_drift = true,
+            missing_list_items = { { section = "bar", key = "end_slots" } },
+        })
+        assert_eq(type(rep_missing), "string")
+
+        assert_eq(fs.read_env_entry('FOO="bar"', "FOO"), "bar")
+        assert_eq(fs.read_env_entry(nil, "FOO"), nil)
+        assert_true(not fs.command_exists("-v"), "fs.command_exists must not treat leading-dash arg as flag")
+
+        assert_eq(capture.focused_output(nil), nil)
+        assert_eq(capture.focused_output("[}}]"), nil)
+        assert_eq(capture.focused_output('[{"name":"eDP-1","focused":true}][{"name":"DP-1","focused":false}]'), nil)
+
+        local cfg_text = mirror.build_parallel_curl_config({
+            {
+                id = 'm1"\nproto = "=file"',
+                url = 'https://mirror.example.org/a\noutput = "/tmp/pwn"',
+                output = "/dev/null\nurl = file:///etc/passwd",
+            },
+        }, { user_agent = "ua\nproto = \"=file\"" })
+        assert_true(not cfg_text:find("\noutput = \"/tmp/pwn\"", 1, true), "curl config must strip newline injection in url")
+        assert_true(not cfg_text:find("\nurl = file://", 1, true), "curl config must strip newline injection in output")
+        assert_true(not cfg_text:find('\nproto = "=file"', 1, true), "curl config must strip newline injection in ua/id")
+
+        assert_eq(
+            mirror.expand_base_url("https://m.example/$repo/os/$arch", "core%1", "x86_64"),
+            "https://m.example/core%1/os/x86_64",
+            "expand_base_url must preserve percent sequences literally"
+        )
+        assert_eq(
+            mirror.parse_probe_line("200\t1e500\t1e500\t1e500\t1e500\t1e500\t1048576\t0"),
+            nil,
+            "parse_probe_line must reject non-finite timing fields"
+        )
+        local temp_pac = mirror.build_temp_pacman_conf(
+            "# ParallelDownloads = 1\n[options]\nSigLevel = Required\n[core]\nInclude = /etc/pacman.d/mirrorlist\n",
+            7,
+            { ["/etc/pacman.d/mirrorlist"] = "/tmp/ml" }
+        )
+        assert_contains(temp_pac, "# ParallelDownloads = 1\n[options]\nParallelDownloads = 7\n", "build_temp_pacman_conf must not rewrite comment outside [options]")
+        assert_contains(temp_pac, "Include = /tmp/ml", "build_temp_pacman_conf must apply mirrorlist overrides")
+
+        local updated_pac, pac_err = mirror.update_pacman_conf_parallel_downloads("[ options ]\nSigLevel = Required\n", 8)
+        assert_true(updated_pac ~= nil, tostring(pac_err))
+        assert_contains(updated_pac, "ParallelDownloads = 8")
+
+        local tui_st = mirror_tui.initial_state({})
+        mirror_tui.reduce(tui_st, { type = "progress", pct = 33.5, phase = "Probing" })
+        assert_eq(tui_st.progress.pct, 34, "mirror_tui.reduce must round float pct to integer")
+        local rendered_tui = mirror_tui.render(tui_st, { cols = 80.7, rows = 24.4 })
+        assert_contains(rendered_tui, "34%", "mirror_tui.render must handle float pct and dimensions without crashing")
+
+        local inf_snap = {
+            mem_total_bytes = math.huge,
+            cpu_threads = math.huge,
+            existing_sysctl = { ["net.core.rmem_max"] = math.huge },
+        }
+        local inf_plan = tune.plan(inf_snap)
+        local inf_status = tune.format_status(inf_snap, inf_plan)
+        assert_eq(type(inf_status), "string", "tune.format_status must tolerate non-finite probe inputs")
+
+        assert_eq(hypr_user.no_hardware_cursors({ no_hardware_cursors = 0 / 0 }, "/nonexistent"), 2)
+        assert_eq(hypr_user.no_hardware_cursors({ no_hardware_cursors = math.huge }, "/nonexistent"), 2)
+        local vis_bad = hypr_user.visual_config({ gaps_in = 0 / 0, gaps_out = math.huge, rounding = 0 / 0 })
+        assert_eq(vis_bad.general.gaps_in, 4)
+        assert_eq(vis_bad.general.gaps_out, 8)
+        assert_eq(vis_bad.decoration.rounding, 0)
+
+        local tmp = make_tmp_dir()
+        local ok_tmp, err_tmp = pcall(function()
+            local abs_repo = (fs.capture("cd -- " .. q(repo_dir) .. " && pwd -P") or repo_dir):gsub("[\r\n]+$", "")
+            local dash_cmd = string.format(
+                "cd %s && lua -e %s",
+                q(tmp),
+                q(string.format('package.path = %q .. ";" .. package.path; assert(require("kaze.fs").mkdir_p("-dash-dir"))', abs_repo .. "/lua/?.lua"))
+            )
+            assert_eq(exec_rc(dash_cmd), 0, "mkdir_p must handle leading dash directory name")
+            assert_eq(exec_rc("test -d " .. q(tmp .. "/-dash-dir")), 0)
+
+            local stub_bin = tmp .. "/bin"
+            local custom_tmp = tmp .. "/ptmp"
+            fs.mkdir_p(stub_bin)
+            fs.mkdir_p(custom_tmp)
+            fs.write_atomic(stub_bin .. "/kaze-shell", "#!/bin/sh\nsleep 2\n")
+            assert_eq(exec_rc("chmod +x -- " .. q(stub_bin .. "/kaze-shell")), 0)
+
+            local cmd = string.format(
+                "env -u XDG_RUNTIME_DIR TMPDIR=%s PATH=%s:$PATH lua -e %s",
+                q(custom_tmp),
+                q(stub_bin),
+                q(string.format(
+                    'package.path = %q .. ";" .. package.path; local p = require("kaze.popups"); local c, e, to = p.run_dmenu({"a"}, { timeout = 0.05 }); assert(to == true and c == "" and e == nil)',
+                    repo_dir .. "/lua/?.lua"
+                ))
+            )
+            assert_eq(exec_rc(cmd), 0, "popups.run_dmenu timeout without XDG_RUNTIME_DIR must succeed cleanly")
+            local leftover = fs.capture("ls -A -- " .. q(custom_tmp)) or ""
+            assert_eq(leftover, "", "popups.run_dmenu must clean up private temp dir inside TMPDIR")
+        end)
+        rm_rf(tmp)
+        if not ok_tmp then error(err_tmp, 0) end
+    end)
+
+    test("scripts: bootstrap, launch-vm, dev-vm-warm, watch-vm-monitor guard invalid args and unsafe dirs", function()
+        local tmp = make_tmp_dir()
+        local ok_sc, err_sc = pcall(function()
+            local bs = repo_dir .. "/scripts/bootstrap.sh"
+            local lvm = repo_dir .. "/scripts/launch-vm.sh"
+            local wvm = repo_dir .. "/scripts/watch-vm-monitor.sh"
+            local warm = repo_dir .. "/scripts/dev-vm-warm.sh"
+
+            assert_eq(exec_rc(q(bs) .. " --branch=-evil --dry-run >/dev/null 2>&1"), 2, "bootstrap must reject --branch starting with -")
+            assert_eq(exec_rc(q(bs) .. " --repo=-evil --dry-run >/dev/null 2>&1"), 2, "bootstrap must reject --repo starting with -")
+            assert_eq(exec_rc(q(lvm) .. ' --vm-dir "" >/dev/null 2>&1'), 2, "launch-vm must reject empty --vm-dir")
+            assert_eq(exec_rc(q(wvm) .. ' --vm-dir "" >/dev/null 2>&1'), 2, "watch-vm-monitor must reject empty --vm-dir")
+
+            local victim = tmp .. "/victim"
+            fs.mkdir_p(victim)
+            fs.write_atomic(victim .. "/keep", "ok\n")
+            local sym = tmp .. "/warm-sym"
+            assert_eq(exec_rc("ln -s -- " .. q(victim) .. " " .. q(sym)), 0)
+
+            for _, bad_dir in ipairs({ "/tmp", tmp .. "/warm-sym", tmp .. "/warm-sym/", tmp, repo_dir }) do
+                local rc_w = exec_rc("env HOME=" .. q(victim) .. " KAZE_WARM_VM_DIR=" .. q(bad_dir) .. " " .. q(warm) .. " down >/dev/null 2>&1")
+                assert_eq(rc_w, 2, "dev-vm-warm down must refuse unsafe KAZE_WARM_VM_DIR=" .. bad_dir)
+            end
+            local rc_home = exec_rc("env HOME=" .. q(victim) .. " KAZE_WARM_VM_DIR=" .. q(victim) .. " " .. q(warm) .. " down >/dev/null 2>&1")
+            assert_eq(rc_home, 2, "dev-vm-warm down must refuse KAZE_WARM_VM_DIR=$HOME")
+            assert_true(fs.file_exists(victim .. "/keep"), "dev-vm-warm must not delete target when refusing unsafe dir")
+        end)
+        rm_rf(tmp)
+        if not ok_sc then error(err_sc, 0) end
+    end)
 end

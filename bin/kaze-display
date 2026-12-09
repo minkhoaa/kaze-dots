@@ -89,7 +89,7 @@ local function notify(title, body, urgency)
         return
     end
     os.execute(string.format(
-        "notify-send -a kaze-display -t 2400 -u %s -h string:x-canonical-private-synchronous:kaze-display %s %s >/dev/null 2>&1 || true",
+        "notify-send -a kaze-display -t 2400 -u %s -h string:x-canonical-private-synchronous:kaze-display -- %s %s >/dev/null 2>&1 || true",
         fs.shell_quote(urgency or "low"),
         fs.shell_quote(title),
         fs.shell_quote(body)
@@ -234,9 +234,13 @@ local function save_edid_profile(monitors, mode_name, extra)
     pcall(fs.write_atomic, path, json.encode(profiles) .. "\n")
 end
 
+local function is_finite(n)
+    return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
 local function sync_xft_dpi(scale)
     local factor = tonumber(scale)
-    if not factor or factor <= 0 then
+    if not is_finite(factor) or factor <= 0 then
         return
     end
     if not cmd_exists("xrdb") then
@@ -342,14 +346,14 @@ end
 
 local function is_persistent_workspace_id(ws_id, cfg)
     local n = tonumber(ws_id)
-    if not n or n < 1 or math.floor(n) ~= n then
+    if not is_finite(n) or n < 1 or math.floor(n) ~= n then
         return false
     end
     local persist_count = tonumber(cfg and cfg.persistent_workspaces)
-    if persist_count == nil then
+    if not is_finite(persist_count) then
         persist_count = 5
     end
-    return n <= math.floor(persist_count)
+    return n <= math.min(50, math.max(0, math.floor(persist_count)))
 end
 
 local function format_edge_rule_lines(ws_id, rule_name, target_mon, cfg)
@@ -694,10 +698,10 @@ end
 
 local function is_pid_running(pid, expected_comm)
     local n = tonumber(pid)
-    if not n or n <= 0 or math.floor(n) ~= n then
+    if not is_finite(n) or n <= 0 or math.tointeger(n) == nil then
         return false
     end
-    local comm = fs.read_file(string.format("/proc/%d/comm", n))
+    local comm = fs.read_file(string.format("/proc/%d/comm", math.tointeger(n)))
     if not comm then
         return false
     end
@@ -708,7 +712,7 @@ local function stop_verified_pid(pid, expected_comm)
     if not is_pid_running(pid, expected_comm) then
         return false
     end
-    os.execute(string.format("kill -TERM %d >/dev/null 2>&1 || true", tonumber(pid)))
+    os.execute(string.format("kill -TERM %d >/dev/null 2>&1 || true", math.tointeger(tonumber(pid))))
     return true
 end
 
@@ -941,7 +945,7 @@ local function cleanup_virtual_share(monitors, state)
     local share_mon = find_monitor_by_name(monitors, "kaze-share")
     if share_mon or state.virtual_monitor == "kaze-share" then
         local primary_ws = (primary and primary.active_workspace) or 1
-        local target_ws = tonumber(state.virtual_workspace) or -1
+        local target_ws = math.floor(tonumber(state.virtual_workspace) or -1)
         hypr_eval(string.format([[
 for _, w in ipairs(hl.get_windows()) do
     local on_mon = w.monitor and w.monitor.name == "kaze-share"
@@ -1039,6 +1043,11 @@ do
                 os.exit(2)
             end
         elseif a:sub(1, 10) == "--hotplug=" then
+            if cmd then
+                io.stderr:write("kaze-display: too many arguments\n")
+                usage(io.stderr)
+                os.exit(2)
+            end
             cmd = "--hotplug"
             sub_arg = a:sub(11)
             if sub_arg == "" then
@@ -1046,6 +1055,11 @@ do
                 os.exit(2)
             end
         elseif a:sub(1, 16) == "--on-disconnect=" then
+            if cmd then
+                io.stderr:write("kaze-display: too many arguments\n")
+                usage(io.stderr)
+                os.exit(2)
+            end
             cmd = "--on-disconnect"
             sub_arg = a:sub(17)
             if sub_arg == "" then
@@ -1127,7 +1141,11 @@ if cmd == "profile" and (profile_action == "list" or profile_action == "rm") the
         end
         table.sort(names)
         if profile_json then
-            io.stdout:write(json.encode({ profiles = names }) .. "\n")
+            if #names == 0 then
+                io.stdout:write('{"profiles":[]}\n')
+            else
+                io.stdout:write(json.encode({ profiles = names }) .. "\n")
+            end
         else
             for _, n in ipairs(names) do
                 io.stdout:write(n .. "\n")
@@ -1161,8 +1179,8 @@ local function is_interactive_pick(c, a)
 end
 
 local function run_external_confirm_dialog(ext_name, internal_name)
-    local timeout_sec = tonumber(os.getenv("KAZE_DISPLAY_CONFIRM_SEC")) or 15
-    if not timeout_sec or timeout_sec <= 0 then
+    local timeout_sec = tonumber(os.getenv("KAZE_DISPLAY_CONFIRM_SEC"))
+    if not is_finite(timeout_sec) or timeout_sec <= 0 or timeout_sec > 3600 then
         timeout_sec = 15
     end
     if timeout_sec >= 1 then
@@ -2622,7 +2640,7 @@ elseif cmd == "toggle-window-share" then
     run_toggle_window_share()
 elseif cmd == "scale" then
     local factor = tonumber(sub_arg)
-    if not factor or factor < 0.5 or factor > 4.0 then
+    if not factor or not (factor >= 0.5 and factor <= 4.0) then
         io.stderr:write("kaze-display: scale requires a factor between 0.5 and 4.0\n")
         os.exit(2)
     end
@@ -2696,38 +2714,51 @@ elseif cmd == "profile" then
                 connected[m.name] = m
             end
         end
-        local applied_cmds = {}
+        local planned_state = {}
+        for name, m in pairs(connected) do
+            planned_state[name] = (m.disabled ~= true)
+        end
+        local enable_cmds = {}
+        local disable_cmds = {}
         local first_scale = nil
         for _, sm in ipairs(entry.monitors) do
             if type(sm) == "table" and type(sm.name) == "string" and connected[sm.name] then
                 if sm.disabled == true then
-                    applied_cmds[#applied_cmds + 1] = string.format(
+                    planned_state[sm.name] = false
+                    disable_cmds[#disable_cmds + 1] = string.format(
                         "hl.monitor({ output = %q, disabled = true })",
                         sm.name
                     )
                 else
+                    planned_state[sm.name] = true
                     local mode = "preferred"
-                    local mw = tonumber(sm.width) or 0
-                    local mh = tonumber(sm.height) or 0
-                    local hz = tonumber(sm.refresh) or 0
-                    if mw > 0 and mh > 0 then
-                        if hz > 0 then
+                    local mw = tonumber(sm.width)
+                    local mh = tonumber(sm.height)
+                    local hz = tonumber(sm.refresh)
+                    if is_finite(mw) and mw > 0 and is_finite(mh) and mh > 0 then
+                        if is_finite(hz) and hz > 0 then
                             mode = string.format("%dx%d@%.2f", math.floor(mw), math.floor(mh), hz)
                         else
                             mode = string.format("%dx%d", math.floor(mw), math.floor(mh))
                         end
                     end
-                    local pos = string.format("%dx%d", math.floor(tonumber(sm.x) or 0), math.floor(tonumber(sm.y) or 0))
-                    local scale = tonumber(sm.scale) or 1
-                    if scale <= 0 then
+                    local rx = tonumber(sm.x)
+                    local ry = tonumber(sm.y)
+                    local pos = string.format("%dx%d", is_finite(rx) and math.floor(rx) or 0, is_finite(ry) and math.floor(ry) or 0)
+                    local scale = tonumber(sm.scale)
+                    if not is_finite(scale) or scale <= 0 then
                         scale = 1
                     end
                     if not first_scale then
                         first_scale = scale
                     end
-                    local xform = math.floor(tonumber(sm.transform) or 0)
+                    local raw_xform = tonumber(sm.transform)
+                    local xform = 0
+                    if is_finite(raw_xform) and raw_xform >= 0 and raw_xform <= 7 and raw_xform == math.floor(raw_xform) then
+                        xform = math.floor(raw_xform)
+                    end
                     if xform ~= 0 then
-                        applied_cmds[#applied_cmds + 1] = string.format(
+                        enable_cmds[#enable_cmds + 1] = string.format(
                             'hl.monitor({ output = %q, mode = %q, position = %q, scale = %s, transform = %d, disabled = false, mirror = "" })',
                             sm.name,
                             mode,
@@ -2736,7 +2767,7 @@ elseif cmd == "profile" then
                             xform
                         )
                     else
-                        applied_cmds[#applied_cmds + 1] = string.format(
+                        enable_cmds[#enable_cmds + 1] = string.format(
                             'hl.monitor({ output = %q, mode = %q, position = %q, scale = %s, disabled = false, mirror = "" })',
                             sm.name,
                             mode,
@@ -2747,8 +2778,25 @@ elseif cmd == "profile" then
                 end
             end
         end
+        local applied_cmds = {}
+        for _, expr in ipairs(enable_cmds) do
+            applied_cmds[#applied_cmds + 1] = expr
+        end
+        for _, expr in ipairs(disable_cmds) do
+            applied_cmds[#applied_cmds + 1] = expr
+        end
         if #applied_cmds == 0 then
             io.stderr:write(string.format("kaze-display: profile '%s' matches no connected physical monitors\n", profile_name))
+            os.exit(1)
+        end
+        local active_after = 0
+        for _, enabled in pairs(planned_state) do
+            if enabled then
+                active_after = active_after + 1
+            end
+        end
+        if active_after == 0 then
+            io.stderr:write(string.format("kaze-display: refusing to apply profile '%s' because it would disable all connected physical monitors\n", profile_name))
             os.exit(1)
         end
         if state.mirror_pid then

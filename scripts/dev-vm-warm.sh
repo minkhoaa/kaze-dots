@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE_VMDIR="${KAZE_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/shell-bench-vm}"
 WARM_DIR="${KAZE_WARM_VM_DIR:-/tmp/kaze-warm-vm}"
 
@@ -36,11 +36,54 @@ scp_opts() {
         -o LogLevel=ERROR
 }
 
+validate_warm_dir() {
+    if [ -z "$WARM_DIR" ]; then
+        echo "dev-vm-warm.sh: unsafe KAZE_WARM_VM_DIR '$WARM_DIR'" >&2
+        exit 2
+    fi
+    local clean_warm="$WARM_DIR"
+    while [[ "$clean_warm" == */ && "$clean_warm" != "/" ]]; do
+        clean_warm="${clean_warm%/}"
+    done
+    if [ -z "$clean_warm" ] || [ -L "$clean_warm" ]; then
+        echo "dev-vm-warm.sh: unsafe KAZE_WARM_VM_DIR '$WARM_DIR'" >&2
+        exit 2
+    fi
+    WARM_DIR="$clean_warm"
+    if [ -e "$WARM_DIR" ] && [ ! -d "$WARM_DIR" ]; then
+        echo "dev-vm-warm.sh: KAZE_WARM_VM_DIR '$WARM_DIR' exists and is not a directory" >&2
+        exit 2
+    fi
+    local resolved base_resolved repo_resolved home_resolved xdg_cfg xdg_data xdg_state xdg_cache
+    resolved="$(realpath -m -- "$WARM_DIR")"
+    base_resolved="$(realpath -m -- "$BASE_VMDIR")"
+    repo_resolved="$(realpath -m -- "$REPO_DIR")"
+    home_resolved="$(realpath -m -- "$HOME")"
+    xdg_cfg="$(realpath -m -- "${XDG_CONFIG_HOME:-$HOME/.config}")"
+    xdg_data="$(realpath -m -- "${XDG_DATA_HOME:-$HOME/.local/share}")"
+    xdg_state="$(realpath -m -- "${XDG_STATE_HOME:-$HOME/.local/state}")"
+    xdg_cache="$(realpath -m -- "${XDG_CACHE_HOME:-$HOME/.cache}")"
+    case "$resolved" in
+        "/"|"/tmp"|"/var"|"/var/tmp"|"/home"|"/root"|"/etc"|"/usr"|"/opt"|"$home_resolved"|"$repo_resolved"|"$base_resolved"|"$xdg_cfg"|"$xdg_data"|"$xdg_state"|"$xdg_cache")
+            echo "dev-vm-warm.sh: refusing unsafe KAZE_WARM_VM_DIR '$WARM_DIR' (resolves to '$resolved')" >&2
+            exit 2
+            ;;
+    esac
+    local protected
+    for protected in "$home_resolved" "$repo_resolved" "$base_resolved" "$xdg_cfg" "$xdg_data" "$xdg_state" "$xdg_cache"; do
+        if [[ "$protected" == "$resolved"/* ]]; then
+            echo "dev-vm-warm.sh: refusing KAZE_WARM_VM_DIR '$WARM_DIR' because it contains protected path '$protected'" >&2
+            exit 2
+        fi
+    done
+}
+
 warm_running() {
     local pid=""
     [ -f "$WARM_DIR/vm.pid" ] || return 1
     pid="$(<"$WARM_DIR/vm.pid")"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null \
+        && [ -r "/proc/$pid/comm" ] && [[ "$(<"/proc/$pid/comm")" == "qemu-system-x86" ]]
 }
 
 require_warm_running() {
@@ -84,6 +127,7 @@ cmd_up() {
         esac
     done
 
+    validate_warm_dir
     if warm_running; then
         echo "dev-vm-warm.sh: warm VM is already running at $WARM_DIR (PID $(<"$WARM_DIR/vm.pid"))" >&2
         exit 1
@@ -102,7 +146,7 @@ cmd_up() {
         trap '' INT TERM
         if [ "$started" = false ]; then
             VMDIR="$WARM_DIR"
-            if [ -f "$WARM_DIR/vm.pid" ]; then
+            if warm_running; then
                 vm_pid="$(<"$WARM_DIR/vm.pid")"
                 stop_vm || true
             fi
@@ -138,6 +182,10 @@ cmd_up() {
         exit 1
     fi
     vm_pid="$(<"$WARM_DIR/vm.pid")"
+    if [[ ! "$vm_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "dev-vm-warm.sh: invalid PID '$vm_pid' in $WARM_DIR/vm.pid" >&2
+        exit 1
+    fi
 
     local ssh_ok=false
     for _ in $(seq 1 45); do
@@ -246,6 +294,10 @@ cmd_shot() {
                 usage
                 exit 0
                 ;;
+            -*)
+                echo "dev-vm-warm.sh shot: unknown option '$1'" >&2
+                exit 2
+                ;;
             *)
                 out_dir="$1"
                 ;;
@@ -257,9 +309,19 @@ cmd_shot() {
 
     local stamp remote local_path tmp_path
     stamp="$(date +%Y%m%d-%H%M%S)"
-    remote="/tmp/kaze-warm-shot-${stamp}.png"
+    remote="/tmp/kaze-warm-shot-${stamp}-$$.png"
     local_path="$out_dir/warm-${stamp}.png"
     tmp_path="$out_dir/.warm-${stamp}.png.tmp.$$"
+
+    cleanup_shot() {
+        [ -n "${tmp_path:-}" ] && rm -f -- "$tmp_path"
+        if [ -n "${remote:-}" ]; then
+            ssh_guest "rm -f -- $(printf '%q' "$remote")" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup_shot EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     guest_in_session bash -euo pipefail -c '
 if command -v grim >/dev/null 2>&1; then
@@ -274,6 +336,7 @@ test -s "$1"
     mapfile -t opts < <(scp_opts)
     scp "${opts[@]}" "bench@127.0.0.1:${remote}" "$tmp_path"
     mv -f -- "$tmp_path" "$local_path"
+    trap - EXIT INT TERM
     ssh_guest "rm -f -- $(printf '%q' "$remote")" >/dev/null 2>&1 || true
     printf '%s\n' "$local_path"
 }
@@ -305,8 +368,9 @@ cmd_down() {
         esac
     fi
 
+    validate_warm_dir
     VMDIR="$WARM_DIR"
-    if [ -f "$WARM_DIR/vm.pid" ]; then
+    if warm_running; then
         vm_pid="$(<"$WARM_DIR/vm.pid")"
         if ! stop_vm; then
             echo "dev-vm-warm.sh down: leaving overlay at $WARM_DIR while guest PID $vm_pid is still running" >&2

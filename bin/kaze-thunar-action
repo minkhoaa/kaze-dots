@@ -53,7 +53,7 @@ Actions:
 local function notify(title, body, urgency)
     if not fs.command_exists("notify-send") then return end
     local urg = urgency and (" -u " .. q(urgency)) or ""
-    os.execute("notify-send -a kaze -t 3000" .. urg .. " " .. q(title) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
+    os.execute("notify-send -a kaze -t 3000" .. urg .. " -- " .. q(title) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
 end
 
 local function is_dir(path)
@@ -191,7 +191,7 @@ end
 
 local function do_copy_image(paths_arg)
     local path = paths_arg[1]
-    if not fs.file_exists(path) then
+    if not fs.file_exists(path) or is_dir(path) then
         notify("Copy image failed", "File not found: " .. path, "critical")
         return 1
     end
@@ -212,7 +212,7 @@ end
 
 local function do_wallpaper(paths_arg)
     local path = paths_arg[1]
-    if not fs.file_exists(path) then
+    if not fs.file_exists(path) or is_dir(path) then
         notify("Wallpaper failed", "File not found: " .. path, "critical")
         return 1
     end
@@ -231,7 +231,7 @@ end
 
 local function do_extract(paths_arg)
     local archive = paths_arg[1]
-    if not fs.file_exists(archive) then
+    if not fs.file_exists(archive) or is_dir(archive) then
         notify("Extract failed", "Archive not found: " .. archive, "critical")
         return 1
     end
@@ -267,6 +267,7 @@ local function do_extract(paths_arg)
 
     local dest
     local extract_dir
+    local created_dir = false
     if root_count == 1 and single_root and not path_exists(parent .. "/" .. single_root) then
         extract_dir = parent
         dest = parent .. "/" .. single_root
@@ -274,6 +275,7 @@ local function do_extract(paths_arg)
         local stem = strip_archive_ext(basename(archive))
         extract_dir = unique_path(parent .. "/" .. stem, "")
         fs.mkdir_p(extract_dir)
+        created_dir = true
         dest = extract_dir
     end
 
@@ -281,6 +283,9 @@ local function do_extract(paths_arg)
     if rc == 0 then
         notify("Extracted archive", basename(archive) .. " -> " .. basename(dest))
     else
+        if created_dir then
+            os.execute("rm -rf -- " .. q(extract_dir) .. " >/dev/null 2>&1 || true")
+        end
         notify("Extract failed", basename(archive), "critical")
     end
     return rc
@@ -310,6 +315,7 @@ local function do_compress(paths_arg)
     if rc == 0 then
         notify("Created archive", basename(out_path))
     else
+        os.remove(out_path)
         notify("Compress failed", basename(out_path), "critical")
     end
     return rc

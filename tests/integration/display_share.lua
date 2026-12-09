@@ -2556,6 +2556,76 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(sb:run({ "profile", "rm", "desk-work" }).code, 1, "second profile rm must exit 1")
     end)
   end)
+
+  test("bb.display.transform_profiles_and_scale_guards", function()
+    local display = require("kaze.display")
+    local parsed = display.parse_monitors('[{"id":0,"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"refreshRate":60,"scale":1,"transform":1,"disabled":false,"focused":true}]')
+    assert_eq(#parsed, 1)
+    assert_eq(parsed[1].transform, 1, "parse_monitors must preserve transform")
+
+    with_sandbox(function(sb)
+      local r_empty = sb:run({ "profile", "list", "--json" })
+      assert_eq(r_empty.code, 0, r_empty.stderr)
+      assert_eq(r_empty.stdout:gsub("%s+", ""), '{"profiles":[]}', "empty profile list --json must emit JSON array []")
+
+      for _, bad_scale in ipairs({ "nan", "NaN", "inf", "-inf", "0.1", "5.0" }) do
+        local r_sc = sb:run({ "scale", bad_scale })
+        assert_eq(r_sc.code, 2, "scale " .. bad_scale .. " must exit 2")
+        assert_true(not r_sc.stderr:find("stack traceback:", 1, true), "scale " .. bad_scale .. " must not crash")
+      end
+
+      local r_dup = sb:run({ "--hotplug=HDMI-A-1", "--on-disconnect=HDMI-A-1" })
+      assert_eq(r_dup.code, 2, "conflicting --hotplug= and --on-disconnect= must exit 2")
+
+      sb:set_monitors({
+        mon_edp({ transform = 1 }),
+        mon_ext("HDMI-A-1", { transform = 3 }),
+      })
+      assert_eq(sb:run({ "profile", "save", "rotated" }).code, 0)
+      sb:clear_logs()
+      local r_rot = sb:run({ "profile", "apply", "rotated" })
+      assert_eq(r_rot.code, 0, r_rot.stderr)
+      local joined_eval = table.concat(sb:eval_chunks(), "\n")
+      assert_contains(joined_eval, "transform = 1", "profile apply must restore transform=1 on eDP-1")
+      assert_contains(joined_eval, "transform = 3", "profile apply must restore transform=3 on HDMI-A-1")
+
+      sb:set_monitors({
+        mon_edp({ disabled = true }),
+        mon_ext("HDMI-A-1", { disabled = false }),
+      })
+      assert_eq(sb:run({ "profile", "save", "docked-clamshell" }).code, 0)
+
+      sb:set_monitors({
+        mon_edp({ disabled = false }),
+      })
+      sb:clear_logs()
+      local r_blk = sb:run({ "profile", "apply", "docked-clamshell" })
+      assert_eq(r_blk.code, 1, "profile apply must refuse disabling all connected physical monitors")
+      assert_eq(#sb:eval_chunks(), 0, "refused profile apply must not emit hl.monitor eval")
+
+      sb:set_monitors({
+        mon_edp({ disabled = false }),
+        mon_ext("HDMI-A-1", { disabled = true }),
+      })
+      sb:clear_logs()
+      local r_sw = sb:run({ "profile", "apply", "docked-clamshell" })
+      assert_eq(r_sw.code, 0, "switching active monitor via profile apply must succeed: " .. r_sw.stderr)
+      local sw_eval = table.concat(sb:eval_chunks(), "\n")
+      local pos_enable = sw_eval:find('output = "HDMI-A-1"', 1, true)
+      local pos_disable = sw_eval:find('disabled = true', 1, true)
+      assert_true(pos_enable ~= nil and pos_disable ~= nil and pos_enable < pos_disable, "profile apply must emit enable commands before disable commands")
+
+      local nan_plan, nan_err = display.plan("extend-right", {
+        { name = "eDP-1", width = 1920, height = 1080, refresh = 60, scale = 0 / 0 },
+        { name = "HDMI-A-1", width = 2560, height = 1440, refresh = 60, scale = math.huge },
+      })
+      assert_true(nan_plan ~= nil, "display.plan extend-right failed: " .. tostring(nan_err))
+      local nan_lua = table.concat(nan_plan.eval_cmds, "\n")
+      assert_true(not nan_lua:find("nan", 1, true) and not nan_lua:find("inf", 1, true), "display.plan must never emit nan or inf scale")
+      local fmt_float = display.format_monitor({ name = "eDP-1", width = 1920.5, height = 1080.2, refresh = 60, scale = 1, x = 0, y = 0 })
+      assert_contains(fmt_float, "1920x1080", "display.format_monitor must tolerate float dimensions")
+    end)
+  end)
 end
 
 return run_suite

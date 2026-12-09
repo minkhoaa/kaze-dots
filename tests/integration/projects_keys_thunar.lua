@@ -2106,6 +2106,59 @@ end
       assert_eq(#hcalls, 2, "snapshot-restore must deduplicate workspace dispatches (expected 2, got " .. #hcalls .. ")")
       assert_argv(hcalls[1], { "dispatch", "workspace", "name:alpha-app" }, "first restored workspace")
       assert_argv(hcalls[2], { "dispatch", "workspace", "name:beta-lib" }, "second restored workspace")
+
+      local snap_file = r_save.stdout:gsub("%s+$", "")
+      write_file(snap_file, '{"saved_at":1,"windows":[123,{"workspace":"name:gamma-app"}]}\n')
+      sb:clear_logs()
+      local r_mal = sb:run(BIN_PROJECT, { "--snapshot-restore" }, { env = { HYPRLAND_INSTANCE_SIGNATURE = "test-sig" } })
+      assert_eq(r_mal.code, 0, "snapshot-restore must skip non-table window entries without crashing; stderr=" .. r_mal.stderr)
+      local mcalls = sb:read_calls("hyprctl")
+      assert_eq(#mcalls, 1, "snapshot-restore must still dispatch valid window entries after skipping bad ones")
+      assert_argv(mcalls[1], { "dispatch", "workspace", "name:gamma-app" }, "restored valid workspace")
+    end)
+  end)
+
+  test("bb.thunar.directory_guards_and_failure_cleanup", function()
+    with_sandbox(function(sb)
+      local dir_target = sb.root .. "/folder-target"
+      mkdir_p(dir_target)
+      assert_eq(sb:run(BIN_THUNAR, { "copy-image", dir_target }).code, 1, "copy-image must reject directories")
+      assert_eq(sb:run(BIN_THUNAR, { "wallpaper", dir_target }).code, 1, "wallpaper must reject directories")
+      assert_eq(sb:run(BIN_THUNAR, { "extract", dir_target }).code, 1, "extract must reject directories")
+
+      local work = sb.root .. "/failwork"
+      mkdir_p(work)
+      local src_file = work .. "/item.txt"
+      write_file(src_file, "hello\n")
+
+      sb:remove_bin("bsdtar")
+      sb:install_stub("bsdtar", {
+        extra_body = [[
+for i = 1, #arg do
+  if arg[i] == "-cf" and arg[i + 1] then
+    local f = io.open(arg[i + 1], "wb")
+    if f then f:write("partial"); f:close() end
+    os.exit(1)
+  end
+  if arg[i] == "-tf" then
+    io.stdout:write("a.txt\nb.txt\n")
+    os.exit(0)
+  end
+  if arg[i] == "-xf" then
+    os.exit(1)
+  end
+end
+]],
+      })
+      local r_comp = sb:run(BIN_THUNAR, { "compress", src_file })
+      assert_eq(r_comp.code, 1, "failing compress must exit 1")
+      assert_true(not path_exists(work .. "/item.txt.tar.zst"), "failing compress must remove partial archive")
+
+      local fake_arc = work .. "/bundle.tar.gz"
+      write_file(fake_arc, "not-a-tar")
+      local r_ext = sb:run(BIN_THUNAR, { "extract", fake_arc })
+      assert_eq(r_ext.code, 1, "failing extract must exit 1")
+      assert_true(not is_dir(work .. "/bundle"), "failing extract must remove newly created destination directory")
     end)
   end)
 end

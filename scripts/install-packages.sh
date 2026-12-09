@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 if [ -z "${BASH_VERSION:-}" ]; then
-    exec bash "$0" "$@"
+    exec bash -- "$0" "$@"
 fi
 set +o posix 2>/dev/null || true
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="minimal"
 DRY_RUN=false
 AUTO_YES=false
@@ -52,9 +52,7 @@ case "$PROFILE" in
         ;;
 esac
 
-# shellcheck source=scripts/packages.sh
 source "$REPO_DIR/scripts/packages.sh"
-# shellcheck source=scripts/install-lib.sh
 source "$REPO_DIR/scripts/install-lib.sh"
 
 PACKAGES=()
@@ -88,6 +86,8 @@ if [ ! -f "${KAZE_ARCH_RELEASE_FILE:-/etc/arch-release}" ] || ! command -v pacma
 fi
 
 trap kaze_cleanup_aur_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 sudo pacman -Syu "${PACMAN_FLAGS[@]}" "${ALL_PACMAN_PACKAGES[@]}"
 if (( ${#AUR_PACKAGES[@]} > 0 )); then
     kaze_install_aur_packages "$AUTO_YES" "${AUR_PACKAGES[@]}"

@@ -199,7 +199,7 @@ if snapshot_restore then
     local hypr_live = (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "") ~= "" and fs.command_exists("hyprctl")
     local seen_ws = {}
     for _, win in ipairs(snap.windows or {}) do
-        if hypr_live and type(win.workspace) == "string" and win.workspace ~= "" and not seen_ws[win.workspace] then
+        if hypr_live and type(win) == "table" and type(win.workspace) == "string" and win.workspace ~= "" and not seen_ws[win.workspace] then
             seen_ws[win.workspace] = true
             os.execute("hyprctl dispatch workspace " .. fs.shell_quote(win.workspace) .. " >/dev/null 2>&1 || true")
         end

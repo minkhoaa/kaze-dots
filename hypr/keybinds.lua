@@ -1,4 +1,5 @@
 local ctx = require("kaze._ctx")
+local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
 local keybinds_data = require("kaze.keybinds_data")
 local ok_styles, styles = pcall(require, "kaze.styles")
@@ -81,7 +82,7 @@ local function toggle_focus_mode()
                 local bars = active_bar_names()
                 focus_state.hidden_bars = bars
                 for _, bar_name in ipairs(bars) do
-                    hl.exec_cmd("kaze-shell msg bar-hide " .. bar_name .. " >/dev/null 2>&1 || true")
+                    hl.exec_cmd("kaze-shell msg bar-hide " .. fs.shell_quote(bar_name) .. " >/dev/null 2>&1 || true")
                 end
                 focus_state.bar_hidden = true
             end
@@ -104,7 +105,7 @@ local function toggle_focus_mode()
             if focus_state.bar_hidden then
                 local bars = (#focus_state.hidden_bars > 0) and focus_state.hidden_bars or active_bar_names()
                 for _, bar_name in ipairs(bars) do
-                    hl.exec_cmd("kaze-shell msg bar-show " .. bar_name .. " >/dev/null 2>&1 || true")
+                    hl.exec_cmd("kaze-shell msg bar-show " .. fs.shell_quote(bar_name) .. " >/dev/null 2>&1 || true")
                 end
             end
             focus_state.active = false
@@ -237,7 +238,7 @@ local function make_dispatcher(entry)
         if hl.dsp.submap then
             return hl.dsp.submap(entry.submap)
         end
-        return hl.dsp.exec_cmd("hyprctl dispatch submap " .. tostring(entry.submap))
+        return hl.dsp.exec_cmd("hyprctl dispatch submap " .. fs.shell_quote(tostring(entry.submap)))
     elseif kind == "window_drag" then
         return hl.dsp.window.drag()
     elseif kind == "window_resize" then

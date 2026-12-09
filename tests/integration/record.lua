@@ -1701,6 +1701,43 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(pact ~= nil and pact > p1, "recording active island activity must follow countdown")
     end)
   end)
+
+  test("bb.record.start_error_message_and_gif_failure_cleanup", function()
+    with_sandbox(kaze_record_bin, { start_rc = 1 }, function(sb)
+      local r = sb:run({ "start" })
+      assert_true(r.code ~= 0, "start failure must exit non-zero")
+      assert_contains(r.stderr, "recorder could not start", "start failure must report recorder error instead of pcall return value")
+      assert_true(r.stderr ~= "kaze-record: true\n", "start failure stderr must not be 'kaze-record: true'")
+    end)
+
+    with_sandbox(kaze_record_bin, { ffmpeg_mode = "fail" }, function(sb)
+      local r_start = sb:run({ "start", "--gif" })
+      assert_eq(r_start.code, 0, "start --gif failed: " .. r_start.stderr)
+      local r_stop = sb:run({ "stop" })
+      assert_true(r_stop.code ~= 0, "stop with failing ffmpeg must exit non-zero")
+      local remaining_gifs = {}
+      for _, f in ipairs(list_dir_files(sb.videos)) do
+        if f:match("%.gif$") then
+          remaining_gifs[#remaining_gifs + 1] = f
+        end
+      end
+      assert_eq(#remaining_gifs, 0, "failed GIF conversion must remove empty reserved .gif file")
+    end)
+
+    with_sandbox(kaze_record_bin, { finalize_mode = "no_done" }, function(sb)
+      local r_start = sb:run({ "start", "--gif" })
+      assert_eq(r_start.code, 0, "start --gif failed: " .. r_start.stderr)
+      local r_stop = sb:run({ "stop" })
+      assert_true(r_stop.code ~= 0, "stop with incomplete recording must exit non-zero")
+      local remaining_gifs = {}
+      for _, f in ipairs(list_dir_files(sb.videos)) do
+        if f:match("%.gif$") then
+          remaining_gifs[#remaining_gifs + 1] = f
+        end
+      end
+      assert_eq(#remaining_gifs, 0, "incomplete GIF stop must remove empty reserved .gif file")
+    end)
+  end)
 end
 
 return run_suite

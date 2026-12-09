@@ -2,9 +2,15 @@ local M = {}
 
 local json = require("kaze.json")
 
+local function is_finite(n)
+    return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
 local function scale_num(m)
-    local s = tonumber(m and m.scale) or 1
-    if s <= 0 then s = 1 end
+    local s = tonumber(m and m.scale)
+    if not is_finite(s) or s <= 0 then
+        s = 1
+    end
     if s % 1 == 0 then
         return math.floor(s)
     end
@@ -12,12 +18,14 @@ local function scale_num(m)
 end
 
 local function preserve_mode(m)
-    if type(m) == "table" and not m.disabled and (tonumber(m.width) or 0) > 0 and (tonumber(m.height) or 0) > 0 then
-        local hz = tonumber(m.refresh) or 0
-        if hz > 0 then
-            return string.format("%dx%d@%.2f", math.floor(m.width), math.floor(m.height), hz)
+    local w = type(m) == "table" and tonumber(m.width) or nil
+    local h = type(m) == "table" and tonumber(m.height) or nil
+    if type(m) == "table" and not m.disabled and is_finite(w) and w > 0 and is_finite(h) and h > 0 then
+        local hz = tonumber(m.refresh)
+        if is_finite(hz) and hz > 0 then
+            return string.format("%dx%d@%.2f", math.floor(w), math.floor(h), hz)
         end
-        return string.format("%dx%d", math.floor(m.width), math.floor(m.height))
+        return string.format("%dx%d", math.floor(w), math.floor(h))
     end
     return "preferred"
 end
@@ -108,6 +116,7 @@ function M.parse_monitors(json_str)
                 y = tonumber(m.y) or 0,
                 refresh = tonumber(m.refreshRate) or 0,
                 scale = tonumber(m.scale) or 1,
+                transform = tonumber(m.transform) or 0,
                 disabled = m.disabled == true,
                 dpms = m.dpmsStatus ~= false,
                 focused = m.focused == true,
@@ -280,9 +289,11 @@ function M.pick_clean_workspace_id(workspaces)
 end
 
 function M.format_workspace_entry(ws, current_ws_id)
-    local id = tonumber(ws and ws.id) or 0
+    local raw_id = tonumber(ws and ws.id)
+    local id = is_finite(raw_id) and math.floor(raw_id) or 0
     local apps = type(ws and ws.apps) == "table" and ws.apps or {}
-    local windows = tonumber(ws and ws.windows) or 0
+    local raw_win = tonumber(ws and ws.windows)
+    local windows = (is_finite(raw_win) and raw_win >= 0) and math.floor(raw_win) or 0
     local mon = type(ws and ws.monitor) == "string" and ws.monitor or ""
     local cur = current_ws_id ~= nil and tonumber(current_ws_id) or nil
     local is_current = (cur ~= nil and id == cur)
@@ -307,7 +318,8 @@ function M.format_workspace_entry(ws, current_ws_id)
 end
 
 function M.format_workspace_brief(ws_id, workspaces)
-    local id = tonumber(ws_id) or 0
+    local raw_id = tonumber(ws_id)
+    local id = is_finite(raw_id) and math.floor(raw_id) or 0
     for _, w in ipairs(workspaces or {}) do
         if tonumber(w and w.id) == id then
             local apps = type(w.apps) == "table" and w.apps or {}
@@ -339,8 +351,11 @@ end
 
 function M.format_monitor(m)
     local state = m.disabled and "disabled" or (m.focused and "active*" or "active")
-    local hz = m.refresh > 0 and string.format("@%.0fHz", m.refresh) or ""
-    local geom = (m.width > 0 and m.height > 0) and string.format("%dx%d%s", m.width, m.height, hz) or "off"
+    local raw_hz = tonumber(m.refresh)
+    local hz = (is_finite(raw_hz) and raw_hz > 0) and string.format("@%.0fHz", raw_hz) or ""
+    local w = tonumber(m.width)
+    local h = tonumber(m.height)
+    local geom = (is_finite(w) and w > 0 and is_finite(h) and h > 0) and string.format("%dx%d%s", math.floor(w), math.floor(h), hz) or "off"
     local tag = m.virtual and ", virtual" or ""
     return string.format("%s  (%s, %s%s)", m.name, geom, state, tag)
 end

@@ -17,6 +17,10 @@ local KIB = 1024
 local MIB = 1024 * 1024
 local GIB = 1024 * 1024 * 1024
 
+local function is_finite(n)
+    return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
 local function clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
@@ -46,11 +50,18 @@ local function parse_existing_num(existing, key)
     if type(existing) ~= "table" then return nil end
     local raw = existing[key]
     if type(raw) == "number" then
+        if not is_finite(raw) or raw < 0 or raw > 1099511627776 then
+            return nil
+        end
         return math.floor(raw)
     end
     if type(raw) == "string" then
         local n = raw:match("^%s*(%d+)%s*$")
-        return n and tonumber(n) or nil
+        local num = n and tonumber(n) or nil
+        if not is_finite(num) or num < 0 or num > 1099511627776 then
+            return nil
+        end
+        return math.floor(num)
     end
     return nil
 end
@@ -61,7 +72,14 @@ local function parse_existing_triplet(existing, key)
     if type(raw) ~= "string" then return nil, nil, nil end
     local a, b, c = raw:match("^%s*(%d+)%s+(%d+)%s+(%d+)%s*$")
     if not a then return nil, nil, nil end
-    return tonumber(a), tonumber(b), tonumber(c)
+    local na, nb, nc = tonumber(a), tonumber(b), tonumber(c)
+    if not (is_finite(na) and is_finite(nb) and is_finite(nc)) then
+        return nil, nil, nil
+    end
+    if na > 1099511627776 or nb > 1099511627776 or nc > 1099511627776 then
+        return nil, nil, nil
+    end
+    return math.floor(na), math.floor(nb), math.floor(nc)
 end
 
 local function normalize_root_prefix(root_prefix)
@@ -135,7 +153,7 @@ end
 
 local function valid_speed_mbps(v)
     local n = tonumber(v)
-    if n and n >= 1 and n <= 100000 then
+    if is_finite(n) and n >= 1 and n <= 100000 then
         return n
     end
     return nil
@@ -143,7 +161,7 @@ end
 
 local function pick_link_speed(nics, mem_gib, override_mbps)
     local ov = tonumber(override_mbps)
-    if ov and ov > 0 then
+    if is_finite(ov) and ov > 0 then
         return clamp(ov, 1, 100000), "override", false, false
     end
 
@@ -243,7 +261,7 @@ function M.plan(snapshot, opts)
     opts = type(opts) == "table" and opts or {}
 
     local mem_total_bytes = tonumber(snapshot.mem_total_bytes)
-    if not mem_total_bytes or mem_total_bytes <= 0 then
+    if not is_finite(mem_total_bytes) or mem_total_bytes <= 0 or mem_total_bytes > 65536 * GIB then
         mem_total_bytes = 4 * GIB
     else
         mem_total_bytes = math.floor(mem_total_bytes)
@@ -251,7 +269,7 @@ function M.plan(snapshot, opts)
     local mem_gib = mem_total_bytes / GIB
 
     local cpu_threads = tonumber(snapshot.cpu_threads)
-    if not cpu_threads or cpu_threads < 1 then
+    if not is_finite(cpu_threads) or cpu_threads < 1 or cpu_threads > 65536 then
         cpu_threads = 2
     else
         cpu_threads = math.floor(cpu_threads)
@@ -280,7 +298,7 @@ function M.plan(snapshot, opts)
     local rtt_override = tonumber(opts.rtt_ms)
     local rtt_ms
     local rtt_source
-    if rtt_override and rtt_override > 0 then
+    if is_finite(rtt_override) and rtt_override > 0 then
         rtt_ms = clamp(rtt_override, 1, 2000)
         rtt_source = "override"
     elseif default_wireless then

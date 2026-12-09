@@ -16,12 +16,15 @@ function M.reserve(dir, ext)
 end
 
 function M.focused_output(json)
-    if not json or not json:match("^%s*%[.*%]%s*$") then return nil end
+    if type(json) ~= "string" or not json:match("^%s*%[.*%]%s*$") then return nil end
     local depth, pos = 0, 1
+    local closed_root = false
     local name, focused, result
     while pos <= #json do
         local ch = json:sub(pos, pos)
-        if ch == '"' then
+        if closed_root then
+            if not ch:match("%s") then return nil end
+        elseif ch == '"' then
             local stop = pos + 1
             while stop <= #json do
                 local c = json:sub(stop, stop)
@@ -42,15 +45,17 @@ function M.focused_output(json)
             depth = depth + 1
             if depth == 2 then name, focused = nil, false end
         elseif ch == "}" or ch == "]" then
+            if depth < 1 then return nil end
             if depth == 2 and ch == "}" and focused then
                 if result or not name then return nil end
                 result = name
             end
             depth = depth - 1
+            if depth == 0 then closed_root = true end
         end
         pos = pos + 1
     end
-    if depth == 0 then return result end
+    if depth == 0 and closed_root then return result end
 end
 
 return M

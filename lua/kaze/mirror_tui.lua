@@ -1,7 +1,12 @@
 
+local fs = require("kaze.fs")
 local mirror = require("kaze.mirror")
 
 local M = {}
+
+local function is_finite(n)
+    return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
 
 M.DASHBOARD_ACTIONS = {
     { id = "fast-dry", title = "Quick Mirror Scan & Apply",          desc = "Upfront sudo -> 128 KiB screen -> 4 MiB warmup -> 2x sustained -> auto-apply" },
@@ -87,7 +92,7 @@ function M.initial_state(snapshot)
         backup_count = snapshot.backup_count or 0,
         rollback_tx = snapshot.rollback_tx,
         status_msg = snapshot.status_msg or "",
-        status_kind = snapshot.status_kind or "info", -- info | ok | warn | err
+        status_kind = snapshot.status_kind or "info",
         scan_mode = nil,
         progress = {
             pct = 0,
@@ -100,7 +105,7 @@ function M.initial_state(snapshot)
             tabs = {},
             active_tab = 1,
             scroll = 0,
-            selected_apply = {}, -- [tab_idx] = bool
+            selected_apply = {},
             raw_groups = {},
             pd_result = nil,
             bench_pre = nil,
@@ -223,10 +228,12 @@ function M.reduce(state, event)
         state.screen = "progress"
         local p = state.progress
         local pct_num = tonumber(event.pct)
-        if pct_num ~= nil then p.pct = math.max(0, math.min(100, pct_num)) end
+        if is_finite(pct_num) then
+            p.pct = math.max(0, math.min(100, math.floor(pct_num + 0.5)))
+        end
         if type(event.phase) == "string" then p.phase = event.phase end
         local el_num = tonumber(event.elapsed)
-        if el_num ~= nil then p.elapsed = el_num end
+        if is_finite(el_num) then p.elapsed = math.max(0, el_num) end
         if type(event.group_status) == "table" then p.group_status = event.group_status end
         if type(event.leaders) == "table" then p.leaders = event.leaders end
         return state, nil
@@ -466,8 +473,10 @@ local G = {
 function M.render(state, dims, opts)
     dims = dims or {}
     opts = opts or {}
-    local cols = math.max(56, tonumber(dims.cols) or 100)
-    local rows = math.max(20, tonumber(dims.rows) or 32)
+    local raw_cols = tonumber(dims.cols)
+    local raw_rows = tonumber(dims.rows)
+    local cols = math.max(56, is_finite(raw_cols) and math.floor(raw_cols) or 100)
+    local rows = math.max(20, is_finite(raw_rows) and math.floor(raw_rows) or 32)
     local C = make_palette(opts.no_color == true)
 
     local box_w = math.min(118, math.max(52, cols - 4))
@@ -589,8 +598,10 @@ function M.render(state, dims, opts)
     elseif state.screen == "progress" then
         local p = state.progress
         local bar_w = math.min(36, math.max(16, box_w - 22))
-        local bar = mirror.format_mbps_bar(p.pct or 0, 100, bar_w)
-        row(C.cyan .. "[" .. bar .. "]" .. C.rst .. string.format(" %3d%%  %s  %.1fs", p.pct or 0, G.bul, p.elapsed or 0))
+        local pct_val = is_finite(tonumber(p.pct)) and math.max(0, math.min(100, math.floor(tonumber(p.pct) + 0.5))) or 0
+        local el_val = is_finite(tonumber(p.elapsed)) and math.max(0, tonumber(p.elapsed)) or 0
+        local bar = mirror.format_mbps_bar(pct_val, 100, bar_w)
+        row(C.cyan .. "[" .. bar .. "]" .. C.rst .. string.format(" %3d%%  %s  %.1fs", pct_val, G.bul, el_val))
         text_row("Phase: " .. (p.phase ~= "" and p.phase or "Running..."), C.bold)
         row("")
         if #(p.group_status or {}) > 0 then
@@ -906,7 +917,7 @@ done
     local function tty_leave()
         close_key_reader()
         if orig_stty and orig_stty ~= "" then
-            os.execute("stty " .. orig_stty .. " </dev/tty 2>/dev/null")
+            os.execute("stty " .. fs.shell_quote(orig_stty) .. " </dev/tty 2>/dev/null")
         end
         if tty_active then
             io.stdout:write("\27[?25h\27[?1049l\27[?2026l")

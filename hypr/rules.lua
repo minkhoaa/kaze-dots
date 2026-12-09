@@ -68,7 +68,10 @@ hl.window_rule({
     center = true,
 })
 
-local drawer_x = tonumber(cfg.tui_drawer_x) or 58
+local raw_drawer_x = tonumber(cfg.tui_drawer_x)
+local drawer_x = (raw_drawer_x and raw_drawer_x == raw_drawer_x and raw_drawer_x > -math.huge and raw_drawer_x < math.huge)
+    and math.floor(raw_drawer_x)
+    or 58
 hl.window_rule({
     name = "kaze-tui-drawer",
     match = { class = "^kaze-tui$" },
@@ -121,10 +124,12 @@ hl.window_rule({
 if hl.workspace_rule then
     hl.workspace_rule({ workspace = "s[true]", animation = "slidevert" })
     local persist_count = tonumber(cfg.persistent_workspaces)
-    if persist_count == nil then
+    if not persist_count or persist_count ~= persist_count or persist_count <= -math.huge or persist_count >= math.huge then
         persist_count = 5
+    else
+        persist_count = math.min(50, math.max(0, math.floor(persist_count)))
     end
-    for i = 1, math.floor(persist_count) do
+    for i = 1, persist_count do
         hl.workspace_rule({ workspace = tostring(i), persistent = true })
     end
 end

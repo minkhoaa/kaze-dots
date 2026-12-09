@@ -7,9 +7,13 @@ if [ -n "${KAZE_VM_DIR:-}" ]; then
     VMDIR="$KAZE_VM_DIR"
 else
     for cand in "$DATA_HOME/kaze-try-vm" "$DATA_HOME/shell-bench-vm"; do
-        if [ -f "$cand/vm.pid" ] && kill -0 "$(<"$cand/vm.pid")" 2>/dev/null; then
-            VMDIR="$cand"
-            break
+        if [ -f "$cand/vm.pid" ]; then
+            cand_pid="$(<"$cand/vm.pid")"
+            if [[ "$cand_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$cand_pid" 2>/dev/null \
+                && [ -r "/proc/$cand_pid/comm" ] && [[ "$(<"/proc/$cand_pid/comm")" == "qemu-system-x86" ]]; then
+                VMDIR="$cand"
+                break
+            fi
         fi
     done
     if [ -z "$VMDIR" ]; then
@@ -42,7 +46,7 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --vm-dir)
-            if [ "$#" -lt 2 ]; then
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo "watch-vm-monitor.sh: --vm-dir requires a path" >&2
                 exit 2
             fi
@@ -139,13 +143,6 @@ REMOTE_UNPLUG
     exit 0
 fi
 
-# Single-connection remote worker:
-# 1. Plugs (or replugs) Virtual-2 via DRM sysfs so Hyprland fires `monitor.added`
-#    and pops up `kaze-display --hotplug` natively on Virtual-1 (no manual
-#    hl.monitor override that would race the hotplug menu or clobber mirror).
-# 2. Streams damage-only slice-threaded MJPEG (`image2pipe`, 0% CPU & 0 VirGL
-#    stalls when static; ~10-18ms latency on updates) and auto-reconnects across
-#    mode switches / `hyprctl reload` until the host viewer window closes.
 REMOTE_CMD=$(cat <<'EOF'
 set -euo pipefail
 MON="$1"
@@ -180,30 +177,32 @@ export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
 HYPRLAND_INSTANCE_SIGNATURE="$(ls -1t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -n1 || true)"
 export HYPRLAND_INSTANCE_SIGNATURE
 
-# Wait briefly (polling every 100ms, max 3s) for Hyprland to enable the output.
 for _ in $(seq 1 30); do
-    if hyprctl -j monitors 2>/dev/null | grep -q "\"name\": *\"${MON}\""; then
+    mons="$(hyprctl -j monitors 2>/dev/null || true)"
+    if grep -q "\"name\": *\"${MON}\"" <<< "$mons"; then
         break
     fi
     sleep 0.1
 done
 
-FIFO="$(mktemp -u /tmp/kaze-vmon.XXXXXX.mjpeg)"
-STOP_FILE="/tmp/kaze-vmon-stop.$$"
-WPID_FILE="/tmp/kaze-vmon-wpid.$$"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kaze-vmon.XXXXXX")"
+chmod 700 -- "$WORK_DIR"
+FIFO="$WORK_DIR/stream.mjpeg"
+STOP_FILE="$WORK_DIR/stop"
+WPID_FILE="$WORK_DIR/wpid"
 mkfifo "$FIFO"
 LOOP_PID=""
 
 stop_recorder() {
-    : > "$STOP_FILE"
+    [ -d "$WORK_DIR" ] && : > "$STOP_FILE" 2>/dev/null || true
     if [ -f "$WPID_FILE" ]; then
         local wpid
         wpid="$(cat "$WPID_FILE" 2>/dev/null || true)"
-        if [ -n "$wpid" ]; then
+        if [[ "$wpid" =~ ^[1-9][0-9]*$ ]]; then
             kill -INT "$wpid" 2>/dev/null || true
         fi
     fi
-    if [ -n "$LOOP_PID" ]; then
+    if [[ "$LOOP_PID" =~ ^[1-9][0-9]*$ ]]; then
         kill "$LOOP_PID" 2>/dev/null || true
     fi
 }
@@ -212,19 +211,18 @@ cleanup() {
     trap - EXIT
     trap '' INT TERM
     stop_recorder
-    rm -f "$FIFO" "$STOP_FILE" "$WPID_FILE"
+    rm -rf -- "$WORK_DIR"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Keep write-end of FIFO open across wf-recorder restarts (e.g. mirror / hyprctl reload)
-# so the host viewer window stays open seamlessly without EOF.
 (
     exec 9<&- 2>/dev/null || true
     exec 4>"$FIFO"
     while [ ! -e "$STOP_FILE" ]; do
-        if hyprctl -j monitors 2>/dev/null | grep -q "\"name\": *\"${MON}\""; then
+        mons="$(hyprctl -j monitors 2>/dev/null || true)"
+        if grep -q "\"name\": *\"${MON}\"" <<< "$mons"; then
             wf-recorder -y -r "$FPS" -o "$MON" \
                 -c mjpeg -m image2pipe -x yuv420p \
                 -p thread_type=slice -p threads=2 -p huffman=0 -p qmin=5 -p qmax=8 \
@@ -240,8 +238,6 @@ trap 'exit 143' TERM
 ) &
 LOOP_PID=$!
 
-# Instant teardown lifeline on FD 9 (SSH stdin): as soon as host closes viewer,
-# unblock and terminate the capture loop even if 0 frames are moving.
 (
     cat <&9 >/dev/null 2>&1 || true
     stop_recorder
@@ -257,8 +253,10 @@ EOF
 )
 
 REMOTE_B64="$(printf '%s' "$REMOTE_CMD" | base64 -w0)"
-HOST_FIFO="$(mktemp -u "${TMPDIR:-/tmp}/kaze-host-vmon.XXXXXX")"
-LIFE_FIFO="$(mktemp -u "${TMPDIR:-/tmp}/kaze-host-life.XXXXXX")"
+HOST_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kaze-host-vmon.XXXXXX")"
+chmod 700 -- "$HOST_WORK_DIR"
+HOST_FIFO="$HOST_WORK_DIR/stream.mjpeg"
+LIFE_FIFO="$HOST_WORK_DIR/life.fifo"
 mkfifo "$HOST_FIFO"
 mkfifo "$LIFE_FIFO"
 SSH_PID=""
@@ -274,7 +272,7 @@ cleanup_host() {
     if [ -n "$SSH_PID" ]; then
         kill "$SSH_PID" 2>/dev/null || true
     fi
-    rm -f "$HOST_FIFO" "$LIFE_FIFO"
+    rm -rf -- "$HOST_WORK_DIR"
 }
 trap cleanup_host EXIT
 trap 'exit 130' INT
