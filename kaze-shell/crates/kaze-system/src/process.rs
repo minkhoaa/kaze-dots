@@ -481,6 +481,7 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             (Some(File::from(write)), input)
         }
     } else {
+        cmd.stdin(Stdio::null());
         (None, &[][..])
     };
     let mut stdin_offset = 0;
@@ -538,7 +539,8 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             unsafe {
                 libc::kill(-pid, libc::SIGTERM);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let mut wait_fd = [pollfd(pidfd.as_raw_fd())];
+            let _ = unsafe { libc::poll(wait_fd.as_mut_ptr(), 1, 100) };
             break child.kill_and_wait()?;
         }
         if fds[4].revents != 0 {
@@ -1112,5 +1114,20 @@ mod tests {
             .expect("bounded drain");
         assert!(bounded.truncated);
         assert_eq!(bounded.bytes.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn run_streaming_attaches_null_stdin_when_none() {
+        let result = run_streaming(
+            &["/bin/sh", "-c", "cat"],
+            &RunOptions {
+                timeout: Some(Duration::from_secs(2)),
+                ..RunOptions::default()
+            },
+            |_, _| {},
+        )
+        .expect("cat with null stdin");
+        assert_eq!(result.exit_code, 0);
+        assert!(!result.timed_out);
     }
 }

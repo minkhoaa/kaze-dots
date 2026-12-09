@@ -1,12 +1,12 @@
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kaze_core::util::file_utils::expand_xdg_base_dir;
+use kaze_core::util::file_utils::{expand_xdg_base_dir, read_regular_file_bounded};
 
 #[derive(Debug, Default, Eq, PartialEq)]
 #[must_use]
@@ -61,23 +61,15 @@ fn is_comment_or_blank(trimmed: &[u8]) -> bool {
 }
 
 fn read_config(path: &Path, required: bool) -> Result<Vec<u8>, String> {
-    match path.try_exists() {
-        Ok(false) if !required => return Ok(Vec::new()),
-        Ok(false) => {
-            return Err(format!(
-                "failed to load {}: file does not exist",
-                path.display()
-            ))
-        }
-        Ok(true) => {}
-        Err(error) => return Err(format!("failed to inspect {}: {error}", path.display())),
+    match read_regular_file_bounded(path, 4 * 1024 * 1024, false) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !required => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(format!(
+            "failed to load {}: file does not exist",
+            path.display()
+        )),
+        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
     }
-    let mut input = File::open(path).map_err(|_| format!("failed to load {}", path.display()))?;
-    let mut content = Vec::new();
-    input
-        .read_to_end(&mut content)
-        .map_err(|_| format!("failed to read {}", path.display()))?;
-    Ok(content)
 }
 
 fn parse_config<'a>(text: &'a [u8], path: &Path) -> Result<Document<'a>, String> {
@@ -212,8 +204,10 @@ pub(crate) fn write_target(path: &Path) -> io::Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path.to_owned()),
         Err(error) => return Err(error),
     }
-    if let Ok(target) = fs::canonicalize(path) {
-        return Ok(target);
+    match fs::canonicalize(path) {
+        Ok(target) => return Ok(target),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let target = path.with_file_name(fs::read_link(path)?);
     let mut normalized = PathBuf::new();
@@ -248,7 +242,10 @@ pub(crate) fn write_atomic(
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".kaze-{pid}-{id}.tmp"));
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_CLOEXEC);
         if let Some(permissions) = &permissions {
             options.mode(permissions.mode());
         }

@@ -42,9 +42,12 @@ pub(super) fn load(name: &str) -> Option<Arc<Zone>> {
     if let Some(zone) = cache.get(&path) {
         return Some(zone.clone());
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes =
+        crate::util::file_utils::read_regular_file_bounded(&path, 1024 * 1024, false).ok()?;
     let zone = Arc::new(Zone::parse(&bytes)?);
-    cache.insert(path, Arc::clone(&zone));
+    if cache.len() < 1024 {
+        cache.insert(path, Arc::clone(&zone));
+    }
     Some(zone)
 }
 

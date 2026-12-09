@@ -237,9 +237,17 @@ fn is_app_image(program: &str, search_path: bool) -> bool {
     let mut header = [0; 10];
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(binary)
-        .and_then(|mut f| f.read_exact(&mut header))
+        .and_then(|mut f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            f.read_exact(&mut header)
+        })
         .is_ok()
         && &header[..4] == b"\x7fELF"
         && &header[8..] == b"AI"
@@ -400,12 +408,19 @@ impl DesktopSources {
         id: &str,
         language: &str,
     ) -> Result<Option<DesktopEntry>, ParseError> {
+        const MAX_DESKTOP_WALK_ENTRIES: usize = 50_000;
+        let mut seen = 0usize;
         for dir in self.application_dirs() {
             for child in WalkDir::new(&dir)
+                .max_depth(8)
                 .sort_by_file_name()
                 .into_iter()
                 .filter_map(Result::ok)
             {
+                seen += 1;
+                if seen > MAX_DESKTOP_WALK_ENTRIES {
+                    break;
+                }
                 let path = child.path();
                 if desktop_id(&dir, path).is_some_and(|candidate| candidate == id) && path.is_file()
                 {
@@ -427,15 +442,22 @@ impl DesktopSources {
         language: &str,
         mut visit: impl FnMut(&Path),
     ) -> Vec<DesktopEntry> {
+        const MAX_DESKTOP_WALK_ENTRIES: usize = 50_000;
         let mut entries = Vec::new();
         let mut ids = HashSet::new();
         let mut dirs = HashSet::new();
+        let mut seen = 0usize;
         for dir in self.application_dirs().filter(|p| dirs.insert(p.clone())) {
             for child in WalkDir::new(&dir)
+                .max_depth(8)
                 .sort_by_file_name()
                 .into_iter()
                 .filter_map(Result::ok)
             {
+                seen += 1;
+                if seen > MAX_DESKTOP_WALK_ENTRIES {
+                    break;
+                }
                 let path = child.path();
                 if child.file_type().is_dir() {
                     visit(path);

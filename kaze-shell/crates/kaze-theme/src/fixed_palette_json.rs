@@ -1,7 +1,6 @@
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value};
 
@@ -107,8 +106,8 @@ pub fn upgrade_fixed_palette_mode_json(mode: &mut Value, from_version: u64) {
 }
 
 pub(crate) fn read_json_file(path: &Path) -> Option<Value> {
-    let input = BufReader::new(File::open(path).ok()?);
-    serde_json::from_reader(input).ok()
+    let bytes = read_regular_file_bounded(path, 4 * 1024 * 1024, false).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn read_color(object: &Value, key: &str) -> RgbaColor {

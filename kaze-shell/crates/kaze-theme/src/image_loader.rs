@@ -1,9 +1,14 @@
-use std::fs;
+use std::io::Cursor;
 use std::path::Path;
+
+use kaze_core::util::file_utils::read_regular_file_bounded;
 
 use crate::scheme::{is_material_scheme, Scheme};
 
 pub const TARGET_SIZE: usize = 112;
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 16_384;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 160 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedImage {
@@ -277,7 +282,17 @@ pub fn load_and_resize_bytes(bytes: &[u8], scheme: Scheme) -> Result<LoadedImage
             .map(image::DynamicImage::ImageRgba8)
             .ok_or_else(|| "invalid ICO dimensions".to_owned())?
     } else {
-        image::load_from_memory(bytes).map_err(|err| format!("failed to decode image: {err}"))?
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|err| format!("failed to detect image format: {err}"))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+        reader.limits(limits);
+        reader
+            .decode()
+            .map_err(|err| format!("failed to decode image: {err}"))?
     };
     let rgba = decoded.into_rgba8();
     let (w, h) = rgba.dimensions();
@@ -285,6 +300,7 @@ pub fn load_and_resize_bytes(bytes: &[u8], scheme: Scheme) -> Result<LoadedImage
 }
 
 pub fn load_and_resize(path: impl AsRef<Path>, scheme: Scheme) -> Result<LoadedImage, String> {
-    let bytes = fs::read(path.as_ref()).map_err(|_| "cannot open file".to_owned())?;
+    let bytes = read_regular_file_bounded(path.as_ref(), MAX_IMAGE_FILE_BYTES, false)
+        .map_err(|_| "cannot open file".to_owned())?;
     load_and_resize_bytes(&bytes, scheme)
 }

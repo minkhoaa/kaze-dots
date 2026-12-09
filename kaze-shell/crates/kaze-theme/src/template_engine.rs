@@ -1,11 +1,19 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::{env, fs, io};
+
+use kaze_core::util::file_utils::read_regular_file_bounded;
 
 use crate::color::{cam_from_int, solve_to_int, Color, Hct};
 use crate::palette::GeneratedPalette;
+
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_RENDER_STEPS: usize = 100_000;
+const MAX_RENDER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RANGE_ITERATIONS: usize = 10_000;
+const MAX_TEMPLATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub type ModeMap = HashMap<String, String>;
 pub type ThemeData = HashMap<String, ModeMap>;
@@ -102,14 +110,19 @@ impl TemplateContext {
     }
 
     pub fn render_file(&self, input: &Path, output: &Path) -> io::Result<()> {
-        let rendered = self.render(&fs::read_to_string(input)?);
+        let raw = read_regular_file_bounded(input, MAX_TEMPLATE_FILE_BYTES, false)?;
+        let source = String::from_utf8(raw)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let rendered = self.render(&source);
         if rendered.error_count != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} template error(s)", rendered.error_count),
             ));
         }
-        if fs::read(output).is_ok_and(|previous| previous == rendered.text.as_bytes()) {
+        if read_regular_file_bounded(output, MAX_RENDER_OUTPUT_BYTES as u64, false)
+            .is_ok_and(|previous| previous == rendered.text.as_bytes())
+        {
             return Ok(());
         }
         let target = crate::kde_color_scheme::write_target(output)?;
@@ -141,6 +154,7 @@ impl TemplateContext {
                 Command::new("/bin/sh")
                     .arg("-c")
                     .arg(command)
+                    .stdin(Stdio::null())
                     .output()
                     .ok()
                     .filter(|output| output.status.success())
@@ -189,7 +203,11 @@ impl TemplateContext {
 
     fn run_hook(&self, hook: &str) {
         if let Some(command) = self.render_command(hook) {
-            let _ = Command::new("/bin/sh").arg("-c").arg(command).status();
+            let _ = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .stdin(Stdio::null())
+                .status();
         }
     }
 
@@ -390,7 +408,7 @@ pub fn parse_template(text: &str) -> ParsedTemplate<'_> {
         tokens: tokenize(text).into_iter().peekable(),
         error_count: 0,
     };
-    let nodes = parser.nodes(&[]);
+    let nodes = parser.nodes(&[], 0);
     ParsedTemplate {
         nodes,
         error_count: parser.error_count,
@@ -403,6 +421,8 @@ impl ParsedTemplate<'_> {
             context,
             error_count: self.error_count,
             scopes: Vec::new(),
+            steps: 0,
+            limit_exceeded: false,
         };
         let mut text = String::new();
         render.nodes(&self.nodes, &mut text);
@@ -465,7 +485,11 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn nodes(&mut self, stops: &[&str]) -> Vec<Node<'a>> {
+    fn nodes(&mut self, stops: &[&str], depth: usize) -> Vec<Node<'a>> {
+        if depth >= MAX_PARSE_DEPTH {
+            self.error_count += 1;
+            return Vec::new();
+        }
         let mut nodes = Vec::new();
         while let Some(token) = self.tokens.peek().copied() {
             if matches!(token, Token::Block(cmd) if stops.iter().any(|stop| cmd.starts_with(stop)))
@@ -478,7 +502,7 @@ impl<'a> Parser<'a> {
                 Token::Block(cmd) => {
                     if let Some(header) = cmd.strip_prefix("for ") {
                         if let Some((vars, iterable)) = for_parts(header) {
-                            let body = self.nodes(&["endfor"]);
+                            let body = self.nodes(&["endfor"], depth + 1);
                             self.tokens.next();
                             nodes.push(Node::For {
                                 vars: vars.split_terminator(',').map(trim).collect(),
@@ -501,10 +525,10 @@ impl<'a> Parser<'a> {
                                 }
                                 _ => header,
                             };
-                        let yes = self.nodes(&["else", "endif"]);
+                        let yes = self.nodes(&["else", "endif"], depth + 1);
                         let no = if matches!(self.tokens.peek(), Some(Token::Block("else"))) {
                             self.tokens.next();
-                            self.nodes(&["endif"])
+                            self.nodes(&["endif"], depth + 1)
                         } else {
                             Vec::new()
                         };
@@ -745,14 +769,40 @@ struct Renderer<'a> {
     context: &'a TemplateContext,
     error_count: usize,
     scopes: Vec<[Option<(&'a str, Value<'a>)>; 3]>,
+    steps: usize,
+    limit_exceeded: bool,
 }
 
 impl<'a> Renderer<'a> {
+    fn push_output(&mut self, out: &mut String, piece: &str) {
+        if self.limit_exceeded {
+            return;
+        }
+        if out.len().saturating_add(piece.len()) > MAX_RENDER_OUTPUT_BYTES {
+            self.limit_exceeded = true;
+            self.error_count += 1;
+            return;
+        }
+        out.push_str(piece);
+    }
+
     fn nodes(&mut self, nodes: &[Node<'a>], out: &mut String) {
         for node in nodes {
+            if self.limit_exceeded {
+                break;
+            }
+            self.steps = self.steps.saturating_add(1);
+            if self.steps > MAX_RENDER_STEPS {
+                self.limit_exceeded = true;
+                self.error_count += 1;
+                break;
+            }
             match node {
-                Node::Text(text) => out.push_str(text),
-                Node::Expr(expr) => out.push_str(&self.expression(expr).as_text()),
+                Node::Text(text) => self.push_output(out, text),
+                Node::Expr(expr) => {
+                    let rendered = self.expression(expr).as_text().into_owned();
+                    self.push_output(out, &rendered);
+                }
                 Node::If {
                     condition,
                     negated,
@@ -787,7 +837,15 @@ impl<'a> Renderer<'a> {
             if integer(start) && integer(end) {
                 if let (Ok(start), Ok(end)) = (start.parse::<i32>(), end.parse::<i32>()) {
                     let total = (i64::from(end) - i64::from(start)).max(0) as usize;
+                    if total > MAX_RANGE_ITERATIONS {
+                        self.limit_exceeded = true;
+                        self.error_count += 1;
+                        return;
+                    }
                     for (index, n) in (start..end).enumerate() {
+                        if self.limit_exceeded {
+                            break;
+                        }
                         self.iteration(
                             vars,
                             Value::Number(f64::from(n)),
@@ -815,6 +873,9 @@ impl<'a> Renderer<'a> {
                 .collect();
             let total = names.len();
             for (index, name) in names.into_iter().enumerate() {
+                if self.limit_exceeded {
+                    break;
+                }
                 self.iteration(
                     vars,
                     Value::text(name),
@@ -829,6 +890,9 @@ impl<'a> Renderer<'a> {
         if let Some(family) = iterable.strip_prefix("palettes.") {
             if let Some(palette) = context.palette_source(family) {
                 for (index, tone) in PALETTE_TONES.into_iter().enumerate() {
+                    if self.limit_exceeded {
+                        break;
+                    }
                     self.iteration(
                         vars,
                         Value::ToneModes(palette.tone(tone)),
@@ -844,6 +908,9 @@ impl<'a> Renderer<'a> {
         match self.scope_root(iterable) {
             Some(Value::Array(array)) => {
                 for (index, item) in array.iter().enumerate() {
+                    if self.limit_exceeded {
+                        break;
+                    }
                     if let Some((key, value)) = item
                         .as_table()
                         .and_then(|t| t.get("key").zip(t.get("value")))
@@ -864,6 +931,9 @@ impl<'a> Renderer<'a> {
             }
             Some(Value::Table(table)) => {
                 for (index, (key, value)) in table.iter().enumerate() {
+                    if self.limit_exceeded {
+                        break;
+                    }
                     let value = Value::from_toml(value).unwrap_or(Value::text(""));
                     self.iteration(
                         vars,
@@ -939,7 +1009,7 @@ impl<'a> Renderer<'a> {
                 Value::Loop(index, total) => match part {
                     "index" => Some(Value::Number(index as f64)),
                     "first" => Some(Value::Bool(index == 0)),
-                    "last" => Some(Value::Bool(index == total - 1)),
+                    "last" => Some(Value::Bool(index == total.saturating_sub(1))),
                     _ => None,
                 },
                 Value::Text(text) if text.len() >= 7 && text.starts_with('#') => {
@@ -1094,7 +1164,14 @@ fn string_filter(value: &str, filter: Filter<'_>) -> String {
         "replace" => {
             if let Some((from, to)) = filter.arg.and_then(replace_args) {
                 if !from.is_empty() {
-                    return value.replace(from, to);
+                    let occurrences = value.matches(from).count();
+                    let extra = to.len().saturating_sub(from.len());
+                    let projected = value
+                        .len()
+                        .saturating_add(occurrences.saturating_mul(extra));
+                    if projected <= MAX_RENDER_OUTPUT_BYTES {
+                        return value.replace(from, to);
+                    }
                 }
             }
             value.to_owned()
@@ -1202,7 +1279,7 @@ fn color_filter(mut color: RichColor, filter: Filter<'_>) -> Result<RichColor, (
                 } else {
                     (diff.abs() * 0.5).min(15.0).copysign(diff)
                 };
-                color.rgb = Color::from_hsl((h + delta + 360.0) % 360.0, s, l);
+                color.rgb = Color::from_hsl((h + delta).rem_euclid(360.0), s, l);
             }
         }
         name => {
@@ -1215,8 +1292,8 @@ fn color_filter(mut color: RichColor, filter: Filter<'_>) -> Result<RichColor, (
                 _ => {
                     let (mut h, mut s, mut l) = color.rgb.to_hsl();
                     match name {
-                        "set_hue" => h = (n + 360.0) % 360.0,
-                        "rotate_hue" => h = (h + n + 360.0) % 360.0,
+                        "set_hue" => h = n.rem_euclid(360.0),
+                        "rotate_hue" => h = (h + n).rem_euclid(360.0),
                         "set_saturation" => s = n / 100.0,
                         "set_lightness" => l = n / 100.0,
                         "lighten" => l += n / 100.0,
@@ -1714,5 +1791,37 @@ mod output_tests {
                 .expect("modified time"),
             before
         );
+    }
+
+    #[test]
+    fn template_bounds_prevent_range_nesting_and_negative_hue_hazards() {
+        let context = TemplateContext::new(
+            HashMap::from([(
+                "dark".into(),
+                HashMap::from([("primary".into(), "#ff0000".into())]),
+            )]),
+            RenderOptions::default(),
+        );
+
+        let huge_range =
+            context.render("<* for i in -2147483648..2147483647 *>{{ i }}<* endfor *>");
+        assert!(huge_range.error_count > 0);
+        assert!(huge_range.text.is_empty());
+
+        let deep_if = format!(
+            "{}x{}",
+            "<* if mode *>".repeat(MAX_PARSE_DEPTH + 10),
+            "<* endif *>".repeat(MAX_PARSE_DEPTH + 10)
+        );
+        let parsed = parse_template(&deep_if);
+        assert!(parsed.error_count() > 0);
+
+        let neg_hue = context.render("{{ colors.primary.default.hex | set_hue: -720 }}");
+        assert_eq!(neg_hue.error_count, 0);
+        assert_eq!(neg_hue.text, "#ff0000");
+
+        let nested_step_bomb = context
+            .render("<* for a in 0..500 *><* for b in 0..500 *>{{ a }}<* endfor *><* endfor *>");
+        assert!(nested_step_bomb.error_count > 0);
     }
 }

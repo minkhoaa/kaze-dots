@@ -73,11 +73,12 @@ impl Inotify {
     }
 
     pub(crate) fn drain(&self) -> io::Result<(bool, bool)> {
+        const MAX_DRAIN_READS: usize = 64;
         let mut config = false;
         let mut overrides = false;
         let mut buffer = [0_u8; 8192];
         let header = size_of::<libc::inotify_event>();
-        loop {
+        for _ in 0..MAX_DRAIN_READS {
             let read = unsafe { libc::read(self.fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
             if read < 0 {
                 let error = io::Error::last_os_error();
@@ -98,7 +99,12 @@ impl Inotify {
                         .cast::<libc::inotify_event>()
                         .read_unaligned()
                 };
-                let size = header + event.len as usize;
+                let Some(size) = header.checked_add(event.len as usize) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "inotify event overflow",
+                    ));
+                };
                 if size > bytes.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

@@ -429,23 +429,28 @@ pub fn sanitize_markup(mut text: &str) -> String {
         ("&quot;", '"'),
         ("&apos;", '\''),
     ];
+    let mut has_close = true;
     while !text.is_empty() {
-        if let Some(after_open) = text.strip_prefix('<') {
-            if let Some((tag, rest)) = after_open.split_once('>') {
-                let tag = trim_view(tag).to_ascii_lowercase();
-                if matches!(tag.as_str(), "br" | "br/" | "br /") {
-                    out.push('\n');
-                    text = rest;
-                    continue;
-                }
-                if matches!(
-                    tag.as_str(),
-                    "b" | "/b" | "i" | "/i" | "u" | "/u" | "/br" | "/a"
-                ) || tag.starts_with("a href=")
-                    || tag.starts_with("img src=")
-                {
-                    text = rest;
-                    continue;
+        if has_close {
+            if let Some(after_open) = text.strip_prefix('<') {
+                if let Some((tag, rest)) = after_open.split_once('>') {
+                    let tag = trim_view(tag).to_ascii_lowercase();
+                    if matches!(tag.as_str(), "br" | "br/" | "br /") {
+                        out.push('\n');
+                        text = rest;
+                        continue;
+                    }
+                    if matches!(
+                        tag.as_str(),
+                        "b" | "/b" | "i" | "/i" | "u" | "/u" | "/br" | "/a"
+                    ) || tag.starts_with("a href=")
+                        || tag.starts_with("img src=")
+                    {
+                        text = rest;
+                        continue;
+                    }
+                } else {
+                    has_close = false;
                 }
             }
         }

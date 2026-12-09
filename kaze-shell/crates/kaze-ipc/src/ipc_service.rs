@@ -337,15 +337,41 @@ impl IpcService {
             }
             result => result?,
         };
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let metadata = fs::symlink_metadata(&path)?;
-        let listener = Listener {
-            socket,
-            path,
-            identity: (metadata.dev(), metadata.ino()),
+        let listener_result: io::Result<Listener> = (|| {
+            let before = fs::symlink_metadata(&path)?;
+            if !before.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bound path is not a socket",
+                ));
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_socket()
+                || (metadata.dev(), metadata.ino()) != (before.dev(), before.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bound socket replaced during setup",
+                ));
+            }
+            socket.set_nonblocking(true)?;
+            Ok(Listener {
+                socket,
+                path: path.clone(),
+                identity: (metadata.dev(), metadata.ino()),
+            })
+        })();
+        let listener = match listener_result {
+            Ok(listener) => listener,
+            Err(error) => {
+                if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_socket()) {
+                    let _ = fs::remove_file(&path);
+                }
+                return Err(error);
+            }
         };
         drop(_lock);
-        listener.socket.set_nonblocking(true)?;
         self.listener = Some(listener);
         Ok(())
     }
@@ -470,21 +496,28 @@ impl IpcService {
             let (hook_depth, line) = line
                 .iter()
                 .position(|byte| *byte == HOOK_DEPTH_SEPARATOR as u8)
-                .map_or((0u32, line), |index| {
-                    let parsed = std::str::from_utf8(&line[..index])
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                        .unwrap_or(0);
-                    (parsed, &line[index + 1..])
-                });
+                .and_then(|index| {
+                    let prefix = &line[..index];
+                    if prefix.is_empty() || !prefix.iter().all(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    let parsed = std::str::from_utf8(prefix).ok()?.parse::<u32>().ok()?;
+                    Some((parsed, &line[index + 1..]))
+                })
+                .unwrap_or((0u32, line));
             let (cwd, line) = line
                 .iter()
                 .position(|byte| *byte == CALLER_CWD_SEPARATOR as u8)
-                .map_or((None, line), |index| {
-                    let path = Path::new(std::ffi::OsStr::from_bytes(&line[..index]));
-                    let cwd = (path.is_absolute() && path.is_dir()).then(|| path.to_owned());
-                    (cwd, &line[index + 1..])
-                });
+                .and_then(|index| {
+                    let prefix = &line[..index];
+                    if !prefix.starts_with(b"/") || prefix.contains(&0) {
+                        return None;
+                    }
+                    let path = Path::new(std::ffi::OsStr::from_bytes(prefix));
+                    let cwd = path.is_dir().then(|| path.to_owned());
+                    Some((cwd, &line[index + 1..]))
+                })
+                .unwrap_or((None, line));
             self.last_caller_cwd.replace(cwd.clone());
             self.caller_cwd.replace(cwd);
             let Ok(line) = std::str::from_utf8(line) else {
@@ -552,7 +585,7 @@ impl IpcService {
             .min()
             .map_or(-1, |deadline| {
                 let nanos = deadline.saturating_duration_since(now).as_nanos();
-                nanos.div_ceil(1_000_000) as i32
+                nanos.div_ceil(1_000_000).min(i32::MAX as u128) as i32
             })
     }
 
@@ -644,7 +677,9 @@ impl IpcService {
                 }
                 Err(_) => break,
             };
-            if socket.set_nonblocking(true).is_err() {
+            if !crate::ipc_client::peer_matches_euid(socket.as_raw_fd())
+                || socket.set_nonblocking(true).is_err()
+            {
                 continue;
             }
             let fd = socket.as_raw_fd();
@@ -1055,6 +1090,46 @@ mod tests {
         done.store(true, Ordering::Release);
         let remaining_conns = server.join().expect("server thread")?;
         assert_eq!(remaining_conns, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn framing_separators_inside_command_args_cannot_inject_commands() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut service = IpcService::new();
+        service.bind(
+            find_msg_command("clipboard-copy").expect("schema"),
+            |args| format!("copied:{args}\n"),
+            IpcHandlerOptions::default(),
+        );
+        service.bind(
+            find_msg_command("status").expect("schema"),
+            |_| panic!("injected status command must not run"),
+            IpcHandlerOptions::default(),
+        );
+
+        let reply_us =
+            service.execute(&format!("clipboard-copy hello{HOOK_DEPTH_SEPARATOR}status"));
+        assert_eq!(
+            reply_us,
+            format!("copied:hello{HOOK_DEPTH_SEPARATOR}status\n")
+        );
+
+        let reply_rs =
+            service.execute(&format!("clipboard-copy hello{CALLER_CWD_SEPARATOR}status"));
+        assert_eq!(
+            reply_rs,
+            format!("copied:hello{CALLER_CWD_SEPARATOR}status\n")
+        );
+
+        let framed = format!(
+            "3{HOOK_DEPTH_SEPARATOR}{}{CALLER_CWD_SEPARATOR}clipboard-copy safe{HOOK_DEPTH_SEPARATOR}status",
+            dir.path().display()
+        );
+        assert_eq!(
+            service.execute(&framed),
+            format!("copied:safe{HOOK_DEPTH_SEPARATOR}status\n")
+        );
         Ok(())
     }
 }

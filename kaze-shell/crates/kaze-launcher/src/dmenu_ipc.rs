@@ -4,8 +4,9 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
+            ffi::OsStrExt,
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
@@ -17,6 +18,71 @@ use std::{
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SESSIONS: usize = 8;
 const IO_BUDGET: usize = 128 * 1024;
+
+pub(crate) fn peer_matches_euid(fd: RawFd) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    rc == 0
+        && len as usize == std::mem::size_of::<libc::ucred>()
+        && cred.uid == unsafe { libc::geteuid() }
+}
+
+fn probe_socket_stale(path: &Path) -> io::Result<bool> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dmenu socket path too long",
+        ));
+    }
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&raw const addr).cast(),
+                std::mem::size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return match error.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => Ok(true),
+            io::ErrorKind::WouldBlock => Ok(false),
+            _ if error.raw_os_error() == Some(libc::EINPROGRESS) => Ok(false),
+            _ => Err(error),
+        };
+    }
+}
 
 pub struct DmenuRequest {
     pub token: u64,
@@ -56,29 +122,40 @@ impl DmenuIpc {
                     "dmenu socket path is not a socket",
                 ));
             }
-            match UnixStream::connect(path) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "dmenu socket is already in use",
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    let _ = fs::remove_file(path);
-                }
-                Err(error) => return Err(error),
+            if !probe_socket_stale(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "dmenu socket is already in use",
+                ));
+            }
+            if fs::symlink_metadata(path).is_ok_and(|current| {
+                current.file_type().is_socket()
+                    && (current.dev(), current.ino()) == (metadata.dev(), metadata.ino())
+            }) {
+                let _ = fs::remove_file(path);
             }
         }
         let listener = UnixListener::bind(path)?;
         let setup = (|| {
+            let before = fs::symlink_metadata(path)?;
+            if !before.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bound dmenu path is not a socket",
+                ));
+            }
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
-            fs::symlink_metadata(path)
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket()
+                || (meta.dev(), meta.ino()) != (before.dev(), before.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dmenu socket replaced during setup",
+                ));
+            }
+            Ok(meta)
         })();
         let meta = setup.inspect_err(|_| {
             let _ = fs::remove_file(path);
@@ -122,7 +199,10 @@ impl DmenuIpc {
             let Ok((stream, _)) = self.listener.accept() else {
                 break;
             };
-            if self.sessions.len() == MAX_SESSIONS || stream.set_nonblocking(true).is_err() {
+            if self.sessions.len() == MAX_SESSIONS
+                || !peer_matches_euid(stream.as_raw_fd())
+                || stream.set_nonblocking(true).is_err()
+            {
                 continue;
             }
             self.sessions.push(Session {
@@ -164,7 +244,8 @@ impl PollSource for DmenuIpc {
                 s.deadline
                     .saturating_duration_since(now)
                     .as_micros()
-                    .div_ceil(1000) as i32
+                    .div_ceil(1000)
+                    .min(i32::MAX as u128) as i32
             })
             .min()
             .unwrap_or(-1)

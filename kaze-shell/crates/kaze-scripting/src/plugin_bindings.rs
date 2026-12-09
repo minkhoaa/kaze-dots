@@ -86,6 +86,7 @@ impl BindingState {
         let key = self.next_callback.get();
         self.next_callback.set(key + 1);
         callbacks.insert(key, function);
+        self.invocation.borrow_mut().added_callbacks.push(key);
         Ok(key)
     }
     fn request(
@@ -356,14 +357,20 @@ fn install_files(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
                     "file exceeds size limit",
                 ));
             }
-            OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .write(true)
                 .create(true)
-                .truncate(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)?
-                .write_all(&bytes.as_bytes())
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "writeFile target is not a regular file",
+                ));
+            }
+            file.set_len(0)?;
+            file.write_all(&bytes.as_bytes())
         });
         Ok(io_status(result))
     });
@@ -453,7 +460,8 @@ fn install_state(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
         s.context
             .api
             .state
-            .set(s.context.plugin_id(), &key, lua_to_json(value)?);
+            .try_set(s.context.plugin_id(), &key, lua_to_json(value)?)
+            .map_err(runtime_error)?;
         Ok(())
     });
     bind!(lua, values, state, "get", |s, lua, key: String| {
@@ -476,10 +484,11 @@ fn install_state(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
             .clone();
         let key_ref = s.callback(function)?;
         let host = s.host_id;
-        s.context.api.state.watch(
+        if let Err(err) = s.context.api.state.try_watch_with_id(
             s.context.plugin_id(),
             &key,
             host,
+            key_ref,
             Arc::new(move |value| {
                 done(
                     host,
@@ -488,7 +497,11 @@ fn install_state(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
                     false,
                 )
             }),
-        );
+        ) {
+            s.callbacks.borrow_mut().remove(&key_ref);
+            return Err(runtime_error(err));
+        }
+        s.invocation.borrow_mut().added_state_watchers.push(key_ref);
         Ok(())
     });
     values.set_readonly(true);
@@ -650,7 +663,7 @@ fn install_requests(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua:
                     lua.create_function(move |_, ()| {
                         if state.http_streams.borrow().contains_key(&close) {
                             state.request("httpStream.stop", vec![line.into()], None)?;
-                            state.callbacks.borrow_mut().remove(&line);
+                            state.invocation.borrow_mut().stopped_http_lines.push(line);
                         }
                         Ok(())
                     })?,
@@ -879,6 +892,7 @@ fn install_process(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::
             .is_ok();
         if accepted {
             s.process_streams.borrow_mut().insert(key, cancel);
+            s.invocation.borrow_mut().added_process_streams.push(key);
         } else {
             s.callbacks.borrow_mut().remove(&key);
         }
@@ -1114,14 +1128,23 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
     let strings = lua.create_table()?;
     strings.raw_set(
         "trim",
-        lua.create_function(|_, text: String| Ok(text.trim().to_owned()))?,
+        lua.create_function(|_, text: String| {
+            if text.len() > MAX_FILE_BYTES {
+                return Err(runtime_error("string byte limit exceeded"));
+            }
+            Ok(text.trim().to_owned())
+        })?,
     )?;
     strings.raw_set(
         "urlEncode",
         lua.create_function(|_, text: mlua::String| {
             use std::fmt::Write as _;
-            let mut encoded = String::new();
-            for &byte in text.as_bytes().iter() {
+            let bytes = text.as_bytes();
+            if bytes.len() > MAX_FILE_BYTES / 3 {
+                return Err(runtime_error("urlEncode input byte limit exceeded"));
+            }
+            let mut encoded = String::with_capacity(bytes.len());
+            for &byte in bytes.iter() {
                 if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
                     encoded.push(char::from(byte));
                 } else {
@@ -1135,7 +1158,10 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
         "urlDecode",
         lua.create_function(|lua, text: mlua::String| {
             let text = text.as_bytes();
-            let mut decoded = Vec::new();
+            if text.len() > MAX_FILE_BYTES {
+                return Err(runtime_error("urlDecode input byte limit exceeded"));
+            }
+            let mut decoded = Vec::with_capacity(text.len());
             let mut index = 0;
             while index < text.len() {
                 if let Some(hex) = text
@@ -1159,6 +1185,9 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
     table.raw_set(
         "fuzzyScore",
         lua.create_function(|_, (query, text): (String, String)| {
+            if query.len() > 4096 || text.len() > 65536 {
+                return Err(runtime_error("fuzzyScore input byte limit exceeded"));
+            }
             let query = query.to_lowercase();
             let text = text.to_lowercase();
             if query.is_empty() {

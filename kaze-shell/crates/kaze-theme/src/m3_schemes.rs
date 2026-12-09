@@ -584,12 +584,18 @@ fn is_monochrome(scheme: &DynamicScheme) -> bool {
 }
 
 fn find_desired_chroma_by_tone(hue: f64, chroma: f64, tone: f64, by_decreasing_tone: bool) -> f64 {
-    let mut answer = tone;
-    let mut closest = Hct::new(hue, chroma, tone);
+    if !hue.is_finite() || !chroma.is_finite() || !tone.is_finite() {
+        return tone.clamp(0.0, 100.0);
+    }
+    let mut answer = tone.clamp(0.0, 100.0);
+    let mut closest = Hct::new(hue, chroma, answer);
     if closest.chroma() < chroma {
         let mut chroma_peak = closest.chroma();
         while closest.chroma() < chroma {
             answer += if by_decreasing_tone { -1.0 } else { 1.0 };
+            if !(0.0..=100.0).contains(&answer) {
+                break;
+            }
             let potential = Hct::new(hue, chroma, answer);
             if chroma_peak > potential.chroma() {
                 break;
@@ -603,7 +609,7 @@ fn find_desired_chroma_by_tone(hue: f64, chroma: f64, tone: f64, by_decreasing_t
             chroma_peak = chroma_peak.max(potential.chroma());
         }
     }
-    answer
+    answer.clamp(0.0, 100.0)
 }
 
 fn highest_surface(s: &DynamicScheme) -> DynamicColor {
@@ -2346,4 +2352,17 @@ pub fn generate_material(rgb112: &[u8], scheme: Scheme) -> GeneratedPalette {
         _ => M3Variant::TonalSpot,
     };
     generate_material_from_seed(seed, variant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_desired_chroma_by_tone_terminates_at_tone_boundaries() {
+        let low = find_desired_chroma_by_tone(120.0, 200.0, 1.0, true);
+        assert!((0.0..=100.0).contains(&low));
+        let high = find_desired_chroma_by_tone(120.0, 200.0, 99.0, false);
+        assert!((0.0..=100.0).contains(&high));
+    }
 }

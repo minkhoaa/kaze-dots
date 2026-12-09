@@ -81,10 +81,15 @@ fn c_string(text: &str) -> CString {
 }
 
 fn strftime_bytes(spec: &str, tm: &libc::tm, locale: Option<libc::locale_t>) -> Vec<u8> {
+    const MAX_STRFTIME_BYTES: usize = 64 * 1024;
     if spec.is_empty() {
         return Vec::new();
     }
-    let mut size = spec.len().saturating_mul(4).saturating_add(16).max(64);
+    let mut size = spec
+        .len()
+        .saturating_mul(4)
+        .saturating_add(16)
+        .clamp(64, MAX_STRFTIME_BYTES);
     let spec = c_string(spec);
     for _ in 0..6 {
         let mut buffer = vec![0; size];
@@ -104,7 +109,10 @@ fn strftime_bytes(spec: &str, tm: &libc::tm, locale: Option<libc::locale_t>) -> 
             buffer.truncate(n);
             return buffer;
         }
-        size = size.saturating_mul(2);
+        if size >= MAX_STRFTIME_BYTES {
+            break;
+        }
+        size = size.saturating_mul(2).min(MAX_STRFTIME_BYTES);
     }
     Vec::new()
 }
@@ -557,7 +565,7 @@ pub fn format_elapsed_since(since: Instant) -> String {
 }
 
 pub fn format_duration(seconds: i64) -> String {
-    let total = seconds as u64;
+    let total = seconds.max(0) as u64;
     let units = [
         ("time.units.day", total / 86_400),
         ("time.units.hour", total / 3600 % 24),
@@ -707,6 +715,8 @@ mod tests {
         let mut catalog = Service::with_asset_root(temp.path());
         catalog.init("en");
         *Service::instance().write().expect("translations") = catalog;
+        assert_eq!(format_duration(-1), "<1m");
+        assert_eq!(format_duration(i64::MIN), "<1m");
         assert_eq!(format_duration(59), "<1m");
         assert_eq!(format_duration(60), "1 minute");
         assert_eq!(format_duration(7260), "2 hours 1 minute");

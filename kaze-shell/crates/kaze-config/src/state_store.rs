@@ -216,7 +216,7 @@ fn valid_identifier(value: &str) -> bool {
 fn read_state_file(path: &Path) -> io::Result<Option<String>> {
     let file: File = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
     {
         Ok(file) => file,

@@ -66,9 +66,10 @@ impl Inotify {
     }
 
     pub fn drain(&mut self, mut callback: impl FnMut(Event<'_>)) -> io::Result<()> {
+        const MAX_DRAIN_READS: usize = 64;
         let mut buffer = [0u8; 4096];
         let header = std::mem::size_of::<libc::inotify_event>();
-        loop {
+        for _ in 0..MAX_DRAIN_READS {
             let read =
                 unsafe { libc::read(self.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
             if read == 0 {
@@ -90,8 +91,13 @@ impl Inotify {
                         .cast::<libc::inotify_event>()
                         .read_unaligned()
                 };
-                let Some((event, remaining)) = bytes.split_at_checked(header + raw.len as usize)
-                else {
+                let Some(size) = header.checked_add(raw.len as usize) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "inotify event overflow",
+                    ));
+                };
+                let Some((event, remaining)) = bytes.split_at_checked(size) else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "truncated inotify event",
@@ -126,6 +132,7 @@ impl Inotify {
                 ));
             }
         }
+        Ok(())
     }
 }
 

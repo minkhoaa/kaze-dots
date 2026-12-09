@@ -18,7 +18,7 @@ struct LinearRgb {
 }
 
 fn linearize_channel(channel: i32) -> f64 {
-    let normalized = channel as f64 / 255.0;
+    let normalized = channel.clamp(0, 255) as f64 / 255.0;
     if normalized <= 0.04045 {
         normalized / 12.92
     } else {
@@ -137,7 +137,10 @@ pub fn ensure_contrast(
     min_ratio: f64,
     prefer_light: i32,
 ) -> Color {
-    if contrast_ratio(foreground, background) >= min_ratio {
+    if !min_ratio.is_finite()
+        || min_ratio <= 1.0
+        || contrast_ratio(foreground, background) >= min_ratio
+    {
         return foreground;
     }
 
@@ -208,7 +211,7 @@ pub fn ratio_of_tones(tone_a: f64, tone_b: f64) -> f64 {
 }
 
 pub fn lighter(tone: f64, ratio: f64) -> f64 {
-    if !(0.0..=100.0).contains(&tone) {
+    if !(0.0..=100.0).contains(&tone) || !ratio.is_finite() || ratio < 1.0 {
         return -1.0;
     }
     let dark_y = y_from_lstar(tone);
@@ -226,7 +229,7 @@ pub fn lighter(tone: f64, ratio: f64) -> f64 {
 }
 
 pub fn darker(tone: f64, ratio: f64) -> f64 {
-    if !(0.0..=100.0).contains(&tone) {
+    if !(0.0..=100.0).contains(&tone) || !ratio.is_finite() || ratio < 1.0 {
         return -1.0;
     }
     let light_y = y_from_lstar(tone);
@@ -258,5 +261,23 @@ pub fn darker_unsafe(tone: f64, ratio: f64) -> f64 {
         0.0
     } else {
         darker_safe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guards_out_of_range_channels_and_non_finite_ratios() {
+        assert!(contrast_ratio(Color::new(-50, 0, 0), Color::new(300, 0, 0)).is_finite());
+        assert_eq!(lighter(50.0, f64::NAN), -1.0);
+        assert_eq!(lighter(50.0, f64::INFINITY), -1.0);
+        assert_eq!(darker(50.0, 0.0), -1.0);
+        assert_eq!(darker(50.0, f64::NAN), -1.0);
+        let fg = Color::new(100, 100, 100);
+        let bg = Color::new(110, 110, 110);
+        assert_eq!(ensure_contrast(fg, bg, f64::NAN, 0), fg);
+        assert_eq!(ensure_contrast(fg, bg, f64::INFINITY, 0), fg);
     }
 }

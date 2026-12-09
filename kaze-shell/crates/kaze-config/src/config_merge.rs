@@ -131,13 +131,14 @@ impl Merger<'_> {
         }
         for (path, parsed, opt_out) in roots {
             if !any_opt_out || opt_out {
-                let layer = self.expand_file(&path, parsed);
+                let layer = self.expand_file(&path, parsed, 0);
                 deep_merge(&mut self.out.merged, layer);
             }
         }
     }
 
-    fn expand_file(&mut self, path: &Path, mut parsed: ParsedConfig) -> Table {
+    fn expand_file(&mut self, path: &Path, mut parsed: ParsedConfig, depth: usize) -> Table {
+        const MAX_INCLUDE_DEPTH: usize = 32;
         let key = canonical_key(path);
         if !self.visited.insert(key.clone()) {
             return Table::new();
@@ -156,7 +157,16 @@ impl Merger<'_> {
                 if let Some(Value::Array(files)) = include.remove("files") {
                     for (entry, origin) in files.into_iter().zip(parsed.include_file_origins) {
                         if let Value::String(entry) = entry {
-                            self.merge_include(path, entry, origin, &mut base);
+                            if depth >= MAX_INCLUDE_DEPTH {
+                                if self.out.first_error.is_none() {
+                                    self.out.first_error = Some((
+                                        origin,
+                                        format!("include depth limit exceeded: {entry}"),
+                                    ));
+                                }
+                                continue;
+                            }
+                            self.merge_include(path, entry, origin, &mut base, depth + 1);
                         }
                     }
                 }
@@ -173,23 +183,24 @@ impl Merger<'_> {
         entry: String,
         origin: SourceOrigin,
         base: &mut Table,
+        depth: usize,
     ) {
         let target = resolve_include(expand_config_path(&entry), path.parent());
         if target.is_dir() {
             self.out.watched_dirs.push(canonical_key(&target));
             for child in sorted_toml_in_dir(&target) {
-                self.merge_file(&child, base);
+                self.merge_file(&child, base, depth);
             }
         } else if target.is_file() {
-            self.merge_file(&target, base);
+            self.merge_file(&target, base, depth);
         } else if self.out.first_error.is_none() {
             self.out.first_error = Some((origin, format!("include not found: {entry}")));
         }
     }
 
-    fn merge_file(&mut self, path: &Path, base: &mut Table) {
+    fn merge_file(&mut self, path: &Path, base: &mut Table, depth: usize) {
         if let Some(parsed) = self.load(path) {
-            deep_merge(base, self.expand_file(path, parsed));
+            deep_merge(base, self.expand_file(path, parsed, depth));
         }
     }
 }
@@ -374,6 +385,35 @@ mod tests {
         deep_merge(&mut base, overlay);
         let expected: Table = "[session]\nactions = [{ action = 'lock', ask = true, icon = 'new' }, { action = 'logout' }]\n".parse()?;
         assert_eq!(base, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn include_chain_stops_at_max_depth() -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = tempfile::tempdir()?;
+        let user = sandbox.path().join("user");
+        let chain = sandbox.path().join("chain");
+        fs::create_dir_all(&user)?;
+        fs::create_dir_all(&chain)?;
+        for i in 0..=40 {
+            let next = if i < 40 {
+                format!("[include]\nfiles = ['../chain/f{}.toml']\n", i + 1)
+            } else {
+                String::new()
+            };
+            let path = if i == 0 {
+                user.join("config.toml")
+            } else {
+                chain.join(format!("f{i}.toml"))
+            };
+            fs::write(path, format!("{next}[shell]\ndepth = {i}\n"))?;
+        }
+        let out = merge_config_with_includes(&user, &[]);
+        assert!(out
+            .first_error
+            .as_ref()
+            .is_some_and(|(_, msg)| msg.contains("include depth limit exceeded")));
+        assert!(out.loaded_files.len() <= 33);
         Ok(())
     }
 }

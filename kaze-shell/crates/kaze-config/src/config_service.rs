@@ -502,8 +502,9 @@ impl ConfigService {
         let (config_changed, mut overrides_changed) = watcher.drain()?;
         if overrides_changed {
             if let Some(written) = &self.last_written_overrides {
-                overrides_changed = !fs::read_to_string(&self.paths.settings_path)
-                    .is_ok_and(|on_disk| &on_disk == written);
+                overrides_changed =
+                    !crate::config_origins::read_config_source(&self.paths.settings_path)
+                        .is_ok_and(|on_disk| &on_disk == written);
             }
         }
         if config_changed || overrides_changed {
@@ -879,7 +880,7 @@ impl ConfigService {
         write_text_file_atomic(
             &self.paths.settings_path,
             &text,
-            None,
+            Some(0o600),
             AtomicWriteFallback::None,
         )
         .map_err(|error| file_problem(&self.paths.settings_path, error.to_string()))?;
@@ -1322,7 +1323,7 @@ fn read_optional_text(path: &Path) -> Result<Option<String>, ConfigProblem> {
     if path.as_os_str().is_empty() {
         return Ok(None);
     }
-    match fs::read_to_string(path) {
+    match crate::config_origins::read_config_source(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(file_problem(path, error.to_string())),
@@ -1362,7 +1363,7 @@ fn sorted_toml_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn report_content(path: &Path, report: &mut Table, merged: &mut Table) {
-    match fs::read_to_string(path) {
+    match crate::config_origins::read_config_source(path) {
         Ok(text) => {
             match text.parse::<Table>() {
                 Ok(table) => deep_merge(merged, table),
@@ -1673,6 +1674,37 @@ mod tests {
         service.force_reload();
         assert!(service.reload_deadline.is_none());
         assert!(!service.pending_overrides_reload);
+        assert!(!service.config().dock.enabled);
+    }
+
+    #[test]
+    fn overrides_are_saved_private_and_fifo_settings_do_not_block() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, mut service, _) = fixture(false);
+        assert_eq!(
+            service
+                .handle_ipc("config-set", "dock.enabled false")
+                .as_deref(),
+            Some("ok\n")
+        );
+        let settings = service.paths().settings_path.clone();
+        assert_eq!(
+            fs::symlink_metadata(&settings)
+                .expect("settings meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        fs::remove_file(&settings).expect("remove settings");
+        let c_settings = CString::new(settings.as_os_str().as_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(c_settings.as_ptr(), 0o600) }, 0);
+        let reply = service.handle_ipc("config-reload", "");
+        assert!(reply.is_some_and(|text| text.starts_with("error: ")));
         assert!(!service.config().dock.enabled);
     }
 }

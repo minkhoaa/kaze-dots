@@ -9,6 +9,9 @@ static std::mutex mutex;
 static std::unique_ptr<Calculator> engine;
 
 extern "C" size_t kaze_evaluate(const char* input, char* output, size_t capacity, int user_data) noexcept {
+    if (!input || (!output && capacity > 0)) {
+        return 0;
+    }
     try {
         std::lock_guard<std::mutex> guard(mutex);
         if (!engine) {
@@ -45,6 +48,9 @@ extern "C" size_t kaze_evaluate(const char* input, char* output, size_t capacity
 }
 
 extern "C" size_t kaze_qalculate_data_dir(char* output, size_t capacity) noexcept {
+    if (!output && capacity > 0) {
+        return 0;
+    }
     try {
         auto path = getLocalDataDir();
         if (path.size() > capacity) return 0;

@@ -21,7 +21,7 @@ pub fn custom_palette_dir(config_root: &Path) -> PathBuf {
 }
 
 pub fn custom_palette_path(config_root: &Path, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.contains(['/', '\0']) {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
         return None;
     }
     Some(custom_palette_dir(config_root).join(format!("{name}.json")))
@@ -209,7 +209,13 @@ pub fn save_custom_palette_from_generated(
     })
     .map_err(io::Error::other)?;
     fs::create_dir_all(custom_palette_dir(config_root))?;
-    fs::write(&path, data)?;
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write custom palette through symlink",
+        ));
+    }
+    crate::kde_color_scheme::write_atomic(&path, &data, None, true)?;
     Ok(path)
 }
 
@@ -270,6 +276,28 @@ mod tests {
         let parsed = parse_palette_file(&path).expect("light-only palette saves a readable file");
         assert_eq!(parsed.dark.palette.primary.to_argb(), 0xff11_2233);
         assert_eq!(parsed.light.terminal.foreground.to_argb(), 0xffff_ffff);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_palette_save_refuses_symlinks_and_dot_names() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(custom_palette_path(root.path(), ".").is_none());
+        assert!(custom_palette_path(root.path(), "..").is_none());
+        assert!(custom_palette_path(root.path(), "a\\b").is_none());
+
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, "keep")?;
+        let dir = custom_palette_dir(root.path());
+        fs::create_dir_all(&dir)?;
+        std::os::unix::fs::symlink(&outside, dir.join("evil.json"))?;
+
+        let generated = GeneratedPalette {
+            dark: TokenMap::from([("primary".into(), 0xff11_2233)]),
+            light: TokenMap::new(),
+        };
+        assert!(save_custom_palette_from_generated(root.path(), "evil", &generated).is_err());
+        assert_eq!(fs::read_to_string(&outside)?, "keep");
         Ok(())
     }
 }

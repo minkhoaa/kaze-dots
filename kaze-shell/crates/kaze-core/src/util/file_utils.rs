@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry, File, OpenOptions, Permissions};
+use std::fs::{self, DirEntry, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -171,9 +171,9 @@ pub fn default_pictures_directory() -> PathBuf {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
-    File::open(config.join("user-dirs.dirs"))
+    read_regular_file_bounded(config.join("user-dirs.dirs"), 1024 * 1024, false)
         .ok()
-        .and_then(|file| pictures_from_config(home, BufReader::new(file)))
+        .and_then(|bytes| pictures_from_config(home, BufReader::new(bytes.as_slice())))
         .unwrap_or_else(|| home.join("Pictures"))
 }
 
@@ -260,8 +260,17 @@ pub fn contains_path(paths: &[PathBuf], path: &Path) -> bool {
 }
 
 pub fn read_small_text_file(path: impl AsRef<Path>) -> Option<String> {
+    const MAX_SMALL_TEXT_BYTES: u64 = 64 * 1024;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buffer = String::new();
-    let bytes = BufReader::new(File::open(path).ok()?)
+    let bytes = BufReader::new(file.take(MAX_SMALL_TEXT_BYTES))
         .read_line(&mut buffer)
         .ok()?;
     if bytes == 0 || buffer == "\n" {
@@ -334,16 +343,26 @@ pub fn read_regular_file_bounded(
 
 pub fn read_binary_file(path: impl AsRef<Path>) -> Vec<u8> {
     let path = expand_user_path(path);
-    let Ok(metadata) = path.metadata() else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return Vec::new();
+    };
+    let Ok(metadata) = file.metadata() else {
         return Vec::new();
     };
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_BINARY_READ_BYTES {
         return Vec::new();
     }
-    let mut data = vec![0; metadata.len() as usize];
-    if File::open(path)
-        .and_then(|mut file| file.read_exact(&mut data))
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    if file
+        .take(MAX_BINARY_READ_BYTES + 1)
+        .read_to_end(&mut data)
         .is_err()
+        || data.is_empty()
+        || data.len() as u64 > MAX_BINARY_READ_BYTES
     {
         return Vec::new();
     }
@@ -414,6 +433,7 @@ pub fn walk_directory_tree(
     mut on_directory: impl FnMut(&DirEntry) -> bool,
     mut on_file: impl FnMut(&DirEntry),
 ) {
+    const MAX_WALK_DEPTH: usize = 64;
     let root = root.as_ref();
     let (Ok(canonical), Ok(entries)) = (root.canonicalize(), root.read_dir()) else {
         return;
@@ -424,7 +444,10 @@ pub fn walk_directory_tree(
         let entry = match entries.next() {
             Some(Ok(entry)) => entry,
             Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => continue,
-            Some(Err(_)) => break,
+            Some(Err(_)) => {
+                stack.pop();
+                continue;
+            }
             None => {
                 stack.pop();
                 continue;
@@ -435,15 +458,14 @@ pub fn walk_directory_tree(
             on_file(&entry);
             continue;
         }
-        if path
-            .canonicalize()
-            .is_ok_and(|target| claimed.insert(target))
+        if stack.len() < MAX_WALK_DEPTH
+            && path
+                .canonicalize()
+                .is_ok_and(|target| claimed.insert(target))
             && on_directory(&entry)
         {
-            match path.read_dir() {
-                Ok(entries) => stack.push(entries),
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-                Err(_) => break,
+            if let Ok(entries) = path.read_dir() {
+                stack.push(entries);
             }
         }
     }
@@ -452,6 +474,7 @@ pub fn walk_directory_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -568,6 +591,17 @@ mod tests {
         );
         assert_eq!(directories.len(), 2);
         assert_eq!(files, [OsString::from("x")]);
+        Ok(())
+    }
+
+    #[test]
+    fn small_text_and_binary_reads_reject_fifos_without_blocking() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small_text_file(&fifo), None);
+        assert!(read_binary_file(&fifo).is_empty());
         Ok(())
     }
 }

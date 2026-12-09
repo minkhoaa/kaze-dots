@@ -820,3 +820,100 @@ fn plugin_run_async_bounds_timeout_and_saturated_pool_returns_nonblocking_false(
     good(&result);
     assert_eq!(result.patch.text.as_deref(), Some("timed-out"));
 }
+
+#[test]
+fn failed_invocation_rolls_back_watchers_and_state_store_enforces_key_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(PluginStateStore::default());
+    let mut cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    cx.api.state = Arc::clone(&store);
+    cx.api.allow_processes = true;
+    cx.api.io = Some(ScriptIoPool::new(1, 4).expect("IO"));
+    let pool = ScriptRuntimePool::new(1, 8).expect("pool");
+    let (runtime, wake) = runtime(&pool, cx);
+
+    runtime
+        .load_source(
+            r#"
+        function failWatch()
+            kaze.state.watch('k', function() widget.setText('leaked') end)
+            kaze.runStream('sleep 30', function() end)
+            error('boom')
+        end
+        function ping()
+            widget.setText('clean')
+        end
+    "#
+            .into(),
+            "=rollback".into(),
+            ScriptSettings::new(),
+        )
+        .expect("load");
+    let loaded = receive(&runtime, &wake, |r| r.callback_name == "=rollback");
+    good(&loaded);
+
+    runtime
+        .call(
+            "failWatch",
+            Vec::new(),
+            ScriptSnapshot::default(),
+            ScriptCallOptions::default(),
+        )
+        .expect("call failWatch");
+    let failed = receive(&runtime, &wake, |r| r.callback_name == "failWatch");
+    assert!(!failed.is_ok());
+
+    store
+        .try_set("test/demo", "k", json!("trigger"))
+        .expect("set k");
+    runtime
+        .call(
+            "ping",
+            Vec::new(),
+            ScriptSnapshot::default(),
+            ScriptCallOptions::default(),
+        )
+        .expect("call ping");
+    let ping = receive(&runtime, &wake, |r| r.callback_name == "ping");
+    good(&ping);
+    assert_eq!(ping.patch.text.as_deref(), Some("clean"));
+
+    for i in 0..1024 {
+        store
+            .try_set("cap/plugin", &format!("k{i}"), json!(i))
+            .expect("within cap");
+    }
+    assert!(store.try_set("cap/plugin", "overflow", json!(1)).is_err());
+    assert!(store
+        .try_set("cap/plugin", &"x".repeat(300), json!(1))
+        .is_err());
+}
+
+#[test]
+fn string_utilities_and_write_file_reject_oversized_and_non_regular_targets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).expect("data dir");
+    let fifo = data.join("pipe");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("cstr");
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    let vm = LuauHost::new(cx, ScriptSettings::new(), LuauLimits::default(), None).expect("vm");
+    let res = load(
+        &vm,
+        r#"
+        local ok_fifo, err_fifo = kaze.writeFile('pipe', 'data')
+        assert(not ok_fifo and err_fifo ~= nil)
+        local ok_fuzzy = pcall(function()
+            kaze.fuzzyScore('a', string.rep('b', 70000))
+        end)
+        assert(not ok_fuzzy)
+        local ok_url = pcall(function()
+            kaze.string.urlEncode(string.rep('a', 2 * 1024 * 1024))
+        end)
+        assert(not ok_url)
+    "#,
+    );
+    good(&res);
+}
