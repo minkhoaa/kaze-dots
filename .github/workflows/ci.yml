@@ -70,15 +70,23 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
             pkg-config \
+            dbus \
             libwayland-dev \
+            libwayland-bin \
+            wayland-protocols \
             libxkbcommon-dev \
             libpam0g-dev \
             libical-dev \
             libqalculate-dev \
             libpipewire-0.3-dev \
             libwireplumber-0.5-dev \
-            libglib2.0-dev
+            libglib2.0-dev \
+            libxml2-dev \
+            libpcre2-dev \
+            libcurl4-openssl-dev \
+            libsndfile1-dev
 
       - name: Read Rust toolchain channel
         id: toolchain
@@ -103,10 +111,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --frozen -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace --frozen
+        run: cargo test --workspace --locked
 
       - name: Run kaze-ui display-free tests
-        run: cargo test -p kaze-ui --frozen
+        run: cargo test -p kaze-ui --locked
