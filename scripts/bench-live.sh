@@ -112,7 +112,7 @@ if [[ "$NO_BUILD" == false ]]; then
     chmod 700 -- "$TARGET_DIR"
     linked_path="$(find "$TARGET_DIR" -type l -print -quit)"
     [[ -z "$linked_path" ]] || die "benchmark target contains a symlink: $linked_path"
-    (cd "$REPO_DIR/kaze-shell" &&
+    (cd -- "$REPO_DIR/kaze-shell" &&
         CARGO_TARGET_DIR="$TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
             cargo build --release --frozen -p kaze-app --bin kaze-shell)
 fi
@@ -138,7 +138,7 @@ cleanup() {
         if [[ -f "$NESTED_RT/inner.pid" ]]; then
             read -r inner_pid < "$NESTED_RT/inner.pid" || true
         fi
-        if [[ "$inner_pid" =~ ^[0-9]+$ ]]; then
+        if [[ "$inner_pid" =~ ^[1-9][0-9]*$ ]]; then
             kill -TERM "$inner_pid" 2>/dev/null || true
         else
             kill -TERM -- "-$SESSION_PID" 2>/dev/null ||
@@ -163,7 +163,7 @@ cleanup() {
                 published=true
             }
         done
-        rmdir -- "$REPORT_DIR"
+        rmdir -- "$REPORT_DIR" 2>/dev/null || true
         if [[ "$published" == true ]]; then
             printf 'Artifacts: %s\n' "$OUT_DIR"
         fi

@@ -503,6 +503,9 @@ esac
 
         write_stub("ssh-keygen", [[
 printf '%s\n' "$*" >> "$HOME/ssh-keygen.log"
+if [ "${STUB_SSH_KEYGEN_FAIL:-0}" = "1" ]; then
+  exit 1
+fi
 keyfile=""
 prev=""
 for a in "$@"; do
@@ -1217,7 +1220,28 @@ printf '%s\n' "$*" >> "$HOME/footclient.log"
             assert_eq(snap_rm_rc, 0, snap_rm_out)
             local snap_list2_out, snap_list2_rc = sb.run("snapshot list flap-alp --json")
             assert_eq(snap_list2_rc, 0, snap_list2_out)
+            assert_contains(snap_list2_out, '"snapshots": []', "empty snapshot list --json must emit JSON array []")
             assert_eq(#json.decode(snap_list2_out).snapshots, 0)
+
+            local flap_ssh_port = nil
+            local cur_list_out, cur_list_rc = sb.run("list --json")
+            assert_eq(cur_list_rc, 0, cur_list_out)
+            for _, item in ipairs(json.decode(cur_list_out).vms or {}) do
+                if item.name == "flap-alp" then
+                    flap_ssh_port = item.ssh_port
+                end
+            end
+            assert_true(type(flap_ssh_port) == "number", "flap-alp ssh_port discovered")
+            local bad_fw_out, bad_fw_rc = sb.run("start flap-alp --forward " .. tostring(flap_ssh_port) .. ":80 --no-wait --json")
+            assert_eq(bad_fw_rc, 1, "conflicting --forward must fail: " .. bad_fw_out)
+            local after_bad_fw_out, after_bad_fw_rc = sb.run("list --json")
+            assert_eq(after_bad_fw_rc, 0, after_bad_fw_out)
+            for _, item in ipairs(json.decode(after_bad_fw_out).vms or {}) do
+                if item.name == "flap-alp" then
+                    assert_eq(#(item.port_forwards or {}), 2, "failed start must not overwrite valid port_forwards")
+                    assert_eq(item.port_forwards[1], "8080:80")
+                end
+            end
 
             local sb_help_out, sb_help_rc = sb.run("sandbox --help")
             assert_eq(sb_help_rc, 0)
@@ -1231,6 +1255,41 @@ printf '%s\n' "$*" >> "$HOME/footclient.log"
             for _, item in ipairs(parsed_after.vms or {}) do
                 assert_true(item.name:sub(1, 8) ~= "sandbox-", "sandbox VM should be auto-removed on exit")
             end
+
+            local sb_fail_out, sb_fail_rc = sb.run("sandbox alpine --timeout 1", "STUB_SSH_FAIL=1")
+            assert_true(sb_fail_rc ~= 0, "sandbox with failing SSH must exit non-zero")
+            assert_contains(sb_fail_out, "waiting for SSH")
+            local list_after_fail, list_fail_rc = sb.run("list --json")
+            assert_eq(list_fail_rc, 0)
+            for _, item in ipairs(json.decode(list_after_fail).vms or {}) do
+                assert_true(item.name:sub(1, 8) ~= "sandbox-", "failed sandbox VM must still be auto-removed")
+            end
+
+            local bad_cli_cases = {
+                "create badinf --distro alpine --cpus 1e500",
+                "stop badinf --timeout 1e500",
+                "images pull alpine --url=",
+                "images pull alpine --image=",
+                "images pull alpine --url https://example.invalid/a.qcow2 --image /tmp/a.qcow2",
+            }
+            for i = 1, #bad_cli_cases do
+                local _, rc_bad = sb.run(bad_cli_cases[i])
+                assert_eq(rc_bad, 2, "expected exit 2 for: " .. bad_cli_cases[i])
+            end
+
+            local vm_data_dir = sb.data .. "/kaze/vm"
+            exec_status("rm -f -- " .. fs.shell_quote(vm_data_dir .. "/id_ed25519") .. " " .. fs.shell_quote(vm_data_dir .. "/id_ed25519.pub"))
+            local _, rc_cf = sb.run("create leakcheck --distro alpine", "STUB_SSH_KEYGEN_FAIL=1")
+            assert_true(rc_cf ~= 0, "create must fail when ssh-keygen fails")
+            assert_true(
+                exec_status("test -d " .. fs.shell_quote(vm_data_dir .. "/instances/leakcheck")) ~= 0,
+                "failed create must remove instance directory"
+            )
+
+            local _, rc_sf = sb.run("sandbox alpine --timeout 1", "STUB_SSH_KEYGEN_FAIL=1")
+            assert_true(rc_sf ~= 0, "sandbox must fail when ssh-keygen fails")
+            local sb_dirs = capture_status("ls -A -- " .. fs.shell_quote(vm_data_dir .. "/instances") .. " 2>/dev/null || true")
+            assert_true(not sb_dirs:find("sandbox-", 1, true), "failed sandbox during ssh-keygen must remove sandbox directory")
         end)
     end)
 

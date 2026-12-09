@@ -4,8 +4,9 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
+            ffi::OsStrExt,
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
@@ -17,6 +18,71 @@ use std::{
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SESSIONS: usize = 8;
 const IO_BUDGET: usize = 128 * 1024;
+
+pub(crate) fn peer_matches_euid(fd: RawFd) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    rc == 0
+        && len as usize == std::mem::size_of::<libc::ucred>()
+        && cred.uid == unsafe { libc::geteuid() }
+}
+
+fn probe_socket_stale(path: &Path) -> io::Result<bool> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dmenu socket path too long",
+        ));
+    }
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&raw const addr).cast(),
+                std::mem::size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return match error.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => Ok(true),
+            io::ErrorKind::WouldBlock => Ok(false),
+            _ if error.raw_os_error() == Some(libc::EINPROGRESS) => Ok(false),
+            _ => Err(error),
+        };
+    }
+}
 
 pub struct DmenuRequest {
     pub token: u64,
@@ -45,6 +111,15 @@ pub struct DmenuIpc {
     sessions: Vec<Session>,
     requests: Vec<DmenuRequest>,
     next_id: u64,
+    poll_session_fds: usize,
+}
+
+fn remove_socket_if_matches(path: &Path, expected: (u64, u64)) {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected)
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 impl DmenuIpc {
@@ -56,32 +131,47 @@ impl DmenuIpc {
                     "dmenu socket path is not a socket",
                 ));
             }
-            match UnixStream::connect(path) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "dmenu socket is already in use",
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    let _ = fs::remove_file(path);
-                }
-                Err(error) => return Err(error),
+            if !probe_socket_stale(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "dmenu socket is already in use",
+                ));
+            }
+            if fs::symlink_metadata(path).is_ok_and(|current| {
+                current.file_type().is_socket()
+                    && (current.dev(), current.ino()) == (metadata.dev(), metadata.ino())
+            }) {
+                let _ = fs::remove_file(path);
             }
         }
         let listener = UnixListener::bind(path)?;
+        let mut bound_identity = None;
         let setup = (|| {
+            let before = fs::symlink_metadata(path)?;
+            if !before.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bound dmenu path is not a socket",
+                ));
+            }
+            bound_identity = Some((before.dev(), before.ino()));
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
-            fs::symlink_metadata(path)
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket()
+                || (meta.dev(), meta.ino()) != (before.dev(), before.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dmenu socket replaced during setup",
+                ));
+            }
+            Ok(meta)
         })();
         let meta = setup.inspect_err(|_| {
-            let _ = fs::remove_file(path);
+            if let Some(identity) = bound_identity {
+                remove_socket_if_matches(path, identity);
+            }
         })?;
         Ok(Self {
             listener,
@@ -90,6 +180,7 @@ impl DmenuIpc {
             sessions: Vec::new(),
             requests: Vec::new(),
             next_id: 1,
+            poll_session_fds: 0,
         })
     }
 
@@ -122,7 +213,10 @@ impl DmenuIpc {
             let Ok((stream, _)) = self.listener.accept() else {
                 break;
             };
-            if self.sessions.len() == MAX_SESSIONS || stream.set_nonblocking(true).is_err() {
+            if self.sessions.len() == MAX_SESSIONS
+                || !peer_matches_euid(stream.as_raw_fd())
+                || stream.set_nonblocking(true).is_err()
+            {
                 continue;
             }
             self.sessions.push(Session {
@@ -144,6 +238,7 @@ impl PollSource for DmenuIpc {
             events: libc::POLLIN,
             revents: 0,
         });
+        self.poll_session_fds = self.sessions.len();
         fds.extend(self.sessions.iter().map(|s| PollFd {
             fd: s.stream.as_raw_fd(),
             events: match s.state {
@@ -164,7 +259,8 @@ impl PollSource for DmenuIpc {
                 s.deadline
                     .saturating_duration_since(now)
                     .as_micros()
-                    .div_ceil(1000) as i32
+                    .div_ceil(1000)
+                    .min(i32::MAX as u128) as i32
             })
             .min()
             .unwrap_or(-1)
@@ -173,13 +269,17 @@ impl PollSource for DmenuIpc {
     fn dispatch(&mut self, fds: &[PollFd], start: usize) {
         let now = Instant::now();
         let mut latest_new_choosing: Option<u64> = None;
-        let mut at = start + 1;
+        let session_fds_start = start.saturating_add(1).min(fds.len());
+        let session_fds_end = session_fds_start
+            .saturating_add(self.poll_session_fds)
+            .min(fds.len());
+        let session_fds = &fds[session_fds_start..session_fds_end];
         self.sessions.retain_mut(|s| {
-            let ready = fds
-                .get(at)
-                .filter(|fd| fd.fd == s.stream.as_raw_fd())
+            let fd_num = s.stream.as_raw_fd();
+            let ready = session_fds
+                .iter()
+                .find(|fd| fd.fd == fd_num)
                 .map_or(0, |fd| fd.revents);
-            at += 1;
             match &mut s.state {
                 State::Choosing => {
                     let keep = ready & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0;
@@ -287,6 +387,59 @@ mod tests {
         assert!(DmenuIpc::bind(&path).is_err());
         drop(listener);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_cleanup_checks_identity_and_dispatch_matches_fd_after_swap_remove() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dmenu.sock");
+        let first = UnixListener::bind(&path)?;
+        let first_meta = fs::symlink_metadata(&path)?;
+        let first_id = (first_meta.dev(), first_meta.ino());
+        fs::remove_file(&path)?;
+        drop(first);
+
+        let mut ipc = DmenuIpc::bind(&path)?;
+        remove_socket_if_matches(&path, first_id);
+        assert!(path.exists());
+
+        let (c1_server, _c1_client) = UnixStream::pair()?;
+        let (c2_server, mut c2_client) = UnixStream::pair()?;
+        c1_server.set_nonblocking(true)?;
+        c2_server.set_nonblocking(true)?;
+        let c2_fd = c2_server.as_raw_fd();
+        let now = Instant::now();
+        ipc.sessions.push(Session {
+            stream: c1_server,
+            token: 1,
+            state: State::Choosing,
+            deadline: now + Duration::from_secs(5),
+            hard_deadline: now + Duration::from_secs(5),
+        });
+        ipc.sessions.push(Session {
+            stream: c2_server,
+            token: 2,
+            state: State::Reading(Vec::new()),
+            deadline: now + Duration::from_secs(5),
+            hard_deadline: now + Duration::from_secs(5),
+        });
+        c2_client.write_all(b"prompt\nalpha\n")?;
+        c2_client.shutdown(std::net::Shutdown::Write)?;
+
+        let mut fds = Vec::new();
+        ipc.append_poll_fds(&mut fds);
+        assert!(ipc.complete(1, None));
+        for poll_fd in &mut fds {
+            if poll_fd.fd == c2_fd {
+                poll_fd.revents = libc::POLLIN;
+            }
+        }
+        ipc.dispatch(&fds, 0);
+        let requests = ipc.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].token, 2);
+        assert_eq!(requests[0].prompt, "prompt");
         Ok(())
     }
 }

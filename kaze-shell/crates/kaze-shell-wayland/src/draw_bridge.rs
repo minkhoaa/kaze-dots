@@ -15,12 +15,28 @@ fn color(value: kaze_theme::color::RgbaColor) -> Color {
     )
 }
 
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn nonneg_finite(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 fn rect(value: kaze_ui::Rect) -> Rect {
     Rect::new(
-        value.x,
-        value.y,
-        value.width.max(0.0),
-        value.height.max(0.0),
+        finite_or_zero(value.x),
+        finite_or_zero(value.y),
+        nonneg_finite(value.width),
+        nonneg_finite(value.height),
     )
 }
 
@@ -35,10 +51,11 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
                 color: value,
                 radius,
             } => {
-                if *radius > 0.0 {
+                let r = nonneg_finite(*radius);
+                if r > 0.0 {
                     scene.push(RenderCommand::RoundedRect {
                         rect: rect(*bounds),
-                        radius: CornerRadius::uniform(*radius),
+                        radius: CornerRadius::uniform(r),
                         color: color(*value),
                     });
                 } else {
@@ -55,9 +72,9 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
                 radius,
             } => scene.push(RenderCommand::Border {
                 rect: rect(*bounds),
-                radius: CornerRadius::uniform(*radius),
+                radius: CornerRadius::uniform(nonneg_finite(*radius)),
                 color: color(*value),
-                width: width.max(0.0),
+                width: nonneg_finite(*width),
             }),
             DrawCommand::Shadow {
                 rect: bounds,
@@ -90,10 +107,10 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
                         .unwrap_or(0.0);
                     scene.push(RenderCommand::Shadow {
                         rect: rect(*bounds),
-                        radius: CornerRadius::uniform(matched_radius),
+                        radius: CornerRadius::uniform(nonneg_finite(matched_radius)),
                         color: color(*value),
-                        blur: blur.max(0.0),
-                        offset: Point::new(*offset_x, *offset_y),
+                        blur: nonneg_finite(*blur),
+                        offset: Point::new(finite_or_zero(*offset_x), finite_or_zero(*offset_y)),
                     });
                 }
             }
@@ -103,15 +120,20 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
                 color: value,
                 size,
             } => scene.push(RenderCommand::Text {
-                position: Point::new(origin.x, origin.y),
+                position: Point::new(finite_or_zero(origin.x), finite_or_zero(origin.y)),
                 text: text.clone(),
                 color: color(*value),
-                size: size.max(0.0),
+                size: nonneg_finite(*size),
             }),
             DrawCommand::ClipPush(bounds) => scene.push(RenderCommand::ClipPush(rect(*bounds))),
             DrawCommand::ClipPop => scene.push(RenderCommand::ClipPop),
             DrawCommand::OpacityPush(value) => {
-                scene.push(RenderCommand::OpacityPush(value.clamp(0.0, 1.0)))
+                let opacity = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                scene.push(RenderCommand::OpacityPush(opacity));
             }
             DrawCommand::OpacityPop => scene.push(RenderCommand::OpacityPop),
             DrawCommand::Icon {
@@ -127,11 +149,9 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
                 rect: bounds,
                 source,
             } => {
-                if let Some(texture) = kaze_render::load_icon_texture(
-                    source,
-                    bounds.width.round().max(1.0) as u32,
-                    bounds.height.round().max(1.0) as u32,
-                ) {
+                let w = nonneg_finite(bounds.width).round().clamp(1.0, 4096.0) as u32;
+                let h = nonneg_finite(bounds.height).round().clamp(1.0, 4096.0) as u32;
+                if let Some(texture) = kaze_render::load_icon_texture(source, w, h) {
                     scene.push(RenderCommand::Image {
                         rect: rect(*bounds),
                         texture,
@@ -141,4 +161,41 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
         }
     }
     scene
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_render::SoftwareRenderer;
+    use kaze_theme::color::RgbaColor;
+
+    #[test]
+    fn draw_bridge_sanitizes_negative_and_non_finite_ui_commands() {
+        let mut list = DrawList::default();
+        list.commands.push(DrawCommand::StrokeRect {
+            rect: kaze_ui::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            color: RgbaColor::rgba(1.0, 1.0, 1.0, 1.0),
+            width: -2.0,
+            radius: -5.0,
+        });
+        list.commands.push(DrawCommand::OpacityPush(f32::NAN));
+        list.commands.push(DrawCommand::FillRect {
+            rect: kaze_ui::Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            color: RgbaColor::rgba(1.0, 0.0, 0.0, 1.0),
+            radius: f32::NAN,
+        });
+        list.commands.push(DrawCommand::OpacityPop);
+        let scene = ui_draw_list_to_scene(&list, 32, 32);
+        assert!(SoftwareRenderer::new(1.0).render(&scene, None).is_ok());
+    }
 }

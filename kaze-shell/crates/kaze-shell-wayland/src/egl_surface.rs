@@ -118,49 +118,51 @@ unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
 
 impl EglApi {
     fn load() -> Result<Self, String> {
-        let lib_wlegl = unsafe {
-            libc::dlopen(
-                c"libwayland-egl.so.1".as_ptr(),
-                libc::RTLD_LAZY | libc::RTLD_LOCAL,
-            )
-        };
+        Self::load_from_libraries(c"libwayland-egl.so.1", c"libEGL.so.1")
+    }
+
+    fn load_from_libraries(wlegl_name: &CStr, egl_name: &CStr) -> Result<Self, String> {
+        let lib_wlegl =
+            unsafe { libc::dlopen(wlegl_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if lib_wlegl.is_null() {
-            return Err("unable to dlopen libwayland-egl.so.1".to_owned());
+            return Err(format!("unable to dlopen {}", wlegl_name.to_string_lossy()));
         }
         let lib_egl =
-            unsafe { libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            unsafe { libc::dlopen(egl_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if lib_egl.is_null() {
             unsafe {
                 libc::dlclose(lib_wlegl);
             }
-            return Err("unable to dlopen libEGL.so.1".to_owned());
+            return Err(format!("unable to dlopen {}", egl_name.to_string_lossy()));
         }
-        let loaded = unsafe {
-            Ok(Self {
-                lib_wlegl,
-                lib_egl,
-                wl_egl_window_create: load_sym(lib_wlegl, c"wl_egl_window_create")?,
-                wl_egl_window_destroy: load_sym(lib_wlegl, c"wl_egl_window_destroy")?,
-                wl_egl_window_resize: load_sym(lib_wlegl, c"wl_egl_window_resize")?,
-                egl_get_proc_address: load_sym(lib_egl, c"eglGetProcAddress")?,
-                egl_get_display: load_sym(lib_egl, c"eglGetDisplay")?,
-                egl_get_platform_display: load_opt_sym(lib_egl, c"eglGetPlatformDisplay"),
-                egl_initialize: load_sym(lib_egl, c"eglInitialize")?,
-                egl_terminate: load_sym(lib_egl, c"eglTerminate")?,
-                egl_query_string: load_sym(lib_egl, c"eglQueryString")?,
-                egl_bind_api: load_sym(lib_egl, c"eglBindAPI")?,
-                egl_choose_config: load_sym(lib_egl, c"eglChooseConfig")?,
-                egl_create_context: load_sym(lib_egl, c"eglCreateContext")?,
-                egl_destroy_context: load_sym(lib_egl, c"eglDestroyContext")?,
-                egl_create_window_surface: load_sym(lib_egl, c"eglCreateWindowSurface")?,
-                egl_destroy_surface: load_sym(lib_egl, c"eglDestroySurface")?,
-                egl_make_current: load_sym(lib_egl, c"eglMakeCurrent")?,
-                egl_swap_interval: load_sym(lib_egl, c"eglSwapInterval")?,
-                egl_swap_buffers: load_sym(lib_egl, c"eglSwapBuffers")?,
-                egl_swap_buffers_with_damage: None,
-                egl_get_error: load_sym(lib_egl, c"eglGetError")?,
-            })
-        };
+        let loaded = (|| -> Result<Self, String> {
+            unsafe {
+                Ok(Self {
+                    lib_wlegl,
+                    lib_egl,
+                    wl_egl_window_create: load_sym(lib_wlegl, c"wl_egl_window_create")?,
+                    wl_egl_window_destroy: load_sym(lib_wlegl, c"wl_egl_window_destroy")?,
+                    wl_egl_window_resize: load_sym(lib_wlegl, c"wl_egl_window_resize")?,
+                    egl_get_proc_address: load_sym(lib_egl, c"eglGetProcAddress")?,
+                    egl_get_display: load_sym(lib_egl, c"eglGetDisplay")?,
+                    egl_get_platform_display: load_opt_sym(lib_egl, c"eglGetPlatformDisplay"),
+                    egl_initialize: load_sym(lib_egl, c"eglInitialize")?,
+                    egl_terminate: load_sym(lib_egl, c"eglTerminate")?,
+                    egl_query_string: load_sym(lib_egl, c"eglQueryString")?,
+                    egl_bind_api: load_sym(lib_egl, c"eglBindAPI")?,
+                    egl_choose_config: load_sym(lib_egl, c"eglChooseConfig")?,
+                    egl_create_context: load_sym(lib_egl, c"eglCreateContext")?,
+                    egl_destroy_context: load_sym(lib_egl, c"eglDestroyContext")?,
+                    egl_create_window_surface: load_sym(lib_egl, c"eglCreateWindowSurface")?,
+                    egl_destroy_surface: load_sym(lib_egl, c"eglDestroySurface")?,
+                    egl_make_current: load_sym(lib_egl, c"eglMakeCurrent")?,
+                    egl_swap_interval: load_sym(lib_egl, c"eglSwapInterval")?,
+                    egl_swap_buffers: load_sym(lib_egl, c"eglSwapBuffers")?,
+                    egl_swap_buffers_with_damage: None,
+                    egl_get_error: load_sym(lib_egl, c"eglGetError")?,
+                })
+            }
+        })();
         if loaded.is_err() {
             unsafe {
                 libc::dlclose(lib_egl);
@@ -240,7 +242,7 @@ pub fn is_software_renderer_name(name: &str) -> bool {
 
 pub fn egl_damage_rect(damage: (i32, i32, i32, i32), height: u32) -> [EGLint; 4] {
     let (bx, by, bw, bh) = damage;
-    let h = height as i32;
+    let h = height.min(i32::MAX as u32) as i32;
     let egl_y = h.saturating_sub(by.saturating_add(bh)).clamp(0, h);
     [bx.max(0), egl_y, bw.max(0), bh.max(0)]
 }
@@ -407,9 +409,14 @@ impl EglRuntime {
         width: u32,
         height: u32,
     ) -> Result<EglWindow, EglCallError> {
-        if wl_surface_ptr.is_null() || width == 0 || height == 0 {
+        if wl_surface_ptr.is_null()
+            || width == 0
+            || height == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+        {
             return Err(EglCallError::Surface(
-                "invalid wl_surface or zero dimensions".to_owned(),
+                "invalid wl_surface or out-of-range dimensions".to_owned(),
             ));
         }
         let wl_window = unsafe {
@@ -440,8 +447,8 @@ impl EglRuntime {
     }
 
     pub fn resize_window(&self, win: &mut EglWindow, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+        let w = width.clamp(1, i32::MAX as u32);
+        let h = height.clamp(1, i32::MAX as u32);
         if win.width != w || win.height != h {
             unsafe {
                 (self.api.wl_egl_window_resize)(win.wl_window, w as c_int, h as c_int, 0, 0);
@@ -629,5 +636,26 @@ mod tests {
         ));
         assert_eq!(egl_damage_rect((10, 5, 100, 20), 44), [10, 19, 100, 20]);
         assert_eq!(egl_damage_rect((0, 0, 1920, 44), 44), [0, 0, 1920, 44]);
+        assert_eq!(
+            egl_damage_rect((0, 0, 10, 10), u32::MAX),
+            [0, i32::MAX - 10, 10, 10]
+        );
+    }
+
+    #[test]
+    fn egl_api_load_closes_handles_on_missing_library_or_symbol() {
+        assert!(EglApi::load_from_libraries(
+            c"libkaze_nonexistent_wlegl.so.0",
+            c"libkaze_nonexistent_egl.so.0",
+        )
+        .is_err());
+        assert!(
+            EglApi::load_from_libraries(c"libc.so.6", c"libkaze_nonexistent_egl.so.0").is_err()
+        );
+        let err = match EglApi::load_from_libraries(c"libc.so.6", c"libc.so.6") {
+            Ok(_) => panic!("libc should not export EGL symbols"),
+            Err(err) => err,
+        };
+        assert!(err.contains("missing symbol"));
     }
 }

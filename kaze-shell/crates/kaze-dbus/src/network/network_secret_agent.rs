@@ -6,8 +6,12 @@ use super::{
 };
 use crate::{call, get, proxy, SessionBus};
 use kaze_security::SecureBuffer;
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, watch};
 use zbus::{
     connection::Builder, fdo::DBusProxy, message::Header, names::OwnedUniqueName,
     zvariant::OwnedObjectPath, Connection,
@@ -36,12 +40,21 @@ pub struct SecretRequest {
     pub hints: Vec<String>,
     pub prompt: vpn_auth_dialog::Prompt,
     pub response: oneshot::Sender<Option<Secrets>>,
+    pub closed: oneshot::Receiver<()>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct RequestId(OwnedObjectPath, String);
 
 type Pending = Arc<Mutex<Option<(RequestId, watch::Sender<bool>)>>>;
+
+struct PendingGuard(Pending);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 struct Interface {
     owner: OwnedUniqueName,
@@ -138,7 +151,7 @@ impl Interface {
             })?;
             stored = std::mem::take(&mut prompt.known)
                 .into_iter()
-                .map(|(key, value)| (key, SecureBuffer::from_bytes(value.as_bytes())))
+                .map(|(key, value)| (key, SecureBuffer::from_string(value)))
                 .collect();
             Some(prompt)
         } else {
@@ -150,6 +163,7 @@ impl Interface {
             .is_none_or(|prompt| !prompt.fields.is_empty())
         {
             let (response, answered) = oneshot::channel();
+            let (closed_tx, closed) = oneshot::channel();
             let ssid = settings
                 .get_mut("802-11-wireless")
                 .and_then(|props| take(props, "ssid"))
@@ -163,17 +177,25 @@ impl Interface {
                     hints,
                     prompt: prompt.unwrap_or_default(),
                     response,
+                    closed,
                 })
                 .map_err(|_| Error::NoSecrets("Secret prompt unavailable".into()))?;
             let answer = answered
                 .await
                 .map_err(|_| Error::NoSecrets("Secret prompt unavailable".into()))?
                 .ok_or_else(|| Error::UserCanceled("User canceled the prompt".into()))?;
+            drop(closed_tx);
             stored.extend(answer);
         }
-        if setting != VPN {
-            let key = if setting == EAP { "password" } else { "psk" };
-            stored.retain(|name, value| name == key && !value.is_empty());
+        if setting == EAP {
+            stored.retain(|name, value| {
+                matches!(name.as_str(), "password" | "identity") && !value.is_empty()
+            });
+            if !stored.contains_key("password") {
+                return Err(Error::NoSecrets("Missing Wi-Fi secret".into()));
+            }
+        } else if setting != VPN {
+            stored.retain(|name, value| name == "psk" && !value.is_empty());
             if stored.is_empty() {
                 return Err(Error::NoSecrets("Missing Wi-Fi secret".into()));
             }
@@ -214,23 +236,24 @@ impl Interface {
         if !matches!(setting_name.as_str(), WIFI | EAP | VPN) {
             return Err(Error::NoSecrets("Unsupported setting".into()));
         }
-        let (cancel, mut cancellation) = watch::channel(false);
-        let mut pending = self.pending.lock().await;
-        if pending.is_some() {
-            return Err(Error::NoSecrets("Another secret request is pending".into()));
-        }
-        *pending = Some((
-            RequestId(connection_path.clone(), setting_name.clone()),
-            cancel,
-        ));
-        drop(pending);
-        let result = tokio::select! {
+        let mut cancellation = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_some() {
+                return Err(Error::NoSecrets("Another secret request is pending".into()));
+            }
+            let (cancel, cancellation) = watch::channel(false);
+            *pending = Some((
+                RequestId(connection_path.clone(), setting_name.clone()),
+                cancel,
+            ));
+            cancellation
+        };
+        let _pending_guard = PendingGuard(self.pending.clone());
+        tokio::select! {
             biased;
             _ = cancellation.changed() => Err(Error::AgentCanceled("NetworkManager canceled the request".into())),
             result = tokio::time::timeout(Duration::from_secs(240), self.collect(connection, connection_path, setting_name, hints, flags)) => result.map_err(|_| Error::AgentCanceled("Secret request timed out".into())).and_then(|result| result),
-        };
-        *self.pending.lock().await = None;
-        result
+        }
     }
 
     async fn cancel_get_secrets(
@@ -240,7 +263,12 @@ impl Interface {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), Error> {
         self.validate(&header)?;
-        if let Some((id, cancel)) = self.pending.lock().await.as_ref() {
+        if let Some((id, cancel)) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             if *id == RequestId(connection_path, setting_name) {
                 cancel.send_replace(true);
             }
@@ -348,7 +376,12 @@ impl NetworkSecretAgent {
     }
 
     pub async fn stop(self) -> zbus::Result<()> {
-        if let Some((_, cancel)) = self.pending.lock().await.as_ref() {
+        if let Some((_, cancel)) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             cancel.send_replace(true);
         }
         let result = match proxy(&self.connection, self.owner.as_str(), MANAGER_PATH, MANAGER).await

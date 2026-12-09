@@ -14,7 +14,7 @@ set pages-per-row 1
 set scroll-step 50
 set zoom-min 10
 set incremental-search true
-set font "monospace 10"
+set font "monospace SemiBold 10"
 
 set default-bg "#1f1f28"
 set default-fg "#c8c093"

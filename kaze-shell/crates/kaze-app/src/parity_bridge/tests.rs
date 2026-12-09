@@ -200,6 +200,30 @@ fn remaining_adapters_preserve_scene_extents() {
     let polkit = render_polkit_panel_parity(&style, &PolkitParity::default());
     assert_eq!(polkit.anchor, Anchor::empty());
     assert!(!polkit.hits.is_empty());
+    let dialog = render_dialog_panel_parity(
+        &config,
+        &style,
+        &DialogParity::SetupWizard {
+            wallpaper: "",
+            theme: "dark",
+            use_wallpaper_colors: false,
+            selected_palette: "Kanagawa",
+        },
+    );
+    assert_eq!(dialog.anchor, Anchor::empty());
+    assert!(!dialog.hits.is_empty());
+    let color_picker = render_color_picker_panel_parity(
+        &config,
+        &style,
+        ColorF::rgba(0.2, 0.5, 0.9, 1.0),
+        0.58,
+        0.78,
+        0.9,
+        None,
+        false,
+    );
+    assert_eq!(color_picker.anchor, Anchor::empty());
+    assert!(!color_picker.hits.is_empty());
     let lock = render_lockscreen_scene_parity(&style, &LockscreenParity::default());
     assert_eq!((lock.width, lock.height), (1920, 1080));
     for (width, height, scene) in [
@@ -210,4 +234,118 @@ fn remaining_adapters_preserve_scene_extents() {
         assert!(width > 0 && height > 0);
         assert!(scene.paint_scene.is_some());
     }
+}
+
+#[test]
+fn caelestia_config_activates_m3_on_session_parity_bridge_adapters() {
+    let mut caelestia_cfg = Config::default();
+    caelestia_cfg.shell.corner_radius_scale = 1.45;
+    caelestia_cfg.shell.button_borders = false;
+    caelestia_cfg.shell.card_borders = false;
+    caelestia_cfg.shell.input_borders = false;
+    caelestia_cfg.shell.popup_borders = false;
+    caelestia_cfg.shell.panel.borders = false;
+
+    let mut sharp_cfg = Config::default();
+    sharp_cfg.shell.corner_radius_scale = 0.0;
+    sharp_cfg.shell.button_borders = true;
+    sharp_cfg.shell.card_borders = true;
+    sharp_cfg.shell.input_borders = true;
+    sharp_cfg.shell.popup_borders = true;
+    sharp_cfg.shell.panel.borders = true;
+
+    let style = ThemeStyle::dark_default();
+    let m3_dialog = render_dialog_panel_parity(
+        &caelestia_cfg,
+        &style,
+        &DialogParity::File {
+            directory: "/home/khoa/Pictures",
+            entries: &[],
+            mode: parity_session::FilePickerMode::Open,
+            query: "",
+            selected: None,
+            grid: false,
+            show_hidden: false,
+            name: "",
+            scroll: 0.0,
+        },
+    );
+    let m3_dialog_paint = m3_dialog.scene.paint_scene.as_ref().expect("m3 dialog");
+    assert!(m3_dialog_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 700.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+        )
+    }));
+
+    let sharp_dialog = render_dialog_panel_parity(
+        &sharp_cfg,
+        &style,
+        &DialogParity::File {
+            directory: "/home/khoa/Pictures",
+            entries: &[],
+            mode: parity_session::FilePickerMode::Open,
+            query: "",
+            selected: None,
+            grid: false,
+            show_hidden: false,
+            name: "",
+            scroll: 0.0,
+        },
+    );
+    let sharp_dialog_paint = sharp_dialog
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp dialog");
+    assert!(sharp_dialog_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 700.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
+        )
+    }));
+
+    let m3_cp = render_color_picker_panel_parity(
+        &caelestia_cfg,
+        &style,
+        ColorF::rgba(0.2, 0.5, 0.9, 1.0),
+        0.58,
+        0.78,
+        0.9,
+        None,
+        false,
+    );
+    let m3_cp_paint = m3_cp.scene.paint_scene.as_ref().expect("m3 color picker");
+    assert!(m3_cp_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 350.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+        )
+    }));
+
+    let sharp_cp = render_color_picker_panel_parity(
+        &sharp_cfg,
+        &style,
+        ColorF::rgba(0.2, 0.5, 0.9, 1.0),
+        0.58,
+        0.78,
+        0.9,
+        None,
+        false,
+    );
+    let sharp_cp_paint = sharp_cp
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp color picker");
+    assert!(sharp_cp_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 350.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
+        )
+    }));
 }

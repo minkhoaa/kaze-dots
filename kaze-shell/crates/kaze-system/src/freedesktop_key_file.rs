@@ -1,7 +1,10 @@
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::fs;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 
 pub type Section = BTreeMap<String, String>;
 
@@ -48,10 +51,31 @@ pub struct ParseResult {
 }
 
 pub fn parse_key_file(path: &Path) -> Result<ParseResult, ParseError> {
-    let bytes = fs::read(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => ParseError::NotFound,
-        _ => ParseError::Read(e),
-    })?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ParseError::NotFound,
+            _ => ParseError::Read(e),
+        })?;
+    let meta = file.metadata().map_err(ParseError::Read)?;
+    if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES {
+        return Err(ParseError::Read(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a bounded regular key file",
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_KEY_FILE_BYTES) as usize);
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ParseError::Read)?;
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(ParseError::Read(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "key file exceeds size limit",
+        )));
+    }
     parse_key_file_contents(&bytes)
 }
 
@@ -222,5 +246,15 @@ mod tests {
         );
         assert!(parse_bool("YeS"));
         assert!(!parse_bool("0"));
+    }
+
+    #[test]
+    fn parse_key_file_rejects_fifo_without_blocking() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("entry.desktop");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(parse_key_file(&fifo), Err(ParseError::Read(_))));
+        Ok(())
     }
 }

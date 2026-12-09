@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     os::fd::{AsFd, FromRawFd, OwnedFd},
     time::Instant,
 };
@@ -154,5 +154,28 @@ fn paste_keymap() -> io::Result<(std::fs::File, u32, u32, u32)> {
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     file.write_all(text.as_bytes())?;
     file.write_all(&[0])?;
+    file.seek(SeekFrom::Start(0))?;
     Ok((file, size, ctrl, shift))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paste_keymap;
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn paste_keymap_rewinds_memfd_to_start_with_nul_terminated_xkb() {
+        let (mut file, size, ctrl, shift) = paste_keymap().expect("paste keymap");
+        assert_ne!(ctrl, 0);
+        assert_ne!(shift, 0);
+        assert_eq!(file.stream_position().expect("pos"), 0);
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).expect("read keymap");
+        assert_eq!(buf.len(), size as usize);
+        assert_eq!(buf.last().copied(), Some(0));
+        assert!(std::str::from_utf8(&buf[..buf.len() - 1])
+            .expect("utf8 keymap")
+            .contains("xkb_keymap"));
+        assert_eq!(file.seek(SeekFrom::Start(0)).expect("rewind"), 0);
+    }
 }

@@ -368,13 +368,16 @@ impl Platform {
             }
         }
         self.start_next();
+        self.subscriptions.notify(changes);
         if self.reconnect.is_some_and(|deadline| now >= deadline) {
-            if let Err(error) = self.retry() {
-                self.last_error = Some(error);
-                self.schedule_reconnect(now);
+            match self.retry() {
+                Ok(()) => changes |= Changes::CONNECTION,
+                Err(error) => {
+                    self.last_error = Some(error);
+                    self.schedule_reconnect(now);
+                }
             }
         }
-        self.subscriptions.notify(changes);
         changes
     }
 

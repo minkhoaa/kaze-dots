@@ -41,6 +41,8 @@ cleanup() {
     rmdir -- "$vm_dir"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 qemu-img create -q -f qcow2 -F qcow2 -b "$(realpath -- "$base_dir/arch-base.qcow2")" "$vm_dir/arch-bench.qcow2" 25G
 cp -- "$efi_template" "$vm_dir/OVMF_VARS.fd"
 ln -s -- "$(realpath -- "$base_dir/bench_id_ed25519")" "$vm_dir/bench_id_ed25519"
@@ -57,7 +59,7 @@ CLOUD_CONFIG
 xorriso -report_about WARNING -indev "$base_dir/seed.iso" -outdev "$vm_dir/seed.iso" \
     -map "$vm_dir/vendor-data" /vendor-data -commit
 rm -- "$vm_dir/vendor-data"
-trap - EXIT
+trap - EXIT INT TERM
 
 printf 'VM directory: %s\nGuest login: bench / bench\nRun in the guest: install\nReopen after first boot: %q --vm-dir %q\n' \
     "$vm_dir" "$scripts_dir/launch-vm.sh" "$vm_dir"

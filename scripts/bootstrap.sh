@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 if [ -z "${BASH_VERSION:-}" ]; then
-    exec bash "$0" "$@"
+    exec bash -- "$0" "$@"
 fi
 set +o posix 2>/dev/null || true
 set -euo pipefail
@@ -67,7 +67,7 @@ main() {
         if [[ -d "/run/user/$target_uid" ]]; then
             user_env+=(XDG_RUNTIME_DIR="/run/user/$target_uid")
         fi
-        exec sudo -u "$SUDO_USER" -H env "${user_env[@]}" bash "$0" "$@"
+        exec sudo -u "$SUDO_USER" -H env "${user_env[@]}" bash -- "$0" "$@"
     fi
 
     local TARGET_DIR="${KAZE_INSTALL_DIR:-$HOME/kaze-dots}"
@@ -153,6 +153,15 @@ main() {
         esac
     done
 
+    if [[ "$BRANCH" == -* ]]; then
+        echo "bootstrap.sh: invalid --branch ref '$BRANCH' (must not start with '-')" >&2
+        exit 2
+    fi
+    if [[ "$REPO_URL" == -* ]]; then
+        echo "bootstrap.sh: invalid --repo URL '$REPO_URL' (must not start with '-')" >&2
+        exit 2
+    fi
+
     if [[ "$DRY_RUN" == true ]]; then
         validate_existing_dir "$TARGET_DIR" "$REPO_URL"
         echo "Kaze bootstrap plan (Stage 0):"
@@ -171,7 +180,7 @@ main() {
         fi
         if [[ -x "$TARGET_DIR/scripts/install.sh" ]]; then
             echo ""
-            exec "$TARGET_DIR/scripts/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
+            exec -- "$TARGET_DIR/scripts/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
         fi
         exit 0
     fi
@@ -191,7 +200,7 @@ main() {
                 echo "bootstrap.sh: curl is required for connectivity check." >&2
                 exit 1
             fi
-            if ! curl -fsSI --connect-timeout 5 "$net_check_url" >/dev/null; then
+            if ! curl -fsSI --connect-timeout 5 -- "$net_check_url" >/dev/null; then
                 echo "bootstrap.sh: HTTPS connectivity check to $net_check_url failed." >&2
                 exit 1
             fi
@@ -216,7 +225,7 @@ main() {
 
     if [[ -d "$TARGET_DIR/.git" ]]; then
         echo "==> Updating existing kaze-dots checkout in $TARGET_DIR ($BRANCH)..."
-        git -C "$TARGET_DIR" fetch origin "$BRANCH"
+        git -C "$TARGET_DIR" fetch -- origin "$BRANCH"
         local cur_branch=""
         cur_branch="$(git -C "$TARGET_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
         if [[ "$cur_branch" == "$BRANCH" ]]; then
@@ -239,9 +248,9 @@ main() {
     fi
 
     if [[ "$has_tty" == true ]]; then
-        exec "$TARGET_DIR/scripts/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} </dev/tty
+        exec -- "$TARGET_DIR/scripts/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} </dev/tty
     fi
-    exec "$TARGET_DIR/scripts/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
+    exec -- "$TARGET_DIR/scripts/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
 }
 
 main "$@"

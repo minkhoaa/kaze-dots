@@ -8,7 +8,7 @@ use crate::{
         WidgetView, WindowSnapshot, WorkspaceSnapshot,
     },
     widget_action::{find_action_table, WidgetAction, WidgetActionBindings, WidgetActionInputs},
-    widget_gesture::{widget_type_reserved_gestures, Gesture},
+    widget_gesture::{widget_type_reserved_gestures, Gesture, GestureBinding},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,7 +307,8 @@ impl BarWidget for ShellWidget {
                 if is_empty {
                     view.visible = !hide_when_empty || show_empty_label;
                     view.label = show_empty_label.then(|| empty_label.to_owned());
-                    view.icon = None;
+                    view.icon = (show_empty_label && display_mode != "text_only")
+                        .then(|| "device-desktop".to_owned());
                 } else {
                     view.visible = true;
                     if display_mode != "text_only" {
@@ -527,24 +528,37 @@ impl BarWidget for ShellWidget {
                 view.wants_hover_highlight = !self.bindings.empty();
             }
             "custom_button" => {
-                view.visible = config.is_none_or(|c| c.get_bool("enabled", true));
-                view.icon = config.map(|c| {
-                    let glyph = c.get_string("glyph", "");
-                    if !glyph.is_empty() {
-                        glyph.to_owned()
-                    } else {
-                        c.get_string("icon", "heart").to_owned()
-                    }
-                });
+                let default_visible = self.name != "present";
+                view.visible =
+                    config.map_or(default_visible, |c| c.get_bool("enabled", default_visible));
+                let defaults = custom_button_defaults(&self.name);
+                view.icon = config
+                    .map(|c| {
+                        let glyph = c.get_string("glyph", "");
+                        if !glyph.is_empty() {
+                            glyph.to_owned()
+                        } else {
+                            let icon = c.get_string("icon", "");
+                            if !icon.is_empty() {
+                                icon.to_owned()
+                            } else {
+                                defaults.map_or("heart", |(g, _)| g).to_owned()
+                            }
+                        }
+                    })
+                    .or_else(|| defaults.map(|(g, _)| g.to_owned()));
                 let label = config
                     .map(|c| c.get_string("label", c.get_string("text", "")).to_owned())
                     .unwrap_or_default();
                 if !label.is_empty() {
                     view.label = Some(label);
                 }
-                view.tooltip = config
-                    .map_or("", |c| c.get_string("tooltip", ""))
-                    .to_owned();
+                let configured_tooltip = config.map_or("", |c| c.get_string("tooltip", ""));
+                view.tooltip = if !configured_tooltip.is_empty() {
+                    configured_tooltip.to_owned()
+                } else {
+                    defaults.map_or("", |(_, t)| t).to_owned()
+                };
                 if self.name == "record" {
                     let rec_act = snapshot.island_activities.iter().find(|a| a.id == "record");
                     let recording =
@@ -737,6 +751,89 @@ fn truncate(value: &str, max_chars: usize) -> String {
     }
 }
 
+fn custom_button_defaults(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "record" => Some(("video", "Screen Recorder (Left: Menu, Right: Toggle)")),
+        "display" => Some((
+            "device-desktop",
+            "Display & Share (Left: Menu, Right: Push/Pull Window)",
+        )),
+        "present" => Some(("presentation", "Display Share Inactive")),
+        "mirror" => Some(("server", "Mirror Optimizer (Left: Menu, Right: TUI)")),
+        "vm" => Some(("cpu", "Virtual Machines (Left: VM Hub, Right: Quick Menu)")),
+        "theme" => Some((
+            "palette",
+            "Theme Hub (Left: Hub, Right: Visual Styles, Middle: Dark/Light)",
+        )),
+        _ => None,
+    }
+}
+
+fn custom_button_default_gestures(name: &str) -> &'static [GestureBinding] {
+    static RECORD: [GestureBinding; 2] = [
+        GestureBinding {
+            gesture: Gesture::Left,
+            action: "exec kaze-record --bar",
+        },
+        GestureBinding {
+            gesture: Gesture::Right,
+            action: "exec kaze-record",
+        },
+    ];
+    static DISPLAY: [GestureBinding; 2] = [
+        GestureBinding {
+            gesture: Gesture::Left,
+            action: "exec kaze-display --menu",
+        },
+        GestureBinding {
+            gesture: Gesture::Right,
+            action: "exec kaze-display toggle-window-share",
+        },
+    ];
+    static MIRROR: [GestureBinding; 2] = [
+        GestureBinding {
+            gesture: Gesture::Left,
+            action: "exec kaze-mirror --menu",
+        },
+        GestureBinding {
+            gesture: Gesture::Right,
+            action: "exec kaze-mirror --tui-window",
+        },
+    ];
+    static VM: [GestureBinding; 2] = [
+        GestureBinding {
+            gesture: Gesture::Left,
+            action: "panel-toggle vm",
+        },
+        GestureBinding {
+            gesture: Gesture::Right,
+            action: "exec kaze-vm --menu",
+        },
+    ];
+    static THEME: [GestureBinding; 3] = [
+        GestureBinding {
+            gesture: Gesture::Left,
+            action: "exec kaze-style --hub",
+        },
+        GestureBinding {
+            gesture: Gesture::Right,
+            action: "exec kaze-style --menu",
+        },
+        GestureBinding {
+            gesture: Gesture::Middle,
+            action: "exec kaze-shell msg theme-mode-toggle",
+        },
+    ];
+    match name {
+        "record" => &RECORD,
+        "display" | "present" => &DISPLAY,
+        "mirror" => &MIRROR,
+        "vm" => &VM,
+        "theme" => &THEME,
+        _ => &[],
+    }
+}
+
 pub fn create_shell_widget(
     name: &str,
     widget_type: &str,
@@ -748,9 +845,15 @@ pub fn create_shell_widget(
         "notification" => "notifications",
         other => other,
     };
+    let widget_defaults = if canonical_type == "custom_button" {
+        custom_button_default_gestures(name)
+    } else {
+        &[]
+    };
     let bindings = WidgetActionBindings::resolve(WidgetActionInputs {
         widget_type: canonical_type,
         widget_config: config,
+        widget_defaults,
         bar_actions: Some(&bar.actions),
         widget_actions: find_action_table(config),
         reserved: widget_type_reserved_gestures(canonical_type),
@@ -1294,5 +1397,62 @@ mod tests {
         assert_eq!(view.sub_items[1].tooltip, "2 (3 windows, urgent)");
         assert_eq!(view.sub_items[2].tooltip, "3 (urgent)");
         assert_eq!(view.sub_items[3].tooltip, "4");
+    }
+
+    #[test]
+    fn named_custom_buttons_provide_default_actions_and_allow_overrides() {
+        let record_cfg = config(&[
+            ("enabled", WidgetSettingValue::Bool(true)),
+            ("glyph", WidgetSettingValue::String("video".into())),
+        ]);
+        let record = create_shell_widget(
+            "record",
+            "custom_button",
+            &BarConfig::default(),
+            Some(&record_cfg),
+        )
+        .expect("record widget");
+        assert_eq!(
+            record.bindings().find(Gesture::Left),
+            Some(&WidgetAction::Exec("kaze-record --bar".into()))
+        );
+        assert_eq!(
+            record.bindings().find(Gesture::Right),
+            Some(&WidgetAction::Exec("kaze-record".into()))
+        );
+
+        let display = create_shell_widget("display", "custom_button", &BarConfig::default(), None)
+            .expect("display widget");
+        let display_view = display.view(&BarSnapshot::default());
+        assert!(display_view.visible);
+        assert_eq!(display_view.icon.as_deref(), Some("device-desktop"));
+        assert_eq!(
+            display.bindings().find(Gesture::Left),
+            Some(&WidgetAction::Exec("kaze-display --menu".into()))
+        );
+        assert_eq!(
+            display.bindings().find(Gesture::Right),
+            Some(&WidgetAction::Exec(
+                "kaze-display toggle-window-share".into()
+            ))
+        );
+
+        let mut overridden_cfg = record_cfg;
+        let mut actions = std::collections::BTreeMap::new();
+        actions.insert("left".into(), "none".into());
+        actions.insert("right".into(), "exec custom-rec".into());
+        overridden_cfg.tables.insert("actions".into(), actions);
+        let overridden = create_shell_widget(
+            "record",
+            "custom_button",
+            &BarConfig::default(),
+            Some(&overridden_cfg),
+        )
+        .expect("overridden record widget");
+        assert_eq!(overridden.bindings().find(Gesture::Left), None);
+        assert_eq!(
+            overridden.bindings().find(Gesture::Right),
+            Some(&WidgetAction::Exec("custom-rec".into()))
+        );
     }
 }

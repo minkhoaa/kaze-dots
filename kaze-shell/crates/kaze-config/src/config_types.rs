@@ -424,7 +424,7 @@ config_struct! {
         capsule_thickness: f32 = 0.76,
         scale: f32 = 1.0,
         font_scale: f32 = 1.0,
-        font_weight: i32 = 500,
+        font_weight: i32 = 700,
         #[serde(deserialize_with = "deserialize_trimmed_optional")]
         font_family: Option<String>,
         #[serde(rename = "start")]
@@ -1134,7 +1134,15 @@ impl LauncherConfig {
 }
 
 config_struct! { KeyboardLayoutConfig { custom_labels: WidgetSettingStringMap, } }
-config_struct! { ScreenCornersConfig { enabled: bool, size: i32 = 32, } }
+config_struct! {
+    ScreenCornersConfig {
+        enabled: bool,
+        size: i32 = 32,
+        frame_thickness: i32,
+        surface_color: bool,
+        follow_bar_edge: bool,
+    }
+}
 config_struct! { MprisConfig { blacklist: Vec<String>, } }
 
 config_struct! {

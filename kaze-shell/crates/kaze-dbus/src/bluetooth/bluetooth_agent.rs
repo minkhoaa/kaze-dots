@@ -1,6 +1,7 @@
 use super::bluetooth_service::NAME;
 use crate::{call, proxy};
-use std::time::Duration;
+use kaze_security::SecureBuffer;
+use std::{fmt, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use zbus::{
     connection::Builder,
@@ -11,7 +12,7 @@ use zbus::{
     Connection,
 };
 
-const PATH: &str = "/org/kaze-shell/BluetoothAgent";
+const PATH: &str = "/org/kaze_shell/BluetoothAgent";
 const MANAGER: &str = "org.bluez.AgentManager1";
 
 #[derive(Debug, zbus::DBusError)]
@@ -34,12 +35,31 @@ pub enum PairingKind {
     AuthorizeService(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum PairingResponse {
     Pin(String),
     Passkey(u32),
     Accept,
     Reject,
+}
+
+impl fmt::Debug for PairingResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pin(_) => f.write_str("Pin([REDACTED])"),
+            Self::Passkey(_) => f.write_str("Passkey([REDACTED])"),
+            Self::Accept => f.write_str("Accept"),
+            Self::Reject => f.write_str("Reject"),
+        }
+    }
+}
+
+impl Drop for PairingResponse {
+    fn drop(&mut self) {
+        if let Self::Pin(pin) = self {
+            SecureBuffer::zeroize_string(pin);
+        }
+    }
 }
 
 pub enum PairingEvent {
@@ -101,7 +121,11 @@ impl Agent {
             result = tokio::time::timeout(Duration::from_secs(90), answered) => match result {
                 Ok(Ok(PairingResponse::Reject)) => Err(AgentError::Rejected("User rejected pairing".into())),
                 Ok(Ok(response)) => Ok(response),
-                _ => Err(AgentError::Canceled("No pairing response".into())),
+                Err(_) => {
+                    let _ = self.events.try_send(PairingEvent::Cancelled);
+                    Err(AgentError::Canceled("No pairing response".into()))
+                }
+                Ok(Err(_)) => Err(AgentError::Canceled("No pairing response".into())),
             }
         }
     }
@@ -142,11 +166,13 @@ impl Agent {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String, AgentError> {
         match self.prompt(device, PairingKind::PinCode, &header).await? {
-            PairingResponse::Pin(pin)
-                if (1..=16).contains(&pin.len())
-                    && pin.bytes().all(|byte| byte.is_ascii_graphic()) =>
-            {
-                Ok(pin)
+            PairingResponse::Pin(ref mut pin) => {
+                if (1..=16).contains(&pin.len()) && pin.bytes().all(|byte| byte.is_ascii_graphic())
+                {
+                    Ok(std::mem::take(pin))
+                } else {
+                    Err(AgentError::Rejected("Invalid PIN".into()))
+                }
             }
             _ => Err(AgentError::Rejected("Invalid PIN".into())),
         }
@@ -220,6 +246,7 @@ impl Agent {
 pub struct BluetoothAgent {
     connection: Connection,
     owner: OwnedUniqueName,
+    cancel: watch::Sender<()>,
 }
 
 impl BluetoothAgent {
@@ -239,11 +266,12 @@ impl BluetoothAgent {
             .get_name_owner(NAME.try_into()?)
             .await?;
         let (events, receiver) = mpsc::channel(16);
+        let cancel = watch::channel(()).0;
         let agent = Agent {
             owner: owner.clone(),
             events,
             active: Semaphore::new(1),
-            cancel: watch::channel(()).0,
+            cancel: cancel.clone(),
         };
         let _ = connection.object_server().remove::<Agent, _>(PATH).await;
         connection.object_server().at(PATH, agent).await?;
@@ -268,10 +296,18 @@ impl BluetoothAgent {
                 return Err(error);
             }
         }
-        Ok((Self { connection, owner }, receiver))
+        Ok((
+            Self {
+                connection,
+                owner,
+                cancel,
+            },
+            receiver,
+        ))
     }
 
     pub async fn stop(self) -> zbus::Result<()> {
+        self.cancel.send_replace(());
         let result = match proxy(&self.connection, self.owner.as_str(), "/org/bluez", MANAGER).await
         {
             Ok(manager) => call(&manager, "UnregisterAgent", &(ObjectPath::try_from(PATH)?,)).await,

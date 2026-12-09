@@ -14,11 +14,11 @@ pub fn normalize_language_tag(raw: &str) -> String {
     }
     let mut parts = stripped.split(['-', '_']);
     let mut tag = parts.next().unwrap_or_default().to_ascii_lowercase();
-    if tag.is_empty() {
-        return tag;
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return String::new();
     }
     for part in parts {
-        if part.is_empty() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return String::new();
         }
         tag.push('-');
@@ -105,7 +105,18 @@ mod tests {
         );
         assert_eq!(normalize_language_tag("es_419"), "es-419");
         assert_eq!(normalize_language_tag("de-DE-1996"), "de-DE-1996");
-        for invalid in ["", "C.UTF-8", "POSIX", "en--US", "-en", "en_", "en-"] {
+        for invalid in [
+            "",
+            "C.UTF-8",
+            "POSIX",
+            "en--US",
+            "-en",
+            "en_",
+            "en-",
+            "/etc/passwd",
+            "en/us",
+            "en\\us",
+        ] {
             assert_eq!(normalize_language_tag(invalid), "");
         }
         for rtl in [

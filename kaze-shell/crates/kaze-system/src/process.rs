@@ -368,6 +368,12 @@ fn nonblocking(fd: RawFd, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DrainBudget {
+    Reads(usize),
+    FinalBytes(usize),
+}
+
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
@@ -379,17 +385,30 @@ impl Capture {
         &mut self,
         fd: &mut Option<impl Read>,
         limit: usize,
+        budget: DrainBudget,
         mut on_output: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         let Some(input) = fd else { return Ok(()) };
         let mut buffer = [0; 8192];
-        for _ in 0..32 {
+        let mut reads = 0usize;
+        let mut drained_bytes = 0usize;
+        loop {
+            match budget {
+                DrainBudget::Reads(max_reads) if reads >= max_reads => break,
+                DrainBudget::FinalBytes(max_bytes) if drained_bytes >= max_bytes => {
+                    self.truncated = true;
+                    break;
+                }
+                _ => {}
+            }
             match input.read(&mut buffer) {
                 Ok(0) => {
                     *fd = None;
                     break;
                 }
                 Ok(n) => {
+                    reads += 1;
+                    drained_bytes = drained_bytes.saturating_add(n);
                     on_output(&buffer[..n]);
                     let keep = n.min(limit.saturating_sub(self.bytes.len()));
                     self.bytes.extend_from_slice(&buffer[..keep]);
@@ -462,6 +481,7 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             (Some(File::from(write)), input)
         }
     } else {
+        cmd.stdin(Stdio::null());
         (None, &[][..])
     };
     let mut stdin_offset = 0;
@@ -519,7 +539,8 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             unsafe {
                 libc::kill(-pid, libc::SIGTERM);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let mut wait_fd = [pollfd(pidfd.as_raw_fd())];
+            let _ = unsafe { libc::poll(wait_fd.as_mut_ptr(), 1, 100) };
             break child.kill_and_wait()?;
         }
         if fds[4].revents != 0 {
@@ -559,20 +580,36 @@ pub fn run_streaming<S: AsRef<OsStr>>(
                 stdin_write = None;
             }
         }
-        out.drain(&mut out_read, options.max_output_bytes, |bytes| {
-            on_output(OutputStream::Stdout, bytes)
-        })?;
-        err.drain(&mut err_read, options.max_output_bytes, |bytes| {
-            on_output(OutputStream::Stderr, bytes)
-        })?;
+        out.drain(
+            &mut out_read,
+            options.max_output_bytes,
+            DrainBudget::Reads(32),
+            |bytes| on_output(OutputStream::Stdout, bytes),
+        )?;
+        err.drain(
+            &mut err_read,
+            options.max_output_bytes,
+            DrainBudget::Reads(32),
+            |bytes| on_output(OutputStream::Stderr, bytes),
+        )?;
     };
     drop(stdin_write);
-    out.drain(&mut out_read, options.max_output_bytes, |bytes| {
-        on_output(OutputStream::Stdout, bytes)
-    })?;
-    err.drain(&mut err_read, options.max_output_bytes, |bytes| {
-        on_output(OutputStream::Stderr, bytes)
-    })?;
+    let final_bytes = options
+        .max_output_bytes
+        .saturating_add(1024 * 1024)
+        .max(32 * 1024 * 1024);
+    out.drain(
+        &mut out_read,
+        options.max_output_bytes,
+        DrainBudget::FinalBytes(final_bytes),
+        |bytes| on_output(OutputStream::Stdout, bytes),
+    )?;
+    err.drain(
+        &mut err_read,
+        options.max_output_bytes,
+        DrainBudget::FinalBytes(final_bytes),
+        |bytes| on_output(OutputStream::Stderr, bytes),
+    )?;
     out.trim();
     err.trim();
     Ok(RunResult {
@@ -1014,5 +1051,83 @@ mod tests {
         )
         .expect("run child that ignores large stdin");
         assert!(early.success());
+    }
+
+    #[test]
+    fn final_drain_captures_more_than_256k_without_silent_loss() {
+        struct ChunkedReader {
+            data: Vec<u8>,
+            offset: usize,
+            chunk: usize,
+        }
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.offset >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.offset)
+                    .min(self.chunk)
+                    .min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+                self.offset += n;
+                Ok(n)
+            }
+        }
+
+        let payload = vec![b'x'; 320 * 1024];
+        let mut reader = Some(ChunkedReader {
+            data: payload.clone(),
+            offset: 0,
+            chunk: 64,
+        });
+        let mut capture = Capture::default();
+        let mut streamed = 0usize;
+        capture
+            .drain(
+                &mut reader,
+                512 * 1024,
+                DrainBudget::FinalBytes(32 * 1024 * 1024),
+                |chunk| streamed += chunk.len(),
+            )
+            .expect("drain full small-chunk stream");
+        assert!(reader.is_none());
+        assert!(!capture.truncated);
+        assert_eq!(streamed, payload.len());
+        assert_eq!(capture.bytes.len(), payload.len());
+
+        struct InfiniteReader;
+        impl Read for InfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'a');
+                Ok(buf.len())
+            }
+        }
+        let mut infinite = Some(InfiniteReader);
+        let mut bounded = Capture::default();
+        bounded
+            .drain(
+                &mut infinite,
+                64 * 1024,
+                DrainBudget::FinalBytes(128 * 1024),
+                |_| {},
+            )
+            .expect("bounded drain");
+        assert!(bounded.truncated);
+        assert_eq!(bounded.bytes.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn run_streaming_attaches_null_stdin_when_none() {
+        let result = run_streaming(
+            &["/bin/sh", "-c", "cat"],
+            &RunOptions {
+                timeout: Some(Duration::from_secs(2)),
+                ..RunOptions::default()
+            },
+            |_, _| {},
+        )
+        .expect("cat with null stdin");
+        assert_eq!(result.exit_code, 0);
+        assert!(!result.timed_out);
     }
 }

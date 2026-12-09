@@ -4,7 +4,7 @@ use libc::c_void;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::OwnedFd;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 unsafe extern "C" {
@@ -30,18 +30,26 @@ struct WatchData {
 
 struct Watch {
     object: NonNull<c_void>,
-    _data: Box<WatchData>,
+    data: NonNull<WatchData>,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        unsafe { nt_idle_disarm(self.object.as_ptr()) };
+        unsafe {
+            nt_idle_disarm(self.object.as_ptr());
+            drop(Box::from_raw(self.data.as_ptr()));
+        }
     }
 }
 
 unsafe extern "C" fn event(data: *mut c_void, idle: bool) {
+    if data.is_null() {
+        return;
+    }
     let data = unsafe { &*data.cast::<WatchData>() };
-    data.events.borrow_mut().push((data.notification, idle));
+    if let Ok(mut events) = data.events.try_borrow_mut() {
+        events.push((data.notification, idle));
+    }
 }
 
 #[derive(Default)]
@@ -79,10 +87,10 @@ impl IdleNotifier for WaylandNotifier {
             return false;
         };
         self.disarm(notification);
-        let data = Box::new(WatchData {
+        let data_ptr = Box::into_raw(Box::new(WatchData {
             notification,
             events: Rc::clone(&self.events),
-        });
+        }));
         let raw = unsafe {
             nt_idle_arm(
                 notifier.as_ptr(),
@@ -90,17 +98,20 @@ impl IdleNotifier for WaylandNotifier {
                 timeout_ms,
                 input_only,
                 event,
-                ptr::from_ref(data.as_ref()).cast_mut().cast(),
+                data_ptr.cast(),
             )
         };
         let Some(object) = NonNull::new(raw) else {
+            unsafe {
+                drop(Box::from_raw(data_ptr));
+            }
             return false;
         };
         self.watches.insert(
             notification,
             Watch {
                 object,
-                _data: data,
+                data: unsafe { NonNull::new_unchecked(data_ptr) },
             },
         );
         true

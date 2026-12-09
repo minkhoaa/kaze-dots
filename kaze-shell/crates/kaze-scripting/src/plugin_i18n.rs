@@ -62,23 +62,37 @@ impl PluginTranslationCatalog {
         if subst.is_empty() {
             return value.clone();
         }
+        const MAX_TRANSLATION_OUTPUT_BYTES: usize = 1024 * 1024;
         let mut rest = value.as_str();
         let mut output = String::with_capacity(rest.len());
         while let Some((prefix, tail)) = rest.split_once('{') {
             let Some((name, next)) = tail.split_once('}') else {
                 break;
             };
+            if output.len().saturating_add(prefix.len()) > MAX_TRANSLATION_OUTPUT_BYTES {
+                return output;
+            }
             output.push_str(prefix);
             if let Some(value) = subst.get(name) {
+                if output.len().saturating_add(value.len()) > MAX_TRANSLATION_OUTPUT_BYTES {
+                    return output;
+                }
                 output.push_str(value);
             } else {
+                if output.len().saturating_add(name.len()).saturating_add(2)
+                    > MAX_TRANSLATION_OUTPUT_BYTES
+                {
+                    return output;
+                }
                 output.push('{');
                 output.push_str(name);
                 output.push('}');
             }
             rest = next;
         }
-        output.push_str(rest);
+        if output.len().saturating_add(rest.len()) <= MAX_TRANSLATION_OUTPUT_BYTES {
+            output.push_str(rest);
+        }
         output
     }
 }

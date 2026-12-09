@@ -33,6 +33,34 @@ use std::{
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CALLBACKS: usize = 128;
 const MAX_EFFECTS: usize = 128;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+const MAX_NOTIFY_BYTES: usize = 64 * 1024;
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_PATCH_STRING_BYTES: usize = 64 * 1024;
+const MAX_TOOLTIP_BYTES: usize = 256 * 1024;
+const MAX_TRANSLATION_SUBST_BYTES: usize = 256 * 1024;
+const MAX_LAUNCHER_RESULTS_BYTES: usize = 4 * 1024 * 1024;
+
+fn take_bounded_lua_string(
+    value: &mlua::String,
+    budget: &mut usize,
+    limit: usize,
+    message: &str,
+) -> mlua::Result<String> {
+    let bytes = value.as_bytes();
+    *budget = budget.saturating_add(bytes.len());
+    if *budget > limit {
+        return Err(runtime_error(message));
+    }
+    Ok(value.to_str()?.to_owned())
+}
+
+fn check_string_limit(value: &str, limit: usize, message: &str) -> mlua::Result<()> {
+    if value.len() > limit {
+        return Err(runtime_error(message));
+    }
+    Ok(())
+}
 
 pub(crate) struct BindingState {
     pub context: PluginRuntimeContext,
@@ -86,6 +114,7 @@ impl BindingState {
         let key = self.next_callback.get();
         self.next_callback.set(key + 1);
         callbacks.insert(key, function);
+        self.invocation.borrow_mut().added_callbacks.push(key);
         Ok(key)
     }
     fn request(
@@ -170,8 +199,12 @@ pub(crate) fn install_bindings(
 }
 
 fn install_base(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Result<()> {
-    bind!(lua, table, state, "log", |s, _, message: String| s
-        .effect(ScriptSideEffect::Log(message)));
+    bind!(lua, table, state, "log", |s, _, message: mlua::String| {
+        let mut used = 0;
+        let message =
+            take_bounded_lua_string(&message, &mut used, MAX_LOG_BYTES, "log message too large")?;
+        s.effect(ScriptSideEffect::Log(message))
+    });
     bind!(lua, table, state, "getConfig", |s, lua, key: String| {
         let invocation = s.invocation.borrow();
         setting_to_lua(
@@ -222,10 +255,26 @@ fn install_base(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Res
         bind!(lua, table, state, name, |s,
                                         _,
                                         (title, body, options): (
-            String,
-            Option<String>,
+            mlua::String,
+            Option<mlua::String>,
             Value
         )| {
+            let mut used = 0;
+            let title = take_bounded_lua_string(
+                &title,
+                &mut used,
+                MAX_NOTIFY_BYTES,
+                "notification text too large",
+            )?;
+            let body = match body {
+                Some(body) => take_bounded_lua_string(
+                    &body,
+                    &mut used,
+                    MAX_NOTIFY_BYTES,
+                    "notification text too large",
+                )?,
+                None => String::new(),
+            };
             let options = if options.is_nil() {
                 None
             } else {
@@ -234,7 +283,7 @@ fn install_base(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Res
             s.effect(ScriptSideEffect::Notify {
                 error,
                 title,
-                body: body.unwrap_or_default(),
+                body,
                 options,
             })
         });
@@ -242,10 +291,28 @@ fn install_base(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Res
     bind!(lua, table, state, "copyToClipboard", |s,
                                                  _,
                                                  (text, mime): (
-        String,
-        Option<String>
+        mlua::String,
+        Option<mlua::String>
     )| {
-        let mime_type = mime.unwrap_or_else(|| "text/plain;charset=utf-8".into());
+        let mut used = 0;
+        let text = take_bounded_lua_string(
+            &text,
+            &mut used,
+            MAX_CLIPBOARD_BYTES,
+            "clipboard payload too large",
+        )?;
+        let mime_type = match mime {
+            Some(mime) => {
+                let mut mime_used = 0;
+                take_bounded_lua_string(
+                    &mime,
+                    &mut mime_used,
+                    256,
+                    "clipboard MIME type too large",
+                )?
+            }
+            None => "text/plain;charset=utf-8".into(),
+        };
         s.effect(ScriptSideEffect::CopyToClipboard { text, mime_type })
     });
     for (name, min) in [
@@ -356,14 +423,20 @@ fn install_files(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
                     "file exceeds size limit",
                 ));
             }
-            OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .write(true)
                 .create(true)
-                .truncate(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)?
-                .write_all(&bytes.as_bytes())
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "writeFile target is not a regular file",
+                ));
+            }
+            file.set_len(0)?;
+            file.write_all(&bytes.as_bytes())
         });
         Ok(io_status(result))
     });
@@ -453,7 +526,8 @@ fn install_state(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
         s.context
             .api
             .state
-            .set(s.context.plugin_id(), &key, lua_to_json(value)?);
+            .try_set(s.context.plugin_id(), &key, lua_to_json(value)?)
+            .map_err(runtime_error)?;
         Ok(())
     });
     bind!(lua, values, state, "get", |s, lua, key: String| {
@@ -476,10 +550,11 @@ fn install_state(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
             .clone();
         let key_ref = s.callback(function)?;
         let host = s.host_id;
-        s.context.api.state.watch(
+        if let Err(err) = s.context.api.state.try_watch_with_id(
             s.context.plugin_id(),
             &key,
             host,
+            key_ref,
             Arc::new(move |value| {
                 done(
                     host,
@@ -488,7 +563,11 @@ fn install_state(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::Re
                     false,
                 )
             }),
-        );
+        ) {
+            s.callbacks.borrow_mut().remove(&key_ref);
+            return Err(runtime_error(err));
+        }
+        s.invocation.borrow_mut().added_state_watchers.push(key_ref);
         Ok(())
     });
     values.set_readonly(true);
@@ -650,7 +729,7 @@ fn install_requests(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua:
                     lua.create_function(move |_, ()| {
                         if state.http_streams.borrow().contains_key(&close) {
                             state.request("httpStream.stop", vec![line.into()], None)?;
-                            state.callbacks.borrow_mut().remove(&line);
+                            state.invocation.borrow_mut().stopped_http_lines.push(line);
                         }
                         Ok(())
                     })?,
@@ -879,6 +958,7 @@ fn install_process(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua::
             .is_ok();
         if accepted {
             s.process_streams.borrow_mut().insert(key, cancel);
+            s.invocation.borrow_mut().added_process_streams.push(key);
         } else {
             s.callbacks.borrow_mut().remove(&key);
         }
@@ -1070,12 +1150,25 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
             } else {
                 (key, count_or_subst.as_table().cloned(), None)
             };
+            check_string_limit(&key, 4096, "translation key too large")?;
             let mut substitutions = BTreeMap::new();
+            let mut subst_bytes = key.len();
             if let Some(subst) = subst {
-                for pair in subst.pairs::<String, Value>().take(256) {
+                for pair in subst.pairs::<mlua::String, Value>().take(256) {
                     let (key, value) = pair?;
+                    let key = take_bounded_lua_string(
+                        &key,
+                        &mut subst_bytes,
+                        MAX_TRANSLATION_SUBST_BYTES,
+                        "translation substitutions exceed byte limit",
+                    )?;
                     let value = match value {
-                        Value::String(v) => v.to_str()?.to_owned(),
+                        Value::String(v) => take_bounded_lua_string(
+                            &v,
+                            &mut subst_bytes,
+                            MAX_TRANSLATION_SUBST_BYTES,
+                            "translation substitutions exceed byte limit",
+                        )?,
                         Value::Integer(v) => v.to_string(),
                         Value::Number(v) => v.to_string(),
                         Value::Boolean(v) => v.to_string(),
@@ -1114,14 +1207,23 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
     let strings = lua.create_table()?;
     strings.raw_set(
         "trim",
-        lua.create_function(|_, text: String| Ok(text.trim().to_owned()))?,
+        lua.create_function(|_, text: String| {
+            if text.len() > MAX_FILE_BYTES {
+                return Err(runtime_error("string byte limit exceeded"));
+            }
+            Ok(text.trim().to_owned())
+        })?,
     )?;
     strings.raw_set(
         "urlEncode",
         lua.create_function(|_, text: mlua::String| {
             use std::fmt::Write as _;
-            let mut encoded = String::new();
-            for &byte in text.as_bytes().iter() {
+            let bytes = text.as_bytes();
+            if bytes.len() > MAX_FILE_BYTES / 3 {
+                return Err(runtime_error("urlEncode input byte limit exceeded"));
+            }
+            let mut encoded = String::with_capacity(bytes.len());
+            for &byte in bytes.iter() {
                 if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
                     encoded.push(char::from(byte));
                 } else {
@@ -1135,7 +1237,10 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
         "urlDecode",
         lua.create_function(|lua, text: mlua::String| {
             let text = text.as_bytes();
-            let mut decoded = Vec::new();
+            if text.len() > MAX_FILE_BYTES {
+                return Err(runtime_error("urlDecode input byte limit exceeded"));
+            }
+            let mut decoded = Vec::with_capacity(text.len());
             let mut index = 0;
             while index < text.len() {
                 if let Some(hex) = text
@@ -1159,6 +1264,9 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
     table.raw_set(
         "fuzzyScore",
         lua.create_function(|_, (query, text): (String, String)| {
+            if query.len() > 4096 || text.len() > 65536 {
+                return Err(runtime_error("fuzzyScore input byte limit exceeded"));
+            }
             let query = query.to_lowercase();
             let text = text.to_lowercase();
             if query.is_empty() {
@@ -1189,29 +1297,43 @@ fn install_utilities(lua: &Lua, table: &Table, state: &Rc<BindingState>) -> mlua
     Ok(())
 }
 
-fn tooltip_row(table: &Table) -> mlua::Result<(String, String)> {
-    let read = |key, index| -> mlua::Result<String> {
-        Ok(table
-            .raw_get::<Option<String>>(key)?
-            .or(match table.raw_get::<Value>(index)? {
-                Value::String(s) => Some(s.to_str()?.to_owned()),
+fn tooltip_row(table: &Table, budget: &mut usize) -> mlua::Result<(String, String)> {
+    let mut read = |key, index| -> mlua::Result<String> {
+        let raw = match table.raw_get::<Value>(key)? {
+            Value::String(s) => Some(s),
+            _ => match table.raw_get::<Value>(index)? {
+                Value::String(s) => Some(s),
                 _ => None,
-            })
-            .unwrap_or_default())
+            },
+        };
+        match raw {
+            Some(s) => {
+                take_bounded_lua_string(&s, budget, MAX_TOOLTIP_BYTES, "tooltip exceeds byte limit")
+            }
+            None => Ok(String::new()),
+        }
     };
     Ok((read("key", 1)?, read("value", 2)?))
 }
 
 fn tooltip(value: Value) -> mlua::Result<ScriptTooltipPatch> {
     let mut patch = ScriptTooltipPatch::default();
+    let mut budget = 0usize;
     match value {
         Value::Nil => {}
-        Value::String(text) => patch.text = text.to_str()?.to_owned(),
+        Value::String(text) => {
+            patch.text = take_bounded_lua_string(
+                &text,
+                &mut budget,
+                MAX_TOOLTIP_BYTES,
+                "tooltip exceeds byte limit",
+            )?;
+        }
         Value::Table(table) => {
-            let row = tooltip_row(&table)?;
+            let row = tooltip_row(&table, &mut budget)?;
             if row.0.is_empty() && row.1.is_empty() {
                 for row in table.sequence_values::<Table>().take(256) {
-                    let row = tooltip_row(&row?)?;
+                    let row = tooltip_row(&row?, &mut budget)?;
                     if !row.0.is_empty() || !row.1.is_empty() {
                         patch.rows.push(row);
                     }
@@ -1273,13 +1395,36 @@ fn install_entry(lua: &Lua, globals: &Table, state: &Rc<BindingState>) -> mlua::
     }
     match kind {
         Kind::Widget => {
-            set_prop!("setText", text, String);
-            bind!(lua, table, state, "setGlyph", |s, _, glyph: String| {
-                let mut v = s.invocation.borrow_mut();
-                v.patch.glyph = Some(glyph);
-                v.patch.image = None;
+            bind!(lua, table, state, "setText", |s, _, value: mlua::String| {
+                let mut used = 0;
+                let text = take_bounded_lua_string(
+                    &value,
+                    &mut used,
+                    MAX_PATCH_STRING_BYTES,
+                    "widget text too large",
+                )?;
+                s.invocation.borrow_mut().patch.text = Some(text);
                 Ok(())
             });
+            bind!(
+                lua,
+                table,
+                state,
+                "setGlyph",
+                |s, _, glyph: mlua::String| {
+                    let mut used = 0;
+                    let glyph = take_bounded_lua_string(
+                        &glyph,
+                        &mut used,
+                        MAX_PATCH_STRING_BYTES,
+                        "widget glyph too large",
+                    )?;
+                    let mut v = s.invocation.borrow_mut();
+                    v.patch.glyph = Some(glyph);
+                    v.patch.image = None;
+                    Ok(())
+                }
+            );
             bind!(lua, table, state, "setImage", |s,
                                                   _,
                                                   (
@@ -1288,11 +1433,21 @@ fn install_entry(lua: &Lua, globals: &Table, state: &Rc<BindingState>) -> mlua::
                 width,
                 height,
             ): (
-                String,
+                mlua::String,
                 Option<bool>,
                 Option<f32>,
                 Option<f32>
             )| {
+                let mut used = 0;
+                let path = take_bounded_lua_string(
+                    &path,
+                    &mut used,
+                    MAX_PATCH_STRING_BYTES,
+                    "widget image path too large",
+                )?;
+                let clean_dim = |v: Option<f32>| v.filter(|n| n.is_finite() && *n >= 0.0);
+                let width = clean_dim(width);
+                let height = clean_dim(height);
                 let mut v = s.invocation.borrow_mut();
                 v.patch.image = Some(ScriptImagePatch {
                     path,
@@ -1319,9 +1474,26 @@ fn install_entry(lua: &Lua, globals: &Table, state: &Rc<BindingState>) -> mlua::
             bind!(lua, table, state, "setFont", |s,
                                                  _,
                                                  (family, baseline): (
-                String,
-                Option<String>
+                mlua::String,
+                Option<mlua::String>
             )| {
+                let mut used = 0;
+                let family = take_bounded_lua_string(
+                    &family,
+                    &mut used,
+                    MAX_PATCH_STRING_BYTES,
+                    "widget font too large",
+                )?;
+                let baseline = baseline
+                    .map(|b| {
+                        take_bounded_lua_string(
+                            &b,
+                            &mut used,
+                            MAX_PATCH_STRING_BYTES,
+                            "widget font baseline too large",
+                        )
+                    })
+                    .transpose()?;
                 let mut v = s.invocation.borrow_mut();
                 v.patch.font_family = Some(family);
                 v.patch.font_baseline = baseline;
@@ -1331,14 +1503,27 @@ fn install_entry(lua: &Lua, globals: &Table, state: &Rc<BindingState>) -> mlua::
                 bind!(lua, table, state, name, |s,
                                                 _,
                                                 (role, mode): (
-                    String,
-                    Option<String>
+                    mlua::String,
+                    Option<mlua::String>
                 )| {
+                    let mut used = 0;
+                    let role = take_bounded_lua_string(
+                        &role,
+                        &mut used,
+                        MAX_PATCH_STRING_BYTES,
+                        "widget color role too large",
+                    )?;
+                    let mode = match mode {
+                        Some(mode) => take_bounded_lua_string(
+                            &mode,
+                            &mut used,
+                            MAX_PATCH_STRING_BYTES,
+                            "widget color mode too large",
+                        )?,
+                        None => String::new(),
+                    };
                     let mut v = s.invocation.borrow_mut();
-                    let color = Some(ScriptColorPatch {
-                        role,
-                        mode: mode.unwrap_or_default(),
-                    });
+                    let color = Some(ScriptColorPatch { role, mode });
                     if glyph {
                         v.patch.glyph_color = color;
                     } else {
@@ -1349,45 +1534,108 @@ fn install_entry(lua: &Lua, globals: &Table, state: &Rc<BindingState>) -> mlua::
             }
         }
         Kind::Shortcut => {
-            set_prop!("setLabel", label, String);
+            bind!(
+                lua,
+                table,
+                state,
+                "setLabel",
+                |s, _, value: mlua::String| {
+                    let mut used = 0;
+                    let label = take_bounded_lua_string(
+                        &value,
+                        &mut used,
+                        MAX_PATCH_STRING_BYTES,
+                        "shortcut label too large",
+                    )?;
+                    s.invocation.borrow_mut().patch.label = Some(label);
+                    Ok(())
+                }
+            );
             set_prop!("setActive", active, bool);
             set_prop!("setEnabled", enabled, bool);
             bind!(lua, table, state, "setIcon", |s,
                                                  _,
                                                  (on, off): (
-                String,
-                Option<String>
+                mlua::String,
+                Option<mlua::String>
             )| {
+                let mut used = 0;
+                let on = take_bounded_lua_string(
+                    &on,
+                    &mut used,
+                    MAX_PATCH_STRING_BYTES,
+                    "shortcut icon too large",
+                )?;
+                let off = match off {
+                    Some(off) => take_bounded_lua_string(
+                        &off,
+                        &mut used,
+                        MAX_PATCH_STRING_BYTES,
+                        "shortcut icon too large",
+                    )?,
+                    None => on.clone(),
+                };
                 let mut v = s.invocation.borrow_mut();
-                v.patch.icon_off = Some(off.unwrap_or_else(|| on.clone()));
+                v.patch.icon_off = Some(off);
                 v.patch.icon_on = Some(on);
                 Ok(())
             });
         }
         Kind::LauncherProvider => {
-            set_prop!("setQuery", launcher_query, String);
+            bind!(
+                lua,
+                table,
+                state,
+                "setQuery",
+                |s, _, value: mlua::String| {
+                    let mut used = 0;
+                    let query = take_bounded_lua_string(
+                        &value,
+                        &mut used,
+                        MAX_PATCH_STRING_BYTES,
+                        "launcher query too large",
+                    )?;
+                    s.invocation.borrow_mut().patch.launcher_query = Some(query);
+                    Ok(())
+                }
+            );
             bind!(lua, table, state, "setResults", |s,
                                                     _,
                                                     (query, rows): (
-                String,
+                mlua::String,
                 Table
             )| {
+                let mut total_bytes = 0usize;
+                let query = take_bounded_lua_string(
+                    &query,
+                    &mut total_bytes,
+                    MAX_LAUNCHER_RESULTS_BYTES,
+                    "launcher results exceed byte limit",
+                )?;
                 let mut results = Vec::new();
                 for row in rows.sequence_values::<Table>().take(2048) {
                     let row = row?;
-                    let text = |name| -> mlua::Result<String> {
-                        Ok(row.raw_get::<Option<String>>(name)?.unwrap_or_default())
+                    let mut opt_text = |name| -> mlua::Result<Option<String>> {
+                        match row.raw_get::<Option<mlua::String>>(name)? {
+                            Some(value) => Ok(Some(take_bounded_lua_string(
+                                &value,
+                                &mut total_bytes,
+                                MAX_LAUNCHER_RESULTS_BYTES,
+                                "launcher results exceed byte limit",
+                            )?)),
+                            None => Ok(None),
+                        }
                     };
                     let result = ScriptLauncherResult {
-                        id: text("id")?,
-                        title: text("title")?,
-                        subtitle: text("subtitle")?,
-                        glyph: text("glyph")?,
-                        icon: text("icon")?,
-                        badge: text("badge")?,
-                        category: text("category")?,
-                        presentation: text("presentation")?,
-                        query: row.raw_get("query")?,
+                        id: opt_text("id")?.unwrap_or_default(),
+                        title: opt_text("title")?.unwrap_or_default(),
+                        subtitle: opt_text("subtitle")?.unwrap_or_default(),
+                        glyph: opt_text("glyph")?.unwrap_or_default(),
+                        icon: opt_text("icon")?.unwrap_or_default(),
+                        badge: opt_text("badge")?.unwrap_or_default(),
+                        category: opt_text("category")?.unwrap_or_default(),
+                        presentation: opt_text("presentation")?.unwrap_or_default(),
+                        query: opt_text("query")?,
                         score: row
                             .raw_get::<Option<f64>>("score")?
                             .filter(|n| n.is_finite())

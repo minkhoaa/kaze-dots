@@ -205,7 +205,7 @@ function M.parse(text)
                     current.raw_lines[#current.raw_lines + 1] = raw_line
                 end
                 local depth = bracket_delta(v)
-                if depth > 0 then
+                if depth > 0 and k ~= "" then
                     pending_key = k
                     pending_val = v
                     pending_depth = depth
@@ -341,7 +341,7 @@ function M.format_report(result, opts)
     if sec_n > 0 then
         lines[#lines + 1] = ""
         lines[#lines + 1] = "Missing sections (copy any you want into your config.toml):"
-        for _, sec in ipairs(result.missing_sections) do
+        for _, sec in ipairs(result.missing_sections or {}) do
             lines[#lines + 1] = ""
             lines[#lines + 1] = sec.snippet
         end
@@ -350,18 +350,19 @@ function M.format_report(result, opts)
     if key_n > 0 then
         lines[#lines + 1] = ""
         lines[#lines + 1] = "Missing keys in existing sections:"
-        for _, entry in ipairs(result.missing_keys) do
+        for _, entry in ipairs(result.missing_keys or {}) do
             local header = entry.section ~= "" and ("[" .. entry.section .. "] ") or ""
             lines[#lines + 1] = string.format("  %s%s = %s", header, entry.key, entry.default)
         end
     end
 
-    if #result.missing_list_items > 0 then
+    local missing_lists = result.missing_list_items or {}
+    if #missing_lists > 0 then
         lines[#lines + 1] = ""
         lines[#lines + 1] = "New default list items not present in your config:"
-        for _, entry in ipairs(result.missing_list_items) do
+        for _, entry in ipairs(missing_lists) do
             local quoted = {}
-            for _, item in ipairs(entry.missing) do
+            for _, item in ipairs(entry.missing or {}) do
                 quoted[#quoted + 1] = string.format("%q", item)
             end
             lines[#lines + 1] = string.format(

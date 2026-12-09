@@ -116,6 +116,7 @@ pub fn render_clipboard_parity(
         style,
         input: state.interaction,
     };
+    let expressive = draw.expressive();
     let px = |n| draw.px(n);
     render_popup(
         palette,
@@ -124,10 +125,24 @@ pub fn render_clipboard_parity(
         px(560.0),
         panel_frame(style),
         |canvas, bounds| {
-            let inner = inset(bounds, px(Style::PANEL_PADDING), px(Style::PANEL_PADDING));
-            let gap = px(Style::SPACE_SM);
+            let panel_pad = px(if expressive {
+                Style::PANEL_PADDING + Style::SPACE_XS
+            } else {
+                Style::PANEL_PADDING
+            });
+            let inner = inset(bounds, panel_pad, panel_pad);
+            let gap = px(if expressive { 10.0 } else { Style::SPACE_SM });
             let left_w = ((inner.width - gap) * 0.4).round();
-            let sidebar = inset(rect(inner.x, inner.y, left_w, inner.height), gap, gap);
+            let pane_pad = px(if expressive {
+                Style::SPACE_XS
+            } else {
+                Style::SPACE_SM
+            });
+            let sidebar = inset(
+                rect(inner.x, inner.y, left_w, inner.height),
+                pane_pad,
+                pane_pad,
+            );
             let preview = inset(
                 rect(
                     inner.x + left_w + gap,
@@ -135,18 +150,10 @@ pub fn render_clipboard_parity(
                     inner.width - left_w - gap,
                     inner.height,
                 ),
-                gap,
-                gap,
+                pane_pad,
+                pane_pad,
             );
             let toolbar = px(Style::CONTROL_HEIGHT_SM);
-            draw.label(
-                canvas,
-                "Clipboard",
-                Style::FONT_SIZE_TITLE,
-                700,
-                ColorRole::Primary,
-            )
-            .draw(canvas, rect(sidebar.x, sidebar.y, sidebar.width, toolbar));
             let pause_x = if !state.entries.is_empty() {
                 draw.icon(
                     canvas,
@@ -160,6 +167,22 @@ pub fn render_clipboard_parity(
             } else {
                 right(sidebar) - toolbar
             };
+            draw.label(
+                canvas,
+                "Clipboard",
+                Style::FONT_SIZE_TITLE,
+                700,
+                ColorRole::Primary,
+            )
+            .draw(
+                canvas,
+                rect(
+                    sidebar.x,
+                    sidebar.y,
+                    (pause_x - sidebar.x - gap).max(1.0),
+                    toolbar,
+                ),
+            );
             draw.icon(
                 canvas,
                 "pause-toggle",
@@ -194,8 +217,8 @@ pub fn render_clipboard_parity(
                 state.now_ms,
             );
             let mut list_top = bottom(search) + gap;
-            let chip_h = px(24.0);
-            let chip_gap = px(4.0);
+            let chip_h = px(if expressive { 28.0 } else { 24.0 });
+            let chip_gap = px(if expressive { 6.0 } else { 4.0 });
             let chip_w = ((sidebar.width - chip_gap * (ClipboardFilter::ALL.len() as f32 - 1.0))
                 / ClipboardFilter::ALL.len() as f32)
                 .max(1.0);
@@ -229,43 +252,85 @@ pub fn render_clipboard_parity(
             if state.paused {
                 let banner_h = px(Style::CONTROL_HEIGHT_SM);
                 let banner = rect(sidebar.x, list_top, sidebar.width, banner_h);
-                color_frame(
-                    canvas,
-                    banner,
-                    Style::RADIUS_MD,
-                    ColorRole::SurfaceContainerHigh,
-                    style.card_opacity,
-                    Some((canvas.color(ColorRole::Primary), px(Style::BORDER_WIDTH))),
-                );
+                if expressive {
+                    canvas.rect(
+                        banner,
+                        banner_h * 0.5,
+                        canvas
+                            .color(ColorRole::PrimaryContainer)
+                            .multiply_alpha(style.card_opacity),
+                    );
+                } else {
+                    color_frame(
+                        canvas,
+                        banner,
+                        Style::RADIUS_MD,
+                        ColorRole::SurfaceContainerHigh,
+                        style.card_opacity,
+                        tonal_card_border(canvas, ColorRole::Primary, px(Style::BORDER_WIDTH)),
+                    );
+                }
                 draw.label(
                     canvas,
                     "History paused",
                     Style::FONT_SIZE_CAPTION,
                     700,
-                    ColorRole::Primary,
+                    if expressive {
+                        ColorRole::OnPrimaryContainer
+                    } else {
+                        ColorRole::Primary
+                    },
                 )
-                .draw(canvas, inset(banner, px(Style::SPACE_SM), 0.0));
+                .draw(
+                    canvas,
+                    inset(
+                        banner,
+                        px(if expressive {
+                            Style::SPACE_MD
+                        } else {
+                            Style::SPACE_SM
+                        }),
+                        0.0,
+                    ),
+                );
                 list_top = bottom(banner) + gap;
             }
             if state.confirming_clear {
-                let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0 + Style::SPACE_SM);
+                let conf_pad = px(if expressive {
+                    Style::SPACE_SM
+                } else {
+                    Style::SPACE_XS
+                });
+                let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0) + 2.0 * conf_pad;
                 let conf = rect(sidebar.x, list_top, sidebar.width, conf_h);
                 color_frame(
                     canvas,
                     conf,
-                    Style::RADIUS_MD,
-                    ColorRole::SurfaceContainerHigh,
+                    if expressive {
+                        Style::RADIUS_XL
+                    } else {
+                        Style::RADIUS_MD
+                    },
+                    if expressive {
+                        ColorRole::ErrorContainer
+                    } else {
+                        ColorRole::SurfaceContainerHigh
+                    },
                     style.card_opacity,
-                    Some((canvas.color(ColorRole::Error), px(Style::BORDER_WIDTH))),
+                    tonal_card_border(canvas, ColorRole::Error, px(Style::BORDER_WIDTH)),
                 );
-                let ci = inset(conf, px(Style::SPACE_XS), px(Style::SPACE_XS));
+                let ci = inset(conf, conf_pad, conf_pad);
                 let row_h = px(Style::CONTROL_HEIGHT_SM - 2.0);
                 draw.label(
                     canvas,
                     "Clear clipboard history?",
                     Style::FONT_SIZE_CAPTION,
                     700,
-                    ColorRole::OnSurface,
+                    if expressive {
+                        ColorRole::OnErrorContainer
+                    } else {
+                        ColorRole::OnSurface
+                    },
                 )
                 .draw(canvas, rect(ci.x, ci.y, ci.width, row_h));
                 let bw = ((ci.width - 2.0 * px(Style::SPACE_XS)) / 3.0).max(1.0);
@@ -278,59 +343,103 @@ pub fn render_clipboard_parity(
                 .into_iter()
                 .enumerate()
                 {
-                    draw.button(
-                        canvas,
-                        Button {
-                            font_size: Some(px(Style::FONT_SIZE_MINI)),
-                            ..Button::new(id, label, variant)
-                        },
-                        rect(ci.x + i as f32 * (bw + px(Style::SPACE_XS)), by, bw, row_h),
-                    );
+                    let btn_rect =
+                        rect(ci.x + i as f32 * (bw + px(Style::SPACE_XS)), by, bw, row_h);
+                    if expressive {
+                        confirm_pill_button(
+                            canvas,
+                            draw,
+                            id,
+                            label,
+                            variant == ButtonVariant::Danger,
+                            btn_rect,
+                        );
+                    } else {
+                        draw.button(
+                            canvas,
+                            Button {
+                                font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                padding_x: Some(px(Style::SPACE_XS)),
+                                ..Button::new(id, label, variant)
+                            },
+                            btn_rect,
+                        );
+                    }
                 }
                 list_top = bottom(conf) + gap;
             } else if let Some(del_idx) = state.confirming_delete {
-                let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0 + Style::SPACE_SM);
+                let conf_pad = px(if expressive {
+                    Style::SPACE_SM
+                } else {
+                    Style::SPACE_XS
+                });
+                let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0) + 2.0 * conf_pad;
                 let conf = rect(sidebar.x, list_top, sidebar.width, conf_h);
                 color_frame(
                     canvas,
                     conf,
-                    Style::RADIUS_MD,
-                    ColorRole::SurfaceContainerHigh,
+                    if expressive {
+                        Style::RADIUS_XL
+                    } else {
+                        Style::RADIUS_MD
+                    },
+                    if expressive {
+                        ColorRole::ErrorContainer
+                    } else {
+                        ColorRole::SurfaceContainerHigh
+                    },
                     style.card_opacity,
-                    Some((canvas.color(ColorRole::Error), px(Style::BORDER_WIDTH))),
+                    tonal_card_border(canvas, ColorRole::Error, px(Style::BORDER_WIDTH)),
                 );
-                let ci = inset(conf, px(Style::SPACE_XS), px(Style::SPACE_XS));
+                let ci = inset(conf, conf_pad, conf_pad);
                 let row_h = px(Style::CONTROL_HEIGHT_SM - 2.0);
                 draw.label(
                     canvas,
                     "Delete this entry?",
                     Style::FONT_SIZE_CAPTION,
                     700,
-                    ColorRole::OnSurface,
+                    if expressive {
+                        ColorRole::OnErrorContainer
+                    } else {
+                        ColorRole::OnSurface
+                    },
                 )
                 .draw(canvas, rect(ci.x, ci.y, ci.width, row_h));
                 let bw = ((ci.width - px(Style::SPACE_XS)) * 0.5).max(1.0);
                 let by = bottom(ci) - row_h;
-                draw.button(
-                    canvas,
-                    Button {
-                        font_size: Some(px(Style::FONT_SIZE_MINI)),
-                        ..Button::new("delete-cancel", "Cancel", ButtonVariant::Tonal)
-                    },
-                    rect(ci.x, by, bw, row_h),
-                );
-                draw.button(
-                    canvas,
-                    Button {
-                        font_size: Some(px(Style::FONT_SIZE_MINI)),
-                        ..Button::new(
-                            &format!("delete-confirm:{del_idx}"),
-                            "Delete",
-                            ButtonVariant::Danger,
-                        )
-                    },
-                    rect(ci.x + bw + px(Style::SPACE_XS), by, bw, row_h),
-                );
+                let cancel_rect = rect(ci.x, by, bw, row_h);
+                let del_rect = rect(ci.x + bw + px(Style::SPACE_XS), by, bw, row_h);
+                let del_id = format!("delete-confirm:{del_idx}");
+                if expressive {
+                    confirm_pill_button(
+                        canvas,
+                        draw,
+                        "delete-cancel",
+                        "Cancel",
+                        false,
+                        cancel_rect,
+                    );
+                    confirm_pill_button(canvas, draw, &del_id, "Delete", true, del_rect);
+                } else {
+                    draw.button(
+                        canvas,
+                        Button {
+                            font_size: Some(px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(px(Style::SPACE_XS)),
+                            ..Button::new("delete-cancel", "Cancel", ButtonVariant::Tonal)
+                        },
+                        cancel_rect,
+                    );
+                    draw.button(
+                        canvas,
+                        Button {
+                            font_size: Some(px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(px(Style::SPACE_XS)),
+                            ..Button::new(&del_id, "Delete", ButtonVariant::Danger)
+                        },
+                        del_rect,
+                    );
+                }
                 list_top = bottom(conf) + gap;
             }
             let list = rect(
@@ -378,8 +487,8 @@ pub fn render_clipboard_parity(
                 let h = label.measure(canvas, Some(list.width)).height;
                 label.draw(canvas, rect(list.x, list.y, list.width, h));
             } else {
-                let h = px(46.0);
-                let row_gap = px(Style::SPACE_XS);
+                let h = px(if expressive { 50.0 } else { 46.0 });
+                let row_gap = px(if expressive { 6.0 } else { Style::SPACE_XS });
                 let stride = h + row_gap;
                 draw.scroll(
                     canvas,
@@ -485,20 +594,25 @@ pub fn render_clipboard_parity(
                     let chip_h = px(Style::CONTROL_HEIGHT_SM);
                     let mut chip_x = preview.x;
                     if let Some([r, g, b, a]) = state.selected_color_rgba {
-                        let swatch_w = px(28.0);
+                        let swatch_w = px(if expressive { 32.0 } else { 28.0 });
                         canvas.frame(
                             rect(chip_x, y, swatch_w, chip_h),
-                            Radii::uniform(canvas.theme.radius(Style::RADIUS_SM)),
+                            Radii::uniform(if expressive {
+                                chip_h * 0.5
+                            } else {
+                                canvas.theme.radius(Style::RADIUS_SM)
+                            }),
                             ColorF::rgba(
                                 f32::from(r) / 255.0,
                                 f32::from(g) / 255.0,
                                 f32::from(b) / 255.0,
                                 f32::from(a) / 255.0,
                             ),
-                            Some((
-                                canvas.color(ColorRole::OutlineVariant),
+                            tonal_card_border(
+                                canvas,
+                                ColorRole::OutlineVariant,
                                 px(Style::BORDER_WIDTH),
-                            )),
+                            ),
                         );
                         chip_x += swatch_w + gap;
                     }
@@ -564,6 +678,53 @@ pub fn render_clipboard_parity(
     )
 }
 
+fn confirm_pill_button(
+    canvas: &mut ControlCanvas<'_>,
+    draw: Draw<'_>,
+    id: &str,
+    label: &str,
+    destructive: bool,
+    bounds: Rect,
+) {
+    use ColorRole::*;
+    let ctrl = draw.input.control(id);
+    let (bg, fg) = if destructive {
+        let base = canvas.color(Error);
+        let text = canvas.color(OnError);
+        let fill = if ctrl.pressed {
+            base.lerp_srgb(text, 0.16)
+        } else if ctrl.hovered {
+            base.lerp_srgb(text, 0.08)
+        } else {
+            base
+        };
+        (fill, text)
+    } else {
+        let alpha = if ctrl.pressed {
+            0.26
+        } else if ctrl.hovered {
+            0.22
+        } else {
+            0.14
+        };
+        (
+            canvas.color(OnErrorContainer).multiply_alpha(alpha),
+            canvas.color(OnErrorContainer),
+        )
+    };
+    canvas.rect(bounds, bounds.height * 0.5, bg);
+    let mut text = centered(draw.label(
+        canvas,
+        label,
+        Style::FONT_SIZE_MINI,
+        if destructive { 700 } else { 600 },
+        OnSurface,
+    ));
+    text.color = Some(fg);
+    text.draw(canvas, inset(bounds, draw.px(Style::SPACE_XS), 0.0));
+    canvas.hit(id, bounds, ctrl);
+}
+
 #[derive(Clone, Copy)]
 struct HistoryRowMeta {
     index: usize,
@@ -586,28 +747,46 @@ fn history_row(
         selected,
         row_backgrounds,
     } = row_meta;
+    let expressive = draw.expressive();
     let id = format!("entry:{index}");
     let control = draw.input.control(&id);
     let base = if selected {
-        Some((Primary, OnPrimary))
+        if expressive {
+            Some((PrimaryContainer, OnPrimaryContainer))
+        } else {
+            Some((Primary, OnPrimary))
+        }
     } else if control.hovered || control.pressed {
-        Some((Hover, OnHover))
+        if expressive {
+            Some((SurfaceContainerHigh, OnSurface))
+        } else {
+            Some((Hover, OnHover))
+        }
     } else {
         None
     };
+    let row_radius = if expressive {
+        Style::RADIUS_LG
+    } else {
+        Style::RADIUS_MD
+    };
     if let Some((fill, _)) = base {
-        color_frame(canvas, row, Style::RADIUS_MD, fill, 1.0, None);
-    } else if row_backgrounds {
+        color_frame(canvas, row, row_radius, fill, 1.0, None);
+    } else if row_backgrounds || expressive {
         color_frame(
             canvas,
             row,
-            Style::RADIUS_MD,
-            SurfaceContainer,
+            row_radius,
+            if expressive && !row_backgrounds {
+                SurfaceContainerLow
+            } else {
+                SurfaceContainer
+            },
             draw.style.card_opacity,
             None,
         );
     }
-    let thumb_size = draw.px(40.0);
+    let thumb_size = draw.px(if expressive { 36.0 } else { 40.0 });
     let thumb = rect(
         row.x + draw.px(Style::SPACE_SM),
         row.y + (row.height - thumb_size) * 0.5,
@@ -624,11 +803,25 @@ fn history_row(
             thumb,
             texture,
             ImageStyle {
-                radius: canvas.theme.radius(Style::RADIUS_SM),
+                radius: if expressive {
+                    draw.px(10.0).min(thumb_size * 0.45)
+                } else {
+                    canvas.theme.radius(Style::RADIUS_SM)
+                },
                 fit_mode: ImageFitMode::Cover,
                 ..ImageStyle::default()
             },
         );
+    } else if expressive {
+        let (badge_bg, badge_fg) = if selected {
+            (Primary, OnPrimary)
+        } else if entry.image_mime() {
+            (SecondaryContainer, OnSecondaryContainer)
+        } else {
+            (SurfaceContainerHigh, Primary)
+        };
+        canvas.rect(thumb, thumb_size * 0.5, canvas.color(badge_bg));
+        canvas.glyph(thumb, lead, draw.px(18.0), canvas.color(badge_fg));
     } else {
         let role = base.map_or(
             if entry.image_mime() {
@@ -647,7 +840,7 @@ fn history_row(
         draw.label(canvas, txt, Style::FONT_SIZE_MINI, 500, OnSurfaceVariant)
             .measure(canvas, None)
             .width
-            + draw.px(4.0)
+            + draw.px(if expressive { 10.0 } else { 4.0 })
     });
     let x = right(thumb) + draw.px(Style::SPACE_MD);
     let trailing = (if entry.pinned { pin + pad * 0.5 } else { 0.0 })
@@ -685,12 +878,32 @@ fn history_row(
     if let Some(ref txt) = shortcut_text {
         tx -= shortcut_w;
         let mut hint = draw.label(canvas, txt, Style::FONT_SIZE_MINI, 500, meta_role);
-        hint.color = Some(if selected {
-            canvas.color(OnPrimary).multiply_alpha(0.72)
+        if expressive {
+            let pill_h = draw.px(18.0).min(row.height - draw.px(8.0));
+            let pill = rect(tx, row.y + (row.height - pill_h) * 0.5, shortcut_w, pill_h);
+            canvas.rect(
+                pill,
+                pill_h * 0.5,
+                if selected {
+                    canvas.color(OnPrimaryContainer).multiply_alpha(0.14)
+                } else {
+                    canvas.color(SurfaceContainerHigh)
+                },
+            );
+            hint.color = Some(if selected {
+                canvas.color(OnPrimaryContainer).multiply_alpha(0.85)
+            } else {
+                canvas.color(OnSurfaceVariant).multiply_alpha(0.8)
+            });
+            centered(hint).draw(canvas, pill);
         } else {
-            canvas.color(OnSurfaceVariant).multiply_alpha(0.65)
-        });
-        centered(hint).draw(canvas, rect(tx, row.y, shortcut_w, row.height));
+            hint.color = Some(if selected {
+                canvas.color(OnPrimary).multiply_alpha(0.72)
+            } else {
+                canvas.color(OnSurfaceVariant).multiply_alpha(0.65)
+            });
+            centered(hint).draw(canvas, rect(tx, row.y, shortcut_w, row.height));
+        }
         tx -= pad * 0.5;
     }
     if entry.pinned {
@@ -714,6 +927,7 @@ fn paint_preview(
     filtered: bool,
 ) {
     use ColorRole::*;
+    let expressive = draw.expressive();
     let border = canvas
         .theme
         .card_borders
@@ -721,12 +935,20 @@ fn paint_preview(
     color_frame(
         canvas,
         card,
-        Style::RADIUS_XL,
+        if expressive {
+            Style::RADIUS_XL + Style::SPACE_XS
+        } else {
+            Style::RADIUS_XL
+        },
         SurfaceContainer,
         draw.style.card_opacity,
         border,
     );
-    let padding = draw.px(Style::CARD_PADDING) + border.map_or(0.0, |(_, width)| width);
+    let padding = draw.px(if expressive {
+        Style::CARD_PADDING + Style::SPACE_XS
+    } else {
+        Style::CARD_PADDING
+    }) + border.map_or(0.0, |(_, width)| width);
     let view = inset(card, padding, padding);
     if let Some(entry) = entry.filter(|entry| entry.image_mime()) {
         let h = draw.px(280.0).min(view.height).max(0.0);
@@ -737,7 +959,11 @@ fn paint_preview(
                 texture,
                 ImageStyle {
                     fit_mode: ImageFitMode::Contain,
-                    radius: canvas.theme.radius(Style::RADIUS_LG),
+                    radius: canvas.theme.radius(if expressive {
+                        Style::RADIUS_XL
+                    } else {
+                        Style::RADIUS_LG
+                    }),
                     ..ImageStyle::default()
                 },
             );

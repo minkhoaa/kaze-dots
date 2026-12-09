@@ -12,6 +12,14 @@ use kaze_shell_panels::panel_manager::PanelId;
 use kaze_shell_wayland::layer_spec::{Anchor, KeyboardMode, SurfaceSpec};
 use kaze_ui::geometry::Rect;
 
+pub fn is_instant_overlay_panel(panel: &PanelId) -> bool {
+    matches!(
+        panel,
+        PanelId::Custom(name)
+            if matches!(name.as_str(), "region-capture" | "eyedropper" | "annotate")
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PanelPhase {
     Idle,
@@ -1756,7 +1764,9 @@ impl ShellMotion {
         self.panel_hover_alpha.snap(0.0);
         self.panel_press.snap(0.0);
 
-        if !self.is_active_mode() {
+        let instant_overlay = active.is_some_and(is_instant_overlay_panel)
+            || self.panel_id.as_ref().is_some_and(is_instant_overlay_panel);
+        if !self.is_active_mode() || instant_overlay {
             self.panel_id = active.cloned();
             self.panel_phase = if active.is_some() {
                 PanelPhase::Open
@@ -2123,6 +2133,37 @@ impl ShellMotion {
         );
         let scene = build_transition_scene(&handoff.snapshot.source, spec.width, spec.height, tr);
         Some((spec, scene))
+    }
+
+    pub fn clear_closing_panel(&mut self) {
+        self.closing_panel = None;
+        self.closing_panel_id = None;
+        self.handoff_closing = None;
+    }
+
+    pub fn clear_transient_surfaces_for_capture(&mut self) {
+        self.panel_id = None;
+        self.panel_phase = PanelPhase::Idle;
+        self.panel_center_xy = None;
+        self.panel_enter_offset = (0.0, 0.0);
+        self.panel_presence.snap(0.0);
+        self.panel_hover_id = None;
+        self.panel_hover_alpha.snap(0.0);
+        self.panel_press.snap(0.0);
+        self.panel_cached = None;
+        self.panel_cached_spec = None;
+        self.clear_closing_panel();
+        self.tray_active_key = None;
+        self.tray_exiting = false;
+        self.tray_presence.snap(0.0);
+        self.tray_last_spec = None;
+        self.tray_last_frame = None;
+        self.tray_submenu_springs.clear();
+        self.tray_hovers.clear();
+        self.tray_scrolls.clear();
+        self.tooltip_active = false;
+        self.tooltip_presence.snap(0.0);
+        self.tooltip_meta = None;
     }
 
     pub fn sync_osd(&mut self, active: bool, target_value: f32) -> (bool, f32) {

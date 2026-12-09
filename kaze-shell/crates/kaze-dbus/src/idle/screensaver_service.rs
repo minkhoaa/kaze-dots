@@ -11,6 +11,16 @@ use zbus::{connection::Builder, fdo, message::Header, object_server::SignalEmitt
 
 pub const NAME: &str = "org.freedesktop.ScreenSaver";
 pub const PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
+const MAX_INHIBITORS: usize = 1024;
+const MAX_INHIBITOR_TEXT_BYTES: usize = 256;
+
+fn truncate_text(mut value: String) -> String {
+    if value.len() > MAX_INHIBITOR_TEXT_BYTES {
+        let end = value.floor_char_boundary(MAX_INHIBITOR_TEXT_BYTES);
+        value.truncate(end);
+    }
+    value
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Inhibitor {
@@ -28,7 +38,7 @@ struct State {
 
 impl State {
     fn insert(&mut self, entry: Inhibitor) -> Option<u32> {
-        if self.entries.len() as u64 == u64::from(u32::MAX) {
+        if self.entries.len() >= MAX_INHIBITORS {
             return None;
         }
         loop {
@@ -106,8 +116,8 @@ impl ScreenSaver {
         }
         let cookie = state
             .insert(Inhibitor {
-                application: application_name,
-                reason: reason_for_inhibit,
+                application: truncate_text(application_name),
+                reason: truncate_text(reason_for_inhibit),
                 owner: owner.into(),
             })
             .ok_or_else(|| fdo::Error::LimitsExceeded("Inhibitor limit exceeded".into()))?;

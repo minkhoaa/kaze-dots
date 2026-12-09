@@ -374,12 +374,15 @@ impl WaylandConnection {
 impl Dispatch<XdgSurface, SurfaceId> for WaylandConnection {
     fn event(
         state: &mut Self,
-        _: &XdgSurface,
+        proxy: &XdgSurface,
         event: xdg_surface::Event,
         id: &SurfaceId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.wire.roles.xdg.values().any(|active| active == proxy) {
+            return;
+        }
         if let xdg_surface::Event::Configure { serial } = event {
             state
                 .wire
@@ -393,12 +396,15 @@ impl Dispatch<XdgSurface, SurfaceId> for WaylandConnection {
 impl Dispatch<XdgToplevel, SurfaceId> for WaylandConnection {
     fn event(
         state: &mut Self,
-        _: &XdgToplevel,
+        proxy: &XdgToplevel,
         event: xdg_toplevel::Event,
         id: &SurfaceId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.wire.roles.top.values().any(|active| active == proxy) {
+            return;
+        }
         let event = match event {
             xdg_toplevel::Event::Configure {
                 width,
@@ -426,12 +432,15 @@ impl Dispatch<XdgToplevel, SurfaceId> for WaylandConnection {
 impl Dispatch<XdgPopup, (SurfaceId, XdgPopupId)> for WaylandConnection {
     fn event(
         state: &mut Self,
-        _: &XdgPopup,
+        proxy: &XdgPopup,
         event: xdg_popup::Event,
         id: &(SurfaceId, XdgPopupId),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.wire.roles.popup.get(&id.1) != Some(proxy) {
+            return;
+        }
         use xdg_popup::Event::*;
         let event = match event {
             Configure {

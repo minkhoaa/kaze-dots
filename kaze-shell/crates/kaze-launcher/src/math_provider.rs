@@ -160,4 +160,25 @@ mod tests {
         assert!(!marker.exists());
         Ok(())
     }
+
+    #[test]
+    fn handles_null_ffi_buffers_and_adversarial_expressions_within_timeout() {
+        assert_eq!(
+            unsafe { kaze_evaluate(std::ptr::null(), std::ptr::null_mut(), 0, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { kaze_qalculate_data_dir(std::ptr::null_mut(), 0) },
+            0
+        );
+        let deep = format!("{}1{}", "(".repeat(128), ")".repeat(128));
+        for expr in ["1/0", "0/0", "10^10^10", "factorial(10000000)", &deep] {
+            let start = std::time::Instant::now();
+            let _ = MathProvider::evaluate(expr);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "expression took too long: {expr}"
+            );
+        }
+    }
 }

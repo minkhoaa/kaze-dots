@@ -404,6 +404,29 @@ function M.render_style_illustration(style_id, sw, pal, opts)
                 { "  top status pill + left app rail", p.muted },
             }, sw),
         }
+    elseif style_id == "caelestia" then
+        local cw1 = math.max(7, math.floor((sw - 8) / 2))
+        local cw2 = math.max(7, sw - cw1 - 8)
+        return {
+            paint_screen_line(p.bar, {
+                { " * ", p.pri, p.bar }, { string.rep(" ", math.max(0, sw - 3)), p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { " ", p.pri, p.bar }, { "1", p.bg, p.pri }, { " ", p.bar, p.bar }, { " (" .. string.rep("-", cw1 - 2) .. ") (" .. string.rep("-", cw2 - 2) .. ") ", p.pri }, { " ", p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { " . ", p.sec, p.bar }, { " |", p.pri }, { fit_plain(" M3 16px", cw1 - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" frame", cw2 - 2), p.ter, p.card }, { "| ", p.border }, { "|", p.pri, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { " | ", p.muted, p.bar }, { " |", p.pri }, { fit_plain(" flex", cw1 - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" osd", cw2 - 2), p.pri, p.card }, { "| ", p.border }, { " ", p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { "12 ", p.ter, p.bar }, { " (" .. string.rep("-", cw1 - 2) .. ") (" .. string.rep("-", cw2 - 2) .. ") ", p.border }, { " ", p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bar, {
+                { " P ", p.err, p.bar }, { " 48px rail + 10px M3 frame + v-OSD", p.muted, p.bar },
+            }, sw),
+        }
     elseif style_id == "tui-hacker" then
         return {
             paint_screen_line(p.bar, {
@@ -539,6 +562,7 @@ function M.capture_snapshot(opts)
     local saved_path = styles.theme_backup_file(opts)
     local hypr_path = styles.hypr_style_file(opts)
     local gtk_path = styles.gtk_style_file(opts)
+    local shell_state_path = styles.shell_state_file(opts)
     return {
         config_path = cfg_path,
         config_text = fs.read_file(cfg_path),
@@ -550,6 +574,8 @@ function M.capture_snapshot(opts)
         hypr_text = fs.read_file(hypr_path),
         gtk_path = gtk_path,
         gtk_text = fs.read_file(gtk_path),
+        shell_state_path = shell_state_path,
+        shell_state_text = fs.read_file(shell_state_path),
     }
 end
 
@@ -562,6 +588,7 @@ function M.restore_snapshot(snap, opts)
         { snap.saved_path, snap.saved_text },
         { snap.hypr_path, snap.hypr_text },
         { snap.gtk_path, snap.gtk_text },
+        { snap.shell_state_path, snap.shell_state_text },
     }
     for _, item in ipairs(pairs_list) do
         local path, content = item[1], item[2]
@@ -1104,6 +1131,11 @@ done
             reload = opts.reload ~= false,
             template_path = opts.template_path,
             config_path = opts.config_path,
+            state_file = opts.state_file,
+            theme_backup_path = opts.theme_backup_path,
+            hypr_style_path = opts.hypr_style_path,
+            gtk_style_path = opts.gtk_style_path,
+            shell_state_path = opts.shell_state_path,
         }
         if state.tab == "styles" then
             local it = state.style_items[state.style_idx]
@@ -1148,6 +1180,11 @@ done
             reload = opts.reload ~= false,
             template_path = opts.template_path,
             config_path = opts.config_path,
+            state_file = opts.state_file,
+            theme_backup_path = opts.theme_backup_path,
+            hypr_style_path = opts.hypr_style_path,
+            gtk_style_path = opts.gtk_style_path,
+            shell_state_path = opts.shell_state_path,
         })
         if res then
             state.mode = res.mode

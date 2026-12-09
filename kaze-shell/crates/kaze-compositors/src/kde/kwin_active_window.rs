@@ -6,7 +6,7 @@ use crate::wire::single_line;
 use crate::workspace_backend::{WindowMinimizeState, WorkspaceWindow};
 
 pub const BUS: &str = "dev.kaze.KWinActiveWindow";
-pub const PATH: &str = "/dev/kaze-shell/KWinActiveWindow";
+pub const PATH: &str = "/dev/kaze_shell/KWinActiveWindow";
 pub const KWIN_BUS: &str = "org.kde.KWin";
 pub const SCRIPTING_PATH: &str = "/Scripting";
 pub const SCRIPTING_INTERFACE: &str = "org.kde.kwin.Scripting";
@@ -14,7 +14,7 @@ pub const SCRIPT_LABEL: &str = "kaze-active-window";
 
 pub const SCRIPT: &str = r#"
 const bus = 'dev.kaze.KWinActiveWindow';
-const path = '/dev/kaze-shell/KWinActiveWindow';
+const path = '/dev/kaze_shell/KWinActiveWindow';
 const clean = s => String(s || '').replace(/[\x1e\x1f]/g, ' ');
 const uuid = w => w.internalId === undefined ? '' : String(w.internalId);
 function track(w) {
@@ -258,13 +258,22 @@ pub enum WindowAction {
     Minimize,
 }
 
+fn js_string(value: &str) -> Option<String> {
+    Some(
+        serde_json::to_string(value)
+            .ok()?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
+    )
+}
+
 pub fn action_script(uuid: &str, app: &str, title: &str, action: WindowAction) -> Option<String> {
     if uuid.is_empty() && app.is_empty() && title.is_empty() {
         return None;
     }
-    let uuid = serde_json::to_string(uuid).ok()?;
-    let app = serde_json::to_string(app).ok()?;
-    let title = serde_json::to_string(title).ok()?;
+    let uuid = js_string(uuid)?;
+    let app = js_string(app)?;
+    let title = js_string(title)?;
     let action = match action {
         WindowAction::Focus => "if (window.minimized) window.minimized = false; workspace.activeWindow = window;",
         WindowAction::Close => "if (typeof window.closeWindow === 'function') window.closeWindow(); else window.minimized = true;",

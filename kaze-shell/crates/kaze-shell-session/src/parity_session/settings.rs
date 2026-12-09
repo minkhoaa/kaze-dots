@@ -1,5 +1,5 @@
 use kaze_config::Config;
-use kaze_render::core::styles::{ColorF, Radii};
+use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
 use kaze_render::scene::graph::{TextAlign, TextWrap};
 use kaze_render::PaintOp;
 use kaze_theme::builtin_palettes::{builtin_palettes, find_builtin_palette};
@@ -12,7 +12,11 @@ use kaze_ui::kit_layout::{OverlayScrollbar, ScrollbarGeometry, Style};
 use kaze_ui::{Axis, ColorRole, Palette, Point, Rect};
 use serde_json::Value;
 
-use super::{frame, label, rect, surface, Surface, ORACLE_FONT};
+use super::{
+    card_frame, control_theme_from_config, is_m3_expressive, label, m3_input_frame,
+    m3_shadow_opacity, pill_radius, popup_frame, rect, shadow, surface_with_theme, Surface,
+    ORACLE_FONT,
+};
 
 pub const SETTINGS_RAIL_WIDTH: f32 = 224.0;
 pub const SETTINGS_BAR_TAB: usize = 2;
@@ -485,6 +489,30 @@ const DESCRIPTORS: &[Descriptor] = &[
         "Screen Corner Radius",
         "Corner radius in pixels",
         Stepper(4, 128)
+    ),
+    row!(
+        3,
+        1,
+        "shell.screen_corners.frame_thickness",
+        "Screen Frame Thickness",
+        "Outer desktop frame width in pixels (0 disables frame strips)",
+        Stepper(0, 64)
+    ),
+    row!(
+        3,
+        1,
+        "shell.screen_corners.surface_color",
+        "Use Surface Color",
+        "Fill screen frame and corners with active M3 surface color",
+        Toggle
+    ),
+    row!(
+        3,
+        1,
+        "shell.screen_corners.follow_bar_edge",
+        "Align Corners To Bar",
+        "Join inner concave corners flush to a docked bar edge",
+        Toggle
     ),
     row!(
         3,
@@ -1129,21 +1157,15 @@ fn get_value<'a>(config: &'a Value, path: &str) -> &'a Value {
 }
 
 fn radius_scale(config: &Config) -> f32 {
-    config.shell.corner_radius_scale.clamp(0.0, 2.0)
+    if config.shell.corner_radius_scale.is_finite() {
+        config.shell.corner_radius_scale.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
 }
 
 fn scaled_r(config: &Config, base: f32) -> f32 {
     base * radius_scale(config)
-}
-
-fn scaled_radii(config: &Config, tl: f32, tr: f32, br: f32, bl: f32) -> Radii {
-    let s = radius_scale(config);
-    Radii {
-        tl: tl * s,
-        tr: tr * s,
-        br: br * s,
-        bl: bl * s,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1164,18 +1186,35 @@ fn input(
         let clamped = pos.min(value.len());
         input.set_selection(clamped, clamped);
     }
-    input.draw(
-        canvas,
-        id,
-        area,
-        TextInputStyle {
-            font_family: ORACLE_FONT,
-            clear_button: clear,
-            ..TextInputStyle::default()
-        },
-        state,
-        now_ms,
-    );
+    if is_m3_expressive(canvas.theme) {
+        m3_input_frame(canvas, area, state.focused, false);
+        input.draw(
+            canvas,
+            id,
+            area,
+            TextInputStyle {
+                font_family: ORACLE_FONT,
+                clear_button: clear,
+                frame_visible: false,
+                ..TextInputStyle::default()
+            },
+            state,
+            now_ms,
+        );
+    } else {
+        input.draw(
+            canvas,
+            id,
+            area,
+            TextInputStyle {
+                font_family: ORACLE_FONT,
+                clear_button: clear,
+                ..TextInputStyle::default()
+            },
+            state,
+            now_ms,
+        );
+    }
 }
 
 fn toggle(
@@ -1280,11 +1319,25 @@ fn segmented(
         .iter()
         .position(|(option, _)| *option == value)
         .unwrap_or(0);
-    let r = scaled_r(config, 6.0);
-    canvas.rect(bounds, r, canvas.color(ColorRole::SurfaceContainer));
+    let m3 = is_m3_expressive(canvas.theme);
+    let r = if m3 {
+        (bounds.height * 0.5).max(0.0)
+    } else {
+        scaled_r(config, 6.0)
+    };
+    canvas.rect(
+        bounds,
+        r,
+        canvas.color(if m3 {
+            ColorRole::SurfaceContainerHigh
+        } else {
+            ColorRole::SurfaceContainer
+        }),
+    );
     canvas.hit(id, bounds, ControlState::default());
     let rule = Separator::new(Axis::Vertical);
-    let scale = (bounds.width - rule.thickness * options.len().saturating_sub(1) as f32)
+    let rule_w = if m3 { 0.0 } else { rule.thickness };
+    let scale = (bounds.width - rule_w * options.len().saturating_sub(1) as f32)
         / options
             .iter()
             .map(|(_, title)| segment_width(title))
@@ -1299,8 +1352,16 @@ fn segmented(
             (scale * segment_width(title)).round()
         };
         let area = rect(x, bounds.y, width, bounds.height);
-        let left = if index == 0 { r } else { 0.0 };
-        let right = if last { r } else { 0.0 };
+        let left = if index == 0 || (m3 && selected == index) {
+            r
+        } else {
+            0.0
+        };
+        let right = if last || (m3 && selected == index) {
+            r
+        } else {
+            0.0
+        };
         let variant = if selected == index {
             ButtonVariant::TabActive
         } else {
@@ -1320,14 +1381,14 @@ fn segmented(
             None,
         );
         label(title, 13.0, colors.content, 500, TextAlign::Center).draw(canvas, area);
-        if !last {
+        if !last && !m3 {
             rule.draw(
                 canvas,
                 rect(x + width, bounds.y, rule.thickness, bounds.height),
             );
         }
         canvas.hit(&id, area, ctrl_state);
-        x += width + rule.thickness;
+        x += width + rule_w;
     }
 }
 
@@ -1340,12 +1401,19 @@ fn select(
     swatches: Option<PalettePreview>,
     state: ControlState,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
     let paint = ButtonVariant::Tonal.colors(canvas.palette, canvas.theme, state, Some(true));
+    let radius = pill_radius(canvas.theme, bounds.height, 6.0);
+    let fill = if m3 && !state.hovered && !state.pressed && !state.focused {
+        canvas.color(ColorRole::SurfaceContainerHigh)
+    } else {
+        paint.fill
+    };
     canvas.frame(
         bounds,
-        Radii::uniform(scaled_r(config, 6.0)),
-        paint.fill,
-        Some((paint.border, paint.border_width)),
+        Radii::uniform(if m3 { radius } else { scaled_r(config, 6.0) }),
+        fill,
+        (paint.border_width > 0.0).then_some((paint.border, paint.border_width)),
     );
     canvas.hit(id, bounds, state);
     let mut left = bounds.x + 12.0;
@@ -1499,16 +1567,57 @@ fn draw_row(
                 .map_or(text, |(_, label)| label);
             select(canvas, config_raw, &id, control, title, None, control_state);
         }
-        Action(text, glyph, action_id) => button(
-            canvas,
-            control,
-            Button {
-                leading: Some(glyph),
-                glyph_size: Some(14.0),
-                state: state.control_state(action_id),
-                ..Button::new(action_id, text, ButtonVariant::Tonal)
-            },
-        ),
+        Action(text, glyph, action_id) => {
+            let m3 = is_m3_expressive(canvas.theme);
+            let action_state = state.control_state(action_id);
+            if m3 {
+                let (fill, ink) = if action_state.hovered || action_state.focused {
+                    (
+                        canvas.color(ColorRole::SecondaryContainer),
+                        canvas.color(ColorRole::OnSecondaryContainer),
+                    )
+                } else {
+                    (
+                        canvas.color(ColorRole::SurfaceContainerHigh),
+                        canvas.color(ColorRole::OnSurface),
+                    )
+                };
+                canvas.rect(control, 19.0, fill);
+                canvas.hit(action_id, control, action_state);
+                canvas.clipped(control, 19.0, |canvas| {
+                    let mut lbl = label(text, 13.0, ink, 600, TextAlign::Start);
+                    lbl.ellipsis = true;
+                    let measured = lbl.measure(canvas, None).width.ceil();
+                    let icon_w = 15.0;
+                    let gap = 7.0;
+                    let max_tw = (control.width - icon_w - gap - 20.0).max(12.0);
+                    let draw_tw = measured.min(max_tw);
+                    let total = icon_w + gap + draw_tw;
+                    let sx = control.x + ((control.width - total) * 0.5).floor();
+                    canvas.glyph(
+                        rect(sx, control.y, icon_w, control.height),
+                        glyph,
+                        14.0,
+                        ink,
+                    );
+                    lbl.draw(
+                        canvas,
+                        rect(sx + icon_w + gap, control.y, draw_tw, control.height),
+                    );
+                });
+            } else {
+                button(
+                    canvas,
+                    control,
+                    Button {
+                        leading: Some(glyph),
+                        glyph_size: Some(14.0),
+                        state: action_state,
+                        ..Button::new(action_id, text, ButtonVariant::Tonal)
+                    },
+                );
+            }
+        }
         Toggle => toggle(
             canvas,
             &id,
@@ -1646,11 +1755,27 @@ fn sidebar(
     height: f32,
 ) {
     let reduced_motion = !config.shell.animation.enabled;
+    let m3 = is_m3_expressive(canvas.theme);
+    let win_r = if m3 {
+        scaled_r(config, 16.0).min(28.0)
+    } else {
+        scaled_r(config, 12.0)
+    };
+    let item_r = if m3 {
+        RAIL_ITEM_HEIGHT * 0.5
+    } else {
+        scaled_r(config, 8.0)
+    };
     let rail_y = HEADER_HEIGHT + 1.0;
     let rail_h = (height - rail_y).max(160.0);
     canvas.frame(
         rect(0.0, rail_y, SETTINGS_RAIL_WIDTH, rail_h),
-        scaled_radii(config, 0.0, 0.0, 0.0, 12.0),
+        Radii {
+            tl: 0.0,
+            tr: 0.0,
+            br: 0.0,
+            bl: win_r,
+        },
         canvas.color(ColorRole::SurfaceContainerLow),
         None,
     );
@@ -1681,7 +1806,7 @@ fn sidebar(
                 ControlState::default(),
                 None,
             );
-            canvas.rect(ind_area, scaled_r(config, 8.0), active_colors.fill);
+            canvas.rect(ind_area, item_r, active_colors.fill);
         }
         let mut y = viewport.y + 4.0 - offset;
         for slot in sidebar_slots() {
@@ -1717,7 +1842,7 @@ fn sidebar(
                     if (selected && glide_y.is_none())
                         || (!selected && (ctrl.hovered || ctrl.focused))
                     {
-                        canvas.rect(area, scaled_r(config, 8.0), colors.fill);
+                        canvas.rect(area, item_r, colors.fill);
                     }
                     canvas.glyph(
                         rect(area.x + 10.0, area.y, 17.0, area.height),
@@ -1776,12 +1901,23 @@ fn header(
     advanced: bool,
     width: f32,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
+    let win_r = if m3 {
+        scaled_r(config, 16.0).min(28.0)
+    } else {
+        scaled_r(config, 12.0)
+    };
     let on = canvas.color(ColorRole::OnSurface);
     let muted = canvas.color(ColorRole::OnSurfaceVariant);
     let primary = canvas.color(ColorRole::Primary);
     canvas.frame(
         rect(0.0, 0.0, width, HEADER_HEIGHT),
-        scaled_radii(config, 12.0, 12.0, 0.0, 0.0),
+        Radii {
+            tl: win_r,
+            tr: win_r,
+            br: 0.0,
+            bl: 0.0,
+        },
         canvas.color(ColorRole::SurfaceContainerLow),
         None,
     );
@@ -1805,6 +1941,8 @@ fn header(
         Button {
             leading: Some("dots-vertical"),
             glyph_size: Some(14.0),
+            radii: m3.then_some(Radii::uniform(16.0)),
+            border: m3.then_some(false),
             state: ControlState {
                 pressed: extras.menu_open,
                 ..state.control_state("menu")
@@ -1819,6 +1957,8 @@ fn header(
             Button {
                 leading: Some("x"),
                 glyph_size: Some(14.0),
+                radii: m3.then_some(Radii::uniform(16.0)),
+                border: m3.then_some(false),
                 state: state.control_state("close"),
                 ..Button::new("close", "", ButtonVariant::Tonal)
             },
@@ -1873,7 +2013,15 @@ fn header(
         },
         extras.now_ms,
     );
-    Separator::new(Axis::Horizontal).draw(canvas, rect(0.0, HEADER_HEIGHT, width, 1.0));
+    if m3 {
+        canvas.rect(
+            rect(0.0, HEADER_HEIGHT, width, 1.0),
+            0.0,
+            canvas.color(ColorRole::OutlineVariant).multiply_alpha(0.22),
+        );
+    } else {
+        Separator::new(Axis::Horizontal).draw(canvas, rect(0.0, HEADER_HEIGHT, width, 1.0));
+    }
 }
 
 pub fn settings_window_size(monitor_w: u32, monitor_h: u32) -> (u32, u32) {
@@ -2117,12 +2265,9 @@ pub fn render_settings_parity_with_extras(
     let offset = state
         .content_scroll
         .clamp(0.0, (extent - layout.viewport.height).max(0.0));
-    surface((width, height), palette, Vec::new(), |canvas| {
-        canvas.theme.button_borders = config.shell.button_borders;
-        canvas.theme.input_borders = config.shell.input_borders;
-        canvas.theme.card_borders = config.shell.card_borders;
-        canvas.theme.popup_borders = config.shell.popup_borders;
-        canvas.theme.corner_radius_scale = config.shell.corner_radius_scale;
+    let theme = control_theme_from_config(config);
+    let m3 = is_m3_expressive(theme);
+    surface_with_theme((width, height), palette, theme, Vec::new(), |canvas| {
         let base = canvas.color(ColorRole::Surface).multiply_alpha(
             if config.shell.settings_window_translucent {
                 0.88
@@ -2130,25 +2275,46 @@ pub fn render_settings_parity_with_extras(
                 1.0
             },
         );
-        let win_radii = Radii::uniform(scaled_r(config, 12.0));
+        let win_r = if m3 {
+            scaled_r(config, 16.0).min(28.0)
+        } else {
+            scaled_r(config, 12.0)
+        };
+        let win_radii = Radii::uniform(win_r);
         canvas.frame(
             rect(0.0, 0.0, w, h),
             win_radii,
             base,
-            Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
+            canvas
+                .theme
+                .popup_borders
+                .then(|| (canvas.color(ColorRole::OutlineVariant), 1.0)),
         );
         header(canvas, state, extras, config, layout.advanced, w);
         let bar = format!("Bar: {}", layout.bar_name);
         sidebar(canvas, config, state, extras, layout.tab, &bar, h);
-        Separator::new(Axis::Vertical).draw(
-            canvas,
-            rect(
-                SETTINGS_RAIL_WIDTH,
-                HEADER_HEIGHT + 1.0,
-                1.0,
-                (h - HEADER_HEIGHT - 1.0).max(160.0),
-            ),
-        );
+        if m3 {
+            canvas.rect(
+                rect(
+                    SETTINGS_RAIL_WIDTH,
+                    HEADER_HEIGHT + 1.0,
+                    1.0,
+                    (h - HEADER_HEIGHT - 1.0).max(160.0),
+                ),
+                0.0,
+                canvas.color(ColorRole::OutlineVariant).multiply_alpha(0.22),
+            );
+        } else {
+            Separator::new(Axis::Vertical).draw(
+                canvas,
+                rect(
+                    SETTINGS_RAIL_WIDTH,
+                    HEADER_HEIGHT + 1.0,
+                    1.0,
+                    (h - HEADER_HEIGHT - 1.0).max(160.0),
+                ),
+            );
+        }
         let primary = canvas.color(ColorRole::Primary);
         let content_opacity = (1.0 - extras.content_fade.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let content_clip = rect(
@@ -2193,10 +2359,19 @@ pub fn render_settings_parity_with_extras(
                 let badge = rect(layout.viewport.x, 75.0, 32.0, 32.0);
                 canvas.rect(
                     badge,
-                    scaled_r(config, 8.0),
+                    if m3 { 16.0 } else { scaled_r(config, 8.0) },
                     canvas.color(ColorRole::PrimaryContainer),
                 );
-                canvas.glyph(badge, icon, 18.0, primary);
+                canvas.glyph(
+                    badge,
+                    icon,
+                    18.0,
+                    if m3 {
+                        canvas.color(ColorRole::OnPrimaryContainer)
+                    } else {
+                        primary
+                    },
+                );
                 let title_w = if has_tab_overrides {
                     (w - layout.viewport.x - 180.0).max(180.0)
                 } else {
@@ -2217,6 +2392,8 @@ pub fn render_settings_parity_with_extras(
                         Button {
                             leading: Some("refresh"),
                             glyph_size: Some(14.0),
+                            radii: m3.then_some(Radii::uniform(17.0)),
+                            border: m3.then_some(false),
                             state: state.control_state("reset-page"),
                             ..Button::new("reset-page", "Reset Page", ButtonVariant::Tonal)
                         },
@@ -2235,11 +2412,13 @@ pub fn render_settings_parity_with_extras(
                         };
                         let paint = variant.colors(canvas.palette, canvas.theme, ctrl, None);
                         let area = rect(x, 120.0, pill_w, 34.0);
+                        let sub_r = if m3 { 17.0 } else { scaled_r(config, 8.0) };
                         canvas.frame(
                             area,
-                            Radii::uniform(scaled_r(config, 8.0)),
+                            Radii::uniform(sub_r),
                             paint.fill,
-                            Some((paint.border, paint.border_width)),
+                            (paint.border_width > 0.0)
+                                .then_some((paint.border, paint.border_width)),
                         );
                         label(group_title, 12.5, paint.content, 500, TextAlign::Center)
                             .draw(canvas, area);
@@ -2247,8 +2426,14 @@ pub fn render_settings_parity_with_extras(
                         x += pill_w + 6.0;
                     }
                 }
-                let card_r = scaled_r(config, 10.0);
-                let divider_col = canvas.color(ColorRole::OutlineVariant).multiply_alpha(0.45);
+                let card_r = if m3 {
+                    scaled_r(config, 14.0).min(24.0)
+                } else {
+                    scaled_r(config, 10.0)
+                };
+                let divider_col = canvas
+                    .color(ColorRole::OutlineVariant)
+                    .multiply_alpha(if m3 { 0.25 } else { 0.45 });
                 canvas.clipped(layout.viewport, 0.0, |canvas| {
                     let mut y = layout.viewport.y + 8.0 - offset;
                     for (group, heading) in layout.heads.iter().enumerate() {
@@ -2257,15 +2442,7 @@ pub fn render_settings_parity_with_extras(
                         if area.y + area.height > layout.viewport.y
                             && area.y < layout.viewport.y + layout.viewport.height
                         {
-                            if canvas.theme.card_borders {
-                                frame(canvas, area, card_r, ColorRole::SurfaceContainerLow);
-                            } else {
-                                canvas.rect(
-                                    area,
-                                    card_r,
-                                    canvas.color(ColorRole::SurfaceContainerLow),
-                                );
-                            }
+                            card_frame(canvas, area, card_r, ColorRole::SurfaceContainerLow);
                             let id = format!("group:{group}");
                             let header_h = if group_is_expanded(&layout, state, group) {
                                 CARD_HEADER_HEIGHT
@@ -2427,13 +2604,20 @@ fn draw_header_menu_popup(
     width: f32,
     interactive: bool,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
     let menu = rect(width - 236.0, 56.0, 220.0, 128.0);
-    frame(
-        canvas,
-        menu,
-        scaled_r(config, 10.0),
-        ColorRole::SurfaceContainerHigh,
-    );
+    let menu_r = if m3 { 18.0 } else { scaled_r(config, 10.0) };
+    if m3 {
+        let shadow_ops = shadow(
+            canvas.palette.0,
+            menu,
+            menu_r,
+            ShadowStyle::default(),
+            m3_shadow_opacity(canvas.palette.0),
+        );
+        canvas.ops.extend(shadow_ops);
+    }
+    popup_frame(canvas, menu, menu_r, ColorRole::SurfaceContainerHigh);
     let expand_label = if config.shell.settings_expand_all_groups {
         "Collapse All"
     } else {
@@ -2465,6 +2649,8 @@ fn draw_header_menu_popup(
                 leading: Some(icon),
                 glyph_size: Some(15.0),
                 align: TextAlign::Start,
+                radii: m3.then_some(Radii::uniform(12.0)),
+                border: m3.then_some(false),
                 state: ControlState {
                     disabled: !interactive,
                     ..state.control_state(id)
@@ -2483,6 +2669,7 @@ fn draw_subview_header(
     icon: &str,
     width: f32,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
     let primary = canvas.color(ColorRole::Primary);
     let left = SETTINGS_RAIL_WIDTH + 24.0;
     button(
@@ -2491,6 +2678,8 @@ fn draw_subview_header(
         Button {
             leading: Some("chevron-left"),
             glyph_size: Some(16.0),
+            radii: m3.then_some(Radii::uniform(17.0)),
+            border: m3.then_some(false),
             state: state.control_state(back_id),
             ..Button::new(back_id, "Back", ButtonVariant::Tonal)
         },
@@ -2553,20 +2742,24 @@ fn draw_palette_inspector_subview(
         ("m3Hover", ColorRole::Hover),
         ("m3Shadow", ColorRole::Shadow),
     ];
-    let card_r = scaled_r(config, 10.0);
-    let swatch_r = scaled_r(config, 6.0);
+    let m3 = is_m3_expressive(canvas.theme);
+    let card_r = if m3 { 16.0 } else { scaled_r(config, 10.0) };
+    let swatch_r = if m3 { 14.0 } else { scaled_r(config, 6.0) };
     canvas.clipped(viewport, 0.0, |canvas| {
         let mut y = viewport.y + 8.0 - offset;
         for (name, role) in tokens {
             let row = rect(viewport.x, y, viewport.width, 46.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
                 let c = canvas.color(role);
-                frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
+                card_frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
                 canvas.frame(
                     rect(row.x + 12.0, row.y + 9.0, 28.0, 28.0),
                     Radii::uniform(swatch_r),
                     c,
-                    Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
+                    canvas
+                        .theme
+                        .card_borders
+                        .then(|| (canvas.color(ColorRole::OutlineVariant), 1.0)),
                 );
                 label(
                     name,
@@ -2605,17 +2798,21 @@ fn draw_hooks_subview(
     width: f32,
 ) {
     draw_subview_header(canvas, state, "subview:back", "Hooks", "link", width);
+    let m3 = is_m3_expressive(canvas.theme);
     button(
         canvas,
         rect(width - 148.0, 74.0, 120.0, 34.0),
         Button {
             leading: Some("plus"),
             glyph_size: Some(14.0),
+            radii: m3.then_some(Radii::uniform(17.0)),
+            border: m3.then_some(false),
             state: state.control_state("hook:add"),
             ..Button::new("hook:add", "Add Hook", ButtonVariant::Primary)
         },
     );
-    let card_r = scaled_r(config, 10.0);
+    let card_r = if m3 { 16.0 } else { scaled_r(config, 10.0) };
+    let card_role = ColorRole::SurfaceContainerLow;
     canvas.clipped(viewport, 0.0, |canvas| {
         let mut y = viewport.y + 8.0 - offset;
         let mut idx = 0usize;
@@ -2623,7 +2820,7 @@ fn draw_hooks_subview(
             for cmd in cmds {
                 let row = rect(viewport.x, y, viewport.width, 60.0);
                 if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                    frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
+                    card_frame(canvas, row, card_r, card_role);
                     label(
                         kind.as_str(),
                         13.0,
@@ -2656,6 +2853,8 @@ fn draw_hooks_subview(
                         Button {
                             leading: Some("trash"),
                             glyph_size: Some(14.0),
+                            radii: m3.then_some(Radii::uniform(16.0)),
+                            border: m3.then_some(false),
                             state: state.control_state(&rm_id),
                             ..Button::new(&rm_id, "", ButtonVariant::Ghost)
                         },
@@ -2667,7 +2866,7 @@ fn draw_hooks_subview(
         }
         if idx == 0 {
             let empty = rect(viewport.x, y, viewport.width, 64.0);
-            frame(canvas, empty, card_r, ColorRole::SurfaceContainerLow);
+            card_frame(canvas, empty, card_r, card_role);
             label(
                 "No hooks configured. Add a hook command for shell events.",
                 13.0,
@@ -2696,12 +2895,14 @@ fn draw_plugins_subview(
         "puzzle",
         width,
     );
-    let card_r = scaled_r(config, 10.0);
+    let m3 = is_m3_expressive(canvas.theme);
+    let card_r = if m3 { 16.0 } else { scaled_r(config, 10.0) };
+    let card_role = ColorRole::SurfaceContainerLow;
     canvas.clipped(viewport, 0.0, |canvas| {
         let mut y = viewport.y + 8.0 - offset;
         if config.plugins.enabled.is_empty() {
             let empty = rect(viewport.x, y, viewport.width, 64.0);
-            frame(canvas, empty, card_r, ColorRole::SurfaceContainerLow);
+            card_frame(canvas, empty, card_r, card_role);
             label(
                 "No local plugins enabled. Use kaze-shell plugin enable <id> to enable one.",
                 13.0,
@@ -2715,7 +2916,7 @@ fn draw_plugins_subview(
         for plugin_id in &config.plugins.enabled {
             let row = rect(viewport.x, y, viewport.width, 56.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
+                card_frame(canvas, row, card_r, card_role);
                 label(
                     plugin_id,
                     14.0,
@@ -2771,12 +2972,15 @@ fn draw_widget_inspector_subview(
         "widgets",
         width,
     );
+    let m3 = is_m3_expressive(canvas.theme);
     button(
         canvas,
         rect(width - 148.0, 74.0, 120.0, 34.0),
         Button {
             leading: Some("refresh"),
             glyph_size: Some(14.0),
+            radii: m3.then_some(Radii::uniform(17.0)),
+            border: m3.then_some(false),
             state: state.control_state("widget-inspector:reset"),
             ..Button::new("widget-inspector:reset", "Reset", ButtonVariant::Tonal)
         },
@@ -2786,15 +2990,20 @@ fn draw_widget_inspector_subview(
         .get(widget_name)
         .is_none_or(|widget| widget.get_bool("enabled", true));
     let fields = widget_inspector_fields(config, widget_name);
-    let card_r = scaled_r(config, 10.0);
-    let ctrl_r = scaled_r(config, 6.0);
+    let card_r = if m3 { 16.0 } else { scaled_r(config, 10.0) };
+    let card_role = ColorRole::SurfaceContainerLow;
+    let ctrl_r = if m3 {
+        pill_radius(canvas.theme, 38.0, 6.0)
+    } else {
+        scaled_r(config, 6.0)
+    };
     canvas.clipped(viewport, 0.0, |canvas| {
         let mut y = viewport.y + 8.0 - offset;
         let enable_row = rect(viewport.x, y, viewport.width, 52.0);
         if enable_row.y + enable_row.height > viewport.y
             && enable_row.y < viewport.y + viewport.height
         {
-            frame(canvas, enable_row, card_r, ColorRole::SurfaceContainerLow);
+            card_frame(canvas, enable_row, card_r, card_role);
             label(
                 "Enabled",
                 14.0,
@@ -2826,7 +3035,7 @@ fn draw_widget_inspector_subview(
             }
             let row = rect(viewport.x, y, viewport.width, 52.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
+                card_frame(canvas, row, card_r, card_role);
                 label(
                     &key,
                     14.0,
@@ -2874,8 +3083,16 @@ fn draw_widget_inspector_subview(
                         } else if let Some(float_val) = num.as_f64() {
                             let formatted = format_widget_float(float_val);
                             let side = 34.0;
-                            let rule = 1.0;
-                            canvas.rect(bounds, ctrl_r, canvas.color(ColorRole::SurfaceContainer));
+                            let rule = if m3 { 0.0 } else { 1.0 };
+                            canvas.rect(
+                                bounds,
+                                ctrl_r,
+                                canvas.color(if m3 {
+                                    ColorRole::SurfaceContainerHigh
+                                } else {
+                                    ColorRole::SurfaceContainer
+                                }),
+                            );
                             canvas.clipped(bounds, ctrl_r, |canvas| {
                                 button(
                                     canvas,
@@ -2885,6 +3102,7 @@ fn draw_widget_inspector_subview(
                                         glyph_size: Some(14.0),
                                         padding_x: Some(0.0),
                                         radii: Some(Radii::default()),
+                                        border: m3.then_some(false),
                                         state: state.control_state(&dec_id),
                                         ..Button::new(&dec_id, "", ButtonVariant::Tab)
                                     },
@@ -2902,23 +3120,26 @@ fn draw_widget_inspector_subview(
                                         glyph_size: Some(14.0),
                                         padding_x: Some(0.0),
                                         radii: Some(Radii::default()),
+                                        border: m3.then_some(false),
                                         state: state.control_state(&inc_id),
                                         ..Button::new(&inc_id, "", ButtonVariant::Tab)
                                     },
                                 );
-                                Separator::new(Axis::Vertical).draw(
-                                    canvas,
-                                    rect(bounds.x + side, bounds.y, rule, bounds.height),
-                                );
-                                Separator::new(Axis::Vertical).draw(
-                                    canvas,
-                                    rect(
-                                        bounds.x + bounds.width - side - rule,
-                                        bounds.y,
-                                        rule,
-                                        bounds.height,
-                                    ),
-                                );
+                                if !m3 {
+                                    Separator::new(Axis::Vertical).draw(
+                                        canvas,
+                                        rect(bounds.x + side, bounds.y, rule, bounds.height),
+                                    );
+                                    Separator::new(Axis::Vertical).draw(
+                                        canvas,
+                                        rect(
+                                            bounds.x + bounds.width - side - rule,
+                                            bounds.y,
+                                            rule,
+                                            bounds.height,
+                                        ),
+                                    );
+                                }
                                 let middle = rect(
                                     bounds.x + side + rule,
                                     bounds.y,

@@ -5,7 +5,8 @@ local seq = 0
 
 local function ensure_seed()
     if not seeded then
-        math.randomseed(os.time() + math.floor(os.clock() * 1000000))
+        local addr = tonumber(tostring({}):match("0x(%x+)"), 16) or 0
+        math.randomseed(os.time() + math.floor(os.clock() * 1000000) + addr)
         seeded = true
     end
 end
@@ -74,12 +75,15 @@ function M.env_entry(key, value)
 end
 
 function M.read_env_entry(contents, key)
-    local value = ("\n" .. contents):match("\n" .. key .. '="([^\n]*)"\n')
+    if type(contents) ~= "string" then
+        return nil
+    end
+    local value = ("\n" .. contents .. "\n"):match("\n" .. key .. '="([^\n]*)"\n')
     return value and value:gsub('\\(["\\])', '%1')
 end
 
 function M.command_exists(bin)
-    return os.execute("command -v " .. M.shell_quote(bin) .. " >/dev/null 2>&1")
+    return os.execute("command -v -- " .. M.shell_quote(bin) .. " >/dev/null 2>&1")
 end
 
 function M.utf8_locale()
@@ -149,7 +153,7 @@ function M.mkdir_p(dir)
     if not dir or dir == "" or dir == "." then
         return true
     end
-    local ok, why, code = os.execute("mkdir -p " .. M.shell_quote(dir))
+    local ok, why, code = os.execute("mkdir -p -- " .. M.shell_quote(dir))
     if not ok then
         error(string.format("mkdir -p %s failed (%s: %s)", dir, tostring(why), tostring(code)))
     end

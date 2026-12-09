@@ -166,11 +166,28 @@ impl LauncherPanel {
         std::mem::take(&mut self.pending_category_step)
     }
     pub fn scroll_pixels(&mut self, delta_px: f32, viewport_h: f32, content_h: f32) -> bool {
-        if !delta_px.is_finite() || delta_px == 0.0 {
+        if !delta_px.is_finite()
+            || delta_px == 0.0
+            || !viewport_h.is_finite()
+            || !content_h.is_finite()
+        {
             return false;
         }
+        if !self.pixel_scroll.is_finite() {
+            self.pixel_scroll = 0.0;
+        }
         let max_scroll = (content_h - viewport_h).max(0.0);
-        let next = (self.pixel_scroll + delta_px).clamp(0.0, max_scroll);
+        if !max_scroll.is_finite() {
+            return false;
+        }
+        let raw = self.pixel_scroll + delta_px;
+        let next = if raw.is_finite() {
+            raw.clamp(0.0, max_scroll)
+        } else if delta_px > 0.0 {
+            max_scroll
+        } else {
+            0.0
+        };
         let changed = (next - self.pixel_scroll).abs() > 1e-4;
         self.pixel_scroll = next;
         changed
@@ -246,7 +263,9 @@ impl LauncherPanel {
     }
     pub fn search(&mut self, query: impl Into<String>) {
         self.query = query.into();
+        self.preedit.clear();
         self.text_input.set_value(self.query.clone());
+        self.text_input.set_preedit("");
         self.cursor = self.query.chars().count();
         self.selected = 0;
         self.scroll_offset = 0;
@@ -257,6 +276,7 @@ impl LauncherPanel {
         self.query.clear();
         self.preedit.clear();
         self.text_input.set_value("");
+        self.text_input.set_preedit("");
         self.clipboard_output = None;
         self.pending_context_menu = None;
         self.pending_category_step = 0;
@@ -269,90 +289,6 @@ impl LauncherPanel {
         self.pre_scored_query = None;
         self.filter();
     }
-    fn byte_index_at_char(&self, char_pos: usize) -> usize {
-        self.query
-            .char_indices()
-            .nth(char_pos)
-            .map_or(self.query.len(), |(idx, _)| idx)
-    }
-    fn insert_text(&mut self, text: &str) {
-        let count = self.query.chars().count();
-        self.cursor = self.cursor.min(count);
-        let idx = self.byte_index_at_char(self.cursor);
-        self.query.insert_str(idx, text);
-        self.cursor += text.chars().count();
-        let byte = self.byte_index_at_char(self.cursor);
-        self.text_input.set_value(self.query.clone());
-        self.text_input.set_selection(byte, byte);
-        self.selected = 0;
-        self.scroll_offset = 0;
-        self.pixel_scroll = 0.0;
-        self.filter();
-    }
-    fn delete_prev_char(&mut self) {
-        let count = self.query.chars().count();
-        self.cursor = self.cursor.min(count);
-        if self.cursor == 0 {
-            return;
-        }
-        let start = self.byte_index_at_char(self.cursor - 1);
-        let end = self.byte_index_at_char(self.cursor);
-        self.query.replace_range(start..end, "");
-        self.cursor -= 1;
-        let byte = self.byte_index_at_char(self.cursor);
-        self.text_input.set_value(self.query.clone());
-        self.text_input.set_selection(byte, byte);
-        self.selected = 0;
-        self.scroll_offset = 0;
-        self.pixel_scroll = 0.0;
-        self.filter();
-    }
-    fn delete_next_char(&mut self) {
-        let count = self.query.chars().count();
-        self.cursor = self.cursor.min(count);
-        if self.cursor >= count {
-            return;
-        }
-        let start = self.byte_index_at_char(self.cursor);
-        let end = self.byte_index_at_char(self.cursor + 1);
-        self.query.replace_range(start..end, "");
-        let byte = self.byte_index_at_char(self.cursor);
-        self.text_input.set_value(self.query.clone());
-        self.text_input.set_selection(byte, byte);
-        self.filter();
-    }
-    fn delete_prev_word(&mut self) {
-        let chars: Vec<char> = self.query.chars().collect();
-        let mut pos = self.cursor.min(chars.len());
-        while pos > 0 && chars[pos - 1].is_whitespace() {
-            pos -= 1;
-        }
-        while pos > 0 && !chars[pos - 1].is_whitespace() {
-            pos -= 1;
-        }
-        let start = self.byte_index_at_char(pos);
-        let end = self.byte_index_at_char(self.cursor.min(chars.len()));
-        self.query.replace_range(start..end, "");
-        self.cursor = pos;
-        let byte = self.byte_index_at_char(self.cursor);
-        self.text_input.set_value(self.query.clone());
-        self.text_input.set_selection(byte, byte);
-        self.selected = 0;
-        self.scroll_offset = 0;
-        self.pixel_scroll = 0.0;
-        self.filter();
-    }
-    fn clear_to_cursor(&mut self) {
-        let end = self.byte_index_at_char(self.cursor.min(self.query.chars().count()));
-        self.query.replace_range(0..end, "");
-        self.cursor = 0;
-        self.text_input.set_value(self.query.clone());
-        self.text_input.set_selection(0, 0);
-        self.selected = 0;
-        self.scroll_offset = 0;
-        self.pixel_scroll = 0.0;
-        self.filter();
-    }
     fn sync_viewport(&mut self) {
         let cols = self.columns.max(1);
         let vis_rows = self.max_visible_rows();
@@ -360,10 +296,13 @@ impl LauncherPanel {
         let max_offset = self.results.len().saturating_sub(page);
         self.scroll_offset = self.scroll_offset.min(max_offset);
         if self.selected < self.scroll_offset {
-            self.scroll_offset = (self.selected / cols) * cols;
+            self.scroll_offset = (self.selected / cols).saturating_mul(cols);
         } else if self.selected >= self.scroll_offset.saturating_add(page) {
             let sel_row = self.selected / cols;
-            self.scroll_offset = sel_row.saturating_add(1).saturating_sub(vis_rows) * cols;
+            self.scroll_offset = sel_row
+                .saturating_add(1)
+                .saturating_sub(vis_rows)
+                .saturating_mul(cols);
         }
         self.scroll_offset = self.scroll_offset.min(max_offset);
     }
@@ -449,18 +388,16 @@ impl LauncherPanel {
         let vis_rows = self.max_visible_rows();
         let page = vis_rows.saturating_mul(cols);
         let max_offset = self.results.len().saturating_sub(page);
-        let step = amount.saturating_mul(cols as isize);
-        self.scroll_offset = if step < 0 {
-            self.scroll_offset.saturating_sub(step.unsigned_abs())
+        let step = amount.unsigned_abs().saturating_mul(cols);
+        self.scroll_offset = if amount < 0 {
+            self.scroll_offset.saturating_sub(step)
         } else {
-            self.scroll_offset
-                .saturating_add(step as usize)
-                .min(max_offset)
+            self.scroll_offset.saturating_add(step).min(max_offset)
         };
         if self.selected < self.scroll_offset {
             self.selected = self.scroll_offset;
         } else if self.selected >= self.scroll_offset.saturating_add(page) {
-            self.selected = self.scroll_offset + page - 1;
+            self.selected = self.scroll_offset.saturating_add(page).saturating_sub(1);
         }
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
@@ -509,25 +446,23 @@ impl LauncherPanel {
                     end += 1;
                 }
                 if start < end {
-                    self.query.replace_range(start..end, "");
-                    self.cursor = self.query[..start].chars().count();
-                    self.text_input.set_value(self.query.clone());
-                    self.text_input.set_selection(start, start);
-                    self.selected = 0;
-                    self.scroll_offset = 0;
-                    self.pixel_scroll = 0.0;
-                    self.filter();
+                    self.preedit.clear();
+                    self.text_input.set_preedit("");
+                    self.text_input.set_selection(start, end);
+                    self.edit_text_key(TextKey::Backspace, TextModifiers::default());
                 }
                 None
             }
             InputEvent::TextInput(kaze_ui::input::TextEvent::Paste(text)) => {
                 self.preedit.clear();
+                self.text_input.set_preedit("");
                 self.edit_text_key(TextKey::Paste(text), TextModifiers::default());
                 None
             }
             InputEvent::TextInput(kaze_ui::input::TextEvent::Commit(text)) => {
                 self.preedit.clear();
-                self.insert_text(text);
+                self.text_input.set_preedit("");
+                self.edit_text_key(TextKey::Text(text), TextModifiers::default());
                 None
             }
             InputEvent::KeyPress { key, modifiers } => {
@@ -560,18 +495,26 @@ impl LauncherPanel {
                         }
                     }
                     "x" | "X" if modifiers.control => {
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
                         self.edit_text_key(TextKey::Cut, mods);
                         None
                     }
                     "z" | "Z" if modifiers.control && modifiers.shift => {
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
                         self.edit_text_key(TextKey::Redo, mods);
                         None
                     }
                     "z" | "Z" if modifiers.control => {
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
                         self.edit_text_key(TextKey::Undo, mods);
                         None
                     }
                     "y" | "Y" if modifiers.control => {
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
                         self.edit_text_key(TextKey::Redo, mods);
                         None
                     }
@@ -591,11 +534,39 @@ impl LauncherPanel {
                         None
                     }
                     "u" | "U" if modifiers.control => {
-                        self.clear_to_cursor();
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
+                        let cur = self.text_input.cursor();
+                        if cur > 0 {
+                            if cur == self.text_input.value().len()
+                                && self.text_input.selection().is_none()
+                            {
+                                self.text_input.enabled = true;
+                                self.text_input.focus(true, 0);
+                                if self.text_input.clear(0) {
+                                    self.sync_from_text_input();
+                                    self.selected = 0;
+                                    self.scroll_offset = 0;
+                                    self.pixel_scroll = 0.0;
+                                    self.filter();
+                                }
+                            } else {
+                                self.text_input.set_selection(0, cur);
+                                self.edit_text_key(TextKey::Backspace, TextModifiers::default());
+                            }
+                        }
                         None
                     }
                     "w" | "W" if modifiers.control => {
-                        self.delete_prev_word();
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
+                        self.edit_text_key(
+                            TextKey::Backspace,
+                            TextModifiers {
+                                ctrl: true,
+                                ..TextModifiers::default()
+                            },
+                        );
                         None
                     }
                     "n" | "N" if modifiers.control => {
@@ -617,33 +588,29 @@ impl LauncherPanel {
                     "ArrowLeft" | "Left" => {
                         if cols > 1 && !modifiers.control && !modifiers.shift {
                             self.move_selection(self.selected.saturating_sub(1));
-                        } else if modifiers.control || modifiers.shift {
-                            self.edit_text_key(TextKey::Left, mods);
                         } else {
-                            self.cursor = self.cursor.saturating_sub(1);
-                            let byte = self.byte_index_at_char(self.cursor);
-                            self.text_input.set_selection(byte, byte);
+                            self.edit_text_key(TextKey::Left, mods);
                         }
                         None
                     }
                     "ArrowRight" | "Right" => {
                         if cols > 1 && !modifiers.control && !modifiers.shift {
                             self.move_selection(self.selected.saturating_add(1));
-                        } else if modifiers.control || modifiers.shift {
-                            self.edit_text_key(TextKey::Right, mods);
                         } else {
-                            self.cursor = (self.cursor + 1).min(self.query.chars().count());
-                            let byte = self.byte_index_at_char(self.cursor);
-                            self.text_input.set_selection(byte, byte);
+                            self.edit_text_key(TextKey::Right, mods);
                         }
                         None
                     }
                     "PageDown" | "Next" => {
-                        self.move_selection(self.selected.saturating_add(vis_rows * cols));
+                        self.move_selection(
+                            self.selected.saturating_add(vis_rows.saturating_mul(cols)),
+                        );
                         None
                     }
                     "PageUp" | "Prior" => {
-                        self.move_selection(self.selected.saturating_sub(vis_rows * cols));
+                        self.move_selection(
+                            self.selected.saturating_sub(vis_rows.saturating_mul(cols)),
+                        );
                         None
                     }
                     "Home" => {
@@ -663,15 +630,15 @@ impl LauncherPanel {
                         None
                     }
                     "Tab" if modifiers.control && modifiers.shift => {
-                        self.pending_category_step -= 1;
+                        self.pending_category_step = self.pending_category_step.saturating_sub(1);
                         None
                     }
                     "Tab" if modifiers.control => {
-                        self.pending_category_step += 1;
+                        self.pending_category_step = self.pending_category_step.saturating_add(1);
                         None
                     }
                     "ISO_Left_Tab" if modifiers.control => {
-                        self.pending_category_step -= 1;
+                        self.pending_category_step = self.pending_category_step.saturating_sub(1);
                         None
                     }
                     "Tab" if modifiers.shift => {
@@ -687,21 +654,15 @@ impl LauncherPanel {
                         None
                     }
                     "Backspace" | "BackSpace" => {
-                        if modifiers.control {
-                            self.delete_prev_word();
-                        } else if self.text_input.selection().is_some() {
-                            self.edit_text_key(TextKey::Backspace, mods);
-                        } else {
-                            self.delete_prev_char();
-                        }
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
+                        self.edit_text_key(TextKey::Backspace, mods);
                         None
                     }
                     "Delete" => {
-                        if modifiers.control || self.text_input.selection().is_some() {
-                            self.edit_text_key(TextKey::Delete, mods);
-                        } else {
-                            self.delete_next_char();
-                        }
+                        self.preedit.clear();
+                        self.text_input.set_preedit("");
+                        self.edit_text_key(TextKey::Delete, mods);
                         None
                     }
                     "Enter" | "Return" | "KP_Enter" if modifiers.control && !modifiers.shift => {
@@ -747,41 +708,51 @@ impl LauncherPanel {
     ) -> Option<LauncherAction> {
         activation.map(|_| LauncherAction::Activate(result.id.clone()))
     }
-    pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> Option<LauncherAction> {
+    fn pointer_row_index(&self, point: Point, bounds: Rect) -> Option<usize> {
         let list_y = bounds.y + LIST_TOP;
+        if !point.x.is_finite()
+            || !point.y.is_finite()
+            || !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || point.x < bounds.x
+            || point.x >= bounds.x + bounds.width
+            || point.y < list_y
+            || point.y >= bounds.y + bounds.height
+        {
+            return None;
+        }
         let vis_rows = self.max_visible_rows();
+        let index = self
+            .scroll_offset
+            .saturating_add(((point.y - list_y) / ROW_HEIGHT) as usize);
+        (index < self.results.len() && index < self.scroll_offset.saturating_add(vis_rows))
+            .then_some(index)
+    }
+    pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> Option<LauncherAction> {
         match event {
             InputEvent::Move(p) => {
                 if self.ignore_mouse {
                     return None;
                 }
-                self.hovered = if p.y >= list_y {
-                    Some(self.scroll_offset + ((p.y - list_y) / ROW_HEIGHT) as usize)
-                        .filter(|i| *i < self.results.len() && *i < self.scroll_offset + vis_rows)
-                } else {
-                    None
-                };
+                self.hovered = self.pointer_row_index(p, bounds);
+                None
+            }
+            InputEvent::Leave => {
+                self.hovered = None;
                 None
             }
             InputEvent::Scroll { .. } => None,
-            InputEvent::Press { position, button }
-                if (button == 1 || button == 0x110) && position.y >= list_y =>
-            {
-                let index = self.scroll_offset + ((position.y - list_y) / ROW_HEIGHT) as usize;
-                if index < self.results.len() && index < self.scroll_offset + vis_rows {
-                    self.selected = index;
-                    self.results
-                        .get(index)
-                        .map(|item| LauncherAction::Activate(item.id.clone()))
-                } else {
-                    None
-                }
+            InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
+                let index = self.pointer_row_index(position, bounds)?;
+                self.selected = index;
+                self.results
+                    .get(index)
+                    .map(|item| LauncherAction::Activate(item.id.clone()))
             }
-            InputEvent::Press { position, button }
-                if (button == 3 || button == 0x111) && position.y >= list_y =>
-            {
-                let index = self.scroll_offset + ((position.y - list_y) / ROW_HEIGHT) as usize;
-                if index < self.results.len() && index < self.scroll_offset + vis_rows {
+            InputEvent::Press { position, button } if button == 3 || button == 0x111 => {
+                if let Some(index) = self.pointer_row_index(position, bounds) {
                     self.selected = index;
                     self.pending_context_menu = Some(index);
                 }
@@ -880,13 +851,12 @@ impl LauncherPanel {
             color: palette.primary,
             radius: 0.0,
         });
-        for (row, index) in (self.scroll_offset
-            ..self
-                .results
-                .len()
-                .min(self.scroll_offset + MAX_VISIBLE_ROWS))
-            .enumerate()
-        {
+        let end = self
+            .results
+            .len()
+            .min(self.scroll_offset.saturating_add(self.max_visible_rows()));
+        let start = self.scroll_offset.min(end);
+        for (row, index) in (start..end).enumerate() {
             let result = &self.results[index];
             let rect = Rect {
                 x: bounds.x + 12.0,
@@ -1343,5 +1313,177 @@ mod tests {
             panel.handle_input(&ctrl_return),
             Some(LauncherAction::ActivateSecondary("item-4".into()))
         );
+    }
+
+    #[test]
+    fn commit_edits_preserve_undo_redo_selection_and_clear_preedit() {
+        let mut panel = LauncherPanel::default();
+        let commit =
+            |text: &str| InputEvent::TextInput(kaze_ui::input::TextEvent::Commit(text.into()));
+        let preedit =
+            |text: &str| InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit(text.into()));
+        let ctrl = |key: &str| InputEvent::KeyPress {
+            key: key.into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        };
+        let ctrl_shift = |key: &str| InputEvent::KeyPress {
+            key: key.into(),
+            modifiers: Modifiers {
+                control: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        };
+
+        let _ = panel.handle_input(&preedit("he"));
+        let _ = panel.handle_input(&commit("hello"));
+        assert_eq!(panel.query(), "hello");
+        assert!(panel.preedit.is_empty());
+
+        let _ = panel.handle_input(&ctrl("z"));
+        assert_eq!(panel.query(), "");
+        let _ = panel.handle_input(&ctrl("y"));
+        assert_eq!(panel.query(), "hello");
+
+        let _ = panel.handle_input(&ctrl_shift("a"));
+        let _ = panel.handle_input(&commit("x"));
+        assert_eq!(panel.query(), "x");
+        let _ = panel.handle_input(&ctrl("z"));
+        assert_eq!(panel.query(), "hello");
+        let _ = panel.handle_input(&ctrl("e"));
+
+        let _ = panel.handle_input(&commit(" world"));
+        assert_eq!(panel.query(), "hello world");
+        let _ = panel.handle_input(&preedit("!"));
+        let _ = panel.handle_input(&ctrl("w"));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "hello ");
+        let _ = panel.handle_input(&ctrl("z"));
+        assert_eq!(panel.query(), "hello world");
+
+        let _ = panel.handle_input(&preedit("?"));
+        let _ = panel.handle_input(&ctrl("u"));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "");
+        let _ = panel.handle_input(&ctrl("z"));
+        assert_eq!(panel.query(), "hello world");
+
+        let _ = panel.handle_input(&preedit("p"));
+        let _ = panel.handle_input(&key("Backspace"));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "hello worl");
+
+        let _ = panel.handle_input(&preedit("q"));
+        let _ = panel.handle_input(&InputEvent::TextInput(kaze_ui::input::TextEvent::Paste(
+            "d".into(),
+        )));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "hello world");
+
+        let _ = panel.handle_input(&preedit("r"));
+        let _ = panel.handle_input(&InputEvent::TextInput(
+            kaze_ui::input::TextEvent::DeleteSurrounding {
+                before_bytes: 5,
+                after_bytes: 0,
+            },
+        ));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "hello ");
+        let _ = panel.handle_input(&preedit("u"));
+        let _ = panel.handle_input(&ctrl("z"));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "hello world");
+
+        let _ = panel.handle_input(&ctrl_shift("a"));
+        let _ = panel.handle_input(&key("ArrowLeft"));
+        assert_eq!(panel.cursor, 0);
+        let _ = panel.handle_input(&ctrl_shift("a"));
+        let _ = panel.handle_input(&preedit("c"));
+        let _ = panel.handle_input(&ctrl("x"));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "");
+        let _ = panel.handle_input(&preedit("y"));
+        let _ = panel.handle_input(&ctrl("z"));
+        assert!(panel.preedit.is_empty());
+        assert_eq!(panel.query(), "hello world");
+        panel.cursor = usize::MAX;
+        let _ = panel.handle_input(&key("ArrowRight"));
+        assert_eq!(panel.cursor, "hello world".chars().count());
+    }
+
+    #[test]
+    fn pointer_bounds_infinity_leave_and_visible_rows_are_safe() {
+        let mut panel = LauncherPanel {
+            visible_rows: 3,
+            ..LauncherPanel::default()
+        };
+        panel.set_results(results(10));
+        panel.scroll_offset = 1;
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        assert_eq!(
+            panel.handle_pointer(
+                InputEvent::Move(Point {
+                    x: 10.0,
+                    y: f32::INFINITY,
+                }),
+                bounds,
+            ),
+            None
+        );
+        assert_eq!(panel.hovered, None);
+        assert_eq!(
+            panel.handle_pointer(
+                InputEvent::Press {
+                    position: Point { x: -50.0, y: 70.0 },
+                    button: 1,
+                },
+                bounds,
+            ),
+            None
+        );
+        assert_eq!(
+            panel.handle_pointer(
+                InputEvent::Press {
+                    position: Point {
+                        x: 50.0,
+                        y: bounds.height + 20.0,
+                    },
+                    button: 1,
+                },
+                bounds,
+            ),
+            None
+        );
+        let _ = panel.handle_pointer(InputEvent::Move(Point { x: 50.0, y: 70.0 }), bounds);
+        assert_eq!(panel.hovered, Some(1));
+        let _ = panel.handle_pointer(InputEvent::Leave, bounds);
+        assert_eq!(panel.hovered, None);
+
+        let (_, draw) = panel.render(&ThemeStyle::dark_default(), bounds);
+        let result_hits = draw
+            .hit_regions
+            .iter()
+            .filter(|h| h.id.starts_with("result:"))
+            .count();
+        assert_eq!(result_hits, 3);
+
+        panel.columns = usize::MAX;
+        panel.scroll_offset = 1;
+        let _ = panel.handle_input(&InputEvent::Scroll {
+            position: Point::default(),
+            dx: 0.0,
+            dy: 1.0,
+        });
+        assert!(panel.scroll_offset <= 1);
+        assert!(!panel.scroll_pixels(f32::MAX, -f32::MAX, f32::MAX));
+        assert!(panel.pixel_scroll.is_finite());
     }
 }

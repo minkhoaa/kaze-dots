@@ -58,9 +58,31 @@ impl ViewTransform {
         }
     }
     pub fn clamp_pan(mut self, fitted: AnnotationRect, viewport: AnnotationRect) -> Self {
+        if !self.zoom.is_finite() || self.zoom <= 0.0 {
+            self.zoom = 1.0;
+        }
+        if !self.pan.x.is_finite() {
+            self.pan.x = 0.0;
+        }
+        if !self.pan.y.is_finite() {
+            self.pan.y = 0.0;
+        }
         let clamp = |origin: f64, length: f64, start: f64, extent: f64, pan: f64| {
+            if !origin.is_finite()
+                || !length.is_finite()
+                || !start.is_finite()
+                || !extent.is_finite()
+                || !pan.is_finite()
+            {
+                return 0.0;
+            }
+            let length = length.max(0.0);
+            let extent = extent.max(0.0);
             let visible = 64.0_f64.min(length).min(extent).max(0.0);
-            (origin + pan).clamp(start + visible - length, start + extent - visible) - origin
+            let lo = start + visible - length;
+            let hi = start + extent - visible;
+            let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            (origin + pan).clamp(min_v, max_v) - origin
         };
         self.pan.x = clamp(
             fitted.x,
@@ -85,7 +107,17 @@ pub fn fit_canvas(
     viewport: AnnotationRect,
     allow_upscale: bool,
 ) -> AnnotationRect {
-    if canvas.0 <= 0.0 || canvas.1 <= 0.0 {
+    if !canvas.0.is_finite()
+        || !canvas.1.is_finite()
+        || canvas.0 <= 0.0
+        || canvas.1 <= 0.0
+        || !viewport.x.is_finite()
+        || !viewport.y.is_finite()
+        || !viewport.width.is_finite()
+        || !viewport.height.is_finite()
+        || viewport.width <= 0.0
+        || viewport.height <= 0.0
+    {
         return AnnotationRect::default();
     }
     let mut scale = (viewport.width / canvas.0)

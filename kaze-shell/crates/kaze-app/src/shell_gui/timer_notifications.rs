@@ -9,6 +9,10 @@ pub(super) fn notification_history_store_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".local/state/kaze-shell/notification-history.json"))
 }
 
+fn duration_ceil_secs(d: Duration) -> u64 {
+    d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum FocusTimerState {
     #[default]
@@ -175,9 +179,31 @@ impl ShellGuiState {
             path: format!("notification.filter.{slug}.play_sound"),
             value: serde_json::Value::Bool(false),
         });
-        self.notifications
-            .items
-            .retain(|n| !n.data.app_name.trim().eq_ignore_ascii_case(&app_norm));
+        let mut removed_ids = HashSet::new();
+        self.notifications.items.retain(|n| {
+            let muted = n.data.app_name.trim().eq_ignore_ascii_case(&app_norm);
+            if muted {
+                removed_ids.insert(n.id);
+            }
+            !muted
+        });
+        if !removed_ids.is_empty() {
+            self.toast_paused_remaining
+                .retain(|id, _| !removed_ids.contains(id));
+            if self
+                .hovered_toast_id
+                .is_some_and(|id| removed_ids.contains(&id))
+            {
+                self.hovered_toast_id = None;
+            }
+            if self
+                .toast_reply_state
+                .as_ref()
+                .is_some_and(|(id, _, _)| removed_ids.contains(id))
+            {
+                self.toast_reply_state = None;
+            }
+        }
         self.mark_toast_dirty();
         self.mark_bar_dirty();
         self.mark_panel_dirty();
@@ -220,6 +246,7 @@ impl ShellGuiState {
     pub fn sync_notifications_from_backend(&mut self, services: &BackendServices) {
         let items: Vec<Notification> = services.notifications.all().iter().cloned().collect();
         let now = Instant::now();
+        let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
         for item in &items {
             if let Some(existing) = self
                 .notification_history
@@ -237,6 +264,7 @@ impl ShellGuiState {
             .filter(|item| {
                 !self.is_notification_app_muted(&item.data.app_name)
                     && (Some(item.id) == self.hovered_toast_id
+                        || Some(item.id) == replying
                         || self.toast_paused_remaining.contains_key(&item.id)
                         || item.expiry_time.is_none_or(|deadline| deadline > now))
             })
@@ -252,6 +280,22 @@ impl ShellGuiState {
             {
                 self.notifications.items.push(problem_notif);
             }
+        }
+        let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
+        self.toast_paused_remaining
+            .retain(|id, _| active_ids.contains(id));
+        if self
+            .hovered_toast_id
+            .is_some_and(|id| !active_ids.contains(&id))
+        {
+            self.hovered_toast_id = None;
+        }
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(id, _, _)| !active_ids.contains(id))
+        {
+            self.toast_reply_state = None;
         }
         self.notifications.dnd = services.notifications.dnd();
         self.control_center.dnd = self.notifications.dnd;
@@ -279,6 +323,18 @@ impl ShellGuiState {
         if self.notification_history.len() > 100 {
             let excess = self.notification_history.len() - 100;
             self.notification_history.drain(..excess);
+        }
+        if !self.cc_expanded_notifications.is_empty() || self.cc_reply_state.is_some() {
+            let valid_ids: HashSet<u32> = self.notification_history.iter().map(|n| n.id).collect();
+            self.cc_expanded_notifications
+                .retain(|id| valid_ids.contains(id));
+            if self
+                .cc_reply_state
+                .as_ref()
+                .is_some_and(|(id, _, _)| !valid_ids.contains(id))
+            {
+                self.cc_reply_state = None;
+            }
         }
     }
 
@@ -344,7 +400,25 @@ impl ShellGuiState {
         ttl: Duration,
     ) {
         self.notifications.items.retain(|item| item.id != id);
+        self.toast_paused_remaining.remove(&id);
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(nid, _, _)| *nid == id)
+        {
+            self.toast_reply_state = None;
+        }
+        if self
+            .cc_reply_state
+            .as_ref()
+            .is_some_and(|(nid, _, _)| *nid == id)
+        {
+            self.cc_reply_state = None;
+        }
         let now = Instant::now();
+        let received_wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
         let item = Notification {
             id,
             data: NotificationRequest {
@@ -353,7 +427,8 @@ impl ShellGuiState {
                 body,
                 ..NotificationRequest::default()
             },
-            expiry_time: Some(now + ttl),
+            received_wall_ms,
+            expiry_time: now.checked_add(ttl),
             ..Notification::default()
         };
         self.notifications.push(item);
@@ -364,6 +439,13 @@ impl ShellGuiState {
             self.save_persisted_notifications();
         }
         self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Notifications | PanelId::ControlCenter)
+        ) {
+            self.mark_panel_dirty();
+        }
     }
 
     pub(super) fn push_notification(
@@ -374,6 +456,24 @@ impl ShellGuiState {
         body: String,
     ) {
         self.notifications.items.retain(|item| item.id != id);
+        self.toast_paused_remaining.remove(&id);
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(nid, _, _)| *nid == id)
+        {
+            self.toast_reply_state = None;
+        }
+        if self
+            .cc_reply_state
+            .as_ref()
+            .is_some_and(|(nid, _, _)| *nid == id)
+        {
+            self.cc_reply_state = None;
+        }
+        let received_wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
         let item = Notification {
             id,
             data: NotificationRequest {
@@ -382,6 +482,7 @@ impl ShellGuiState {
                 body,
                 ..NotificationRequest::default()
             },
+            received_wall_ms,
             ..Notification::default()
         };
         self.notifications.push(item);
@@ -391,13 +492,25 @@ impl ShellGuiState {
             self.prune_notification_history();
             self.save_persisted_notifications();
         }
+        self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Notifications | PanelId::ControlCenter)
+        ) {
+            self.mark_panel_dirty();
+        }
     }
 
     pub(super) fn expire_notifications(&mut self, now: Instant) -> Vec<u32> {
         let hovered = self.hovered_toast_id;
+        let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
         let mut expired = Vec::new();
         self.notifications.items.retain(|item| {
-            if Some(item.id) == hovered || self.toast_paused_remaining.contains_key(&item.id) {
+            if Some(item.id) == hovered
+                || Some(item.id) == replying
+                || self.toast_paused_remaining.contains_key(&item.id)
+            {
                 return true;
             }
             let keep = item.expiry_time.is_none_or(|deadline| deadline > now);
@@ -409,7 +522,23 @@ impl ShellGuiState {
         let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
         self.toast_paused_remaining
             .retain(|id, _| active_ids.contains(id));
-        if !expired.is_empty() {
+        let mut state_cleared = false;
+        if self
+            .hovered_toast_id
+            .is_some_and(|id| !active_ids.contains(&id))
+        {
+            self.hovered_toast_id = None;
+            state_cleared = true;
+        }
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(id, _, _)| !active_ids.contains(id))
+        {
+            self.toast_reply_state = None;
+            state_cleared = true;
+        }
+        if !expired.is_empty() || state_cleared {
             self.mark_toast_dirty();
         }
         expired
@@ -426,10 +555,7 @@ impl ShellGuiState {
                 label,
                 ..
             } => {
-                let rem = deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .div_ceil(1000) as u64;
+                let rem = duration_ceil_secs(deadline.saturating_duration_since(now));
                 let payload = serde_json::json!({
                     "state": "running",
                     "remaining": rem,
@@ -445,7 +571,7 @@ impl ShellGuiState {
                 label,
                 ..
             } => {
-                let rem = remaining.as_millis().div_ceil(1000) as u64;
+                let rem = duration_ceil_secs(*remaining);
                 let payload = serde_json::json!({
                     "state": "paused",
                     "remaining": rem,
@@ -478,10 +604,7 @@ impl ShellGuiState {
                 ..
             } => crate::application_ui::TimerStatusSnapshot {
                 state: "running".to_owned(),
-                remaining_secs: deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .div_ceil(1000) as u64,
+                remaining_secs: duration_ceil_secs(deadline.saturating_duration_since(now)),
                 total_secs: *total_secs,
                 label: label.clone(),
                 dnd_managed: *dnd_restore_off,
@@ -493,7 +616,7 @@ impl ShellGuiState {
                 dnd_restore_off,
             } => crate::application_ui::TimerStatusSnapshot {
                 state: "paused".to_owned(),
-                remaining_secs: remaining.as_millis().div_ceil(1000) as u64,
+                remaining_secs: duration_ceil_secs(*remaining),
                 total_secs: *total_secs,
                 label: label.clone(),
                 dnd_managed: *dnd_restore_off,
@@ -505,13 +628,18 @@ impl ShellGuiState {
         let FocusTimerState::Running { deadline, .. } = &self.focus_timer else {
             return None;
         };
-        let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
-        if rem_ms == 0 {
-            Some(0)
-        } else {
-            let next_boundary_ms = ((rem_ms - 1) % 1000) + 1;
-            Some(next_boundary_ms.min(i32::MAX as u64) as i32)
+        if now >= *deadline {
+            return Some(0);
         }
+        let rem_ms = u64::try_from(
+            deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000),
+        )
+        .unwrap_or(u64::MAX);
+        let next_boundary_ms = ((rem_ms - 1) % 1000) + 1;
+        Some(next_boundary_ms.min(i32::MAX as u64) as i32)
     }
 
     pub(super) fn recording_next_tick_ms(&self, now: Instant) -> Option<i32> {
@@ -614,7 +742,7 @@ impl ShellGuiState {
             dnd_restore_off,
         } = &self.focus_timer
         {
-            let rem_secs = remaining.as_millis().div_ceil(1000) as u64;
+            let rem_secs = duration_ceil_secs(*remaining);
             self.focus_timer = FocusTimerState::Running {
                 deadline: now + *remaining,
                 total_secs: *total_secs,
@@ -668,7 +796,7 @@ impl ShellGuiState {
                     .min(max_dur);
                 *deadline = now + next_rem;
                 *total_secs = total_secs.saturating_add(add_secs).min(86_400);
-                *last_displayed_secs = next_rem.as_millis().div_ceil(1000) as u64;
+                *last_displayed_secs = duration_ceil_secs(next_rem);
                 true
             }
             FocusTimerState::Paused {
@@ -700,10 +828,7 @@ impl ShellGuiState {
                 if now >= *deadline {
                     true
                 } else {
-                    let rem = deadline
-                        .saturating_duration_since(now)
-                        .as_millis()
-                        .div_ceil(1000) as u64;
+                    let rem = duration_ceil_secs(deadline.saturating_duration_since(now));
                     if rem != *last_displayed_secs {
                         *last_displayed_secs = rem;
                         self.sync_timer_island_activity(now);
@@ -728,5 +853,213 @@ impl ShellGuiState {
             } => Some((label, dnd_restore_off)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+
+    #[test]
+    fn focus_timer_submillisecond_avoids_busy_spin_and_premature_zero() {
+        let mut state = ShellGuiState::new();
+        let base = Instant::now();
+
+        state.focus_timer = FocusTimerState::Running {
+            deadline: base + Duration::from_micros(400),
+            total_secs: 60,
+            label: "Focus".to_owned(),
+            dnd_restore_off: false,
+            last_displayed_secs: 1,
+        };
+        assert_eq!(state.focus_timer_next_tick_ms(base), Some(1));
+        assert_eq!(state.timer_status_snapshot(base).remaining_secs, 1);
+        assert!(state.tick_focus_timer(base).is_none());
+
+        state.focus_timer = FocusTimerState::Running {
+            deadline: base + Duration::from_micros(1_000_400),
+            total_secs: 60,
+            label: "Focus".to_owned(),
+            dnd_restore_off: false,
+            last_displayed_secs: 2,
+        };
+        assert_eq!(state.focus_timer_next_tick_ms(base), Some(1));
+        assert_eq!(state.timer_status_snapshot(base).remaining_secs, 2);
+
+        state.focus_timer = FocusTimerState::Running {
+            deadline: base,
+            total_secs: 60,
+            label: "Focus".to_owned(),
+            dnd_restore_off: true,
+            last_displayed_secs: 1,
+        };
+        assert_eq!(state.focus_timer_next_tick_ms(base), Some(0));
+        let done = state.tick_focus_timer(base);
+        assert_eq!(done, Some(("Focus".to_owned(), true)));
+    }
+
+    #[test]
+    fn push_notifications_set_wall_time_dirty_surfaces_and_handle_max_ttl() {
+        let mut state = ShellGuiState::new();
+        state
+            .toast_paused_remaining
+            .insert(55, Duration::from_secs(2));
+        state.dirty_surfaces.clear();
+        state.dirty_all = false;
+
+        state.push_notification(
+            55,
+            "App".to_owned(),
+            "Summary".to_owned(),
+            "Body".to_owned(),
+        );
+        assert!(!state.toast_paused_remaining.contains_key(&55));
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        assert!(state.notifications.items[0].received_wall_ms > 0);
+        assert!(state.notification_history[0].received_wall_ms > 0);
+
+        state.dirty_surfaces.clear();
+        state
+            .toast_paused_remaining
+            .insert(56, Duration::from_secs(2));
+        state.push_transient_notification(
+            56,
+            "App".to_owned(),
+            "Transient".to_owned(),
+            "Body".to_owned(),
+            Duration::MAX,
+        );
+        assert!(!state.toast_paused_remaining.contains_key(&56));
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        let pushed = state
+            .notifications
+            .items
+            .iter()
+            .find(|n| n.id == 56)
+            .expect("pushed transient");
+        assert!(pushed.received_wall_ms > 0);
+        assert!(pushed.expiry_time.is_none());
+    }
+
+    #[test]
+    fn expire_and_sync_retain_active_reply_and_prune_stale_toast_state() {
+        let mut state = ShellGuiState::new();
+        let now = Instant::now();
+        state.notifications.push(Notification {
+            id: 10,
+            data: NotificationRequest {
+                app_name: "Chat".to_owned(),
+                summary: "Msg".to_owned(),
+                ..NotificationRequest::default()
+            },
+            expiry_time: Some(now),
+            ..Notification::default()
+        });
+        state.notifications.push(Notification {
+            id: 11,
+            data: NotificationRequest {
+                app_name: "Mail".to_owned(),
+                summary: "Old".to_owned(),
+                ..NotificationRequest::default()
+            },
+            expiry_time: Some(now),
+            ..Notification::default()
+        });
+        state.toast_reply_state = Some((10, TextInput::new("hi"), "inline-reply".to_owned()));
+        state.hovered_toast_id = Some(999);
+        state
+            .toast_paused_remaining
+            .insert(999, Duration::from_secs(3));
+
+        let expired = state.expire_notifications(now + Duration::from_secs(1));
+        assert_eq!(expired, vec![11]);
+        assert!(state.notifications.items.iter().any(|n| n.id == 10));
+        assert!(state.toast_reply_state.is_some());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(!state.toast_paused_remaining.contains_key(&999));
+
+        let tmp_cfg = tempfile::tempdir().expect("tempdir");
+        let mut services =
+            BackendServices::new_headless(tmp_cfg.path()).expect("headless services");
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let reply_id = services.notifications.add_or_replace(
+            NotificationRequest {
+                app_name: "Chat".to_owned(),
+                summary: "Replying".to_owned(),
+                timeout: 1,
+                ..NotificationRequest::default()
+            },
+            past,
+            1_700_000_000_000,
+        );
+        let expired_id = services.notifications.add_or_replace(
+            NotificationRequest {
+                app_name: "Mail".to_owned(),
+                summary: "Expired".to_owned(),
+                timeout: 1,
+                ..NotificationRequest::default()
+            },
+            past,
+            1_700_000_000_000,
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        state.toast_reply_state = Some((reply_id, TextInput::new("draft"), "inline".to_owned()));
+        state.sync_notifications_from_backend(&services);
+        assert!(state.notifications.items.iter().any(|n| n.id == reply_id));
+        assert!(!state.notifications.items.iter().any(|n| n.id == expired_id));
+        assert!(state.toast_reply_state.is_some());
+
+        services
+            .notifications
+            .close(reply_id, kaze_notification::CloseReason::Dismissed);
+        state.sync_notifications_from_backend(&services);
+        assert!(state.notifications.items.is_empty());
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(state.toast_paused_remaining.is_empty());
+
+        state.dirty_surfaces.clear();
+        state.toast_reply_state = Some((888, TextInput::new("stale"), "inline".to_owned()));
+        assert!(state.expire_notifications(Instant::now()).is_empty());
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+
+        state.notification_history.clear();
+        for id in 1..=105 {
+            state.notification_history.push(Notification {
+                id,
+                ..Notification::default()
+            });
+        }
+        state.cc_reply_state = Some((1, TextInput::new("old"), "inline".to_owned()));
+        state.prune_notification_history();
+        assert_eq!(state.notification_history.len(), 100);
+        assert!(state.cc_reply_state.is_none());
+    }
+
+    #[test]
+    fn toggle_mute_notification_app_clears_removed_toast_state() {
+        let mut state = ShellGuiState::new();
+        state.push_notification(
+            77,
+            "Slack".to_owned(),
+            "Ping".to_owned(),
+            "Hello".to_owned(),
+        );
+        state.hovered_toast_id = Some(77);
+        state
+            .toast_paused_remaining
+            .insert(77, Duration::from_secs(4));
+        state.toast_reply_state = Some((77, TextInput::new("draft"), "reply".to_owned()));
+
+        assert!(state.toggle_mute_notification_app("Slack"));
+        assert!(state.notifications.items.is_empty());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(!state.toast_paused_remaining.contains_key(&77));
+        assert!(state.toast_reply_state.is_none());
     }
 }

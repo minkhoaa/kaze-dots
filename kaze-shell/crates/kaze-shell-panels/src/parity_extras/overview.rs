@@ -1,6 +1,6 @@
 use super::*;
 use kaze_render::core::styles::Radii;
-use kaze_ui::kit_controls::{ButtonVariant, TextInput, TextInputStyle};
+use kaze_ui::kit_controls::{ButtonVariant, TextInput};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OverviewWindowCard<'a> {
@@ -70,8 +70,17 @@ pub fn render_overview_parity(
         panel_h,
         panel_frame(style),
         |canvas, bounds| {
-            let pad = px(Style::PANEL_PADDING);
-            let gap = px(Style::SPACE_SM);
+            let expressive = draw.expressive();
+            let pad = px(if expressive {
+                Style::PANEL_PADDING + Style::SPACE_XS
+            } else {
+                Style::PANEL_PADDING
+            });
+            let gap = px(if expressive {
+                Style::SPACE_MD
+            } else {
+                Style::SPACE_SM
+            });
             let inner = inset(bounds, pad, pad);
             let bar_h = px(Style::CONTROL_HEIGHT);
             let close_w = if style.runtime.close_buttons {
@@ -80,28 +89,16 @@ pub fn render_overview_parity(
                 0.0
             };
             let search_w = (inner.width - if close_w > 0.0 { close_w + gap } else { 0.0 }).max(1.0);
-            let mut input = state.search_input.cloned().unwrap_or_else(|| {
-                let mut ti = TextInput::new(state.search);
-                ti.focus(true, state.now_ms);
-                ti
-            });
-            if input.placeholder.is_empty() {
-                input.placeholder = "Type to filter workspaces or launch...".to_owned();
-            }
-            let mut search_state = draw.input.control("overview-search");
-            search_state.focused = true;
-            input.draw(
+            draw.search_field(
                 canvas,
                 "overview-search",
                 rect(inner.x, inner.y, search_w, bar_h),
-                TextInputStyle {
-                    font_family: &style.font_family,
-                    clear_button: !state.search.is_empty(),
-                    clear_hovered: draw.input.hovered == Some("overview-search/clear"),
-                    surface_opacity: style.card_opacity,
-                    ..TextInputStyle::default()
-                },
-                search_state,
+                state.search_input,
+                state.search,
+                None,
+                "Type to filter workspaces or launch...",
+                true,
+                !state.search.is_empty(),
                 state.now_ms,
             );
             if style.runtime.close_buttons {
@@ -160,28 +157,49 @@ pub fn render_overview_parity(
                 let ws_id = format!("overview-ws:{}", ws.id);
                 let ws_ctrl = draw.input.control(&ws_id);
                 let selected = pos == state.selected_workspace;
-                let (border_role, border_w) = if ws.active {
-                    (Primary, px(Style::EMPHASIZED_BORDER_WIDTH))
+                let ws_border = if ws.active {
+                    Some((
+                        canvas.color(Primary),
+                        px(if expressive {
+                            Style::FOCUS_RING_WIDTH
+                        } else {
+                            Style::EMPHASIZED_BORDER_WIDTH
+                        }),
+                    ))
                 } else if selected || ws_ctrl.focused {
-                    (Secondary, px(Style::FOCUS_RING_WIDTH))
+                    Some((canvas.color(Secondary), px(Style::FOCUS_RING_WIDTH)))
                 } else if ws_ctrl.hovered {
-                    (Hover, px(Style::BORDER_WIDTH))
+                    tonal_card_border(canvas, Hover, px(Style::BORDER_WIDTH))
                 } else {
-                    (OutlineVariant, px(Style::BORDER_WIDTH))
+                    tonal_card_border(canvas, OutlineVariant, px(Style::BORDER_WIDTH))
+                };
+                let ws_fill = if expressive && (ws.active || selected || ws_ctrl.hovered) {
+                    SurfaceContainerHigh
+                } else {
+                    SurfaceContainer
                 };
                 color_frame(
                     canvas,
                     cell,
-                    Style::RADIUS_LG,
-                    SurfaceContainer,
+                    if expressive {
+                        Style::RADIUS_XL
+                    } else {
+                        Style::RADIUS_LG
+                    },
+                    ws_fill,
                     style.card_opacity,
-                    Some((canvas.color(border_role), border_w)),
+                    ws_border,
                 );
                 canvas.hit(&ws_id, cell, ws_ctrl);
-                let ws_inner = inset(cell, px(Style::SPACE_SM), px(Style::SPACE_SM));
+                let ws_pad = px(if expressive {
+                    Style::SPACE_MD
+                } else {
+                    Style::SPACE_SM
+                });
+                let ws_inner = inset(cell, ws_pad, ws_pad);
                 let head_h = px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
                 let mut right_edge = right(ws_inner);
-                let head_gap = px(Style::SPACE_XS);
+                let head_gap = px(if expressive { 6.0 } else { Style::SPACE_XS });
                 if ws.urgent {
                     let dot = px(8.0);
                     right_edge -= dot;
@@ -201,21 +219,39 @@ pub fn render_overview_parity(
                         500,
                         OnSurfaceVariant,
                     );
-                    let hint_w = hint_label.measure(canvas, None).width;
+                    let hint_w = hint_label.measure(canvas, None).width
+                        + if expressive { px(10.0) } else { 0.0 };
                     right_edge -= hint_w;
-                    hint_label.draw(canvas, rect(right_edge, ws_inner.y, hint_w, head_h));
+                    if expressive {
+                        let pill_h = px(16.0).min(head_h);
+                        let pill = rect(
+                            right_edge,
+                            ws_inner.y + (head_h - pill_h) * 0.5,
+                            hint_w,
+                            pill_h,
+                        );
+                        canvas.rect(pill, pill_h * 0.5, canvas.color(SurfaceContainerHighest));
+                        centered(hint_label).draw(canvas, pill);
+                    } else {
+                        hint_label.draw(canvas, rect(right_edge, ws_inner.y, hint_w, head_h));
+                    }
                     right_edge -= head_gap;
                 }
                 if !ws.windows.is_empty() {
                     let count_text = format!("{}", ws.windows.len());
+                    let count_role = if expressive && ws.active {
+                        OnPrimaryContainer
+                    } else {
+                        OnSurfaceVariant
+                    };
                     let count_label = centered(draw.label(
                         canvas,
                         &count_text,
                         Style::FONT_SIZE_MINI,
                         600,
-                        OnSurfaceVariant,
+                        count_role,
                     ));
-                    let badge_h = px(16.0).min(head_h);
+                    let badge_h = px(if expressive { 18.0 } else { 16.0 }).min(head_h);
                     let badge_w = (count_label.measure(canvas, None).width + px(10.0)).max(badge_h);
                     right_edge -= badge_w;
                     let badge_rect = rect(
@@ -227,7 +263,13 @@ pub fn render_overview_parity(
                     canvas.rect(
                         badge_rect,
                         badge_h * 0.5,
-                        canvas.color(SurfaceContainerHigh),
+                        canvas.color(if expressive && ws.active {
+                            PrimaryContainer
+                        } else if expressive {
+                            SurfaceContainerHighest
+                        } else {
+                            SurfaceContainerHigh
+                        }),
                     );
                     count_label.draw(canvas, badge_rect);
                     right_edge -= head_gap;
@@ -241,11 +283,16 @@ pub fn render_overview_parity(
                     if ws.active { Primary } else { OnSurface },
                 )
                 .draw(canvas, rect(ws_inner.x, ws_inner.y, name_w, head_h));
+                let win_top_gap = px(if expressive {
+                    Style::SPACE_SM
+                } else {
+                    Style::SPACE_XS
+                });
                 let win_area = rect(
                     ws_inner.x,
-                    ws_inner.y + head_h + px(Style::SPACE_XS),
+                    ws_inner.y + head_h + win_top_gap,
                     ws_inner.width,
-                    (bottom(ws_inner) - ws_inner.y - head_h - px(Style::SPACE_XS)).max(0.0),
+                    (bottom(ws_inner) - ws_inner.y - head_h - win_top_gap).max(0.0),
                 );
                 if ws.windows.is_empty() {
                     centered(draw.label(
@@ -260,7 +307,7 @@ pub fn render_overview_parity(
                 }
                 let wcols = (ws.windows.len() as f32).sqrt().ceil().max(1.0) as usize;
                 let wrows = ws.windows.len().div_ceil(wcols).max(1);
-                let wgap = px(Style::SPACE_XS);
+                let wgap = px(if expressive { 6.0 } else { Style::SPACE_XS });
                 let ww = ((win_area.width - wgap * (wcols - 1) as f32) / wcols as f32).max(1.0);
                 let wh = ((win_area.height - wgap * (wrows - 1) as f32) / wrows as f32).max(1.0);
                 for (wi, win) in ws.windows.iter().enumerate() {
@@ -277,21 +324,47 @@ pub fn render_overview_parity(
                     let wctrl = draw.input.control(&wid);
                     let win_selected = selected && state.focused_window == Some(wi);
                     let close_hovered = draw.input.hovered == Some(close_id.as_str());
-                    let border = if win.focused || win_selected {
+                    let emphasized = win.focused || win_selected;
+                    let border = if emphasized {
                         Some((canvas.color(Primary), px(Style::FOCUS_RING_WIDTH)))
                     } else if wctrl.hovered || close_hovered {
-                        Some((canvas.color(Hover), px(Style::BORDER_WIDTH)))
+                        tonal_card_border(canvas, Hover, px(Style::BORDER_WIDTH))
                     } else {
-                        Some((canvas.color(OutlineVariant), px(Style::BORDER_WIDTH)))
+                        tonal_card_border(canvas, OutlineVariant, px(Style::BORDER_WIDTH))
+                    };
+                    let win_fill = if expressive {
+                        if emphasized {
+                            PrimaryContainer
+                        } else if wctrl.hovered || close_hovered {
+                            SurfaceContainerHighest
+                        } else {
+                            Surface
+                        }
+                    } else {
+                        Surface
+                    };
+                    let win_text_role = if expressive && emphasized {
+                        OnPrimaryContainer
+                    } else {
+                        OnSurface
                     };
                     canvas.frame(
                         wcard,
-                        Radii::uniform(canvas.theme.radius(Style::RADIUS_MD)),
-                        canvas.color(Surface),
+                        Radii::uniform(canvas.theme.radius(if expressive {
+                            Style::RADIUS_LG
+                        } else {
+                            Style::RADIUS_MD
+                        })),
+                        canvas.color(win_fill),
                         border,
                     );
                     canvas.hit(&wid, wcard, wctrl);
-                    let win_inner = inset(wcard, px(Style::SPACE_XS), px(Style::SPACE_XS));
+                    let win_pad = px(if expressive {
+                        Style::SPACE_SM
+                    } else {
+                        Style::SPACE_XS
+                    });
+                    let win_inner = inset(wcard, win_pad, win_pad);
                     let close_s = px(18.0);
                     let show_close = (win_selected || wctrl.hovered || close_hovered)
                         && wcard.width >= px(54.0)
@@ -309,12 +382,8 @@ pub fn render_overview_parity(
                             win.title
                         },
                         Style::FONT_SIZE_CAPTION,
-                        if win.focused || win_selected {
-                            700
-                        } else {
-                            400
-                        },
-                        OnSurface,
+                        if emphasized { 700 } else { 400 },
+                        win_text_role,
                     )
                     .draw(
                         canvas,
@@ -323,19 +392,39 @@ pub fn render_overview_parity(
                     if show_close {
                         let close_rect =
                             rect(right(win_inner) - close_s, win_inner.y, close_s, close_s);
-                        let close_variant = if close_hovered {
-                            ButtonVariant::Danger
+                        if expressive {
+                            let close_ctrl = draw.input.control(&close_id);
+                            let (bg, fg) = if close_hovered || close_ctrl.pressed {
+                                (canvas.color(Error), canvas.color(OnError))
+                            } else if emphasized {
+                                (
+                                    canvas.color(OnPrimaryContainer).multiply_alpha(0.14),
+                                    canvas.color(OnPrimaryContainer),
+                                )
+                            } else {
+                                (
+                                    canvas.color(SurfaceContainerHigh),
+                                    canvas.color(OnSurfaceVariant),
+                                )
+                            };
+                            canvas.rect(close_rect, close_s * 0.5, bg);
+                            canvas.glyph(close_rect, "x", px(Style::FONT_SIZE_MINI), fg);
+                            canvas.hit(&close_id, close_rect, close_ctrl);
                         } else {
-                            ButtonVariant::Ghost
-                        };
-                        draw.icon(
-                            canvas,
-                            &close_id,
-                            "x",
-                            close_rect,
-                            close_variant,
-                            Style::FONT_SIZE_MINI,
-                        );
+                            let close_variant = if close_hovered {
+                                ButtonVariant::Danger
+                            } else {
+                                ButtonVariant::Ghost
+                            };
+                            draw.icon(
+                                canvas,
+                                &close_id,
+                                "x",
+                                close_rect,
+                                close_variant,
+                                Style::FONT_SIZE_MINI,
+                            );
+                        }
                     }
                 }
             }

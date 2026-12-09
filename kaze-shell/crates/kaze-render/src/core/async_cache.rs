@@ -1,5 +1,6 @@
 use crate::core::Texture;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 
@@ -36,11 +37,13 @@ impl Default for CacheLimits {
 struct CacheEntry {
     state: TextureState,
     last_used: u64,
+    generation: u64,
 }
 
 struct CacheData {
     entries: HashMap<TextureKey, CacheEntry>,
     clock: u64,
+    next_generation: u64,
     resident_bytes: usize,
     sender: Option<mpsc::Sender<LoadRequest>>,
 }
@@ -52,6 +55,7 @@ struct CacheInner {
 
 struct LoadRequest {
     key: TextureKey,
+    generation: u64,
     loader: Box<dyn FnOnce() -> Result<Texture, String> + Send + 'static>,
 }
 
@@ -78,6 +82,7 @@ impl AsyncTextureCache {
                 data: Mutex::new(CacheData {
                     entries: HashMap::new(),
                     clock: 0,
+                    next_generation: 0,
                     resident_bytes: 0,
                     sender: None,
                 }),
@@ -98,38 +103,49 @@ impl AsyncTextureCache {
             entry.last_used = clock;
             return entry.state.clone();
         }
+        data.next_generation = data.next_generation.wrapping_add(1).max(1);
+        let generation = data.next_generation;
         data.entries.insert(
             key.clone(),
             CacheEntry {
                 state: TextureState::Pending,
                 last_used: clock,
+                generation,
             },
         );
-        let sender = match data.sender.as_ref() {
-            Some(sender) => sender.clone(),
-            None => {
-                let (sender, receiver) = mpsc::channel::<LoadRequest>();
-                let weak = Arc::downgrade(&self.inner);
-                let spawned = thread::Builder::new()
-                    .name("kaze-texture-loader".to_owned())
-                    .spawn(move || worker_loop(weak, receiver));
-                if spawned.is_err() {
-                    data.entries.remove(&key);
-                    return TextureState::Failed("texture worker could not start".to_owned());
-                }
-                data.sender = Some(sender.clone());
-                sender
-            }
+        let mut request = LoadRequest {
+            key: key.clone(),
+            generation,
+            loader: Box::new(loader_fn),
         };
-        if sender
-            .send(LoadRequest {
-                key: key.clone(),
-                loader: Box::new(loader_fn),
-            })
-            .is_err()
-        {
-            if let Some(entry) = data.entries.get_mut(&key) {
-                entry.state = TextureState::Failed("texture worker stopped".to_owned());
+        for attempt in 0..2 {
+            let sender = match data.sender.as_ref() {
+                Some(sender) => sender.clone(),
+                None => {
+                    let (sender, receiver) = mpsc::channel::<LoadRequest>();
+                    let weak = Arc::downgrade(&self.inner);
+                    let spawned = thread::Builder::new()
+                        .name("kaze-texture-loader".to_owned())
+                        .spawn(move || worker_loop(weak, receiver));
+                    if spawned.is_err() {
+                        data.entries.remove(&key);
+                        return TextureState::Failed("texture worker could not start".to_owned());
+                    }
+                    data.sender = Some(sender.clone());
+                    sender
+                }
+            };
+            match sender.send(request) {
+                Ok(()) => break,
+                Err(mpsc::SendError(returned)) => {
+                    data.sender = None;
+                    request = returned;
+                    if attempt == 1 {
+                        if let Some(entry) = data.entries.get_mut(&key) {
+                            entry.state = TextureState::Failed("texture worker stopped".to_owned());
+                        }
+                    }
+                }
             }
         }
         data.entries.get(&key).map_or(
@@ -147,12 +163,15 @@ impl AsyncTextureCache {
                     .resident_bytes
                     .saturating_sub(texture_bytes(&previous.state));
             }
+            data.next_generation = data.next_generation.wrapping_add(1).max(1);
+            let generation = data.next_generation;
             data.resident_bytes = data.resident_bytes.saturating_add(texture.pixels.len());
             data.entries.insert(
                 key,
                 CacheEntry {
                     state: TextureState::Ready(texture),
                     last_used,
+                    generation,
                 },
             );
             evict_data(&mut data, self.inner.limits);
@@ -180,6 +199,14 @@ impl AsyncTextureCache {
     pub fn evict_over_budget(&self) {
         if let Ok(mut data) = self.inner.data.lock() {
             evict_data(&mut data, self.inner.limits);
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut data) = self.inner.data.lock() {
+            data.entries.clear();
+            data.entries.shrink_to_fit();
+            data.resident_bytes = 0;
         }
     }
 
@@ -217,7 +244,10 @@ impl AsyncTextureCache {
 
 fn worker_loop(inner: Weak<CacheInner>, receiver: mpsc::Receiver<LoadRequest>) {
     while let Ok(request) = receiver.recv() {
-        let result = (request.loader)();
+        let result = match catch_unwind(AssertUnwindSafe(request.loader)) {
+            Ok(outcome) => outcome,
+            Err(_) => Err("texture loader panicked".to_owned()),
+        };
         let Some(inner) = inner.upgrade() else {
             break;
         };
@@ -227,20 +257,17 @@ fn worker_loop(inner: Weak<CacheInner>, receiver: mpsc::Receiver<LoadRequest>) {
         let Some(entry) = data.entries.get_mut(&request.key) else {
             continue;
         };
-        if !matches!(entry.state, TextureState::Pending) {
+        if !matches!(entry.state, TextureState::Pending) || entry.generation != request.generation {
             continue;
         }
         match result {
             Ok(texture) => {
-                data.resident_bytes = data.resident_bytes.saturating_add(texture.pixels.len());
-                if let Some(entry) = data.entries.get_mut(&request.key) {
-                    entry.state = TextureState::Ready(texture);
-                }
+                let bytes = texture.pixels.len();
+                entry.state = TextureState::Ready(texture);
+                data.resident_bytes = data.resident_bytes.saturating_add(bytes);
             }
             Err(error) => {
-                if let Some(entry) = data.entries.get_mut(&request.key) {
-                    entry.state = TextureState::Failed(error);
-                }
+                entry.state = TextureState::Failed(error);
             }
         }
         evict_data(&mut data, inner.limits);
@@ -374,6 +401,9 @@ mod tests {
             cache.acquire_or_request(b, || Err("unused".to_owned())),
             super::TextureState::Pending
         ));
+        cache.clear();
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.pending_count(), 0);
     }
 
     #[test]
@@ -406,5 +436,113 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(cache.worker_started());
+    }
+
+    #[test]
+    fn stale_load_after_invalidate_never_overwrites_fresh_request_and_panic_recovers() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let cache = AsyncTextureCache::new();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let k = key("wall.png");
+
+        let gate_worker = Arc::clone(&gate);
+        let started_worker = Arc::clone(&started);
+        assert!(matches!(
+            cache.acquire_or_request(k.clone(), move || {
+                {
+                    let (lock, cv) = &*started_worker;
+                    let mut flag = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *flag = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*gate_worker;
+                let mut open = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*open {
+                    open = cv
+                        .wait(open)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Ok(texture(11))
+            }),
+            super::TextureState::Pending
+        ));
+
+        {
+            let (lock, cv) = &*started;
+            let mut flag = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*flag {
+                flag = cv
+                    .wait(flag)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        cache.invalidate_source("wall.png");
+        assert!(matches!(
+            cache.acquire_or_request(k.clone(), || Ok(texture(99))),
+            super::TextureState::Pending
+        ));
+
+        {
+            let (lock, cv) = &*gate;
+            let mut open = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *open = true;
+            cv.notify_all();
+        }
+
+        let mut loaded = None;
+        for _ in 0..200 {
+            match cache.acquire_or_request(k.clone(), || Err("unused".to_owned())) {
+                super::TextureState::Ready(tex) => {
+                    loaded = Some(tex);
+                    break;
+                }
+                super::TextureState::Pending => thread::sleep(Duration::from_millis(2)),
+                super::TextureState::Failed(err) => panic!("unexpected failure: {err}"),
+            }
+        }
+        let tex = loaded.expect("fresh texture loaded");
+        assert_eq!(tex.pixels[0], 99);
+
+        let panic_key = key("panic.png");
+        let _ = cache.acquire_or_request(panic_key.clone(), || -> Result<Texture, String> {
+            panic!("simulated decoder panic");
+        });
+        let mut saw_failed = false;
+        for _ in 0..200 {
+            match cache.acquire_or_request(panic_key.clone(), || Err("unused".to_owned())) {
+                super::TextureState::Failed(_) => {
+                    saw_failed = true;
+                    break;
+                }
+                super::TextureState::Pending => thread::sleep(Duration::from_millis(2)),
+                super::TextureState::Ready(_) => panic!("panicking loader must not be Ready"),
+            }
+        }
+        assert!(saw_failed);
+
+        let after_key = key("after-panic.png");
+        let _ = cache.acquire_or_request(after_key.clone(), || Ok(texture(77)));
+        let mut after_tex = None;
+        for _ in 0..200 {
+            if let super::TextureState::Ready(tex) =
+                cache.acquire_or_request(after_key.clone(), || Err("unused".to_owned()))
+            {
+                after_tex = Some(tex);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(after_tex.expect("worker survived panic").pixels[0], 77);
     }
 }

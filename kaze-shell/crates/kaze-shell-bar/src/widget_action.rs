@@ -29,7 +29,7 @@ impl WidgetAction {
             } else {
                 format!("{verb} {args}")
             }),
-            Self::Exec(command) => Some(format!(" {command}")),
+            Self::Exec(command) => Some(format!("{EXEC_VERB} {command}")),
             Self::None => Some(String::new()),
         }
     }
@@ -52,7 +52,7 @@ pub fn parse_widget_action(value: &str) -> Result<WidgetAction, String> {
     if value.is_empty() {
         return Err("action is empty (use \"none\" to unbind)".into());
     }
-    let (verb, tail) = match value.find(' ') {
+    let (verb, tail) = match value.find(is_c_locale_whitespace) {
         Some(index) => (&value[..index], trim_ascii_start(&value[index + 1..])),
         None => (value, ""),
     };
@@ -268,5 +268,33 @@ mod tests {
             ..WidgetActionInputs::default()
         });
         assert!(reserved.find(Gesture::Left).is_none());
+    }
+
+    #[test]
+    fn exec_command_line_preserves_verb_and_parses_c_locale_whitespace_delimiters() {
+        let exec = WidgetAction::Exec("foot --app-id demo".into());
+        let line = exec.command_line().expect("exec command line");
+        assert_eq!(line, "exec foot --app-id demo");
+        assert_eq!(parse_widget_action(&line), Ok(exec));
+
+        assert_eq!(
+            parse_widget_action("exec\techo\thi"),
+            Ok(WidgetAction::Exec("echo\thi".into()))
+        );
+        assert_eq!(
+            parse_widget_action("media\n\ttoggle"),
+            Ok(WidgetAction::Ipc {
+                verb: "media".into(),
+                args: "toggle".into(),
+            })
+        );
+        assert_eq!(
+            parse_widget_action("audio\x0b\x0cmute"),
+            Ok(WidgetAction::Ipc {
+                verb: "audio".into(),
+                args: "mute".into(),
+            })
+        );
+        assert!(parse_widget_action("none\targ").is_err());
     }
 }

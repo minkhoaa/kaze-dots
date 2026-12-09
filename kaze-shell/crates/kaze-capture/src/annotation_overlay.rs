@@ -241,10 +241,37 @@ impl AnnotationOverlay {
         }
     }
     fn point(&self, p: Point) -> Point {
+        if !self.fitted.width.is_finite()
+            || !self.fitted.height.is_finite()
+            || self.fitted.width <= 0.0
+            || self.fitted.height <= 0.0
+        {
+            return Point::new(0.0, 0.0);
+        }
+        let max_x = if self.logical.0.is_finite() {
+            self.logical.0.max(0.0)
+        } else {
+            0.0
+        };
+        let max_y = if self.logical.1.is_finite() {
+            self.logical.1.max(0.0)
+        } else {
+            0.0
+        };
         let c = self.view.surface_to_canvas(self.fitted, p);
+        let x = c.x * max_x / self.fitted.width;
+        let y = c.y * max_y / self.fitted.height;
         Point::new(
-            (c.x * self.logical.0 / self.fitted.width).clamp(0.0, self.logical.0.max(0.0)),
-            (c.y * self.logical.1 / self.fitted.height).clamp(0.0, self.logical.1.max(0.0)),
+            if x.is_finite() {
+                x.clamp(0.0, max_x)
+            } else {
+                0.0
+            },
+            if y.is_finite() {
+                y.clamp(0.0, max_y)
+            } else {
+                0.0
+            },
         )
     }
     pub fn press(&mut self, surface: Point, pan: bool) {
@@ -313,8 +340,20 @@ impl AnnotationOverlay {
                 if snap { snap_square(start, p) } else { p },
             ))),
             Gesture::Draw(id) => {
+                let max_x = if self.logical.0.is_finite() {
+                    self.logical.0.max(0.0)
+                } else {
+                    0.0
+                };
+                let max_y = if self.logical.1.is_finite() {
+                    self.logical.1.max(0.0)
+                } else {
+                    0.0
+                };
                 self.document.edit(id, |a| {
-                    let start = a.points[0];
+                    let Some(&start) = a.points.first() else {
+                        return;
+                    };
                     if a.tool.is_shape() || a.tool.uses_rect_drag() {
                         let p = if snap {
                             if matches!(a.tool, AnnotationTool::Line | AnnotationTool::Arrow) {
@@ -326,10 +365,8 @@ impl AnnotationOverlay {
                             p
                         };
                         a.points.truncate(1);
-                        a.points.push(Point::new(
-                            p.x.clamp(0.0, self.logical.0),
-                            p.y.clamp(0.0, self.logical.1),
-                        ));
+                        a.points
+                            .push(Point::new(p.x.clamp(0.0, max_x), p.y.clamp(0.0, max_y)));
                     } else if a.tool != AnnotationTool::Numbering {
                         let n = a.points.len();
                         let last = a.points[n - 1];

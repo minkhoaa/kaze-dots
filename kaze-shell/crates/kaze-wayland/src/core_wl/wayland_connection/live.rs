@@ -496,6 +496,14 @@ impl Dispatch<WlOutput, OutputId> for WaylandConnection {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state
+            .wire
+            .output
+            .get(id)
+            .is_some_and(|out| out.output == *proxy)
+        {
+            return;
+        }
         match event {
             wl_output::Event::Geometry {
                 physical_width,
@@ -537,12 +545,20 @@ impl Dispatch<WlOutput, OutputId> for WaylandConnection {
 impl Dispatch<zxdg_output_v1::ZxdgOutputV1, XdgOutputId> for WaylandConnection {
     fn event(
         state: &mut Self,
-        _: &zxdg_output_v1::ZxdgOutputV1,
+        proxy: &zxdg_output_v1::ZxdgOutputV1,
         event: zxdg_output_v1::Event,
         id: &XdgOutputId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state
+            .wire
+            .output
+            .values()
+            .any(|out| out.xdg.as_ref() == Some(proxy))
+        {
+            return;
+        }
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
                 state.handle_xdg_output_logical_position(*id, x, y)
@@ -811,12 +827,20 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandConnection {
 impl Dispatch<wl_surface::WlSurface, SurfaceId> for WaylandConnection {
     fn event(
         state: &mut Self,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         event: wl_surface::Event,
         id: &SurfaceId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state
+            .wire
+            .surface
+            .get(id)
+            .is_some_and(|entry| entry.surface == *surface)
+        {
+            return;
+        }
         let (output, enter) = match event {
             wl_surface::Event::Enter { output } => (output, true),
             wl_surface::Event::Leave { output } => (output, false),
@@ -842,13 +866,24 @@ impl Dispatch<wl_surface::WlSurface, SurfaceId> for WaylandConnection {
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, SurfaceId> for WaylandConnection {
     fn event(
         state: &mut Self,
-        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        proxy: &wp_fractional_scale_v1::WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         id: &SurfaceId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state
+            .wire
+            .surface
+            .get(id)
+            .is_some_and(|entry| entry.fractional.as_ref() == Some(proxy))
+        {
+            return;
+        }
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale == 0 {
+                return;
+            }
             state
                 .wire
                 .events

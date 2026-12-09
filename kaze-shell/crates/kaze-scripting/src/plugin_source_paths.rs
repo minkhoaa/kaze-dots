@@ -149,7 +149,7 @@ pub fn read_bounded_text(path: &Path, limit: usize) -> io::Result<String> {
 pub fn read_bounded_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let file: File = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(

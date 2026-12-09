@@ -322,11 +322,33 @@ impl ShellGuiState {
     }
 
     pub(super) fn handle_panel_input(&mut self, event: &InputEvent) -> Option<bool> {
-        if self.locked
-            || self.rendered_panel.is_none()
+        if self.locked {
+            return Some(false);
+        }
+        if self.rendered_panel.is_none()
             || self.rendered_panel.as_ref() != self.panel_manager.active()
         {
             return None;
+        }
+        match self.panel_manager.active() {
+            Some(PanelId::Custom(name)) if name == "region-capture" || name == "eyedropper" => {
+                return None;
+            }
+            Some(PanelId::Custom(name))
+                if name == "annotate"
+                    && self
+                        .annotation_overlay
+                        .as_ref()
+                        .is_some_and(|o| o.has_active_gesture()) =>
+            {
+                return None;
+            }
+            Some(PanelId::Custom(name))
+                if name == "color-picker" && self.color_picker_state.dragging.is_some() =>
+            {
+                return None;
+            }
+            _ => {}
         }
         if matches!(event, InputEvent::Release { .. }) && self.active_scrollbar.is_some() {
             if let Some(mut drag) = self.active_scrollbar.take() {
@@ -510,6 +532,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_control_action(&mut self, id: &str) -> Option<ControlCenterAction> {
+        if self.locked {
+            return None;
+        }
         if id == "timer-dnd-toggle" {
             self.cc_timer_dnd = !self.cc_timer_dnd;
             self.mark_panel_dirty();
@@ -677,7 +702,8 @@ impl ShellGuiState {
             }
             "network-password-submit" => {
                 if let Some(prompt) = self.cc_network_prompt.take() {
-                    let password = prompt.password.value().to_owned();
+                    let password =
+                        kaze_security::SecureBuffer::from_bytes(prompt.password.value().as_bytes());
                     let username = prompt.username.value().to_owned();
                     if let Some(ap_path) = prompt.ap_path {
                         self.pending_media_net
@@ -918,7 +944,19 @@ impl ShellGuiState {
                                     password: None,
                                 });
                         } else {
+                            if let Some(prev) = self.cc_network_prompt.take() {
+                                if !prev.id.is_empty() {
+                                    self.pending_media_net.push(
+                                        LiveMediaNetCommand::RespondNetworkSecret {
+                                            id: prev.id,
+                                            username: String::new(),
+                                            password: None,
+                                        },
+                                    );
+                                }
+                            }
                             let mut pw_input = TextInput::new("");
+                            pw_input.set_password(true);
                             let mut un_input = TextInput::new("");
                             if ap.enterprise {
                                 un_input.focus(true, self.motion_elapsed_ms());
@@ -1203,10 +1241,15 @@ impl ShellGuiState {
                     .strip_prefix("sys-kill:")
                     .and_then(|s| s.parse::<u32>().ok())
                 {
-                    if pid > 1 && pid != std::process::id() {
-                        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-                        self.top_processes.retain(|(p, _, _, _)| *p != pid);
-                        self.dirty = true;
+                    if let Ok(pid_t) = libc::pid_t::try_from(pid) {
+                        if pid_t > 1
+                            && pid != std::process::id()
+                            && self.top_processes.iter().any(|(p, _, _, _)| *p == pid)
+                        {
+                            let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+                            self.top_processes.retain(|(p, _, _, _)| *p != pid);
+                            self.dirty = true;
+                        }
                     }
                     return None;
                 }
@@ -1411,9 +1454,22 @@ impl ShellGuiState {
             ControlCenterAction::ClearNotifications => {
                 self.notifications.items.clear();
                 self.notification_history.clear();
+                self.toast_paused_remaining.clear();
+                self.hovered_toast_id = None;
+                self.toast_reply_state = None;
+                self.cc_reply_state = None;
+                self.cc_expanded_notifications.clear();
                 self.save_persisted_notifications();
                 self.pending_notification_ops
                     .push(NotificationSyncOp::ClearAll);
+                self.mark_toast_dirty();
+                self.mark_bar_dirty();
+                if matches!(
+                    self.panel_manager.active(),
+                    Some(PanelId::Notifications | PanelId::ControlCenter)
+                ) {
+                    self.mark_panel_dirty();
+                }
             }
             ControlCenterAction::ToggleNightLightForced => {
                 self.nightlight_forced = !self.nightlight_forced;
@@ -1496,6 +1552,14 @@ impl ShellGuiState {
         self.toast_paused_remaining.remove(&id);
         if !self.settings.config.notification.keep_dismissed_in_history {
             self.notification_history.retain(|item| item.id != id);
+            if self
+                .cc_reply_state
+                .as_ref()
+                .is_some_and(|(nid, _, _)| *nid == id)
+            {
+                self.cc_reply_state = None;
+            }
+            self.cc_expanded_notifications.remove(&id);
             self.save_persisted_notifications();
         }
         if self.hovered_toast_id == Some(id) {
@@ -1505,6 +1569,13 @@ impl ShellGuiState {
             .push(NotificationSyncOp::Dismiss(id));
         self.dirty = true;
         self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Notifications | PanelId::ControlCenter)
+        ) {
+            self.mark_panel_dirty();
+        }
     }
 
     pub(super) fn remove_notification_from_history(&mut self, id: u32) {
@@ -1516,6 +1587,14 @@ impl ShellGuiState {
         {
             self.toast_reply_state = None;
         }
+        if self
+            .cc_reply_state
+            .as_ref()
+            .is_some_and(|(nid, _, _)| *nid == id)
+        {
+            self.cc_reply_state = None;
+        }
+        self.cc_expanded_notifications.remove(&id);
         self.toast_paused_remaining.remove(&id);
         self.notification_history.retain(|item| item.id != id);
         self.save_persisted_notifications();
@@ -1525,9 +1604,20 @@ impl ShellGuiState {
         self.pending_notification_ops
             .push(NotificationSyncOp::Dismiss(id));
         self.dirty = true;
+        self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Notifications | PanelId::ControlCenter)
+        ) {
+            self.mark_panel_dirty();
+        }
     }
 
     pub(super) fn parity_launcher_action(&mut self, id: &str) -> Option<LauncherAction> {
+        if self.locked {
+            return None;
+        }
         if id == "ctx:close" {
             self.launcher_context_menu_index = None;
             self.dirty = true;
@@ -1540,19 +1630,21 @@ impl ShellGuiState {
                 return Some(LauncherAction::Activate(res_id));
             }
             if let Some(action_id) = id.strip_prefix("ctx:action:") {
-                if let Some(res_id) = self.launcher.results().get(ctx_idx).map(|r| r.id.clone()) {
-                    if let Some(entry) = self
-                        .desktop_entries
-                        .iter()
-                        .find(|e| e.path == Path::new(&res_id))
-                        .cloned()
+                if !action_id.is_empty() {
+                    if let Some(res_id) = self.launcher.results().get(ctx_idx).map(|r| r.id.clone())
                     {
-                        if let Some(act) = entry.actions.iter().find(|a| a.id == action_id) {
-                            let _ = crate::live_features::spawn_detached_shell_command(&act.exec);
-                            self.launcher_context_menu_index = None;
-                            self.panel_manager.close();
-                            self.dirty = true;
-                            return None;
+                        if let Some(entry) = self
+                            .desktop_entries
+                            .iter()
+                            .find(|e| e.path == Path::new(&res_id))
+                            .cloned()
+                        {
+                            if entry.actions.iter().any(|a| a.id == action_id) {
+                                let _ = spawn_desktop_entry(&entry, action_id);
+                                self.launcher_context_menu_index = None;
+                                self.close_active_panel_with_cleanup();
+                                return None;
+                            }
                         }
                     }
                 }
@@ -1778,6 +1870,9 @@ impl ShellGuiState {
         event: &InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> Option<ClipboardAction> {
+        if self.locked {
+            return None;
+        }
         self.clipboard_cursor = self.clipboard_cursor.min(self.clipboard_query.len());
         while self.clipboard_cursor > 0
             && !self.clipboard_query.is_char_boundary(self.clipboard_cursor)
@@ -1927,7 +2022,12 @@ impl ShellGuiState {
                         }
                     }
                     "u" | "U" => {
-                        self.clipboard_query.drain(..self.clipboard_cursor);
+                        let mut safe_cursor = self.clipboard_cursor.min(self.clipboard_query.len());
+                        while safe_cursor > 0 && !self.clipboard_query.is_char_boundary(safe_cursor)
+                        {
+                            safe_cursor -= 1;
+                        }
+                        self.clipboard_query.drain(..safe_cursor);
                         self.clipboard_cursor = 0;
                         self.clipboard_editor
                             .search_input
@@ -1938,10 +2038,19 @@ impl ShellGuiState {
                         self.mark_panel_dirty();
                     }
                     "w" | "W" => {
-                        let before = &self.clipboard_query[..self.clipboard_cursor];
+                        let mut safe_cursor = self.clipboard_cursor.min(self.clipboard_query.len());
+                        while safe_cursor > 0 && !self.clipboard_query.is_char_boundary(safe_cursor)
+                        {
+                            safe_cursor -= 1;
+                        }
+                        let before = &self.clipboard_query[..safe_cursor];
                         let trimmed = before.trim_end();
-                        let cut = trimmed.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
-                        self.clipboard_query.drain(cut..self.clipboard_cursor);
+                        let cut = trimmed
+                            .char_indices()
+                            .rev()
+                            .find(|(_, ch)| ch.is_whitespace())
+                            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+                        self.clipboard_query.drain(cut..safe_cursor);
                         self.clipboard_cursor = cut;
                         self.clipboard_editor
                             .search_input
@@ -2163,6 +2272,7 @@ impl ShellGuiState {
                                 if target < self.clipboard_meta.len() {
                                     self.clipboard_meta.remove(target);
                                 }
+                                self.clipboard_confirm_delete = None;
                                 self.pending_clipboard_ops
                                     .push(PendingClipboardOp::Delete(target));
                                 self.clipboard.selected = self
@@ -2217,6 +2327,7 @@ impl ShellGuiState {
                 }
                 self.clipboard.selected = insert_at;
             }
+            self.clipboard_confirm_delete = None;
             self.pending_clipboard_ops
                 .push(PendingClipboardOp::TogglePin(target));
             self.dirty = true;
@@ -2227,6 +2338,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_clipboard_action(&mut self, id: &str) -> Option<ClipboardAction> {
+        if self.locked {
+            return None;
+        }
         let resolve_index = |raw: Option<usize>, this: &Self| -> Option<usize> {
             match raw {
                 Some(filtered_pos) => this.clipboard_indices().get(filtered_pos).copied(),
@@ -2302,16 +2416,25 @@ impl ShellGuiState {
         }
         if id == "clear-keep-pinned" {
             self.clipboard_confirm_clear = false;
+            self.clipboard_confirm_delete = None;
             self.pending_clipboard_ops
                 .push(PendingClipboardOp::ClearUnpinned);
+            let kept_meta: Vec<ClipboardItemMeta> = self
+                .clipboard
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.pinned)
+                .map(|(idx, _)| self.clipboard_meta.get(idx).cloned().unwrap_or_default())
+                .collect();
             let action = self.clipboard.clear();
-            let keep = self.clipboard.entries.len();
-            self.clipboard_meta.truncate(keep);
+            self.clipboard_meta = kept_meta;
             self.dirty = true;
             return Some(action);
         }
         if id == "clear-confirm" {
             self.clipboard_confirm_clear = false;
+            self.clipboard_confirm_delete = None;
             self.pending_clipboard_ops
                 .push(PendingClipboardOp::ClearAll);
             self.clipboard.entries.clear();
@@ -2363,6 +2486,7 @@ impl ShellGuiState {
                 if target < self.clipboard_meta.len() {
                     self.clipboard_meta.remove(target);
                 }
+                self.clipboard_confirm_delete = None;
                 self.pending_clipboard_ops
                     .push(PendingClipboardOp::Delete(target));
                 self.clipboard.selected = self
@@ -2385,10 +2509,21 @@ impl ShellGuiState {
                     self.dirty = true;
                     None
                 } else {
+                    self.clipboard_confirm_clear = false;
+                    self.clipboard_confirm_delete = None;
                     self.pending_clipboard_ops
                         .push(PendingClipboardOp::ClearUnpinned);
+                    let kept_meta: Vec<ClipboardItemMeta> = self
+                        .clipboard
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.pinned)
+                        .map(|(idx, _)| self.clipboard_meta.get(idx).cloned().unwrap_or_default())
+                        .collect();
                     let action = self.clipboard.clear();
-                    self.clipboard_meta.truncate(self.clipboard.entries.len());
+                    self.clipboard_meta = kept_meta;
+                    self.dirty = true;
                     Some(action)
                 }
             }
@@ -2421,6 +2556,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_wallpaper_action(&mut self, id: &str) -> Option<WallpaperPanelAction> {
+        if self.locked {
+            return None;
+        }
         match id {
             "menu-close" => {
                 self.wallpaper_monitor_menu_open = false;
@@ -2480,10 +2618,15 @@ impl ShellGuiState {
             }
             "random" | "shuffle" => Some(WallpaperPanelAction::Shuffle),
             "crop" => {
-                let modes = ["fill", "fit", "stretch", "center", "tile", "span"];
+                let modes = ["crop", "fit", "stretch", "center", "repeat", "span"];
+                let current = match self.wallpaper_panel.fill_mode.as_str() {
+                    "fill" | "Fill" => "crop",
+                    "tile" => "repeat",
+                    other => other,
+                };
                 let index = modes
                     .iter()
-                    .position(|mode| *mode == self.wallpaper_panel.fill_mode)
+                    .position(|mode| *mode == current)
                     .map_or(0, |index| (index + 1) % modes.len());
                 self.wallpaper_panel.fill_mode = modes[index].to_owned();
                 self.pending_settings_patches.push(SettingsPatch {
@@ -2491,6 +2634,7 @@ impl ShellGuiState {
                     value: serde_json::Value::String(self.wallpaper_panel.fill_mode.clone()),
                 });
                 self.persist_settings_patches();
+                self.mark_wallpaper_dirty();
                 Some(WallpaperPanelAction::CycleFillMode(
                     self.wallpaper_panel.fill_mode.clone(),
                 ))
@@ -2525,16 +2669,19 @@ impl ShellGuiState {
                     0 => self
                         .wallpaper_panel
                         .items
-                        .sort_by_key(|a| a.name.to_lowercase()),
+                        .sort_by_cached_key(|a| a.name.to_lowercase()),
                     1 => self
                         .wallpaper_panel
                         .items
-                        .sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+                        .sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
                     2 => self
                         .wallpaper_panel
                         .items
-                        .sort_by_key(|a| std::cmp::Reverse(mtime(&a.path))),
-                    3 => self.wallpaper_panel.items.sort_by_key(|a| mtime(&a.path)),
+                        .sort_by_cached_key(|a| std::cmp::Reverse(mtime(&a.path))),
+                    3 => self
+                        .wallpaper_panel
+                        .items
+                        .sort_by_cached_key(|a| mtime(&a.path)),
                     _ => {
                         let mut seed = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -2561,10 +2708,15 @@ impl ShellGuiState {
             }
             "favorite-current" => {
                 if let Some(path) = self.wallpaper_path.clone() {
-                    self.wallpaper_shuffle_state.toggle_favorite(path.clone());
-                    if !self.wallpaper_favorites.remove(&path) {
-                        self.wallpaper_favorites.insert(path);
-                    }
+                    let added = if self.wallpaper_favorites.remove(&path) {
+                        self.wallpaper_shuffle_state.favorites.remove(&path);
+                        false
+                    } else {
+                        self.wallpaper_favorites.insert(path.clone());
+                        self.wallpaper_shuffle_state.favorites.insert(path.clone());
+                        true
+                    };
+                    self.pending_wallpaper_favorite_ops.push((path, added));
                     if self.wallpaper_favorites_only {
                         self.clamp_wallpaper_selection();
                     }
@@ -2621,9 +2773,10 @@ impl ShellGuiState {
                         &self.settings.config,
                         self.wallpaper_path.as_deref(),
                     );
+                    let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                     self.style = style;
                     self.dark_mode = dark;
-                    self.trigger_theme_templates(generated, dark);
+                    self.trigger_theme_templates(generated, app_dark);
                     self.wallpaper_palette_menu_open = false;
                     self.dirty = true;
                     return None;
@@ -2635,10 +2788,15 @@ impl ShellGuiState {
                 if let Some(index) = hit_index(id, "favorite:") {
                     if let Some(item) = self.wallpaper_panel.items.get(index) {
                         let path = item.path.clone();
-                        self.wallpaper_shuffle_state.toggle_favorite(path.clone());
-                        if !self.wallpaper_favorites.remove(&path) {
-                            self.wallpaper_favorites.insert(path);
-                        }
+                        let added = if self.wallpaper_favorites.remove(&path) {
+                            self.wallpaper_shuffle_state.favorites.remove(&path);
+                            false
+                        } else {
+                            self.wallpaper_favorites.insert(path.clone());
+                            self.wallpaper_shuffle_state.favorites.insert(path.clone());
+                            true
+                        };
+                        self.pending_wallpaper_favorite_ops.push((path, added));
                         if self.wallpaper_favorites_only {
                             self.clamp_wallpaper_selection();
                         }
@@ -2676,6 +2834,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn activate_session_entry_at(&mut self, index: usize) -> bool {
+        if self.locked {
+            return false;
+        }
         let session = SessionParity::from_config(&self.settings.config);
         let Some(entry) = session.entries.get(index) else {
             return false;
@@ -2693,12 +2854,13 @@ impl ShellGuiState {
             self.session_pending_entry = None;
             self.session_menu.cancel_confirmation();
         }
-        let needs_confirm = countdown_secs > 0.0
+        let valid_countdown = countdown_secs.is_finite() && countdown_secs > 0.0;
+        let needs_confirm = valid_countdown
             || (self.session_menu.require_confirmation
                 && !matches!(action_name.as_str(), "lock" | "suspend"));
         if needs_confirm {
-            let duration = if countdown_secs > 0.0 {
-                countdown_secs
+            let duration = if valid_countdown {
+                countdown_secs.clamp(0.1, 300.0)
             } else {
                 5.0
             };
@@ -2719,6 +2881,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_session_action(&mut self, id: &str) -> bool {
+        if self.locked {
+            return false;
+        }
         if id == "confirm-cancel" {
             self.session_countdown = None;
             self.session_pending_entry = None;
@@ -2733,20 +2898,7 @@ impl ShellGuiState {
     }
 
     pub(super) fn shift_calendar(&mut self, delta: i32) {
-        let month = i32::from(self.calendar.month.clamp(1, 12)) - 1 + delta;
-        self.calendar.year = self.calendar.year.saturating_add(month.div_euclid(12));
-        self.calendar.month = (month.rem_euclid(12) + 1) as u8;
-        let max_day = match self.calendar.month {
-            2 if self.calendar.year % 4 == 0
-                && (self.calendar.year % 100 != 0 || self.calendar.year % 400 == 0) =>
-            {
-                29
-            }
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-        self.calendar.selected_day = self.calendar.selected_day.clamp(1, max_day);
+        self.calendar.shift_month(delta);
     }
 
     pub(super) fn populate_setup_file_dialog(&mut self, dir: &Path) {
@@ -2819,6 +2971,9 @@ impl ShellGuiState {
         event: &InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> bool {
+        if self.locked {
+            return false;
+        }
         let now_ms = self.motion_elapsed_ms();
         match event {
             InputEvent::Move(position) => {
@@ -2846,7 +3001,7 @@ impl ShellGuiState {
                 }
                 return false;
             }
-            InputEvent::Release { .. } => {
+            InputEvent::Release { .. } | InputEvent::Leave => {
                 let mut released = false;
                 if self.settings_scrollbar_drag.release(true) {
                     released = true;
@@ -3057,6 +3212,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_settings_press(&mut self, hit: HitRegion, position: Point) -> bool {
+        if self.locked {
+            return false;
+        }
         let id = hit.id.as_str();
         let now_ms = self.motion_elapsed_ms();
         if id == "header-drag" {
@@ -3094,25 +3252,7 @@ impl ShellGuiState {
             if !self.live_mode || cfg!(test) {
                 return true;
             }
-            if let Ok(toml_text) = toml::to_string_pretty(&self.settings.config) {
-                let dir = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
-                let target = dir.join("kaze-shell-export.toml");
-                let tmp = dir.join(format!(".kaze-shell-export.{}.tmp", std::process::id()));
-                if fs::write(&tmp, toml_text.as_bytes()).is_ok() {
-                    if fs::rename(&tmp, &target).is_ok() {
-                        self.push_notification(
-                            9903,
-                            "Kaze Shell".to_owned(),
-                            "Config Exported".to_owned(),
-                            target.to_string_lossy().into_owned(),
-                        );
-                    } else {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
-            }
+            let _ = self.export_config_with_home(std::env::var_os("HOME"));
             return true;
         }
         if id == "action:palette-inspector" {
@@ -3269,11 +3409,12 @@ impl ShellGuiState {
                 role_col.a / 255.0,
             ));
             self.enqueue_copy_text(hex.clone());
-            self.push_notification(
+            self.push_transient_notification(
                 9905,
                 "Kaze Shell".to_owned(),
                 format!("Copied {tok_name}"),
                 hex,
+                Duration::from_secs(4),
             );
             return true;
         }
@@ -3515,5 +3656,645 @@ impl ShellGuiState {
             self.slider_dirty_pending = false;
             self.persist_settings_patches();
         }
+    }
+    fn export_config_with_home(&mut self, home_os: Option<std::ffi::OsString>) -> bool {
+        if let Ok(toml_text) = toml::to_string_pretty(&self.settings.config) {
+            if let Ok(target) = export_config_to_home(home_os, &toml_text) {
+                self.push_transient_notification(
+                    9903,
+                    "Kaze Shell".to_owned(),
+                    "Config Exported".to_owned(),
+                    target.to_string_lossy().into_owned(),
+                    Duration::from_secs(4),
+                );
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn export_config_to_home(
+    home_os: Option<std::ffi::OsString>,
+    toml_text: &str,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = home_os
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is unset or invalid")
+        })?;
+    let target = dir.join("kaze-shell-export.toml");
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "refusing to overwrite symlink",
+        ));
+    }
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".kaze-shell-export.{pid}.{nanos}.{seq}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    if let Err(err) = file.write_all(toml_text.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+    use kaze_config::config_types::SessionPanelActionConfig;
+    use kaze_system::desktop_entry::DesktopAction;
+    use kaze_ui::input::Modifiers;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn launcher_ctx_action_uses_argv_launch_without_shell_injection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let probe = dir.path().join("probe.sh");
+        let argv_out = dir.path().join("argv.txt");
+        let pwned = dir.path().join("pwned");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            argv_out.display()
+        );
+        fs::write(&probe, script).expect("write probe");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+
+        let desktop_path = dir.path().join("safe.desktop");
+        let entry = DesktopEntry {
+            id: "org.example.launcher".to_owned(),
+            name: "LauncherSafe".to_owned(),
+            exec: "true".to_owned(),
+            path: desktop_path.clone(),
+            actions: vec![DesktopAction {
+                id: "inject".to_owned(),
+                name: "Inject".to_owned(),
+                exec: format!("{} $(touch {}) %U", probe.display(), pwned.display()),
+                icon: String::new(),
+                name_lower: "inject".to_owned(),
+                exec_lower: String::new(),
+            }],
+            ..DesktopEntry::default()
+        };
+
+        let mut state = ShellGuiState::new();
+        state.desktop_entries = vec![entry];
+        state.launcher = launcher_panel_for(&state.desktop_entries, &state.icon_paths);
+        state.launcher_context_menu_index = Some(0);
+        state.panel_manager.open(PanelId::Launcher);
+
+        assert!(state.parity_launcher_action("ctx:action:inject").is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !argv_out.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(argv_out.exists(), "launcher ctx action should launch probe");
+        assert!(!pwned.exists(), "shell command substitution must not run");
+        let recorded = fs::read_to_string(&argv_out).expect("read argv");
+        assert!(recorded.contains("$(touch"));
+        assert!(!recorded.contains("%U"));
+    }
+
+    #[test]
+    fn sys_kill_rejects_pid_overflow_and_unlisted_pids() {
+        let mut state = ShellGuiState::new();
+        let self_pid = std::process::id();
+        state.top_processes = vec![
+            (424242, "demo".to_owned(), 1.0, 1024),
+            (u32::MAX, "overflow".to_owned(), 0.5, 512),
+            (0, "zero".to_owned(), 0.1, 128),
+            (1, "init".to_owned(), 0.1, 128),
+            (self_pid, "self".to_owned(), 0.2, 256),
+        ];
+
+        assert!(state.parity_control_action("sys-kill:4294967295").is_none());
+        assert!(state.parity_control_action("sys-kill:0").is_none());
+        assert!(state.parity_control_action("sys-kill:1").is_none());
+        assert!(state
+            .parity_control_action(&format!("sys-kill:{self_pid}"))
+            .is_none());
+        assert!(state.parity_control_action("sys-kill:999999").is_none());
+        assert_eq!(state.top_processes.len(), 5);
+        assert_eq!(state.top_processes[0].0, 424242);
+    }
+
+    #[test]
+    fn clipboard_ctrl_w_handles_multibyte_utf8_whitespace_without_panic() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let mut state = ShellGuiState::new();
+        state.clipboard_query = "foo\u{00A0}bar".to_owned();
+        state.clipboard_cursor = state.clipboard_query.len();
+        state
+            .clipboard_editor
+            .search_input
+            .set_value(&state.clipboard_query);
+        state
+            .clipboard_editor
+            .search_input
+            .set_selection(state.clipboard_cursor, state.clipboard_cursor);
+        state.parity_clipboard_input(
+            &InputEvent::KeyPress {
+                key: "w".to_owned(),
+                modifiers: ctrl,
+            },
+            None,
+        );
+        assert_eq!(state.clipboard_query, "foo\u{00A0}");
+
+        state.clipboard_query = "foo\u{3000}bar".to_owned();
+        state.clipboard_cursor = state.clipboard_query.len();
+        state
+            .clipboard_editor
+            .search_input
+            .set_value(&state.clipboard_query);
+        state
+            .clipboard_editor
+            .search_input
+            .set_selection(state.clipboard_cursor, state.clipboard_cursor);
+        state.parity_clipboard_input(
+            &InputEvent::KeyPress {
+                key: "w".to_owned(),
+                modifiers: ctrl,
+            },
+            None,
+        );
+        assert_eq!(state.clipboard_query, "foo\u{3000}");
+
+        state.clipboard_query = "foo\u{00A0}bar".to_owned();
+        state.clipboard_cursor = 4;
+        state.parity_clipboard_input(
+            &InputEvent::KeyPress {
+                key: "u".to_owned(),
+                modifiers: ctrl,
+            },
+            None,
+        );
+        assert_eq!(state.clipboard_query, "\u{00A0}bar");
+        assert_eq!(state.clipboard_cursor, 0);
+    }
+
+    #[test]
+    fn clipboard_clear_keep_pinned_and_unconfirmed_clear_preserve_pinned_meta_and_reset_confirm() {
+        let mk_state = || {
+            let mut state = ShellGuiState::new();
+            state.clipboard.entries = vec![
+                ClipboardEntry {
+                    text: "unpinned".to_owned(),
+                    pinned: false,
+                },
+                ClipboardEntry {
+                    text: "pinned-img".to_owned(),
+                    pinned: true,
+                },
+            ];
+            state.clipboard_meta = vec![
+                ClipboardItemMeta {
+                    mime: "text/plain".to_owned(),
+                    metadata: "txt".to_owned(),
+                    image_bytes: None,
+                },
+                ClipboardItemMeta {
+                    mime: "image/png".to_owned(),
+                    metadata: "64x64".to_owned(),
+                    image_bytes: Some(Arc::from([1u8, 2, 3, 4])),
+                },
+            ];
+            state.clipboard_confirm_delete = Some(1);
+            state
+        };
+
+        let mut s1 = mk_state();
+        assert!(s1.parity_clipboard_action("clear-keep-pinned").is_some());
+        assert_eq!(s1.clipboard.entries.len(), 1);
+        assert_eq!(s1.clipboard.entries[0].text, "pinned-img");
+        assert_eq!(s1.clipboard_meta.len(), 1);
+        assert_eq!(s1.clipboard_meta[0].mime, "image/png");
+        assert!(s1.clipboard_meta[0].image_bytes.is_some());
+        assert!(s1.clipboard_confirm_delete.is_none());
+
+        let mut s2 = mk_state();
+        s2.settings.config.shell.clipboard_confirm_clear_history = false;
+        assert!(s2.parity_clipboard_action("clear").is_some());
+        assert_eq!(s2.clipboard.entries.len(), 1);
+        assert_eq!(s2.clipboard.entries[0].text, "pinned-img");
+        assert_eq!(s2.clipboard_meta.len(), 1);
+        assert_eq!(s2.clipboard_meta[0].mime, "image/png");
+        assert!(s2.clipboard_confirm_delete.is_none());
+
+        let mut s3 = mk_state();
+        assert!(s3.parity_clipboard_action("pin:0").is_some());
+        assert!(s3.clipboard_confirm_delete.is_none());
+
+        let mut s4 = mk_state();
+        assert!(s4.parity_clipboard_action("clear-confirm").is_some());
+        assert!(s4.clipboard.entries.is_empty());
+        assert!(s4.clipboard_meta.is_empty());
+        assert!(s4.clipboard_confirm_delete.is_none());
+
+        let mut s5 = mk_state();
+        assert!(s5.parity_clipboard_action("delete:0").is_some());
+        assert_eq!(s5.clipboard.entries.len(), 1);
+        assert!(s5.clipboard_confirm_delete.is_none());
+    }
+
+    #[test]
+    fn cc_clear_notifications_and_palette_token_toast_cleanup_and_expiry() {
+        let mut state = ShellGuiState::new();
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.push_notification(4, "App".to_owned(), "Sum".to_owned(), "Body".to_owned());
+        state.hovered_toast_id = Some(4);
+        state
+            .toast_paused_remaining
+            .insert(4, Duration::from_secs(3));
+        state.toast_reply_state = Some((4, TextInput::new("a"), "r".to_owned()));
+        state.cc_reply_state = Some((4, TextInput::new("b"), "r".to_owned()));
+        state.cc_expanded_notifications.insert(4);
+        state.dirty_surfaces.clear();
+        state.pending_notification_ops.clear();
+
+        state.apply_control_center_action(ControlCenterAction::ClearNotifications);
+        assert!(state.notifications.items.is_empty());
+        assert!(state.notification_history.is_empty());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(state.toast_paused_remaining.is_empty());
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.cc_reply_state.is_none());
+        assert!(state.cc_expanded_notifications.is_empty());
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+        assert!(matches!(
+            state.pending_notification_ops.last(),
+            Some(NotificationSyncOp::ClearAll)
+        ));
+
+        state.push_notification(8, "App".to_owned(), "Hist".to_owned(), "Body".to_owned());
+        state.cc_reply_state = Some((8, TextInput::new("c"), "r".to_owned()));
+        state.cc_expanded_notifications.insert(8);
+        state.dirty_surfaces.clear();
+        state.remove_notification_from_history(8);
+        assert!(state.cc_reply_state.is_none());
+        assert!(!state.cc_expanded_notifications.contains(&8));
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+
+        let hit = HitRegion {
+            id: "palette-token:m3Primary".to_owned(),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 20.0,
+            },
+        };
+        assert!(state.parity_settings_press(hit, Point { x: 10.0, y: 10.0 }));
+        let toast = state
+            .notifications
+            .items
+            .iter()
+            .find(|n| n.id == 9905)
+            .expect("palette token toast");
+        assert!(toast.expiry_time.is_some());
+        assert!(toast.received_wall_ms > 0);
+    }
+
+    #[test]
+    fn activate_session_entry_handles_infinite_nan_and_huge_countdowns() {
+        let mut state = ShellGuiState::new();
+        state.session_runner = |_| Ok(());
+        state.session_menu.require_confirmation = true;
+
+        for (raw, expected) in [(f64::INFINITY, 5.0), (f64::NAN, 5.0), (1e20, 300.0)] {
+            state.session_countdown = None;
+            state.session_pending_entry = None;
+            state.session_menu.cancel_confirmation();
+            state.settings.config.shell.session.actions = vec![SessionPanelActionConfig {
+                action: "shutdown".to_owned(),
+                enabled: true,
+                countdown_seconds: raw,
+                ..SessionPanelActionConfig::default()
+            }];
+            assert!(state.activate_session_entry_at(0));
+            let (_, _, secs) = state.session_countdown.expect("countdown armed");
+            assert!((secs - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn wallpaper_sort_modes_cycle_and_order_by_mtime_with_cached_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p_old = dir.path().join("z_old.png");
+        let p_mid = dir.path().join("a_mid.png");
+        let p_new = dir.path().join("m_new.png");
+        for (p, secs) in [
+            (&p_old, 1_700_000_000_u64),
+            (&p_mid, 1_700_000_100_u64),
+            (&p_new, 1_700_000_200_u64),
+        ] {
+            let file = fs::File::create(p).expect("create temp wallpaper");
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .expect("set mtime");
+        }
+
+        let mut state = ShellGuiState::new();
+        state.wallpaper_sort_mode = 4;
+        state.wallpaper_panel.items = vec![
+            WallpaperEntry {
+                path: p_old.to_string_lossy().into_owned(),
+                name: "z_old.png".to_owned(),
+                active: false,
+            },
+            WallpaperEntry {
+                path: p_mid.to_string_lossy().into_owned(),
+                name: "a_mid.png".to_owned(),
+                active: false,
+            },
+            WallpaperEntry {
+                path: p_new.to_string_lossy().into_owned(),
+                name: "m_new.png".to_owned(),
+                active: false,
+            },
+        ];
+
+        state.parity_wallpaper_action("sort");
+        assert_eq!(state.wallpaper_sort_mode, 0);
+        assert_eq!(
+            state
+                .wallpaper_panel
+                .items
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a_mid.png", "m_new.png", "z_old.png"]
+        );
+
+        state.parity_wallpaper_action("sort");
+        assert_eq!(state.wallpaper_sort_mode, 1);
+        assert_eq!(
+            state
+                .wallpaper_panel
+                .items
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z_old.png", "m_new.png", "a_mid.png"]
+        );
+
+        state.parity_wallpaper_action("sort");
+        assert_eq!(state.wallpaper_sort_mode, 2);
+        assert_eq!(
+            state
+                .wallpaper_panel
+                .items
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m_new.png", "a_mid.png", "z_old.png"]
+        );
+
+        state.parity_wallpaper_action("sort");
+        assert_eq!(state.wallpaper_sort_mode, 3);
+        assert_eq!(
+            state
+                .wallpaper_panel
+                .items
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z_old.png", "a_mid.png", "m_new.png"]
+        );
+
+        state.parity_wallpaper_action("sort");
+        assert_eq!(state.wallpaper_sort_mode, 4);
+        assert_eq!(state.wallpaper_panel.items.len(), 3);
+    }
+
+    #[test]
+    fn export_config_requires_valid_home_refuses_symlinks_and_writes_0600() {
+        assert!(export_config_to_home(None, "x = 1\n").is_err());
+        assert!(export_config_to_home(Some(std::ffi::OsString::new()), "x = 1\n").is_err());
+
+        let home = tempfile::tempdir().expect("home tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "original").expect("write victim");
+        let link = home.path().join("kaze-shell-export.toml");
+        symlink(&victim, &link).expect("create symlink");
+
+        assert!(
+            export_config_to_home(Some(home.path().as_os_str().to_owned()), "new = 1\n").is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "original"
+        );
+        fs::remove_file(&link).expect("remove symlink");
+
+        let exported =
+            export_config_to_home(Some(home.path().as_os_str().to_owned()), "theme = \"ok\"\n")
+                .expect("export to clean home");
+        assert_eq!(exported, link);
+        assert_eq!(
+            fs::read_to_string(&exported).expect("read exported"),
+            "theme = \"ok\"\n"
+        );
+        let mode = fs::metadata(&exported)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let exported2 = export_config_to_home(
+            Some(home.path().as_os_str().to_owned()),
+            "theme = \"ok2\"\n",
+        )
+        .expect("second consecutive export");
+        assert_eq!(
+            fs::read_to_string(&exported2).expect("read second export"),
+            "theme = \"ok2\"\n"
+        );
+        fs::remove_file(&exported2).expect("remove exported file");
+
+        fs::create_dir(&link).expect("create blocking dir at target");
+        assert!(
+            export_config_to_home(Some(home.path().as_os_str().to_owned()), "fail = 1\n").is_err()
+        );
+        let leftovers: Vec<_> = fs::read_dir(home.path())
+            .expect("read home dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".kaze-shell-export.")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file must be cleaned on rename error"
+        );
+        fs::remove_dir(&link).expect("remove blocking dir");
+
+        let mut state = ShellGuiState::new();
+        state.dirty_surfaces.clear();
+        assert!(state.export_config_with_home(Some(home.path().as_os_str().to_owned())));
+        let toast = state
+            .notifications
+            .items
+            .iter()
+            .find(|n| n.id == 9903)
+            .expect("export toast");
+        assert!(toast.expiry_time.is_some());
+        assert!(toast.received_wall_ms > 0);
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        let expired = state.expire_notifications(Instant::now() + Duration::from_secs(5));
+        assert!(expired.contains(&9903));
+    }
+
+    #[test]
+    fn locked_panel_input_blocks_surface_fallthrough_and_parity_handlers() {
+        let mut state = ShellGuiState::new();
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.rendered_panel = Some(PanelId::ControlCenter);
+        let hit_rect = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 120.0,
+            height: 36.0,
+        };
+        state.last_panel_hits = vec![HitRegion {
+            id: "shortcut:settings".to_owned(),
+            rect: hit_rect,
+        }];
+        state.locked = true;
+
+        let click = Point { x: 20.0, y: 20.0 };
+        assert!(!state.handle_input(
+            "kaze-panel",
+            InputEvent::Press {
+                position: click,
+                button: 1,
+            },
+        ));
+        assert!(!state.handle_input(
+            "kaze-panel",
+            InputEvent::Release {
+                position: click,
+                button: 1,
+            },
+        ));
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+
+        state.cc_timer_dnd = false;
+        assert!(state.parity_control_action("timer-dnd-toggle").is_none());
+        assert!(!state.cc_timer_dnd);
+
+        state.launcher_context_menu_index = Some(0);
+        assert!(state.parity_launcher_action("ctx:close").is_none());
+        assert_eq!(state.launcher_context_menu_index, Some(0));
+
+        state.clipboard_query = "secret".to_owned();
+        state.clipboard_cursor = 6;
+        assert!(state
+            .parity_clipboard_input(
+                &InputEvent::KeyPress {
+                    key: "u".to_owned(),
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                },
+                None,
+            )
+            .is_none());
+        assert_eq!(state.clipboard_query, "secret");
+
+        state.clipboard.entries = vec![ClipboardEntry {
+            text: "keep".to_owned(),
+            pinned: false,
+        }];
+        assert!(state.parity_clipboard_action("clear-confirm").is_none());
+        assert_eq!(state.clipboard.entries.len(), 1);
+
+        assert!(state.parity_wallpaper_action("monitor").is_none());
+        assert!(!state.wallpaper_monitor_menu_open);
+
+        state.session_runner = |_| Ok(());
+        assert!(!state.activate_session_entry_at(0));
+        assert!(!state.parity_session_action("action:0"));
+        assert!(state.session_countdown.is_none());
+
+        assert!(!state.parity_settings_input(
+            &InputEvent::KeyPress {
+                key: "o".to_owned(),
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            },
+            None,
+        ));
+        assert!(!state.settings_overridden_only);
+        assert!(!state.parity_settings_press(
+            HitRegion {
+                id: "menu".to_owned(),
+                rect: hit_rect,
+            },
+            click,
+        ));
+        assert!(!state.settings_menu_open);
+    }
+
+    #[test]
+    fn shift_calendar_delegates_effective_year_and_extreme_deltas() {
+        let mut state = ShellGuiState::new();
+        state.calendar = CalendarPanel::default();
+        state.shift_calendar(-1);
+        assert_eq!((state.calendar.year, state.calendar.month), (2024, 12));
+
+        state.shift_calendar(i32::MAX);
+        assert!(state.calendar.year <= 999_999);
+        assert!((1..=12).contains(&state.calendar.month));
+
+        state.shift_calendar(i32::MIN);
+        assert!(state.calendar.year >= -999_999);
+        assert!((1..=12).contains(&state.calendar.month));
+    }
+
+    #[test]
+    fn parity_settings_leave_releases_scrollbar_drags() {
+        let mut state = ShellGuiState::new();
+        state.settings_scrollbar_drag.active_id = Some("settings-scrollbar".to_owned());
+        state.settings_sidebar_drag.active_id = Some("sidebar-scroll".to_owned());
+
+        assert!(state.parity_settings_input(&InputEvent::Leave, None));
+        assert!(state.settings_scrollbar_drag.active_id.is_none());
+        assert!(state.settings_sidebar_drag.active_id.is_none());
     }
 }

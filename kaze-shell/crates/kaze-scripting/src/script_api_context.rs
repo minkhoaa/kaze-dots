@@ -46,4 +46,8 @@ pub(crate) struct Invocation {
     pub patch: ScriptPatch,
     pub effects: Vec<ScriptSideEffect>,
     pub context_menu: Option<ScriptContextMenuRequest>,
+    pub added_callbacks: Vec<u64>,
+    pub added_process_streams: Vec<u64>,
+    pub added_state_watchers: Vec<u64>,
+    pub stopped_http_lines: Vec<u64>,
 }

@@ -469,14 +469,15 @@ kaze_shell_needs_build() {
         return 0
     fi
     local bin="$repo_dir/kaze-shell/target/release/kaze-shell"
+    local dmenu_bin="$repo_dir/kaze-shell/target/release/kaze-dmenu"
     local pam_bin="$repo_dir/kaze-shell/target/release/kaze-pam-helper"
-    if [[ ! -x "$bin" || ! -x "$pam_bin" ]]; then
+    if [[ ! -x "$bin" || ! -x "$dmenu_bin" || ! -x "$pam_bin" ]]; then
         return 0
     fi
     local newer=""
     newer="$(find "$repo_dir/kaze-shell" -path "$repo_dir/kaze-shell/target" -prune -o \
         -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
-        \( -newer "$bin" -o -newer "$pam_bin" \) -print -quit 2>/dev/null || true)"
+        \( -newer "$bin" -o -newer "$dmenu_bin" -o -newer "$pam_bin" \) -print -quit 2>/dev/null || true)"
     [[ -n "$newer" ]]
 }
 
@@ -491,6 +492,7 @@ kaze_build_shell() {
         return 1
     fi
     local bins=(--bin kaze-shell --bin kaze-dmenu --bin kaze-pam-helper)
+    _kaze_msg_info "Building kaze-shell release binaries (incremental)..."
     if (cd -- "$repo_dir/kaze-shell" && cargo build --release --offline --locked "${bins[@]}" >/dev/null 2>&1); then
         _kaze_msg_ok "Built kaze-shell, kaze-dmenu, and kaze-pam-helper release binaries (offline --locked)"
     else
@@ -498,7 +500,7 @@ kaze_build_shell() {
         (cd -- "$repo_dir/kaze-shell" && cargo build --release --locked "${bins[@]}")
         _kaze_msg_ok "Built kaze-shell, kaze-dmenu, and kaze-pam-helper release binaries"
     fi
-    [[ -x "$repo_dir/kaze-shell/target/release/kaze-shell" && -x "$repo_dir/kaze-shell/target/release/kaze-pam-helper" ]]
+    [[ -x "$repo_dir/kaze-shell/target/release/kaze-shell" && -x "$repo_dir/kaze-shell/target/release/kaze-dmenu" && -x "$repo_dir/kaze-shell/target/release/kaze-pam-helper" ]]
 }
 
 kaze_setup_display_manager() {

@@ -48,27 +48,38 @@ fn choice_error(value: &str, name: &str, choices: &[&str]) -> String {
     )
 }
 
-fn count_remaining_positionals(command: &Command, args: &[&str]) -> usize {
+fn count_remaining_positionals(
+    command: &Command,
+    args: &[&str],
+    mut after_double_dash: bool,
+) -> usize {
     let mut count = 0;
     let mut index = 0;
     while index < args.len() {
         let token = args[index];
-        if token == "-h" || token == "--help" {
-            break;
-        }
-        if token.starts_with('-') && token.len() > 1 {
-            let spelling = token.split_once('=').map_or(token, |(a, _)| a);
-            if let Some(flag) = command
-                .flags
-                .iter()
-                .find(|flag| flag.long_name == spelling || flag.short_name == spelling)
-            {
-                if !flag.value_name.is_empty() && !token.contains('=') {
-                    index += 1;
-                }
+        if !after_double_dash {
+            if token == "--" {
+                after_double_dash = true;
+                index += 1;
+                continue;
             }
-            index += 1;
-            continue;
+            if token == "-h" || token == "--help" {
+                break;
+            }
+            if token.starts_with('-') && token.len() > 1 {
+                let spelling = token.split_once('=').map_or(token, |(a, _)| a);
+                if let Some(flag) = command
+                    .flags
+                    .iter()
+                    .find(|flag| flag.long_name == spelling || flag.short_name == spelling)
+                {
+                    if !flag.value_name.is_empty() && !token.contains('=') {
+                        index += 1;
+                    }
+                }
+                index += 1;
+                continue;
+            }
         }
         count += 1;
         index += 1;
@@ -84,48 +95,60 @@ pub fn parse_args<'a, 'c>(
     let mut assigned = vec![false; command.positionals.len()];
     let mut positional_index = 0;
     let mut index = 0;
+    let mut after_double_dash = false;
     while index < args.len() {
         let token = args[index];
-        if token == "-h" || token == "--help" {
-            parsed.help_requested = true;
-            return Ok(parsed);
-        }
-        if token.starts_with('-') && token.len() > 1 {
-            let (spelling, inline) = token
-                .split_once('=')
-                .map_or((token, None), |(a, b)| (a, Some(b)));
-            let found = command
-                .flags
-                .iter()
-                .find(|flag| flag.long_name == spelling || flag.short_name == spelling);
-            let Some(flag) = found else {
-                return Err(format!("error: unknown argument: {}", token));
-            };
-            let mut value = "1";
-            if !flag.value_name.is_empty() {
-                if let Some(inline_value) = inline {
-                    value = inline_value;
+        if !after_double_dash {
+            if token == "--" {
+                after_double_dash = true;
+                index += 1;
+                continue;
+            }
+            if token == "-h" || token == "--help" {
+                parsed.help_requested = true;
+                return Ok(parsed);
+            }
+            if token.starts_with('-') && token.len() > 1 {
+                let (spelling, inline) = token
+                    .split_once('=')
+                    .map_or((token, None), |(a, b)| (a, Some(b)));
+                let found = command
+                    .flags
+                    .iter()
+                    .find(|flag| flag.long_name == spelling || flag.short_name == spelling);
+                let Some(flag) = found else {
+                    return Err(format!("error: unknown argument: {}", token));
+                };
+                let mut value = "1";
+                if flag.value_name.is_empty() {
+                    if inline.is_some() {
+                        return Err(format!("error: {} does not take a value", spelling));
+                    }
                 } else {
-                    index += 1;
-                    let Some(next) = args.get(index) else {
-                        return Err(format!("error: {} requires a value", token));
-                    };
-                    value = next;
+                    if let Some(inline_value) = inline {
+                        value = inline_value;
+                    } else {
+                        index += 1;
+                        let Some(next) = args.get(index) else {
+                            return Err(format!("error: {} requires a value", token));
+                        };
+                        value = next;
+                    }
+                    if !flag.choices.is_empty() && !flag.choices.contains(&value) {
+                        return Err(choice_error(value, flag.value_name, flag.choices));
+                    }
                 }
-                if !flag.choices.is_empty() && !flag.choices.contains(&value) {
-                    return Err(choice_error(value, flag.value_name, flag.choices));
+                if !flag.repeatable {
+                    parsed
+                        .flag_values
+                        .retain(|(current, _)| !std::ptr::eq(*current, flag));
                 }
+                parsed.flag_values.push((flag, value));
+                index += 1;
+                continue;
             }
-            if !flag.repeatable {
-                parsed
-                    .flag_values
-                    .retain(|(current, _)| !std::ptr::eq(*current, flag));
-            }
-            parsed.flag_values.push((flag, value));
-            index += 1;
-            continue;
         }
-        let remaining = count_remaining_positionals(command, &args[index..]);
+        let remaining = count_remaining_positionals(command, &args[index..], after_double_dash);
         while positional_index < command.positionals.len()
             && !command.positionals[positional_index].required
         {

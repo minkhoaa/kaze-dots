@@ -32,15 +32,24 @@ impl CalendarPanel {
             event.end <= now_unix
         }
     }
+    fn effective_year(&self) -> i32 {
+        if self.year == 0 {
+            2025
+        } else {
+            self.year
+        }
+    }
     pub fn navigate(&mut self, key: &str) -> Option<CalendarAction> {
         self.navigate_with_modifiers(key, false)
     }
     pub fn navigate_with_modifiers(&mut self, key: &str, shift: bool) -> Option<CalendarAction> {
         let shift_days = |this: &mut Self, delta: i64| -> CalendarAction {
-            let max_cur = Self::days_in_month(this.year, this.month);
+            let cur_year = this.effective_year();
+            let cur_month = this.month.clamp(1, 12);
+            let max_cur = Self::days_in_month(cur_year, cur_month);
             let cur_day = this.selected_day.clamp(1, max_cur);
-            let next_days = Self::days_from_civil(this.year, this.month.clamp(1, 12), cur_day)
-                .saturating_add(delta);
+            let next_days =
+                Self::days_from_civil(cur_year, cur_month, cur_day).saturating_add(delta);
             let (year, month, day) = Self::civil_from_days(next_days);
             this.year = year;
             this.month = month;
@@ -77,16 +86,17 @@ impl CalendarPanel {
         }
     }
     fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-        let year = year - i32::from(month <= 2);
+        let year = i64::from(year) - i64::from(month <= 2);
         let era = year.div_euclid(400);
         let year_of_era = year - era * 400;
-        let month = month as i32;
-        let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day as i32 - 1;
+        let month = i64::from(month);
+        let day_of_year =
+            (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
         let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-        (era * 146097 + day_of_era - 719468) as i64
+        era * 146097 + day_of_era - 719468
     }
     fn civil_from_days(days: i64) -> (i32, u8, u8) {
-        let z = days + 719468;
+        let z = days.saturating_add(719468);
         let era = z.div_euclid(146097);
         let day_of_era = z - era * 146097;
         let year_of_era =
@@ -97,7 +107,7 @@ impl CalendarPanel {
         let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
         let month = month_prime + if month_prime < 10 { 3 } else { -9 };
         (
-            (year + i64::from(month <= 2)) as i32,
+            (year + i64::from(month <= 2)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             month as u8,
             day as u8,
         )
@@ -108,8 +118,12 @@ impl CalendarPanel {
         self.selected_day = day.clamp(1, Self::days_in_month(self.year, self.month));
     }
     pub fn shift_month(&mut self, delta: i32) {
-        let total = self.year.saturating_mul(12) + i32::from(self.month.clamp(1, 12)) - 1 + delta;
-        self.year = total.div_euclid(12);
+        let year = i64::from(self.effective_year());
+        let month = i64::from(self.month.clamp(1, 12));
+        let total = (year * 12 + month - 1)
+            .saturating_add(i64::from(delta))
+            .clamp(-999_999 * 12, 999_999 * 12 + 11);
+        self.year = total.div_euclid(12) as i32;
         self.month = (total.rem_euclid(12) + 1) as u8;
         self.selected_day = self
             .selected_day
@@ -120,50 +134,44 @@ impl CalendarPanel {
             InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
                 (position.x, position.y, true)
             }
-            InputEvent::Scroll { dy, .. } if dy != 0.0 => {
+            InputEvent::Scroll { dy, .. } if dy.is_finite() && dy != 0.0 => {
                 self.shift_month(if dy > 0.0 { 1 } else { -1 });
                 return true;
             }
             _ => return false,
         };
-        if x < bounds.x
-            || x >= bounds.x + bounds.width
-            || y < bounds.y
-            || y >= bounds.y + bounds.height
+        if !(bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && x >= bounds.x
+            && x < bounds.x + bounds.width
+            && y >= bounds.y
+            && y < bounds.y + bounds.height)
         {
             return false;
         }
         if y < bounds.y + 48.0 {
             if x < bounds.x + 52.0 {
-                self.month = self.month.clamp(1, 12).saturating_sub(1);
-                if self.month == 0 {
-                    self.month = 12;
-                    self.year = self.year.saturating_sub(1);
-                }
-                self.selected_day = self
-                    .selected_day
-                    .min(Self::days_in_month(self.year, self.month));
+                self.shift_month(-1);
                 return true;
             }
             if x >= bounds.x + bounds.width - 52.0 {
-                self.month = self.month.clamp(1, 12).saturating_add(1);
-                if self.month > 12 {
-                    self.month = 1;
-                    self.year = self.year.saturating_add(1);
-                }
-                self.selected_day = self
-                    .selected_day
-                    .min(Self::days_in_month(self.year, self.month));
+                self.shift_month(1);
                 return true;
             }
         }
         if pressed && y >= bounds.y + 70.0 {
-            let col = ((x - bounds.x) / (bounds.width / 7.0).max(1.0)) as usize;
+            let year = self.effective_year();
+            let month = self.month.clamp(1, 12);
+            let col = (((x - bounds.x) / (bounds.width / 7.0).max(1.0)) as usize).min(6);
             let row = ((y - bounds.y - 70.0) / 34.0) as usize;
-            let first = (Self::days_from_civil(self.year, self.month.clamp(1, 12), 1) + 3)
-                .rem_euclid(7) as usize;
-            let day = (row * 7 + col + 1) as isize - first as isize;
-            if day > 0 && day <= Self::days_in_month(self.year, self.month.clamp(1, 12)) as isize {
+            let first = (Self::days_from_civil(year, month, 1) + 3).rem_euclid(7) as usize;
+            let cell = row.saturating_mul(7).saturating_add(col).saturating_add(1);
+            let day = cell.saturating_sub(first);
+            if day > 0 && day <= usize::from(Self::days_in_month(year, month)) {
+                self.year = year;
+                self.month = month;
                 self.selected_day = day as u8;
                 return true;
             }
@@ -172,7 +180,7 @@ impl CalendarPanel {
     }
     pub fn render(&self, style: &ThemeStyle, bounds: Rect) -> (UiRoot, kaze_ui::DrawList) {
         let p = Palette::from_theme_style(style);
-        let year = if self.year == 0 { 2025 } else { self.year };
+        let year = self.effective_year();
         let month = self.month.clamp(1, 12);
         let first = (Self::days_from_civil(year, month, 1) + 3).rem_euclid(7) as usize;
         let days = Self::days_in_month(year, month);
@@ -294,12 +302,12 @@ impl CalendarPanel {
                 },
                 size: 12.0,
             });
-            let start = Self::days_from_civil(year, month, day) * 86400;
-            if self
-                .events
-                .iter()
-                .any(|event| event.start < start + 86400 && event.end >= start)
-            {
+            let start = Self::days_from_civil(year, month, day).saturating_mul(86400);
+            let end_day = start.saturating_add(86400);
+            if self.events.iter().any(|event| {
+                event.start < end_day
+                    && (event.end > start || (event.end == event.start && event.start >= start))
+            }) {
                 draw.push(DrawCommand::FillRect {
                     rect: Rect {
                         x: rect.x + 12.0,
@@ -349,5 +357,117 @@ mod tests {
             cal.navigate_with_modifiers("Page_Down", true),
             Some(CalendarAction::NextYear)
         );
+    }
+
+    #[test]
+    fn calendar_handles_default_year_extremes_right_edge_nan_and_midnight_events() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 280.0,
+            height: 300.0,
+        };
+        let mut cal = CalendarPanel::default();
+        assert!(cal.handle_pointer(
+            InputEvent::Press {
+                position: Point { x: 20.0, y: 20.0 },
+                button: 1,
+            },
+            bounds,
+        ));
+        assert_eq!((cal.year, cal.month), (2024, 12));
+
+        let mut extreme = CalendarPanel {
+            year: 10_000_000,
+            month: 1,
+            selected_day: 1,
+            events: Vec::new(),
+        };
+        let _ = extreme.render(&ThemeStyle::dark_default(), bounds);
+        extreme.shift_month(i32::MAX);
+        assert!(extreme.year <= 999_999);
+        extreme.shift_month(i32::MIN);
+        assert!(extreme.year >= -999_999);
+
+        assert!(!extreme.handle_pointer(
+            InputEvent::Press {
+                position: Point {
+                    x: f32::NAN,
+                    y: 100.0,
+                },
+                button: 1,
+            },
+            bounds,
+        ));
+        let before_scroll = (extreme.year, extreme.month);
+        assert!(!extreme.handle_pointer(
+            InputEvent::Scroll {
+                position: Point::default(),
+                dx: 0.0,
+                dy: f32::NAN,
+            },
+            bounds,
+        ));
+        assert!(!extreme.handle_pointer(
+            InputEvent::Scroll {
+                position: Point::default(),
+                dx: 0.0,
+                dy: f32::INFINITY,
+            },
+            bounds,
+        ));
+        assert_eq!((extreme.year, extreme.month), before_scroll);
+
+        let mut edge = CalendarPanel {
+            year: 2025,
+            month: 1,
+            selected_day: 1,
+            events: Vec::new(),
+        };
+        let narrow = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 300.0,
+        };
+        assert!(edge.handle_pointer(
+            InputEvent::Press {
+                position: Point {
+                    x: 99.99999,
+                    y: 75.0,
+                },
+                button: 1,
+            },
+            narrow,
+        ));
+        assert_eq!(edge.selected_day, 5);
+
+        let day1 = CalendarPanel::days_from_civil(2025, 1, 1) * 86400;
+        let day2 = CalendarPanel::days_from_civil(2025, 1, 2) * 86400;
+        let with_event = CalendarPanel {
+            year: 2025,
+            month: 1,
+            selected_day: 1,
+            events: vec![CalendarEvent {
+                title: "All Day".into(),
+                start: day1,
+                end: day2,
+                all_day: true,
+                ..CalendarEvent::default()
+            }],
+        };
+        let (_, draw) = with_event.render(&ThemeStyle::dark_default(), bounds);
+        let dots = draw
+            .commands
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    DrawCommand::FillRect { rect, .. }
+                        if (rect.width - 4.0).abs() < 0.01 && (rect.height - 4.0).abs() < 0.01
+                )
+            })
+            .count();
+        assert_eq!(dots, 1);
     }
 }

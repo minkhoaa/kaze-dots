@@ -967,3 +967,801 @@ fn color_picker_rgb_hsl_hex_drag_opacity_preservation_and_eyedropper() {
     let rgb_after = picker.current_color();
     assert!(rgb_after.r > 0.95 && (rgb_after.a - 0.8).abs() < 0.03);
 }
+
+fn caelestia_config() -> Config {
+    let mut config = Config::default();
+    config.shell.corner_radius_scale = 1.45;
+    config.shell.button_borders = false;
+    config.shell.card_borders = false;
+    config.shell.input_borders = false;
+    config.shell.popup_borders = false;
+    config.shell.panel.borders = false;
+    config.shell.session.grid = true;
+    config.shell.session.grid_columns = 5;
+    config
+}
+
+fn sharp_config() -> Config {
+    let mut config = Config::default();
+    config.shell.corner_radius_scale = 0.0;
+    config.shell.button_borders = true;
+    config.shell.card_borders = true;
+    config.shell.input_borders = true;
+    config.shell.popup_borders = true;
+    config.shell.panel.borders = true;
+    config
+}
+
+fn caelestia_palette() -> Palette {
+    Palette {
+        primary: RgbaColor::rgb_hex(0xd0bcff),
+        on_primary: RgbaColor::rgb_hex(0x381e72),
+        primary_container: RgbaColor::rgb_hex(0x4f378b),
+        on_primary_container: RgbaColor::rgb_hex(0xeaddff),
+        secondary: RgbaColor::rgb_hex(0xccc2dc),
+        on_secondary: RgbaColor::rgb_hex(0x332d41),
+        secondary_container: RgbaColor::rgb_hex(0x4a4458),
+        on_secondary_container: RgbaColor::rgb_hex(0xe8def8),
+        tertiary: RgbaColor::rgb_hex(0xefb8c8),
+        on_tertiary: RgbaColor::rgb_hex(0x492532),
+        error: RgbaColor::rgb_hex(0xf2b8b5),
+        on_error: RgbaColor::rgb_hex(0x601410),
+        error_container: RgbaColor::rgb_hex(0x8c1d18),
+        on_error_container: RgbaColor::rgb_hex(0xf9dedc),
+        surface: RgbaColor::rgb_hex(0x141218),
+        on_surface: RgbaColor::rgb_hex(0xe6e0e9),
+        surface_container_low: RgbaColor::rgb_hex(0x1d1b20),
+        surface_container: RgbaColor::rgb_hex(0x211f26),
+        surface_container_high: RgbaColor::rgb_hex(0x2b2930),
+        surface_container_highest: RgbaColor::rgb_hex(0x36343b),
+        on_surface_variant: RgbaColor::rgb_hex(0xcac4d0),
+        outline_variant: RgbaColor::rgb_hex(0x49454f),
+        ..Palette::dark_default()
+    }
+}
+
+fn caelestia_light_palette() -> Palette {
+    Palette {
+        primary: RgbaColor::rgb_hex(0x6750a4),
+        on_primary: RgbaColor::rgb_hex(0xffffff),
+        primary_container: RgbaColor::rgb_hex(0xeaddff),
+        on_primary_container: RgbaColor::rgb_hex(0x21005d),
+        secondary: RgbaColor::rgb_hex(0x625b71),
+        on_secondary: RgbaColor::rgb_hex(0xffffff),
+        secondary_container: RgbaColor::rgb_hex(0xe8def8),
+        on_secondary_container: RgbaColor::rgb_hex(0x1d192b),
+        tertiary: RgbaColor::rgb_hex(0x7d5260),
+        on_tertiary: RgbaColor::rgb_hex(0xffffff),
+        error: RgbaColor::rgb_hex(0xb3261e),
+        on_error: RgbaColor::rgb_hex(0xffffff),
+        error_container: RgbaColor::rgb_hex(0xf9dedc),
+        on_error_container: RgbaColor::rgb_hex(0x410e0b),
+        surface: RgbaColor::rgb_hex(0xfef7ff),
+        on_surface: RgbaColor::rgb_hex(0x1d1b20),
+        surface_container_low: RgbaColor::rgb_hex(0xf7f2fa),
+        surface_container: RgbaColor::rgb_hex(0xf3edf7),
+        surface_container_high: RgbaColor::rgb_hex(0xece6f0),
+        surface_container_highest: RgbaColor::rgb_hex(0xe6e0e9),
+        on_surface_variant: RgbaColor::rgb_hex(0x49454f),
+        outline_variant: RgbaColor::rgb_hex(0xcac4d0),
+        ..Palette::light_default()
+    }
+}
+
+#[test]
+fn caelestia_session_drawer_uses_expressive_medallions_shape_morph_and_zero_borders() {
+    let pal = caelestia_palette();
+    let cfg = caelestia_config();
+    let model = SessionParity {
+        hovered: Some(1),
+        selected: Some(2),
+        confirming: Some(Countdown {
+            entry: 4,
+            remaining_seconds: 2.0,
+            duration_seconds: 5.0,
+        }),
+        ..SessionParity::from_config(&cfg)
+    };
+    let (scene, hits) = render_session_parity(&model, &pal);
+    paint(&scene, Some("caelestia_session.png"));
+    for i in 0..model.entries.len() {
+        let h = hit(&hits, &format!("action:{i}"));
+        assert!(h.rect.width >= 120.0 && h.rect.height >= 120.0);
+    }
+    hit(&hits, "confirm-cancel");
+    let Some(paint_scene) = scene.paint_scene.as_ref() else {
+        panic!("missing paint scene");
+    };
+    assert!(paint_scene.ops.iter().all(|op| {
+        if let PaintOp::Rect { style, .. } = op {
+            style.border_width == 0.0
+                && style.radii.tl.is_finite()
+                && style.radii.tr.is_finite()
+                && style.radii.br.is_finite()
+                && style.radii.bl.is_finite()
+        } else {
+            true
+        }
+    }));
+    let rings = paint_scene
+        .ops
+        .iter()
+        .filter(|op| matches!(op, PaintOp::Ring { .. }))
+        .count();
+    assert_eq!(rings, 1);
+    let rect_radius_for = |target: Rect| -> f32 {
+        paint_scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.x - target.x).abs() < 0.5
+                        && (r.y - target.y).abs() < 0.5
+                        && (r.width - target.width).abs() < 0.5
+                        && (r.height - target.height).abs() < 0.5 =>
+                {
+                    Some(style.radii.tl)
+                }
+                _ => None,
+            })
+            .unwrap_or(-1.0)
+    };
+    let rest_r = rect_radius_for(hit(&hits, "action:0").rect);
+    let hovered_r = rect_radius_for(hit(&hits, "action:1").rect);
+    let confirming_r = rect_radius_for(hit(&hits, "action:4").rect);
+    assert!(rest_r >= 24.0);
+    assert!(hovered_r > rest_r);
+    assert!(confirming_r > 0.0 && confirming_r < rest_r);
+    assert!(paint_scene.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if (r.width - 54.0).abs() < 0.5
+                    && (r.height - 54.0).abs() < 0.5
+                    && (style.radii.tl - 27.0).abs() < 0.5
+        )
+    }));
+
+    let vertical = SessionParity {
+        grid_columns: 1,
+        ..SessionParity::from_config(&cfg)
+    };
+    let (v_scene, v_hits) = render_session_parity(&vertical, &pal);
+    paint(&v_scene, None);
+    assert!(v_scene.height > v_scene.width);
+    assert_eq!(v_hits.len(), vertical.entries.len());
+
+    let empty = SessionParity {
+        entries: Vec::new(),
+        ..SessionParity::from_config(&cfg)
+    };
+    let (empty_scene, empty_hits) = render_session_parity(&empty, &pal);
+    paint(&empty_scene, None);
+    assert!(empty_hits.is_empty());
+
+    let nan_theme = SessionParity {
+        theme: kaze_ui::kit_controls::ControlTheme {
+            corner_radius_scale: f32::NAN,
+            ..control_theme_from_config(&cfg)
+        },
+        ..SessionParity::from_config(&cfg)
+    };
+    let (nan_scene, _) = render_session_parity(&nan_theme, &pal);
+    paint(&nan_scene, None);
+
+    let sharp = SessionParity::from_config(&sharp_config());
+    let (sharp_scene, _) = render_session_parity(&sharp, &palette());
+    paint(&sharp_scene, None);
+    let Some(sharp_paint) = sharp_scene.paint_scene.as_ref() else {
+        panic!("missing sharp paint scene");
+    };
+    assert!(sharp_paint.ops.iter().all(|op| {
+        if let PaintOp::Rect { style, .. } = op {
+            style.radii.tl == 0.0
+                && style.radii.tr == 0.0
+                && style.radii.br == 0.0
+                && style.radii.bl == 0.0
+        } else {
+            true
+        }
+    }));
+    assert!(sharp_paint
+        .ops
+        .iter()
+        .any(|op| { matches!(op, PaintOp::Rect { style, .. } if style.border_width >= 1.0) }));
+}
+
+#[test]
+fn caelestia_lockscreen_renders_expressive_clock_password_pill_media_and_power_pills() {
+    let pal = caelestia_palette();
+    let theme = control_theme_from_config(&caelestia_config());
+    let tex = match kaze_render::core::Texture::new(1, 1, vec![45, 50, 75, 255]) {
+        Some(tex) => tex,
+        None => panic!("invalid fixture texture"),
+    };
+    let state = LockscreenParity {
+        width: 1280,
+        height: 720,
+        wallpaper: Some(&tex),
+        clock: "09:42",
+        date: "Wednesday, December 9",
+        password_chars: 6,
+        caps_lock: true,
+        pam_error: Some("Incorrect password"),
+        fingerprint_status: Some("Touch sensor"),
+        media_title: Some("Ambient Loops"),
+        media_playing: true,
+        keyboard_layout: Some("US"),
+        keyboard_layout_switchable: true,
+        theme,
+        ..LockscreenParity::default()
+    };
+    let (scene, hits) = render_lockscreen_parity(&state, &pal);
+    paint(&scene, Some("caelestia_lockscreen.png"));
+    let Some(paint_scene) = scene.paint_scene.as_ref() else {
+        panic!("missing paint scene");
+    };
+    assert!(matches!(paint_scene.ops[2], PaintOp::BlurRegion { .. }));
+    for id in [
+        "password",
+        "reveal",
+        "unlock",
+        "media:prev",
+        "media:toggle",
+        "media:next",
+        "session:0",
+        "session:1",
+        "session:2",
+        "keyboard-layout",
+    ] {
+        hit(&hits, id);
+    }
+    assert!(paint_scene
+        .ops
+        .iter()
+        .any(|op| { matches!(op, PaintOp::Text { payload, .. } if payload.text == "09") }));
+    assert!(paint_scene
+        .ops
+        .iter()
+        .any(|op| { matches!(op, PaintOp::Text { payload, .. } if payload.text == "42") }));
+    assert!(paint_scene.ops.iter().any(|op| {
+        matches!(op, PaintOp::Text { payload, .. } if payload.text == "WEDNESDAY, DECEMBER 9")
+    }));
+    assert!(paint_scene.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if (r.height - 48.0).abs() < 0.5 && (style.radii.tl - 24.0).abs() < 0.5
+        )
+    }));
+
+    let pw_zero = hit(&hits, "password").rect.x;
+    let (_, shaken_hits) = render_lockscreen_parity(
+        &LockscreenParity {
+            error_shake_offset: 12.0,
+            ..state.clone()
+        },
+        &pal,
+    );
+    let pw_shaken = hit(&shaken_hits, "password").rect.x;
+    assert!((pw_shaken - pw_zero - 12.0).abs() < 0.01);
+
+    let (auth_scene, auth_hits) = render_lockscreen_parity(
+        &LockscreenParity {
+            authenticating: true,
+            now_ms: 400,
+            ..state.clone()
+        },
+        &pal,
+    );
+    paint(&auth_scene, None);
+    assert!(auth_hits.iter().all(|h| h.id != "unlock"));
+    let Some(auth_paint) = auth_scene.paint_scene.as_ref() else {
+        panic!("missing auth paint scene");
+    };
+    assert!(auth_paint
+        .ops
+        .iter()
+        .any(|op| matches!(op, PaintOp::Spinner { .. })));
+
+    let (tiny_scene, _) = render_lockscreen_parity(
+        &LockscreenParity {
+            width: 360,
+            height: 280,
+            compact: true,
+            ..state
+        },
+        &pal,
+    );
+    paint(&tiny_scene, None);
+
+    let sharp_theme = control_theme_from_config(&sharp_config());
+    let (sharp_scene, _) = render_lockscreen_parity(
+        &LockscreenParity {
+            width: 800,
+            height: 600,
+            theme: sharp_theme,
+            ..LockscreenParity::default()
+        },
+        &palette(),
+    );
+    paint(&sharp_scene, None);
+    let Some(sharp_paint) = sharp_scene.paint_scene.as_ref() else {
+        panic!("missing sharp lock paint scene");
+    };
+    assert!(sharp_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 300.0 && r.width < 790.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
+        )
+    }));
+}
+
+#[test]
+fn caelestia_polkit_greeter_dialogs_and_settings_use_borderless_m3_and_preserve_sharp_presets() {
+    let pal = caelestia_palette();
+    let cfg = caelestia_config();
+    let m3_theme = control_theme_from_config(&cfg);
+    let sharp_theme = control_theme_from_config(&sharp_config());
+
+    let polkit_empty = PolkitParity {
+        identity: Some("khoa"),
+        identity_switchable: true,
+        supplementary: Some("Authentication failed"),
+        error: true,
+        theme: m3_theme,
+        ..PolkitParity::default()
+    };
+    let (pk_scene, pk_hits) = render_polkit_parity(&polkit_empty, &pal);
+    paint(&pk_scene, Some("caelestia_polkit.png"));
+    hit(&pk_hits, "password");
+    hit(&pk_hits, "cancel");
+    hit(&pk_hits, "identity");
+    assert!(pk_hits.iter().all(|h| h.id != "authenticate"));
+    let Some(pk_paint) = pk_scene.paint_scene.as_ref() else {
+        panic!("missing polkit paint scene");
+    };
+    assert!(pk_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 470.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+        )
+    }));
+    let (pk_ready_scene, pk_ready_hits) = render_polkit_parity(
+        &PolkitParity {
+            password_chars: 6,
+            ..polkit_empty
+        },
+        &pal,
+    );
+    paint(&pk_ready_scene, None);
+    hit(&pk_ready_hits, "authenticate");
+
+    let (pk_sharp, _) = render_polkit_parity(
+        &PolkitParity {
+            theme: sharp_theme,
+            ..PolkitParity::default()
+        },
+        &palette(),
+    );
+    paint(&pk_sharp, None);
+    let Some(pk_sharp_paint) = pk_sharp.paint_scene.as_ref() else {
+        panic!("missing sharp polkit paint scene");
+    };
+    assert!(pk_sharp_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 470.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
+        )
+    }));
+
+    let greeter = GreeterParity {
+        width: 1280,
+        height: 720,
+        clock: "14:05",
+        status_error: Some("Try again"),
+        ..GreeterParity::default()
+    };
+    let (gr_scene, gr_hits) = render_greeter_parity_with_theme(&greeter, &pal, m3_theme);
+    paint(&gr_scene, Some("caelestia_greeter.png"));
+    for id in [
+        "user:prev",
+        "user:next",
+        "session:prev",
+        "session:next",
+        "password",
+        "submit",
+        "power:suspend",
+        "power:reboot",
+        "power:poweroff",
+    ] {
+        hit(&gr_hits, id);
+    }
+
+    let files = [FileEntry {
+        name: "caelestia.png",
+        directory: false,
+        thumbnail: None,
+    }];
+    let dialogs = [
+        DialogParity::File {
+            directory: "/home/khoa/Pictures",
+            entries: &files,
+            mode: FilePickerMode::Open,
+            query: "",
+            selected: Some(0),
+            grid: true,
+            show_hidden: false,
+            name: "",
+            scroll: 0.0,
+        },
+        DialogParity::ColorPicker {
+            color: ColorF::rgba(0.81, 0.74, 1.0, 1.0),
+            hue: 0.72,
+            saturation: 0.26,
+            value: 1.0,
+        },
+        DialogParity::GlyphPicker {
+            glyphs: &["lock", "user", "power"],
+            query: "",
+            selected: Some(1),
+            scroll: 0.0,
+        },
+        DialogParity::SetupWizard {
+            wallpaper: "",
+            theme: "dark",
+            use_wallpaper_colors: false,
+            selected_palette: "Kanagawa",
+        },
+    ];
+    for dialog in &dialogs {
+        let (d_scene, d_hits) = render_dialog_parity_with_theme(dialog, &pal, m3_theme);
+        paint(&d_scene, None);
+        hit(&d_hits, "apply");
+        hit(&d_hits, "cancel");
+        hit(&d_hits, "close");
+        let Some(d_paint) = d_scene.paint_scene.as_ref() else {
+            panic!("missing dialog paint scene");
+        };
+        assert!(d_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 350.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }));
+        let (s_scene, _) = render_dialog_parity_with_theme(dialog, &palette(), sharp_theme);
+        paint(&s_scene, None);
+    }
+
+    let mut picker = ColorPickerState::from_color(ColorF::rgba(0.81, 0.74, 1.0, 0.9));
+    picker.theme = m3_theme;
+    let (cp_scene, cp_hits) = render_color_picker_state(&picker, &pal);
+    paint(&cp_scene, None);
+    hit(&cp_hits, "apply");
+    hit(&cp_hits, "format-toggle");
+
+    let wizard = SetupWizardParity {
+        entries: &files,
+        file_dialog_open: true,
+        selected_file: Some(0),
+        control_theme: m3_theme,
+        ..SetupWizardParity::default()
+    };
+    let (wz_scene, wz_hits) = render_setup_wizard_parity(&wizard, &pal);
+    paint(&wz_scene, None);
+    hit(&wz_hits, "file-dialog:scrim");
+    hit(&wz_hits, "file-dialog:apply");
+
+    let (st_scene, st_hits) = render_settings_parity_with_extras(
+        &cfg,
+        &SettingsParity::default(),
+        &SettingsParityExtras {
+            menu_open: true,
+            ..SettingsParityExtras::default()
+        },
+        &pal,
+        1080,
+        918,
+    );
+    paint(&st_scene, Some("caelestia_settings.png"));
+    hit(&st_hits, "menu:export-config");
+    let Some(st_paint) = st_scene.paint_scene.as_ref() else {
+        panic!("missing settings paint scene");
+    };
+    assert!(st_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            PaintOp::Rect { rect: r, style, .. }
+                if (r.width - 1080.0).abs() < 0.5
+                    && (r.height - 918.0).abs() < 0.5
+                    && style.radii.tl >= 20.0
+                    && style.border_width == 0.0
+        )
+    }));
+    for subview in [
+        SettingsSubview::PaletteInspector,
+        SettingsSubview::Hooks,
+        SettingsSubview::Plugins,
+        SettingsSubview::WidgetInspector("clock"),
+    ] {
+        let (sv_scene, sv_hits) = render_settings_parity_with_extras(
+            &cfg,
+            &SettingsParity::default(),
+            &SettingsParityExtras {
+                subview,
+                ..SettingsParityExtras::default()
+            },
+            &pal,
+            1080,
+            918,
+        );
+        paint(&sv_scene, None);
+        assert!(!sv_hits.is_empty());
+    }
+}
+
+#[test]
+fn caelestia_fixes_disabled_contrast_borderless_inputs_confirming_rings_and_light_mode() {
+    use kaze_config::config_types::WidgetConfig;
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+    use kaze_render::core::styles::FillStyle;
+    use kaze_ui::kit_controls::ButtonVariant;
+
+    let dark = caelestia_palette();
+    let light = caelestia_light_palette();
+    let cfg = caelestia_config();
+    let m3_theme = control_theme_from_config(&cfg);
+
+    for (variant, expected_tile, expected_ring) in [
+        (ButtonVariant::Primary, dark.primary, dark.on_primary),
+        (ButtonVariant::Secondary, dark.secondary, dark.on_secondary),
+        (ButtonVariant::Danger, dark.error, dark.on_error),
+    ] {
+        let mut model = SessionParity::from_config(&cfg);
+        model.entries[0].variant = variant;
+        model.confirming = Some(Countdown {
+            entry: 0,
+            remaining_seconds: 3.0,
+            duration_seconds: 5.0,
+        });
+        let (scene, hits) = render_session_parity(&model, &dark);
+        paint(&scene, None);
+        let tile = hit(&hits, "action:0").rect;
+        let Some(ps) = scene.paint_scene.as_ref() else {
+            panic!("missing session paint scene");
+        };
+        let expected_tile_f = ColorF::rgba(
+            expected_tile.r,
+            expected_tile.g,
+            expected_tile.b,
+            expected_tile.a,
+        );
+        let expected_ring_f = ColorF::rgba(
+            expected_ring.r,
+            expected_ring.g,
+            expected_ring.b,
+            expected_ring.a,
+        );
+        assert!(ps.ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Ring { style, .. }
+                    if (style.fill_color.r - expected_ring_f.r).abs() < 0.02
+                        && (style.fill_color.g - expected_ring_f.g).abs() < 0.02
+                        && (style.fill_color.b - expected_ring_f.b).abs() < 0.02
+                        && ((style.fill_color.r - expected_tile_f.r).abs() > 0.1
+                            || (style.fill_color.g - expected_tile_f.g).abs() > 0.1
+                            || (style.fill_color.b - expected_tile_f.b).abs() > 0.1)
+            )
+        }));
+        assert!(!ps.ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, .. }
+                    if r.x >= tile.x
+                        && r.x + r.width <= tile.x + tile.width
+                        && (r.width - 54.0).abs() < 0.5
+                        && (r.height - 54.0).abs() < 0.5
+            )
+        }));
+    }
+
+    let lock_clean = LockscreenParity {
+        width: 480,
+        height: 640,
+        compact: true,
+        clock: "09:42",
+        date: "Wednesday, December 9",
+        password_focused: true,
+        password_chars: 0,
+        keyboard_layout: Some("English (US)"),
+        keyboard_layout_switchable: true,
+        media_title: Some("Ambient Loops"),
+        media_playing: false,
+        theme: m3_theme,
+        ..LockscreenParity::default()
+    };
+    let (lock_scene, lock_hits) = render_lockscreen_parity(&lock_clean, &light);
+    paint(&lock_scene, Some("caelestia_lockscreen_light.png"));
+    let Some(lock_ps) = lock_scene.paint_scene.as_ref() else {
+        panic!("missing light lock paint scene");
+    };
+    assert!(matches!(
+        &lock_ps.ops[0],
+        PaintOp::Rect { style, .. }
+            if matches!(style.fill, FillStyle::Solid(c) if c.r > 0.8 && c.g > 0.8 && c.b > 0.8)
+    ));
+    assert!(lock_ps.ops.iter().all(|op| {
+        if let PaintOp::Rect { rect: r, style, .. } = op {
+            if (r.height - 48.0).abs() < 0.5 {
+                return style.border_width == 0.0;
+            }
+        }
+        true
+    }));
+    let chip_rect = hit(&lock_hits, "keyboard-layout").rect;
+    let clock_hour_y = lock_ps
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            PaintOp::Text {
+                rect: r, payload, ..
+            } if payload.text == "09" => Some(r.y),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    assert!(clock_hour_y >= chip_rect.y + chip_rect.height - 2.0);
+
+    let pk_narrow = PolkitParity {
+        viewport: Some((380, 400)),
+        identity: Some("administrator"),
+        identity_switchable: true,
+        authenticating: true,
+        password_chars: 0,
+        now_ms: 350,
+        theme: m3_theme,
+        ..PolkitParity::default()
+    };
+    let (pk_scene, pk_hits) = render_polkit_parity(&pk_narrow, &light);
+    paint(&pk_scene, Some("caelestia_polkit_light.png"));
+    let Some(pk_ps) = pk_scene.paint_scene.as_ref() else {
+        panic!("missing narrow polkit paint scene");
+    };
+    assert!(pk_ps
+        .ops
+        .iter()
+        .any(|op| matches!(op, PaintOp::Spinner { .. })));
+    assert!(pk_ps.ops.iter().all(|op| {
+        if let PaintOp::Rect { rect: r, style, .. } = op {
+            if (r.height - 44.0).abs() < 0.5 {
+                return style.border_width == 0.0;
+            }
+        }
+        true
+    }));
+    let pk_cancel = hit(&pk_hits, "cancel").rect;
+    let pk_switchable = PolkitParity {
+        authenticating: false,
+        ..pk_narrow
+    };
+    let (_, pk_sw_hits) = render_polkit_parity(&pk_switchable, &light);
+    let pk_id = hit(&pk_sw_hits, "identity").rect;
+    assert!(pk_id.x + pk_id.width <= pk_cancel.x);
+
+    let gr_narrow = GreeterParity {
+        width: 300,
+        height: 320,
+        clock: "14:05",
+        ..GreeterParity::default()
+    };
+    let (gr_scene, gr_hits) = render_greeter_parity_with_theme(&gr_narrow, &light, m3_theme);
+    paint(&gr_scene, None);
+    for h in &gr_hits {
+        assert!(h.rect.x >= 0.0 && h.rect.x + h.rect.width <= 300.5);
+        assert!(h.rect.y >= 0.0 && h.rect.y + h.rect.height <= 320.5);
+    }
+
+    let (gr_light_scene, _) = render_greeter_parity_with_theme(
+        &GreeterParity {
+            width: 1280,
+            height: 720,
+            clock: "14:05",
+            ..GreeterParity::default()
+        },
+        &light,
+        m3_theme,
+    );
+    paint(&gr_light_scene, Some("caelestia_greeter_light.png"));
+
+    let session_light = SessionParity {
+        hovered: Some(1),
+        selected: Some(2),
+        confirming: Some(Countdown {
+            entry: 4,
+            remaining_seconds: 2.0,
+            duration_seconds: 5.0,
+        }),
+        ..SessionParity::from_config(&cfg)
+    };
+    let (sl_scene, _) = render_session_parity(&session_light, &light);
+    paint(&sl_scene, Some("caelestia_session_light.png"));
+
+    let mut nan_cfg = cfg.clone();
+    nan_cfg.shell.corner_radius_scale = f32::NAN;
+    let (nan_st_scene, _) = render_settings_parity(&nan_cfg, &SettingsParity::default(), &dark);
+    paint(&nan_st_scene, None);
+    let Some(nan_st_ps) = nan_st_scene.paint_scene.as_ref() else {
+        panic!("missing nan settings paint scene");
+    };
+    assert!(nan_st_ps.ops.iter().all(|op| {
+        if let PaintOp::Rect { style, .. } = op {
+            style.radii.tl.is_finite()
+                && style.radii.tr.is_finite()
+                && style.radii.br.is_finite()
+                && style.radii.bl.is_finite()
+        } else {
+            true
+        }
+    }));
+
+    let mut widget_cfg = cfg.clone();
+    let mut clock_widget = WidgetConfig::default();
+    clock_widget
+        .settings
+        .insert("scale".to_owned(), WidgetSettingValue::Float(1.25));
+    widget_cfg.widgets.insert("clock".to_owned(), clock_widget);
+    let (wi_scene, wi_hits) = render_settings_parity_with_extras(
+        &widget_cfg,
+        &SettingsParity::default(),
+        &SettingsParityExtras {
+            subview: SettingsSubview::WidgetInspector("clock"),
+            ..SettingsParityExtras::default()
+        },
+        &light,
+        1080,
+        918,
+    );
+    paint(&wi_scene, None);
+    hit(&wi_hits, "widget-setting:scale");
+    hit(&wi_hits, "widget-setting:scale-dec");
+    hit(&wi_hits, "widget-setting:scale-inc");
+
+    let (st_light_scene, _) = render_settings_parity_with_extras(
+        &cfg,
+        &SettingsParity {
+            search_focused: true,
+            focused_hit: Some("search"),
+            ..SettingsParity::default()
+        },
+        &SettingsParityExtras {
+            menu_open: true,
+            ..SettingsParityExtras::default()
+        },
+        &light,
+        1080,
+        918,
+    );
+    paint(&st_light_scene, Some("caelestia_settings_light.png"));
+
+    let files = [FileEntry {
+        name: "caelestia.png",
+        directory: false,
+        thumbnail: None,
+    }];
+    let (wz_scene, _) = render_setup_wizard_parity(
+        &SetupWizardParity {
+            theme: "light",
+            entries: &files,
+            file_dialog_open: true,
+            selected_file: None,
+            control_theme: m3_theme,
+            ..SetupWizardParity::default()
+        },
+        &light,
+    );
+    paint(&wz_scene, Some("caelestia_wizard_light.png"));
+}

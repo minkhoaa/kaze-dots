@@ -30,17 +30,31 @@ pub struct Osd {
     pub muted: bool,
 }
 
+fn clamp_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn safe_deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400))
+}
+
 impl Osd {
     pub fn new(kind: OsdKind, value: f32, timeout: Duration) -> Self {
         Self {
             kind,
-            value: value.clamp(0.0, 1.0),
-            deadline: Instant::now() + timeout,
+            value: clamp_unit(value),
+            deadline: safe_deadline(timeout),
             muted: false,
         }
     }
     pub fn show_for_ms(&mut self, milliseconds: u64) {
-        self.deadline = Instant::now() + Duration::from_millis(milliseconds);
+        self.deadline = safe_deadline(Duration::from_millis(milliseconds));
     }
     pub fn visible(&self, now: Instant) -> bool {
         self.is_active_at(now)
@@ -60,7 +74,7 @@ impl Osd {
         self.muted = muted;
     }
     pub fn progress(&self) -> f32 {
-        self.value.clamp(0.0, 1.0)
+        clamp_unit(self.value)
     }
     pub fn paint_styled(&self, style: &ThemeStyle) -> DrawList {
         let mut draw = DrawList::default();
@@ -270,5 +284,17 @@ mod tests {
         assert!(!osd.is_active_at(now + Duration::from_millis(26)));
         let draw = osd.paint_styled(&style());
         assert!(draw.commands.len() >= 5);
+    }
+
+    #[test]
+    fn nan_value_and_huge_timeout_do_not_corrupt_or_panic() {
+        let mut osd = Osd::new(OsdKind::Volume, f32::NAN, Duration::MAX);
+        assert_eq!(osd.progress(), 0.0);
+        osd.value = f32::NAN;
+        assert_eq!(osd.progress(), 0.0);
+        osd.show_for_ms(u64::MAX);
+        assert!(osd.is_active_at(Instant::now()));
+        let draw = osd.paint_styled(&style());
+        assert!(!format!("{draw:?}").contains("NaN"));
     }
 }

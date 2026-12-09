@@ -19,12 +19,13 @@ local function setup_path()
     if p then p:close() end
     local base = (resolved or script):match("^(.*)/[^/]+$")
     if base then
-        local repo_lua = base .. "/../lua"
-        local f = io.open(repo_lua .. "/kaze/fs.lua", "r")
-        if f then
-            f:close()
-            paths[#paths + 1] = repo_lua .. "/?.lua"
-            paths[#paths + 1] = repo_lua .. "/?/init.lua"
+        for _, cand in ipairs({ base .. "/../lua", base .. "/../share/kaze-dots/lua" }) do
+            local f = io.open(cand .. "/kaze/fs.lua", "r")
+            if f then
+                f:close()
+                paths[#paths + 1] = cand .. "/?.lua"
+                paths[#paths + 1] = cand .. "/?/init.lua"
+            end
         end
     end
     if CURRENT_UID ~= 0 then

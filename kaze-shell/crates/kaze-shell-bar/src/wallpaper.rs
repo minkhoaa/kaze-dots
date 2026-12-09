@@ -74,18 +74,18 @@ pub fn compute_wallpaper_span_params(
         return None;
     }
     let mut have_bounds = false;
-    let mut min_x = 0_i32;
-    let mut min_y = 0_i32;
-    let mut max_x = 0_i32;
-    let mut max_y = 0_i32;
+    let mut min_x = 0_i64;
+    let mut min_y = 0_i64;
+    let mut max_x = 0_i64;
+    let mut max_y = 0_i64;
     for output in outputs {
         if output.width == 0 || output.height == 0 {
             continue;
         }
-        let left = output.x;
-        let top = output.y;
-        let right = output.x.saturating_add(output.width as i32);
-        let bottom = output.y.saturating_add(output.height as i32);
+        let left = i64::from(output.x);
+        let top = i64::from(output.y);
+        let right = left + i64::from(output.width);
+        let bottom = top + i64::from(output.height);
         if !have_bounds {
             min_x = left;
             min_y = top;
@@ -102,11 +102,11 @@ pub fn compute_wallpaper_span_params(
     if !have_bounds {
         return None;
     }
-    let total_width = f64::from((max_x - min_x).max(1));
-    let total_height = f64::from((max_y - min_y).max(1));
+    let total_width = (max_x - min_x).max(1) as f64;
+    let total_height = (max_y - min_y).max(1) as f64;
     Some(WallpaperSpanParams {
-        offset_x: f64::from(target.x - min_x),
-        offset_y: f64::from(target.y - min_y),
+        offset_x: (i64::from(target.x) - min_x) as f64,
+        offset_y: (i64::from(target.y) - min_y) as f64,
         monitor_width: f64::from(target.width),
         monitor_height: f64::from(target.height),
         total_width,
@@ -491,15 +491,25 @@ fn sample_wallpaper_raw_channels(
         return None;
     }
     let (xs, ys) = if mode == WallpaperFillMode::Span {
-        if let Some(span) = span.filter(|s| {
-            s.total_width > 0.0
+        let valid_span = span.filter(|s| {
+            s.offset_x.is_finite()
+                && s.offset_y.is_finite()
+                && s.monitor_width.is_finite()
+                && s.monitor_height.is_finite()
+                && s.total_width.is_finite()
+                && s.total_height.is_finite()
+                && s.total_width > 0.0
                 && s.total_height > 0.0
                 && s.monitor_width > 0.0
                 && s.monitor_height > 0.0
-        }) {
-            let x_scale = span.total_width / f64::from(sw);
-            let y_scale = span.total_height / f64::from(sh);
+        });
+        let valid_scale = valid_span.and_then(|s| {
+            let x_scale = s.total_width / f64::from(sw);
+            let y_scale = s.total_height / f64::from(sh);
             let scale = x_scale.max(y_scale);
+            (scale.is_finite() && scale > 0.0 && (1.0 / scale).is_finite()).then_some((s, scale))
+        });
+        if let Some((span, scale)) = valid_scale {
             (
                 span_axis_taps(
                     width,
@@ -752,5 +762,62 @@ mod tests {
         assert_eq!(from_dyn.width, from_rgba.width);
         assert_eq!(from_dyn.height, from_rgba.height);
         assert_eq!(*from_dyn.pixels, *from_rgba.pixels);
+    }
+
+    #[test]
+    fn span_params_avoid_i32_overflow_and_invalid_span_falls_back_to_fill() {
+        let outputs = [
+            OutputRect {
+                x: -2_000_000_000,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            OutputRect {
+                x: 2_000_000_000,
+                y: 0,
+                width: u32::MAX,
+                height: 1080,
+            },
+        ];
+        let params = compute_wallpaper_span_params(&outputs, 1).expect("wide span params");
+        assert_eq!(params.offset_x, 4_000_000_000.0);
+        assert_eq!(params.total_width, 4_000_000_000.0 + f64::from(u32::MAX));
+        assert_eq!(params.monitor_width, f64::from(u32::MAX));
+
+        let solid = RgbaImage::from_fn(8, 8, |_, _| image::Rgba([180, 90, 45, 255]));
+        let fill = sample_wallpaper(&solid, (4, 4), WallpaperFillMode::Fill, Color::BLACK)
+            .expect("fill texture");
+
+        for bad_span in [
+            WallpaperSpanParams {
+                offset_x: f64::NAN,
+                offset_y: 0.0,
+                monitor_width: 4.0,
+                monitor_height: 4.0,
+                total_width: 8.0,
+                total_height: 8.0,
+            },
+            WallpaperSpanParams {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                monitor_width: 4.0,
+                monitor_height: 4.0,
+                total_width: f64::INFINITY,
+                total_height: 8.0,
+            },
+            WallpaperSpanParams {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                monitor_width: 4.0,
+                monitor_height: 4.0,
+                total_width: 1.0e-320,
+                total_height: 1.0e-320,
+            },
+        ] {
+            let sampled = sample_wallpaper_span(&solid, (4, 4), bad_span, Color::BLACK)
+                .expect("fallback fill texture");
+            assert_eq!(*sampled.pixels, *fill.pixels);
+        }
     }
 }

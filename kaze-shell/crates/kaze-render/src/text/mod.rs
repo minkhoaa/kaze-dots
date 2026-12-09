@@ -32,14 +32,26 @@ impl Default for TextEngine {
 }
 
 pub(crate) fn configure_default_families(db: &mut cosmic_text::fontdb::Database) {
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        let default_local = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".local/share"));
+        if default_local.as_ref() != Some(&xdg_data) {
+            let xdg_fonts = xdg_data.join("fonts");
+            if xdg_fonts.is_dir() {
+                db.load_fonts_dir(xdg_fonts);
+            }
+        }
+    }
     const SANS: &[&str] = &[
-        "Inter Variable",
-        "Adwaita Sans",
+        "Google Sans Flex",
+        "Inter",
+        "Rubik",
         "Noto Sans",
         "DejaVu Sans",
         "Liberation Sans",
-        "Inter",
-        "Cantarell",
         "Roboto",
         "Open Sans",
         "Ubuntu",
@@ -120,9 +132,19 @@ impl TextEngine {
         }
     }
     pub fn measure(&mut self, text: &str, size: f32, max_width: f32) -> TextMetrics {
-        let metrics = Metrics::new(size.max(1.0), (size * 1.25).max(1.0));
+        let size = if size.is_finite() {
+            size.clamp(1.0, 512.0)
+        } else {
+            14.0
+        };
+        let max_width = if max_width.is_finite() {
+            max_width.clamp(1.0, 1_000_000.0)
+        } else {
+            1_000_000.0
+        };
+        let metrics = Metrics::new(size, (size * 1.25).max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(max_width.max(1.0)), None);
+        buffer.set_size(Some(max_width), None);
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
         let lines: Vec<_> = buffer.layout_runs().collect();
         let width = lines.iter().map(|line| line.line_w).fold(0.0_f32, f32::max);
@@ -179,9 +201,19 @@ impl TextEngine {
         color: crate::core::Color,
         attrs: Attrs<'_>,
     ) {
-        let metrics = Metrics::new(size.max(1.0), (size * 1.25).max(1.0));
+        let size = if size.is_finite() {
+            size.clamp(1.0, 512.0)
+        } else {
+            14.0
+        };
+        let width = if width.is_finite() {
+            width.clamp(1.0, 1_000_000.0)
+        } else {
+            1_000_000.0
+        };
+        let metrics = Metrics::new(size, (size * 1.25).max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(width.max(1.0)), None);
+        buffer.set_size(Some(width), None);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         let base = cosmic_text::Color::rgba(color.r, color.g, color.b, color.a);
         let pixmap_width = pixmap.width();
@@ -196,25 +228,18 @@ impl TextEngine {
                 let source = glyph_color.as_rgba();
                 for row in 0..h {
                     for column in 0..w {
-                        let px = position
-                            .0
-                            .saturating_add(x)
-                            .saturating_add(i32::try_from(column).unwrap_or(i32::MAX));
-                        let py = position
-                            .1
-                            .saturating_add(y)
-                            .saturating_add(i32::try_from(row).unwrap_or(i32::MAX));
+                        let px = i64::from(position.0) + i64::from(x) + i64::from(column);
+                        let py = i64::from(position.1) + i64::from(y) + i64::from(row);
                         if px < 0
                             || py < 0
-                            || px >= i32::try_from(pixmap_width).unwrap_or(i32::MAX)
-                            || py >= i32::try_from(pixmap_height).unwrap_or(i32::MAX)
+                            || px >= i64::from(pixmap_width)
+                            || py >= i64::from(pixmap_height)
                         {
                             continue;
                         }
-                        let offset = usize::try_from(py)
-                            .unwrap_or(0)
+                        let offset = (py as usize)
                             .saturating_mul(stride)
-                            .saturating_add(usize::try_from(px).unwrap_or(0).saturating_mul(4));
+                            .saturating_add((px as usize).saturating_mul(4));
                         if let Some(target) = data.get_mut(offset..offset.saturating_add(4)) {
                             let alpha = u16::from(source[3]);
                             for channel in 0..3 {
@@ -239,6 +264,9 @@ impl TextEngine {
         rect: crate::core::Rect,
         color: crate::core::Color,
     ) {
+        if !rect.is_finite() || rect.is_empty() {
+            return;
+        }
         if crate::icons::draw_icon_pixmap(pixmap, name, rect, color, 1.0) {
             return;
         }

@@ -10,10 +10,11 @@ pub fn lines(buffer: &mut Vec<u8>) -> Vec<String> {
         .drain(..=last)
         .collect::<Vec<_>>()
         .split(|byte| *byte == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok())
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            String::from_utf8_lossy(line).into_owned()
+        })
         .filter(|line| !line.is_empty())
-        .map(str::to_owned)
         .collect()
 }
 

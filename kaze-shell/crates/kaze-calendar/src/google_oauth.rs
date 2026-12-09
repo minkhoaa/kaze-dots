@@ -36,19 +36,18 @@ struct TokenResponse {
 
 fn decode_tokens(response: &HttpResponse, need_refresh: bool) -> Result<OAuthTokens, SyncFailure> {
     SyncFailure::check(response, &[200])?;
-    let mut tokens: TokenResponse =
+    let tokens: TokenResponse =
         serde_json::from_slice(&response.body).map_err(|_| SyncFailure::InvalidResponse)?;
-    let access_token = SecureBuffer::from_bytes(tokens.access_token.as_bytes());
-    let refresh_token = SecureBuffer::from_bytes(tokens.refresh_token.as_bytes());
-    tokens.access_token.clear();
-    tokens.refresh_token.clear();
+    let expires_at = tokens.expires_at;
+    let access_token = SecureBuffer::from_string(tokens.access_token);
+    let refresh_token = SecureBuffer::from_string(tokens.refresh_token);
     if access_token.is_empty() || need_refresh && refresh_token.is_empty() {
         return Err(SyncFailure::InvalidResponse);
     }
     Ok(OAuthTokens {
         access_token,
         refresh_token,
-        expires_at: tokens.expires_at,
+        expires_at,
     })
 }
 

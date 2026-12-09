@@ -28,7 +28,57 @@ use super::loader::{
 use super::shaders::ShaderSet;
 use super::GpuRenderError;
 
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn finite_nonneg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_color(color: ColorF) -> ColorF {
+    ColorF::rgba(
+        clamp01(color.r),
+        clamp01(color.g),
+        clamp01(color.b),
+        clamp01(color.a),
+    )
+}
+
+fn sanitize_radii(radii: Radii) -> Radii {
+    Radii {
+        tl: finite_nonneg(radii.tl),
+        tr: finite_nonneg(radii.tr),
+        br: finite_nonneg(radii.br),
+        bl: finite_nonneg(radii.bl),
+    }
+}
+
+fn sanitize_insets(insets: RectInsets) -> RectInsets {
+    RectInsets {
+        left: finite_nonneg(insets.left),
+        top: finite_nonneg(insets.top),
+        right: finite_nonneg(insets.right),
+        bottom: finite_nonneg(insets.bottom),
+    }
+}
+
+fn rect_finite(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
 fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    if !rect_finite(a) || !rect_finite(b) || a.is_empty() || b.is_empty() {
+        return Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = a.right().min(b.right());
@@ -45,10 +95,10 @@ fn quantize_64(v: f32) -> i32 {
 }
 
 fn pack_color_u32(color: ColorF) -> u32 {
-    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (color.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let r = (clamp01(color.r) * 255.0).round() as u32;
+    let g = (clamp01(color.g) * 255.0).round() as u32;
+    let b = (clamp01(color.b) * 255.0).round() as u32;
+    let a = (clamp01(color.a) * 255.0).round() as u32;
     (r << 24) | (g << 16) | (b << 8) | a
 }
 
@@ -90,11 +140,16 @@ pub fn pixel_to_ndc(px: f32, py: f32, vw: u32, vh: u32) -> (f32, f32) {
 }
 
 pub fn compute_gl_scissor(clip: Rect, scale: f32, vw: u32, vh: u32) -> (i32, i32, i32, i32) {
-    let x0 = (clip.x * scale).floor().clamp(0.0, vw as f32) as i32;
-    let y0 = (clip.y * scale).floor().clamp(0.0, vh as f32) as i32;
-    let x1 = (clip.right() * scale).ceil().clamp(0.0, vw as f32) as i32;
-    let y1 = (clip.bottom() * scale).ceil().clamp(0.0, vh as f32) as i32;
-    let gl_y = (vh as i32).saturating_sub(y1);
+    if !rect_finite(clip) || !scale.is_finite() || scale <= 0.0 || clip.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let vw_i = vw.min(i32::MAX as u32) as i32;
+    let vh_i = vh.min(i32::MAX as u32) as i32;
+    let x0 = (clip.x * scale).floor().clamp(0.0, vw_i as f32) as i32;
+    let y0 = (clip.y * scale).floor().clamp(0.0, vh_i as f32) as i32;
+    let x1 = (clip.right() * scale).ceil().clamp(0.0, vw_i as f32) as i32;
+    let y1 = (clip.bottom() * scale).ceil().clamp(0.0, vh_i as f32) as i32;
+    let gl_y = vh_i.saturating_sub(y1);
     (x0, gl_y, (x1 - x0).max(0), (y1 - y0).max(0))
 }
 
@@ -104,12 +159,40 @@ pub fn transition_dest_rect(
     scale: f32,
     transition: &SurfaceTransition,
 ) -> (f32, f32, f32, f32) {
-    let sx = transition.scale_x.clamp(0.05, 4.0);
-    let sy = transition.scale_y.clamp(0.05, 4.0);
-    let px = transition.pivot_x * scale;
-    let py = transition.pivot_y * scale;
-    let tx = transition.translate_x * scale + px * (1.0 - sx);
-    let ty = transition.translate_y * scale + py * (1.0 - sy);
+    let sx = if transition.scale_x.is_finite() {
+        transition.scale_x.clamp(0.05, 4.0)
+    } else {
+        1.0
+    };
+    let sy = if transition.scale_y.is_finite() {
+        transition.scale_y.clamp(0.05, 4.0)
+    } else {
+        1.0
+    };
+    let pivot_x = if transition.pivot_x.is_finite() {
+        transition.pivot_x
+    } else {
+        0.0
+    };
+    let pivot_y = if transition.pivot_y.is_finite() {
+        transition.pivot_y
+    } else {
+        0.0
+    };
+    let translate_x = if transition.translate_x.is_finite() {
+        transition.translate_x
+    } else {
+        0.0
+    };
+    let translate_y = if transition.translate_y.is_finite() {
+        transition.translate_y
+    } else {
+        0.0
+    };
+    let px = pivot_x * scale;
+    let py = pivot_y * scale;
+    let tx = translate_x * scale + px * (1.0 - sx);
+    let ty = translate_y * scale + py * (1.0 - sy);
     (tx, ty, vw as f32 * sx, vh as f32 * sy)
 }
 
@@ -253,7 +336,13 @@ impl GlesPaintRenderer {
         viewport_h: u32,
         scale: f32,
     ) -> Result<(), GpuRenderError> {
-        if !scale.is_finite() || scale <= 0.0 || viewport_w == 0 || viewport_h == 0 {
+        if !scale.is_finite()
+            || scale <= 0.0
+            || viewport_w == 0
+            || viewport_h == 0
+            || viewport_w > i32::MAX as u32
+            || viewport_h > i32::MAX as u32
+        {
             return Err(GpuRenderError::InvalidDimensions);
         }
         let scale = scale.clamp(0.01, 16.0);
@@ -273,7 +362,7 @@ impl GlesPaintRenderer {
             (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
 
-        let prev_alpha = transition.crossfade_alpha.clamp(0.0, 1.0);
+        let prev_alpha = clamp01(transition.crossfade_alpha);
         if prev_alpha > 0.001 {
             if let Some(prev_pm) = transition
                 .crossfade_from
@@ -349,7 +438,7 @@ impl GlesPaintRenderer {
             }
         }
 
-        let opacity = transition.opacity.clamp(0.0, 1.0);
+        let opacity = clamp01(transition.opacity);
         if opacity > 0.001 {
             let (dx, dy, dw, dh) = transition_dest_rect(viewport_w, viewport_h, scale, transition);
             if let Some(frame) = transition
@@ -378,7 +467,7 @@ impl GlesPaintRenderer {
                             && (rect.height - paint.height as f32).abs() < 1.0 =>
                         {
                             let mut adjusted = *style;
-                            adjusted.opacity = (adjusted.opacity * opacity).clamp(0.0, 1.0);
+                            adjusted.opacity = clamp01(clamp01(adjusted.opacity) * opacity);
                             if adjusted.opacity > 0.0 {
                                 unsafe {
                                     (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
@@ -474,14 +563,14 @@ impl GlesPaintRenderer {
                 }
             }
         }
-        if let Some(mask) = transition.clip_rect {
+        if let Some(mask) = transition.clip_rect.filter(|m| rect_finite(*m)) {
             let full_w = viewport_w as f32 / scale;
             let full_h = viewport_h as f32 / scale;
             let radii = Radii {
-                tl: transition.clip_radii[0],
-                tr: transition.clip_radii[1],
-                br: transition.clip_radii[2],
-                bl: transition.clip_radii[3],
+                tl: finite_nonneg(transition.clip_radii[0]),
+                tr: finite_nonneg(transition.clip_radii[1]),
+                br: finite_nonneg(transition.clip_radii[2]),
+                bl: finite_nonneg(transition.clip_radii[3]),
             };
             let insets = RectInsets {
                 left: mask.x.clamp(0.0, full_w),
@@ -510,9 +599,10 @@ impl GlesPaintRenderer {
                 viewport_w,
                 viewport_h,
             );
+            let clip_border_width = finite_nonneg(transition.clip_border_width);
             if let Some(bc) = transition.clip_border_color {
-                if transition.clip_border_width > 0.0
-                    && bc.a > 0.001
+                if clip_border_width > 0.0
+                    && clamp01(bc.a) > 0.001
                     && !mask.is_empty()
                     && opacity > 0.001
                 {
@@ -524,7 +614,7 @@ impl GlesPaintRenderer {
                         RectStyle {
                             fill: FillStyle::None,
                             border_color: bc,
-                            border_width: transition.clip_border_width,
+                            border_width: clip_border_width,
                             radii,
                             ..RectStyle::default()
                         },
@@ -552,7 +642,13 @@ impl GlesPaintRenderer {
         scale: f32,
         clear: bool,
     ) -> Result<(), GpuRenderError> {
-        if !scale.is_finite() || scale <= 0.0 || viewport_w == 0 || viewport_h == 0 {
+        if !scale.is_finite()
+            || scale <= 0.0
+            || viewport_w == 0
+            || viewport_h == 0
+            || viewport_w > i32::MAX as u32
+            || viewport_h > i32::MAX as u32
+        {
             return Err(GpuRenderError::InvalidDimensions);
         }
         let scale = scale.clamp(0.01, 16.0);
@@ -578,14 +674,23 @@ impl GlesPaintRenderer {
             let active_opacity = opacity_stack.last().copied().unwrap_or(1.0);
             match op {
                 PaintOp::PushClip { rect, radius } => {
-                    let next = match active_clip {
-                        Some(prev) => intersect_rect(prev, *rect),
-                        None => *rect,
+                    let next = if !rect_finite(*rect) || rect.is_empty() {
+                        Rect::new(0.0, 0.0, 0.0, 0.0)
+                    } else {
+                        match active_clip {
+                            Some(prev) => intersect_rect(prev, *rect),
+                            None => *rect,
+                        }
                     };
                     clip_stack.push(next);
                     scissor_empty = self.apply_scissor(Some(next), scale, viewport_w, viewport_h);
-                    let eff_radius = if radius.is_finite() {
-                        radius.clamp(0.0, rect.width.min(rect.height) * 0.5)
+                    let eff_radius = if radius.is_finite()
+                        && *radius > 0.0
+                        && rect_finite(*rect)
+                        && !rect.is_empty()
+                    {
+                        let max_r = (rect.width.min(rect.height) * 0.5).max(0.0);
+                        radius.clamp(0.0, max_r)
                     } else {
                         0.0
                     };
@@ -611,7 +716,7 @@ impl GlesPaintRenderer {
                     );
                 }
                 PaintOp::PushOpacity(value) => {
-                    opacity_stack.push((active_opacity * value.clamp(0.0, 1.0)).clamp(0.0, 1.0));
+                    opacity_stack.push(clamp01(active_opacity * clamp01(*value)));
                 }
                 PaintOp::PopOpacity => {
                     if opacity_stack.len() > 1 {
@@ -641,12 +746,13 @@ impl GlesPaintRenderer {
                     style,
                     transform,
                 } => {
-                    if !scissor_empty && active_opacity * style.opacity > 0.0 {
+                    let ring_opacity = clamp01(active_opacity * clamp01(style.opacity));
+                    if !scissor_empty && ring_opacity > 0.0 {
                         self.draw_ring(
                             *rect,
                             *style,
                             *transform,
-                            active_opacity * style.opacity,
+                            ring_opacity,
                             scale,
                             viewport_w,
                             viewport_h,
@@ -658,12 +764,13 @@ impl GlesPaintRenderer {
                     style,
                     transform,
                 } => {
-                    if !scissor_empty && active_opacity * style.opacity > 0.0 {
+                    let spinner_opacity = clamp01(active_opacity * clamp01(style.opacity));
+                    if !scissor_empty && spinner_opacity > 0.0 {
                         self.draw_spinner(
                             *rect,
                             *style,
                             *transform,
-                            active_opacity * style.opacity,
+                            spinner_opacity,
                             scale,
                             viewport_w,
                             viewport_h,
@@ -677,7 +784,7 @@ impl GlesPaintRenderer {
                     transform,
                 } => {
                     let mut adjusted = *style;
-                    adjusted.opacity = (adjusted.opacity * active_opacity).clamp(0.0, 1.0);
+                    adjusted.opacity = clamp01(clamp01(adjusted.opacity) * active_opacity);
                     if !scissor_empty && adjusted.opacity > 0.0 {
                         self.draw_image(
                             *rect, texture, adjusted, *transform, scale, viewport_w, viewport_h,
@@ -719,7 +826,8 @@ impl GlesPaintRenderer {
                     }
                 }
                 PaintOp::BlurRegion { rect, radius } => {
-                    if !scissor_empty && active_opacity > 0.0 && *radius > 0.0 {
+                    if !scissor_empty && active_opacity > 0.0 && radius.is_finite() && *radius > 0.0
+                    {
                         if let Err(err) = self.draw_blur_region(
                             *rect,
                             *radius,
@@ -734,7 +842,16 @@ impl GlesPaintRenderer {
                                 self.destroy_offscreen_fbo(layer.fbo, layer.tex);
                             }
                             unsafe {
+                                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                                (self.gl.viewport)(
+                                    0,
+                                    0,
+                                    viewport_w as GLsizei,
+                                    viewport_h as GLsizei,
+                                );
                                 (self.gl.disable)(GL_SCISSOR_TEST);
+                                (self.gl.enable)(GL_BLEND);
+                                (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                             }
                             return Err(err);
                         }
@@ -957,9 +1074,30 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) {
-        if rect.is_empty() || transform.inverse().is_none() {
+        let opacity = clamp01(opacity);
+        if !rect_finite(rect) || rect.is_empty() || opacity <= 0.0 || transform.inverse().is_none()
+        {
             return;
         }
+        let mut style = style;
+        style.border_width = finite_nonneg(style.border_width);
+        style.softness = finite_nonneg(style.softness);
+        style.border_color = sanitize_color(style.border_color);
+        style.radii = sanitize_radii(style.radii);
+        style.insets = sanitize_insets(style.insets);
+        style.cutout = style.cutout.filter(|c| rect_finite(c.rect)).map(|mut c| {
+            c.radii = sanitize_radii(c.radii);
+            c.insets = sanitize_insets(c.insets);
+            c
+        });
+        style.exclusion = style
+            .exclusion
+            .filter(|c| style.cutout.is_some() && rect_finite(c.rect))
+            .map(|mut c| {
+                c.radii = sanitize_radii(c.radii);
+                c.insets = sanitize_insets(c.insets);
+                c
+            });
         let pad = (style.border_width + style.softness + 2.0).max(2.0);
         let bounds = Rect::new(
             rect.x - pad,
@@ -967,6 +1105,9 @@ impl GlesPaintRenderer {
             rect.width + 2.0 * pad,
             rect.height + 2.0 * pad,
         );
+        if !rect_finite(bounds) {
+            return;
+        }
         let verts = transformed_quad_vertices(bounds, (rect.x, rect.y), transform, scale, vw, vh);
         let p = &self.shaders.rect;
         let concave = concave_vec(style.corners);
@@ -977,12 +1118,12 @@ impl GlesPaintRenderer {
         };
         let (fill_mode, fill_color, grad) = match style.fill {
             FillStyle::None => (0, ColorF::transparent(), None),
-            FillStyle::Solid(c) => (1, c, None),
+            FillStyle::Solid(c) => (1, sanitize_color(c), None),
             FillStyle::LinearGradient(mut g) => {
                 g.sanitize();
                 (2, ColorF::transparent(), Some(g))
             }
-            FillStyle::Inverted(c) => (3, c, None),
+            FillStyle::Inverted(c) => (3, sanitize_color(c), None),
         };
         unsafe {
             (self.gl.use_program)(p.program);
@@ -1133,7 +1274,14 @@ impl GlesPaintRenderer {
         vh: u32,
     ) {
         let diameter = rect.width.min(rect.height);
-        if diameter <= 0.0 || style.thickness <= 0.0 || transform.inverse().is_none() {
+        let opacity = clamp01(opacity);
+        if !rect_finite(rect)
+            || diameter <= 0.0
+            || !style.thickness.is_finite()
+            || style.thickness <= 0.0
+            || opacity <= 0.0
+            || transform.inverse().is_none()
+        {
             return;
         }
         let pad = 1.5;
@@ -1149,25 +1297,27 @@ impl GlesPaintRenderer {
         let radius = diameter * 0.5 - thickness * 0.5;
         let half = thickness * 0.5;
         let aa = 0.5 / scale.max(0.01);
+        let fill_color = sanitize_color(style.fill_color);
+        let track_color = sanitize_color(style.track_color);
         let p = &self.shaders.ring_spinner;
         unsafe {
             (self.gl.use_program)(p.program);
             (self.gl.uniform1i)(p.u_mode, 0);
             (self.gl.uniform4f)(
                 p.u_fill_color,
-                style.fill_color.r,
-                style.fill_color.g,
-                style.fill_color.b,
-                style.fill_color.a,
+                fill_color.r,
+                fill_color.g,
+                fill_color.b,
+                fill_color.a,
             );
             (self.gl.uniform4f)(
                 p.u_track_color,
-                style.track_color.r,
-                style.track_color.g,
-                style.track_color.b,
-                style.track_color.a,
+                track_color.r,
+                track_color.g,
+                track_color.b,
+                track_color.a,
             );
-            (self.gl.uniform4f)(p.u_params, radius, half, style.progress.clamp(0.0, 1.0), aa);
+            (self.gl.uniform4f)(p.u_params, radius, half, clamp01(style.progress), aa);
             (self.gl.uniform1f)(p.u_opacity, opacity);
         }
         self.draw_quad(p.a_pos, p.a_local, &verts);
@@ -1184,10 +1334,12 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) {
-        if rect.is_empty() || transform.inverse().is_none() {
+        let opacity = clamp01(opacity);
+        if !rect_finite(rect) || rect.is_empty() || opacity <= 0.0 || transform.inverse().is_none()
+        {
             return;
         }
-        let sw = style.thickness.max(0.5);
+        let sw = finite_nonneg(style.thickness).max(0.5);
         let pad = sw * 2.5 + 2.0;
         let bounds = Rect::new(
             rect.x - pad,
@@ -1195,27 +1347,32 @@ impl GlesPaintRenderer {
             rect.width + 2.0 * pad,
             rect.height + 2.0 * pad,
         );
+        if !rect_finite(bounds) {
+            return;
+        }
         let center = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
         let verts = transformed_quad_vertices(bounds, center, transform, scale, vw, vh);
         let radius = (rect.width.min(rect.height) * 0.5 - sw * 0.5).max(sw * 0.5);
         let aa = 0.75_f32.max(1.25_f32.min(sw * 0.35));
+        let fill_color = sanitize_color(style.fill_color);
+        let track_color = sanitize_color(style.track_color);
         let p = &self.shaders.ring_spinner;
         unsafe {
             (self.gl.use_program)(p.program);
             (self.gl.uniform1i)(p.u_mode, 1);
             (self.gl.uniform4f)(
                 p.u_fill_color,
-                style.fill_color.r,
-                style.fill_color.g,
-                style.fill_color.b,
-                style.fill_color.a,
+                fill_color.r,
+                fill_color.g,
+                fill_color.b,
+                fill_color.a,
             );
             (self.gl.uniform4f)(
                 p.u_track_color,
-                style.track_color.r,
-                style.track_color.g,
-                style.track_color.b,
-                style.track_color.a,
+                track_color.r,
+                track_color.g,
+                track_color.b,
+                track_color.a,
             );
             (self.gl.uniform4f)(p.u_params, radius, sw * 0.5, sw, aa);
             (self.gl.uniform1f)(p.u_opacity, opacity);
@@ -1234,11 +1391,38 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) {
-        if rect.is_empty()
+        let opacity = clamp01(style.opacity);
+        if !rect_finite(rect)
+            || rect.is_empty()
+            || opacity <= 0.0
             || texture.width == 0
             || texture.height == 0
             || transform.inverse().is_none()
         {
+            return;
+        }
+        let mut style = style;
+        style.opacity = opacity;
+        style.tint = sanitize_color(style.tint);
+        style.border_color = sanitize_color(style.border_color);
+        style.border_width = finite_nonneg(style.border_width);
+        style.radius = finite_nonneg(style.radius);
+        if !style.saturation.is_finite() {
+            style.saturation = 1.0;
+        }
+        let ar = rect.width / rect.height;
+        let tr = texture.width as f32 / texture.height.max(1) as f32;
+        if !ar.is_finite() || ar <= 0.0 || !tr.is_finite() || tr <= 0.0 {
+            return;
+        }
+        let (su, sv) = match style.fit_mode {
+            ImageFitMode::Stretch => (1.0, 1.0),
+            ImageFitMode::Cover if tr > ar => (ar / tr, 1.0),
+            ImageFitMode::Cover => (1.0, tr / ar),
+            ImageFitMode::Contain if tr > ar => (1.0, tr / ar),
+            ImageFitMode::Contain => (ar / tr, 1.0),
+        };
+        if !su.is_finite() || !sv.is_finite() {
             return;
         }
         let fp = texture_fingerprint(texture);
@@ -1253,15 +1437,6 @@ impl GlesPaintRenderer {
             true,
         ) else {
             return;
-        };
-        let ar = rect.width / rect.height;
-        let tr = texture.width as f32 / texture.height.max(1) as f32;
-        let (su, sv) = match style.fit_mode {
-            ImageFitMode::Stretch => (1.0, 1.0),
-            ImageFitMode::Cover if tr > ar => (ar / tr, 1.0),
-            ImageFitMode::Cover => (1.0, tr / ar),
-            ImageFitMode::Contain if tr > ar => (1.0, tr / ar),
-            ImageFitMode::Contain => (ar / tr, 1.0),
         };
         let ou = (1.0 - su) * 0.5;
         let ov = (1.0 - sv) * 0.5;
@@ -1366,7 +1541,13 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) {
+        if !rect.x.is_finite() || !rect.y.is_finite() || transform.inverse().is_none() {
+            return;
+        }
         let (tx, ty) = transform.transform_point(rect.x, rect.y);
+        if !tx.is_finite() || !ty.is_finite() {
+            return;
+        }
         let align = match payload.align {
             TextAlign::Start => 0,
             TextAlign::Center => 1,
@@ -1406,10 +1587,10 @@ impl GlesPaintRenderer {
             single_pua_ink_center: payload.single_pua_ink_center,
         };
         let color = ColorF::rgba(
-            payload.color.r,
-            payload.color.g,
-            payload.color.b,
-            (payload.color.a * active_opacity).clamp(0.0, 1.0),
+            clamp01(payload.color.r),
+            clamp01(payload.color.g),
+            clamp01(payload.color.b),
+            clamp01(clamp01(payload.color.a) * active_opacity),
         );
         let alpha_key = AlphaEntryKey::Text(text_key.clone());
         let build_spec = || TextSpec {
@@ -1429,8 +1610,8 @@ impl GlesPaintRenderer {
 
         if let Some(entry) = self.cache.get_alpha(&alpha_key) {
             if !entry.is_rgba_text {
-                let dst_x = (tx * scale).round() as i32 + entry.offset_x;
-                let dst_y = (ty * scale).round() as i32 + entry.offset_y;
+                let dst_x = ((tx * scale).round() as i32).saturating_add(entry.offset_x);
+                let dst_y = ((ty * scale).round() as i32).saturating_add(entry.offset_y);
                 let uv = entry.region.uv(ALPHA_ATLAS_SIZE, ALPHA_ATLAS_SIZE);
                 let verts = pixel_uv_quad_vertices(
                     dst_x as f32,
@@ -1497,8 +1678,8 @@ impl GlesPaintRenderer {
             );
             return;
         }
-        let dst_x = (tx * scale).round() as i32 + run.offset_x;
-        let dst_y = (ty * scale).round() as i32 + run.offset_y;
+        let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
+        let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
         if let Some(entry) = self.cache.insert_alpha(
             &self.gl,
             alpha_key,
@@ -1578,8 +1759,8 @@ impl GlesPaintRenderer {
             };
             (tex, run.width, run.height, run.offset_x, run.offset_y)
         };
-        let dst_x = (tx * scale).round() as i32 + ox;
-        let dst_y = (ty * scale).round() as i32 + oy;
+        let dst_x = ((tx * scale).round() as i32).saturating_add(ox);
+        let dst_y = ((ty * scale).round() as i32).saturating_add(oy);
         let verts = pixel_uv_quad_vertices(
             dst_x as f32,
             dst_y as f32,
@@ -1603,6 +1784,9 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) {
+        if !rect.x.is_finite() || !rect.y.is_finite() || transform.inverse().is_none() {
+            return;
+        }
         let key = AlphaEntryKey::Icon(IconAtlasKey {
             name: payload.name.clone(),
             size_q: quantize_64(payload.size),
@@ -1611,10 +1795,10 @@ impl GlesPaintRenderer {
             rect_h_q: quantize_64(rect.height),
         });
         let color = ColorF::rgba(
-            payload.color.r,
-            payload.color.g,
-            payload.color.b,
-            (payload.color.a * active_opacity).clamp(0.0, 1.0),
+            clamp01(payload.color.r),
+            clamp01(payload.color.g),
+            clamp01(payload.color.b),
+            clamp01(clamp01(payload.color.a) * active_opacity),
         );
         let entry = if let Some(cached) = self.cache.get_alpha(&key) {
             cached
@@ -1643,8 +1827,8 @@ impl GlesPaintRenderer {
                 Some(inserted) => inserted,
                 None => {
                     let (tx, ty) = transform.transform_point(rect.x, rect.y);
-                    let dst_x = (tx * scale).round() as i32 + run.offset_x;
-                    let dst_y = (ty * scale).round() as i32 + run.offset_y;
+                    let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
+                    let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
                     self.draw_transient_alpha(
                         dst_x as f32,
                         dst_y as f32,
@@ -1662,8 +1846,11 @@ impl GlesPaintRenderer {
         let uv = entry.region.uv(ALPHA_ATLAS_SIZE, ALPHA_ATLAS_SIZE);
         if transform.is_unit_axis_aligned() && transform.m[0] > 0.0 && transform.m[4] > 0.0 {
             let (tx, ty) = transform.transform_point(rect.x, rect.y);
-            let dst_x = (tx * scale).round() as i32 + entry.offset_x;
-            let dst_y = (ty * scale).round() as i32 + entry.offset_y;
+            if !tx.is_finite() || !ty.is_finite() {
+                return;
+            }
+            let dst_x = ((tx * scale).round() as i32).saturating_add(entry.offset_x);
+            let dst_y = ((ty * scale).round() as i32).saturating_add(entry.offset_y);
             let verts = pixel_uv_quad_vertices(
                 dst_x as f32,
                 dst_y as f32,
@@ -1746,6 +1933,12 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) {
+        let Some(need) = (w as usize).checked_mul(h as usize) else {
+            return;
+        };
+        if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 || pixels.len() < need {
+            return;
+        }
         let mut tex: GLuint = 0;
         unsafe {
             (self.gl.gen_textures)(1, &mut tex);
@@ -1792,8 +1985,14 @@ impl GlesPaintRenderer {
         pixels: Option<&[u8]>,
         linear: bool,
     ) -> Option<GLuint> {
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
             return None;
+        }
+        if let Some(p) = pixels {
+            let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            if p.len() < need {
+                return None;
+            }
         }
         let mut tex: GLuint = 0;
         let filter = if linear { GL_LINEAR } else { GL_NEAREST };
@@ -1898,11 +2097,20 @@ impl GlesPaintRenderer {
         vw: u32,
         vh: u32,
     ) -> Result<(), GpuRenderError> {
-        let effective = match active_clip {
-            Some(c) => intersect_rect(rect, c),
-            None => rect,
+        let effective = if !rect_finite(rect) || rect.is_empty() {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        } else {
+            match active_clip {
+                Some(c) => intersect_rect(rect, c),
+                None => rect,
+            }
         };
-        if radius <= 0.0 || effective.is_empty() || active_opacity <= 0.0 {
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !rect_finite(effective)
+            || effective.is_empty()
+            || active_opacity <= 0.0
+        {
             return Ok(());
         }
         let x0 = (effective.x * scale).floor().clamp(0.0, vw as f32) as u32;
@@ -2055,5 +2263,178 @@ mod tests {
         assert!((y0 - 1.0).abs() < 1e-6);
         assert!(x1 <= 1.0 && x1 > 0.95);
         assert!((y1 + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gles_renderer_handles_negative_nan_clip_nan_opacity_and_singular_text_without_panic() {
+        let _guard = super::super::loader::mock::TEST_GL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::super::loader::mock::reset(false);
+        let mut renderer =
+            GlesPaintRenderer::new(super::super::loader::mock::api()).expect("mock renderer");
+        let scene = PaintScene {
+            width: 100,
+            height: 100,
+            scale: 1.0,
+            ops: vec![
+                PaintOp::PushClip {
+                    rect: Rect::new(0.0, 0.0, -10.0, 20.0),
+                    radius: 8.0,
+                },
+                PaintOp::PopClip,
+                PaintOp::PushClip {
+                    rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                    radius: 0.0,
+                },
+                PaintOp::PushClip {
+                    rect: Rect::new(f32::NAN, 0.0, f32::NAN, f32::NAN),
+                    radius: 6.0,
+                },
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::white()),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopClip,
+                PaintOp::PopClip,
+                PaintOp::PushOpacity(f32::NAN),
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::white()),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopOpacity,
+                PaintOp::Text {
+                    rect: Rect::new(0.0, 0.0, 80.0, 20.0),
+                    payload: TextPayload {
+                        text: "Hidden".to_owned(),
+                        font_family: String::new(),
+                        font_size: 14.0,
+                        font_weight: 400,
+                        italic: false,
+                        color: ColorF::white(),
+                        align: TextAlign::Start,
+                        wrap: TextWrap::None,
+                        max_lines: 1,
+                        ellipsis: false,
+                        baseline_mode: TextBaselineMode::CapCentered,
+                        single_pua_ink_center: false,
+                    },
+                    transform: Mat3::scale_about(0.0, 0.0, 0.0, 1.0),
+                },
+                PaintOp::Glyph {
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    payload: GlyphPayload {
+                        name: "close".to_owned(),
+                        size: 16.0,
+                        color: ColorF::white(),
+                    },
+                    transform: Mat3::scale_about(0.0, 0.0, 1.0, 0.0),
+                },
+            ],
+        };
+        renderer.render(&scene, 100, 100, 1.0).expect("render");
+        assert_eq!(super::super::loader::mock::draw_calls(), 0);
+        assert!(renderer
+            .create_rgba_texture(4, 4, Some(&[0; 8]), false)
+            .is_none());
+        assert!(renderer.render(&scene, u32::MAX, 100, 1.0).is_err());
+        assert_eq!(
+            compute_gl_scissor(Rect::new(f32::NAN, 0.0, 10.0, 10.0), 1.0, 100, 100),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            compute_gl_scissor(Rect::new(0.0, 0.0, 10.0, 10.0), 1.0, u32::MAX, u32::MAX).1,
+            i32::MAX - 10
+        );
+
+        let tex = Texture::new(2, 2, vec![255; 16]).expect("tex");
+        let nan_uniform_scene = PaintScene {
+            width: 100,
+            height: 100,
+            scale: 1.0,
+            ops: vec![
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(f32::NAN, 1.0, 0.0, 1.0)),
+                        border_color: ColorF::rgba(1.0, f32::NAN, 0.0, 1.0),
+                        border_width: 2.0,
+                        radii: Radii::uniform(f32::NAN),
+                        insets: RectInsets::uniform(f32::NAN),
+                        cutout: Some(RectCutout {
+                            rect: Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+                            radii: Radii::uniform(f32::NAN),
+                            corners: CornerShapes::default(),
+                            insets: RectInsets::uniform(f32::NAN),
+                        }),
+                        exclusion: Some(RectCutout {
+                            rect: Rect::new(0.0, f32::NAN, 10.0, 10.0),
+                            radii: Radii::uniform(f32::NAN),
+                            corners: CornerShapes::default(),
+                            insets: RectInsets::uniform(f32::NAN),
+                        }),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::Ring {
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    style: RingStyle {
+                        fill_color: ColorF::rgba(f32::NAN, 0.0, 0.0, 1.0),
+                        track_color: ColorF::rgba(0.0, f32::INFINITY, 0.0, 1.0),
+                        thickness: 2.0,
+                        progress: f32::NAN,
+                        opacity: 1.0,
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::Spinner {
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    style: SpinnerStyle {
+                        fill_color: ColorF::rgba(f32::NAN, 0.0, 0.0, 1.0),
+                        track_color: ColorF::rgba(0.0, f32::NAN, 0.0, 1.0),
+                        thickness: f32::NAN,
+                        opacity: 1.0,
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::Image {
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    texture: tex.clone(),
+                    style: ImageStyle {
+                        tint: ColorF::rgba(f32::NAN, 1.0, 1.0, 1.0),
+                        border_color: ColorF::rgba(1.0, f32::NAN, 1.0, 1.0),
+                        border_width: 1.0,
+                        saturation: f32::NAN,
+                        radius: f32::NAN,
+                        ..ImageStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::Image {
+                    rect: Rect::new(0.0, 0.0, 1.0e38, 1.0e-10),
+                    texture: tex,
+                    style: ImageStyle {
+                        fit_mode: ImageFitMode::Contain,
+                        ..ImageStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+            ],
+        };
+        renderer
+            .render(&nan_uniform_scene, 100, 100, 1.0)
+            .expect("render nan uniforms");
+        assert_eq!(super::super::loader::mock::non_finite_uniforms(), 0);
+        assert!(super::super::loader::mock::draw_calls() >= 4);
+        renderer.destroy();
     }
 }

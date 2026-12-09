@@ -132,7 +132,13 @@ impl FileWatcher {
         let mut triggered = Vec::new();
         let mut seen = HashSet::new();
         self.inotify.drain(|event| {
-            if let Some(name) = event.name {
+            if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                for &id in self.watches.keys() {
+                    if seen.insert(id) {
+                        triggered.push(id);
+                    }
+                }
+            } else if let Some(name) = event.name {
                 for (&id, entry) in &self.watches {
                     if entry.dir_wd == event.wd
                         && entry.filename == name

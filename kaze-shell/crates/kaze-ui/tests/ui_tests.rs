@@ -537,3 +537,547 @@ fn overlay_scrollbar_zero_overflow_clamped_drag_and_reduced_motion() {
         .expect("reduced geom");
     assert_eq!(reduced_geom.track.width, Style::SCROLLBAR_HOVER_WIDTH);
 }
+
+#[test]
+fn focus_manager_tracks_focused_widget_by_id_across_order_changes() {
+    let mut focus = FocusManager::default();
+    focus.set_order(vec![10, 20, 30]);
+    assert!(focus.focus(20));
+    assert_eq!(focus.focused(), Some(20));
+
+    focus.set_order(vec![5, 10, 20, 30]);
+    assert_eq!(focus.focused(), Some(20));
+
+    focus.set_order(vec![30, 20, 10]);
+    assert_eq!(focus.focused(), Some(20));
+    assert_eq!(focus.traverse(false), Some(10));
+
+    focus.set_order(vec![30, 20]);
+    assert_eq!(focus.focused(), None);
+}
+
+#[test]
+fn text_input_ctrl_w_selection_clearing_and_clamped_caret() {
+    use kaze_ui::input::Modifiers;
+
+    let mut root = UiRoot::new();
+    let id = root.insert(controls::text_input("hello world"));
+    root.set_rect(id, rect(0.0, 160.0));
+    press(&mut root, 4.0);
+
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Caret(5)));
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "w".to_owned(),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    });
+    assert!(matches!(
+        &root.widget(id).expect("widget").kind,
+        WidgetKind::TextInput(value) if value == "hell world"
+    ));
+    assert_eq!(root.widget(id).expect("widget").caret, 4);
+
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Caret(0)));
+    root.actions.clear();
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "w".to_owned(),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    });
+    assert!(matches!(
+        &root.widget(id).expect("widget").kind,
+        WidgetKind::TextInput(value) if value == "hell world"
+    ));
+    assert_eq!(root.widget(id).expect("widget").caret, 0);
+    assert!(root.actions.is_empty());
+
+    let select_all = |root: &mut UiRoot| {
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "a".to_owned(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        });
+        assert!(root.widget(id).expect("widget").selection.is_some());
+    };
+
+    for (k, control) in [
+        ("e", true),
+        ("b", true),
+        ("f", true),
+        ("ArrowLeft", false),
+        ("ArrowRight", false),
+        ("Home", false),
+        ("End", false),
+        ("Enter", false),
+    ] {
+        select_all(&mut root);
+        root.dispatch_input(InputEvent::KeyPress {
+            key: k.to_owned(),
+            modifiers: Modifiers {
+                control,
+                ..Modifiers::default()
+            },
+        });
+        assert_eq!(
+            root.widget(id).expect("widget").selection,
+            None,
+            "selection survived {k}"
+        );
+    }
+
+    select_all(&mut root);
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Caret(2)));
+    assert_eq!(root.widget(id).expect("widget").selection, None);
+
+    select_all(&mut root);
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "k".to_owned(),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    });
+    assert_eq!(root.widget(id).expect("widget").selection, None);
+
+    select_all(&mut root);
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "u".to_owned(),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    });
+    assert_eq!(root.widget(id).expect("widget").selection, None);
+
+    let grapheme_text = "a\u{0301}x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}z";
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Commit(
+        grapheme_text.to_owned(),
+    )));
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Caret(3)));
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "w".to_owned(),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    });
+    assert!(matches!(
+        &root.widget(id).expect("widget").kind,
+        WidgetKind::TextInput(value) if value == "a\u{0301}xz"
+    ));
+    assert_eq!(root.widget(id).expect("widget").caret, 2);
+
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Selection {
+        start: 3,
+        end: 1,
+    }));
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "ArrowLeft".to_owned(),
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(root.widget(id).expect("widget").selection, None);
+    assert_eq!(root.widget(id).expect("widget").caret, 1);
+
+    root.dispatch_input(InputEvent::KeyPress {
+        key: "k".to_owned(),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    });
+    assert!(matches!(
+        &root.widget(id).expect("widget").kind,
+        WidgetKind::TextInput(value) if value == "a\u{0301}"
+    ));
+    assert_eq!(root.widget(id).expect("widget").caret, 1);
+}
+
+#[test]
+fn slider_nan_leave_repress_scroll_and_menu_up_navigation() {
+    use kaze_ui::widget::Widget;
+
+    let mut root = UiRoot::new();
+    let slider_id = root.insert(controls::slider(5.0, 0.0, 10.0, 1.0));
+    root.set_rect(slider_id, rect(0.0, 100.0));
+    let other_id = root.insert(controls::button("Other"));
+    root.set_rect(other_id, rect(120.0, 60.0));
+
+    press(&mut root, 50.0);
+    assert!(root.widget(slider_id).expect("slider").dragging);
+    root.actions.clear();
+    root.dispatch_input(InputEvent::Move(Point {
+        x: f32::NAN,
+        y: 5.0,
+    }));
+    assert!(root.actions.is_empty());
+    assert!(matches!(
+        root.widget(slider_id).expect("slider").kind,
+        WidgetKind::Slider { value: 5.0, .. }
+    ));
+
+    root.dispatch_input(InputEvent::Leave);
+    assert!(!root.widget(slider_id).expect("slider").dragging);
+    assert!(!root.widget(slider_id).expect("slider").pressed);
+
+    press(&mut root, 50.0);
+    assert!(root.widget(slider_id).expect("slider").dragging);
+    press(&mut root, 130.0);
+    assert!(!root.widget(slider_id).expect("slider").dragging);
+    assert!(!root.widget(slider_id).expect("slider").pressed);
+
+    let inverted_id = root.insert(Widget::new(WidgetKind::Slider {
+        value: 5.0,
+        min: 10.0,
+        max: 2.0,
+        step: 1.0,
+    }));
+    root.set_rect(inverted_id, rect(200.0, 100.0));
+    press(&mut root, 250.0);
+    root.dispatch_input(InputEvent::Move(Point { x: 260.0, y: 5.0 }));
+    key(&mut root, "ArrowRight");
+    assert!(matches!(
+        root.widget(inverted_id).expect("inverted").kind,
+        WidgetKind::Slider { value: 5.0, .. }
+    ));
+
+    let list_id = root.insert(controls::list_view());
+    root.set_rect(list_id, rect(320.0, 60.0));
+    root.set_content_extent(list_id, 200.0);
+    root.dispatch_input(InputEvent::Scroll {
+        position: Point { x: 330.0, y: 5.0 },
+        dx: 0.0,
+        dy: 40.0,
+    });
+    root.dispatch_input(InputEvent::Scroll {
+        position: Point { x: 330.0, y: 5.0 },
+        dx: 0.0,
+        dy: f32::NAN,
+    });
+    assert!(matches!(
+        root.widget(list_id).expect("list").kind,
+        WidgetKind::ListView { offset: 40.0, .. }
+    ));
+
+    let dropdown_id = root.insert(controls::dropdown_with_items(vec![
+        "Alpha".into(),
+        "Beta".into(),
+        "Gamma".into(),
+    ]));
+    root.set_rect(dropdown_id, rect(400.0, 80.0));
+    press(&mut root, 410.0);
+    key(&mut root, "ArrowDown");
+    key(&mut root, "ArrowDown");
+    assert!(matches!(
+        root.widget(dropdown_id).expect("dropdown").kind,
+        WidgetKind::Dropdown { selected: 2, .. }
+    ));
+    key(&mut root, "ArrowUp");
+    assert!(matches!(
+        root.widget(dropdown_id).expect("dropdown").kind,
+        WidgetKind::Dropdown { selected: 1, .. }
+    ));
+    key(&mut root, "Up");
+    key(&mut root, "Up");
+    assert!(matches!(
+        root.widget(dropdown_id).expect("dropdown").kind,
+        WidgetKind::Dropdown { selected: 0, .. }
+    ));
+
+    let extreme_slider_id = root.insert(Widget::new(WidgetKind::Slider {
+        value: 0.0,
+        min: -f32::MAX,
+        max: f32::MAX,
+        step: 0.0,
+    }));
+    root.set_rect(extreme_slider_id, rect(500.0, 100.0));
+    press(&mut root, 550.0);
+    key(&mut root, "ArrowRight");
+    assert!(matches!(
+        root.widget(extreme_slider_id).expect("extreme slider").kind,
+        WidgetKind::Slider { value, .. } if value.is_finite() && value > 0.0
+    ));
+    root.dispatch_input(InputEvent::Move(Point { x: 600.0, y: 5.0 }));
+    assert!(matches!(
+        root.widget(extreme_slider_id).expect("extreme slider").kind,
+        WidgetKind::Slider { value, .. } if value == f32::MAX
+    ));
+
+    let neg_height_scroll = root.insert(controls::scroll_view());
+    root.set_rect(
+        neg_height_scroll,
+        Rect {
+            x: 620.0,
+            y: 0.0,
+            width: 50.0,
+            height: -f32::MAX,
+        },
+    );
+    root.set_content_extent(neg_height_scroll, f32::MAX);
+    root.dispatch_input(InputEvent::Scroll {
+        position: Point { x: 630.0, y: 5.0 },
+        dx: 0.0,
+        dy: f32::MAX,
+    });
+    assert!(matches!(
+        root.widget(neg_height_scroll).expect("scroll").kind,
+        WidgetKind::ScrollView { offset } if offset.is_finite()
+    ));
+
+    let oob_menu_id = root.insert(Widget::new(WidgetKind::Menu {
+        items: vec!["One".into(), "Two".into()],
+        selected: usize::MAX,
+        open: false,
+    }));
+    root.set_rect(oob_menu_id, rect(700.0, 60.0));
+    press(&mut root, 710.0);
+    key(&mut root, "ArrowDown");
+    assert!(matches!(
+        root.widget(oob_menu_id).expect("menu").kind,
+        WidgetKind::Menu { selected: 1, .. }
+    ));
+    key(&mut root, "ArrowUp");
+    assert!(matches!(
+        root.widget(oob_menu_id).expect("menu").kind,
+        WidgetKind::Menu { selected: 0, .. }
+    ));
+}
+
+#[test]
+fn constraints_progress_widget_paint_and_flex_layout_sanitize_non_finite_inputs() {
+    use kaze_ui::geometry::{Constraints, Size};
+    use kaze_ui::widget::Widget;
+
+    let inverted = Constraints {
+        min: Size {
+            width: 80.0,
+            height: f32::NAN,
+        },
+        max: Size {
+            width: 20.0,
+            height: f32::NEG_INFINITY,
+        },
+    };
+    assert_eq!(
+        inverted.constrain(Size {
+            width: 50.0,
+            height: f32::NAN
+        }),
+        Size {
+            width: 80.0,
+            height: 0.0
+        }
+    );
+
+    let inf_bounds = Constraints {
+        min: Size {
+            width: f32::NEG_INFINITY,
+            height: f32::INFINITY,
+        },
+        max: Size {
+            width: f32::NAN,
+            height: 40.0,
+        },
+    };
+    assert_eq!(
+        inf_bounds.constrain(Size {
+            width: 12.0,
+            height: 99.0
+        }),
+        Size {
+            width: 12.0,
+            height: 40.0
+        }
+    );
+
+    assert!(matches!(
+        controls::progress_bar(f32::NAN).kind,
+        WidgetKind::Progress(v) if v == 0.0
+    ));
+    assert!(matches!(
+        controls::progress_bar(f32::INFINITY).kind,
+        WidgetKind::Progress(v) if v == 0.0
+    ));
+
+    let style = ThemeStyle::dark_default();
+    let mut progress_widget = Widget::new(WidgetKind::Progress(f32::NAN));
+    progress_widget.rect = rect(0.0, 100.0);
+    let mut list = DrawList::default();
+    progress_widget.paint(&style, &mut list);
+    assert!(list
+        .commands
+        .iter()
+        .all(|cmd| !matches!(cmd, DrawCommand::FillRect { rect, .. } if !rect.width.is_finite())));
+
+    let mut slider_widget = Widget::new(WidgetKind::Slider {
+        value: f32::NAN,
+        min: 10.0,
+        max: 5.0,
+        step: 1.0,
+    });
+    slider_widget.rect = rect(0.0, 100.0);
+    let mut slider_list = DrawList::default();
+    slider_widget.paint(&style, &mut slider_list);
+    assert!(slider_list.commands.iter().all(|cmd| !matches!(
+        cmd,
+        DrawCommand::FillRect { rect, .. } if !rect.x.is_finite() || !rect.width.is_finite()
+    )));
+
+    let mut full_range_slider = Widget::new(WidgetKind::Slider {
+        value: f32::MAX,
+        min: -f32::MAX,
+        max: f32::MAX,
+        step: 1.0,
+    });
+    full_range_slider.rect = rect(0.0, 100.0);
+    let mut full_slider_list = DrawList::default();
+    full_range_slider.paint(&style, &mut full_slider_list);
+    assert!(matches!(
+        full_slider_list.commands.get(1),
+        Some(DrawCommand::FillRect { rect, .. }) if (rect.width - 100.0).abs() < 0.01
+    ));
+
+    let padded = LayoutNode::Padding {
+        insets: kaze_ui::geometry::EdgeInsets::all(f32::NAN),
+        child: Box::new(LayoutNode::Leaf {
+            size: Size {
+                width: 10.0,
+                height: 10.0,
+            },
+        }),
+    };
+    let padded_rects = padded.layout(Rect {
+        x: 5.0,
+        y: 6.0,
+        width: 40.0,
+        height: 20.0,
+    });
+    assert_eq!(padded_rects[0].x, 5.0);
+    assert_eq!(padded_rects[0].y, 6.0);
+    assert_eq!(padded_rects[0].width, 40.0);
+    assert_eq!(padded_rects[0].height, 20.0);
+
+    let row = LayoutNode::row(
+        vec![
+            LayoutChild {
+                node: LayoutNode::Leaf {
+                    size: Default::default(),
+                },
+                main: Sizing::Fixed(f32::NAN),
+                cross: Sizing::Fixed(f32::NAN),
+            },
+            LayoutChild {
+                node: LayoutNode::Leaf {
+                    size: Default::default(),
+                },
+                main: Sizing::Flex(f32::INFINITY),
+                cross: Sizing::Fixed(-10.0),
+            },
+            LayoutChild {
+                node: LayoutNode::Leaf {
+                    size: Default::default(),
+                },
+                main: Sizing::Flex(f32::MAX),
+                cross: Sizing::Fill,
+            },
+            LayoutChild {
+                node: LayoutNode::Leaf {
+                    size: Default::default(),
+                },
+                main: Sizing::Flex(f32::MAX),
+                cross: Sizing::Fill,
+            },
+        ],
+        f32::NAN,
+    );
+    let rects = row.layout(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 120.0,
+        height: 40.0,
+    });
+    assert_eq!(rects.len(), 4);
+    for r in rects {
+        assert!(r.x.is_finite() && r.y.is_finite());
+        assert!(r.width.is_finite() && r.width >= 0.0);
+        assert!(r.height.is_finite() && r.height >= 0.0);
+    }
+}
+
+#[test]
+fn spinner_and_rotated_glyph_guard_non_finite_angles() {
+    use kaze_render::core::styles::{ColorF, SpinnerStyle};
+    use kaze_render::scene::graph::PaintOp;
+    use kaze_render::text::exact::ExactTextEngine;
+    use kaze_ui::kit_controls::{ControlCanvas, ControlTheme, Spinner};
+
+    let palette = Palette::dark_default();
+    let mut ops = Vec::new();
+    let mut hits = Vec::new();
+    let mut engine = ExactTextEngine::new();
+    let mut canvas = ControlCanvas::new(
+        &mut ops,
+        &mut hits,
+        &palette,
+        ControlTheme::default(),
+        &mut engine,
+    );
+    let bounds = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 24.0,
+        height: 24.0,
+    };
+
+    let mut spinner = Spinner {
+        elapsed_ms: f32::MAX,
+        spinning: true,
+        ..Spinner::default()
+    };
+    spinner.advance(f32::MAX);
+    assert!(spinner.elapsed_ms.is_finite());
+    assert!((0.0..Spinner::REVOLUTION_MS).contains(&spinner.elapsed_ms));
+    spinner.elapsed_ms = f32::NAN;
+    spinner.draw(&mut canvas, bounds);
+    canvas.ring(
+        bounds,
+        kaze_render::core::styles::RingStyle {
+            progress: 0.5,
+            thickness: f32::INFINITY,
+            track_color: ColorF::rgba(1.0, 1.0, 1.0, 0.2),
+            fill_color: ColorF::rgba(1.0, 1.0, 1.0, 1.0),
+            opacity: 1.0,
+        },
+    );
+    canvas.rotated_glyph(
+        bounds,
+        "refresh",
+        16.0,
+        ColorF::rgba(1.0, 1.0, 1.0, 1.0),
+        f32::INFINITY,
+    );
+    canvas.spinner(
+        bounds,
+        SpinnerStyle {
+            fill_color: ColorF::rgba(1.0, 1.0, 1.0, 1.0),
+            track_color: ColorF::rgba(1.0, 1.0, 1.0, 0.2),
+            thickness: 2.0,
+            opacity: 1.0,
+        },
+        f32::NAN,
+    );
+
+    assert_eq!(ops.len(), 3);
+    for op in &ops {
+        let m = match op {
+            PaintOp::Spinner { transform, .. } | PaintOp::Glyph { transform, .. } => transform.m,
+            _ => panic!("expected spinner or glyph op"),
+        };
+        assert!(m.iter().all(|v| v.is_finite()));
+    }
+}

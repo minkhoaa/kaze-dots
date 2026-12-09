@@ -1,4 +1,19 @@
+use std::io::Cursor;
+
 use image::{DynamicImage, ImageFormat};
+
+const MAX_ICO_DIM: u32 = 1024;
+const MAX_ICO_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+
+fn decode_with_limits(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, String> {
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ICO_DIM);
+    limits.max_image_height = Some(MAX_ICO_DIM);
+    limits.max_alloc = Some(MAX_ICO_ALLOC_BYTES);
+    reader.limits(limits);
+    reader.decode().map_err(|e| e.to_string())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedIco {
@@ -60,10 +75,7 @@ pub fn decode_ico(data: &[u8]) -> Result<DecodedIco, String> {
         .filter(|_| size > 0)
         .ok_or("ICO entry points outside file")?;
     if image_data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return decoded(
-            image::load_from_memory_with_format(image_data, ImageFormat::Png)
-                .map_err(|e| e.to_string())?,
-        );
+        return decoded(decode_with_limits(image_data, ImageFormat::Png)?);
     }
     if image_data.len() < 40 {
         return Err("ICO BMP sub-image too small for BITMAPINFOHEADER".into());
@@ -101,20 +113,16 @@ pub fn decode_ico(data: &[u8]) -> Result<DecodedIco, String> {
         let mut bmp = vec![0_u8; 14];
         bmp[..2].copy_from_slice(b"BM");
         bmp.extend_from_slice(image_data);
-        let bmp_size = bmp.len() as u32;
+        let bmp_size = u32::try_from(bmp.len()).map_err(|_| "ICO BMP size overflow")?;
         bmp[2..6].copy_from_slice(&bmp_size.to_le_bytes());
-        let real_h = if dib_height > 0 {
-            dib_height / 2
-        } else {
-            dib_height
-        };
+        let real_h = dib_height / 2;
         bmp[14 + 8..14 + 12].copy_from_slice(&real_h.to_le_bytes());
+        let header_u32 = u32::try_from(header).map_err(|_| "ICO BMP header overflow")?;
         let offset = 14_u32
-            .checked_add(header as u32)
+            .checked_add(header_u32)
             .ok_or("ICO BMP offset overflow")?;
         bmp[10..14].copy_from_slice(&offset.to_le_bytes());
-        let image = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp)
-            .map_err(|e| e.to_string())?;
+        let image = decode_with_limits(&bmp, ImageFormat::Bmp)?;
         let mut decoded = decoded(image)?;
         apply_and_mask(
             image_data,
@@ -166,6 +174,12 @@ fn apply_and_mask(
     dib_height: i32,
     decoded: &mut DecodedIco,
 ) {
+    if decoded.width != width
+        || decoded.height != height
+        || decoded.pixels.len() < width.saturating_mul(height).saturating_mul(4)
+    {
+        return;
+    }
     let row = width.div_ceil(32) * 4;
     let Some(mask_end) = pixel_end.checked_add(row.saturating_mul(height)) else {
         return;
@@ -204,5 +218,34 @@ mod tests {
         bytes[4] = 1;
         bytes[18] = 255;
         assert!(decode_ico(&bytes).expect_err("outside").contains("outside"));
+    }
+
+    #[test]
+    fn negative_dib_height_and_apply_mask_handle_bounds_safely() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+        let bmp_size: u32 = 40 + 4;
+        let offset: u32 = 22;
+        bytes.extend_from_slice(&[1, 1, 0, 0, 1, 0, 32, 0]);
+        bytes.extend_from_slice(&bmp_size.to_le_bytes());
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&(-2i32).to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&32u16.to_le_bytes());
+        bytes.extend_from_slice(&[0; 24]);
+        bytes.extend_from_slice(&[0x10, 0x20, 0x30, 0xff]);
+        let decoded = decode_ico(&bytes).expect("top-down 32bpp ico");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(decoded.pixels, [0x30, 0x20, 0x10, 0xff]);
+
+        let mut mismatched = DecodedIco {
+            width: 1,
+            height: 2,
+            pixels: vec![0xff; 4],
+        };
+        apply_and_mask(&[0xff; 64], 40, 44, 1, 1, -2, &mut mismatched);
+        assert_eq!(mismatched.pixels, [0xff; 4]);
     }
 }

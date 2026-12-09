@@ -119,11 +119,10 @@ function M.no_hardware_cursors(cfg, drm_root)
         return 1
     elseif v == false then
         return 0
-    elseif type(v) == "number" then
-        local n = math.floor(v)
-        if n < 0 then return 0 end
-        if n > 2 then return 2 end
-        return n
+    elseif type(v) == "number" and v == v then
+        if v <= 0 then return 0 end
+        if v >= 2 then return 2 end
+        return math.floor(v)
     end
     if M.has_hybrid_nvidia_gpu(drm_root) then
         return 1
@@ -156,23 +155,30 @@ function M.visual_config(cfg)
         scrolling = true,
         monocle = true,
     }
+    local function finite_num(val, fallback)
+        local n = tonumber(val)
+        if type(n) == "number" and n == n and n > -math.huge and n < math.huge then
+            return n
+        end
+        return fallback
+    end
     local layout = type(cfg.layout) == "string" and valid_layouts[cfg.layout] and cfg.layout or "dwindle"
     return {
         general = {
             layout = layout,
             allow_tearing = false,
-            gaps_in = tonumber(cfg.gaps_in) or 4,
-            gaps_out = tonumber(cfg.gaps_out) or 8,
-            border_size = tonumber(cfg.border_size) or 2,
+            gaps_in = finite_num(cfg.gaps_in, 4),
+            gaps_out = finite_num(cfg.gaps_out, 8),
+            border_size = finite_num(cfg.border_size, 2),
         },
         decoration = {
-            rounding = tonumber(cfg.rounding) or 0,
-            active_opacity = tonumber(op.active) or 1.0,
-            inactive_opacity = tonumber(op.inactive) or 1.0,
+            rounding = finite_num(cfg.rounding, 0),
+            active_opacity = finite_num(op.active, 1.0),
+            inactive_opacity = finite_num(op.inactive, 1.0),
             blur = {
                 enabled = blur.enabled ~= false,
-                size = blur.size or DEFAULTS.blur.size,
-                passes = blur.passes or DEFAULTS.blur.passes,
+                size = finite_num(blur.size, DEFAULTS.blur.size),
+                passes = finite_num(blur.passes, DEFAULTS.blur.passes),
                 xray = blur.xray ~= false,
             },
             shadow = shadow_tbl,

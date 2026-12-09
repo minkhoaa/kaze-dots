@@ -545,6 +545,9 @@ impl ScreenshotRegionOverlay {
         let scale = scale.clamp(0.1, 16.0);
         let buf_w = (f64::from(output_rect.width) * scale).round().max(1.0) as u32;
         let buf_h = (f64::from(output_rect.height) * scale).round().max(1.0) as u32;
+        if u64::from(buf_w) * u64::from(buf_h) > 128 * 1024 * 1024 {
+            return Err(crate::CaptureError::Geometry);
+        }
         let mut image = match frozen {
             Some(bg) if bg.width() == buf_w && bg.height() == buf_h => bg.clone(),
             Some(bg) if bg.width() > 0 && bg.height() > 0 => {

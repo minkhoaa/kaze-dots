@@ -132,7 +132,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         if not ok_test then error(err_test, 0) end
     end)
 
-    test("install.sh: --skip-packages --yes deploys symlinks, seeds kaze-shell config, persists profile, and rolls back cleanly", function()
+    test("install.sh: --skip-packages --yes installs configs directly, seeds kaze-shell config, persists profile, and rolls back cleanly", function()
         local tmp = make_tmp_dir()
         local ok_test, err_test = pcall(function()
             local home, cfg, data, cache, runtime = tmp .. "/home space", tmp .. "/cfg space", tmp .. "/data space", tmp .. "/cache space", tmp .. "/runtime"
@@ -164,7 +164,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_eq(fs.read_file(user_zsh), "# user zsh marker\n")
             assert_eq(fs.read_file(zprof_local), "# user zprofile marker\n")
 
-            for _, link_path in ipairs({
+            for _, installed_path in ipairs({
                 cfg .. "/systemd/user/kaze-shell.service",
                 cfg .. "/systemd/user/kaze-fcitx5.service",
                 cfg .. "/hypr/xdph.conf",
@@ -189,8 +189,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 home .. "/.local/bin/kaze-project",
                 home .. "/.local/bin/kaze-style",
                 data .. "/kaze-dots/lua/kaze",
+                data .. "/kaze-dots/config/kaze-shell/config.toml",
             }) do
-                assert_true(os.execute("[ -L " .. q(link_path) .. " ] && [ -e " .. q(link_path) .. " ]"), "expected symlink: " .. link_path)
+                assert_true(os.execute("[ -e " .. q(installed_path) .. " ] && [ ! -L " .. q(installed_path) .. " ]"), "expected direct install (non-symlink): " .. installed_path)
             end
             assert_eq(fs.read_file(prof_file), "full\n")
             assert_eq(fs.read_file(style_file), "dynamic-island\n")
@@ -252,7 +253,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
             for _, preset_id in ipairs({
                 "omarchy-rail", "swiss-grid", "corner-hud", "ghost-zero",
-                "dynamic-island", "hardware-notch", "glass-studio", "floating-rail",
+                "dynamic-island", "hardware-notch", "glass-studio", "floating-rail", "caelestia",
                 "tui-hacker", "retro-90s", "cinema-frame",
             }) do
                 local st_res = read_all(env .. " KAZE_DOTS_DIR=" .. q(repo_dir) .. " " .. q(home .. "/.local/bin/kaze-style") .. " --no-reload " .. preset_id .. " 2>&1")

@@ -77,7 +77,7 @@ struct Snapshot {
     anchor: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TextInput {
     value: String,
     cursor: usize,
@@ -89,6 +89,7 @@ pub struct TextInput {
     pub placeholder: String,
     multiline: bool,
     password: bool,
+    secret: bool,
     pub enabled: bool,
     pub read_only: bool,
     pub max_chars: Option<usize>,
@@ -101,12 +102,95 @@ pub struct TextInput {
     scroll_y: f32,
 }
 
+impl std::fmt::Debug for TextInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret = self.is_secret();
+        f.debug_struct("TextInput")
+            .field("value", if secret { &"[REDACTED]" } else { &self.value })
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .field("undo_len", &self.undo.len())
+            .field("redo_len", &self.redo.len())
+            .field("typing_at", &self.typing_at)
+            .field(
+                "preedit",
+                if secret { &"[REDACTED]" } else { &self.preedit },
+            )
+            .field("placeholder", &self.placeholder)
+            .field("multiline", &self.multiline)
+            .field("password", &self.password)
+            .field("secret", &self.secret)
+            .field("enabled", &self.enabled)
+            .field("read_only", &self.read_only)
+            .field("max_chars", &self.max_chars)
+            .field("enter_behavior", &self.enter_behavior)
+            .field("submit_on_blur", &self.submit_on_blur)
+            .field("preferred_column", &self.preferred_column)
+            .field("focused", &self.focused)
+            .field("blink_since", &self.blink_since)
+            .field("scroll_x", &self.scroll_x)
+            .field("scroll_y", &self.scroll_y)
+            .finish()
+    }
+}
+
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        if self.is_secret() {
+            crate::zeroize_string(&mut self.value);
+            self.zeroize_history_and_preedit();
+        }
+    }
+}
+
 impl TextInput {
+    fn is_secret(&self) -> bool {
+        self.password || self.secret
+    }
+
+    fn clear_preedit(&mut self) {
+        if self.is_secret() {
+            crate::zeroize_string(&mut self.preedit);
+        } else {
+            self.preedit.clear();
+        }
+    }
+
+    fn zeroize_history_and_preedit(&mut self) {
+        crate::zeroize_string(&mut self.preedit);
+        for snapshot in &mut self.undo {
+            crate::zeroize_string(&mut snapshot.value);
+        }
+        self.undo.clear();
+        for snapshot in &mut self.redo {
+            crate::zeroize_string(&mut snapshot.value);
+        }
+        self.redo.clear();
+    }
+
+    fn replace_value_with_cleaned(&mut self, mut cleaned: String) {
+        if self.is_secret() {
+            crate::zeroize_string(&mut self.value);
+            self.zeroize_history_and_preedit();
+            self.value.push_str(&cleaned);
+            crate::zeroize_string(&mut cleaned);
+        } else {
+            self.value = cleaned;
+            self.preedit.clear();
+            self.undo.clear();
+            self.redo.clear();
+        }
+        self.cursor = self.value.len();
+        self.anchor = None;
+        self.typing_at = None;
+        self.preferred_column = None;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+    }
+
     pub fn new(value: impl Into<String>) -> Self {
-        let mut input = Self {
-            enabled: true,
-            ..Self::default()
-        };
+        let mut input = Self::default();
+        input.enabled = true;
         input.set_value(value);
         input
     }
@@ -122,31 +206,37 @@ impl TextInput {
     }
 
     pub fn set_value(&mut self, value: impl Into<String>) {
-        self.value = self.clean(&value.into());
-        self.cursor = self.value.len();
-        self.anchor = None;
-        self.preedit.clear();
-        self.undo.clear();
-        self.redo.clear();
-        self.typing_at = None;
-        self.preferred_column = None;
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
+        let mut incoming = value.into();
+        let cleaned = self.clean(&incoming);
+        if self.is_secret() {
+            crate::zeroize_string(&mut incoming);
+        }
+        self.replace_value_with_cleaned(cleaned);
     }
 
     pub fn set_multiline(&mut self, multiline: bool) {
-        let multiline = multiline && !self.password;
+        let multiline = multiline && !self.is_secret();
         if self.multiline != multiline {
             self.multiline = multiline;
-            self.set_value(self.value.clone());
+            let cleaned = self.clean(&self.value);
+            self.replace_value_with_cleaned(cleaned);
         }
     }
 
     pub fn set_password(&mut self, password: bool) {
+        if password {
+            self.secret = true;
+            self.zeroize_history_and_preedit();
+        }
         if self.password != password {
             self.password = password;
-            self.multiline &= !password;
-            self.set_value(self.value.clone());
+            if password && self.multiline {
+                self.multiline = false;
+                let cleaned = self.clean(&self.value);
+                self.replace_value_with_cleaned(cleaned);
+            } else if self.is_secret() {
+                self.zeroize_history_and_preedit();
+            }
         }
     }
 
@@ -170,7 +260,7 @@ impl TextInput {
         self.blink_since = now_ms;
         self.typing_at = None;
         if !focused {
-            self.preedit.clear();
+            self.clear_preedit();
             if !self.multiline {
                 self.scroll_x = 0.0;
             }
@@ -179,15 +269,19 @@ impl TextInput {
     }
 
     pub fn set_preedit(&mut self, text: &str) {
-        self.preedit = if self.enabled && !self.read_only && !self.password {
-            self.clean(text)
+        if self.enabled && !self.read_only && !self.is_secret() {
+            self.preedit = self.clean(text);
         } else {
-            String::new()
-        };
+            self.clear_preedit();
+        }
     }
 
     pub fn surrounding_text(&self) -> Option<(&str, usize, usize)> {
-        (!self.password).then_some((&self.value, self.cursor, self.anchor.unwrap_or(self.cursor)))
+        (!self.is_secret()).then_some((
+            &self.value,
+            self.cursor,
+            self.anchor.unwrap_or(self.cursor),
+        ))
     }
 
     pub fn clear(&mut self, now_ms: u64) -> bool {
@@ -198,12 +292,30 @@ impl TextInput {
     }
 
     fn clean(&self, value: &str) -> String {
-        value
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .chars()
-            .filter(|&c| !c.is_control() || (self.multiline && matches!(c, '\n' | '\t')))
-            .collect()
+        let mut out = String::with_capacity(value.len());
+        if !self.multiline {
+            for c in value.chars() {
+                if !c.is_control() {
+                    out.push(c);
+                }
+            }
+            return out;
+        }
+        let mut chars = value.chars().peekable();
+        while let Some(c) = chars.next() {
+            let normalized = if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            } else {
+                c
+            };
+            if !normalized.is_control() || matches!(normalized, '\n' | '\t') {
+                out.push(normalized);
+            }
+        }
+        out
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -223,6 +335,7 @@ impl TextInput {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str, time: u64, typing: bool) -> bool {
+        let secret = self.is_secret();
         let mut text = self.clean(text);
         if let Some(max) = self.max_chars {
             let available = max.saturating_sub(
@@ -232,8 +345,15 @@ impl TextInput {
                 text.truncate(boundary(&text, end));
             }
         }
-        self.preedit.clear();
+        if secret {
+            crate::zeroize_string(&mut self.preedit);
+        } else {
+            self.preedit.clear();
+        }
         if self.value[range.clone()] == text {
+            if secret {
+                crate::zeroize_string(&mut text);
+            }
             return false;
         }
         let coalesce = typing
@@ -241,7 +361,7 @@ impl TextInput {
             && self
                 .typing_at
                 .is_some_and(|old| time.saturating_sub(old) <= INPUT_COALESCE_MS);
-        if !self.password {
+        if !secret {
             if !coalesce {
                 if self.undo.len() >= INPUT_UNDO_LIMIT {
                     self.undo.remove(0);
@@ -252,7 +372,19 @@ impl TextInput {
         }
         self.typing_at = typing.then_some(time);
         let cursor = range.start + text.len();
-        self.value.replace_range(range, &text);
+        if secret {
+            let mut next =
+                String::with_capacity(range.start + text.len() + (self.value.len() - range.end));
+            next.push_str(&self.value[..range.start]);
+            next.push_str(&text);
+            next.push_str(&self.value[range.end..]);
+            crate::zeroize_string(&mut text);
+            crate::zeroize_string(&mut self.value);
+            self.value.push_str(&next);
+            crate::zeroize_string(&mut next);
+        } else {
+            self.value.replace_range(range, &text);
+        }
         self.cursor = if boundary(&self.value, cursor) == cursor {
             cursor
         } else {
@@ -375,7 +507,7 @@ impl TextInput {
                     }
                 }
             }
-            TextKey::Undo | TextKey::Redo if editable && !self.password => {
+            TextKey::Undo | TextKey::Redo if editable && !self.is_secret() => {
                 if key == TextKey::Undo {
                     if let Some(snapshot) = self.undo.pop() {
                         self.redo.push(self.snapshot());
@@ -399,7 +531,7 @@ impl TextInput {
                 result.changed =
                     self.replace(selection.unwrap_or(cursor..cursor), "\n", now_ms, false)
             }
-            TextKey::Escape if !self.preedit.is_empty() => self.preedit.clear(),
+            TextKey::Escape if !self.preedit.is_empty() => self.clear_preedit(),
             TextKey::Escape if selection.is_some() => self.move_to(cursor, false, now_ms),
             _ => result.handled = false,
         }
@@ -593,6 +725,7 @@ struct InputLayout {
     viewport: Rect,
     clear: Option<Rect>,
     text: String,
+    secret: bool,
     cursor: usize,
     selection: Option<Range<usize>>,
     preedit: Option<Range<usize>>,
@@ -601,6 +734,14 @@ struct InputLayout {
     font: f32,
     mask_width: f32,
     placeholder: bool,
+}
+
+impl Drop for InputLayout {
+    fn drop(&mut self) {
+        if self.secret {
+            crate::zeroize_string(&mut self.text);
+        }
+    }
 }
 
 impl InputLayout {
@@ -674,7 +815,7 @@ impl TextInput {
         let metrics =
             canvas
                 .text_engine
-                .measure_font(style.font_family, font, 400, false, canvas.text_scale);
+                .measure_font(style.font_family, font, 600, false, canvas.text_scale);
         let line_height = if self.multiline {
             metrics.logical_height.max(font)
         } else {
@@ -689,6 +830,7 @@ impl TextInput {
             viewport,
             clear,
             text,
+            secret: !placeholder && self.is_secret(),
             cursor,
             selection,
             preedit,
@@ -718,7 +860,7 @@ impl TextInput {
         if !self.enabled || !bounds.contains(pointer) && !extend {
             return false;
         }
-        self.preedit.clear();
+        self.clear_preedit();
         let layout = self.layout(canvas, bounds, style);
         self.focus(true, now_ms);
         if layout.clear.is_some_and(|area| area.contains(pointer)) && !extend {
@@ -794,12 +936,14 @@ impl TextInput {
         } else {
             OutlineVariant
         });
-        let border_w = if state.focused {
+        let border_w = if style.invalid {
             FOCUS_RING
-        } else if theme.input_borders {
-            BORDER
-        } else {
+        } else if !theme.input_borders {
             0.0
+        } else if state.focused {
+            FOCUS_RING
+        } else {
+            BORDER
         };
         let embedded = style.embedded_on_primary && !style.frame_visible;
         let color = if style.invalid {
@@ -874,7 +1018,13 @@ impl TextInput {
             |canvas| {
                 if style.frame_visible {
                     let fill = canvas
-                        .color(if state.focused {
+                        .color(if !theme.input_borders {
+                            if state.focused {
+                                SurfaceContainerHigh
+                            } else {
+                                SurfaceContainer
+                            }
+                        } else if state.focused {
                             Surface
                         } else {
                             style.surface_role
@@ -884,7 +1034,7 @@ impl TextInput {
                         bounds,
                         Radii::uniform(radius),
                         fill,
-                        Some((border, border_w)),
+                        (border_w > 0.0).then_some((border, border_w)),
                     );
                 }
                 canvas.clipped(viewport, 0.0, |canvas| {
@@ -1074,4 +1224,119 @@ fn visual_lines(
         base += line.len() + 1;
     }
     result
+}
+
+#[cfg(test)]
+mod password_zeroize_tests {
+    use super::{TextInput, TextKey, TextModifiers};
+
+    #[test]
+    fn password_text_input_zeroizes_buffers_on_edit_replace_clear_and_redacts_debug() {
+        let mut input = TextInput::new("old-secret-before-mask");
+        input.handle_key(TextKey::Text("!"), TextModifiers::default(), 1);
+        assert!(!input.undo.is_empty());
+
+        input.set_password(true);
+        assert!(input.undo.is_empty());
+        assert!(input.redo.is_empty());
+
+        let dbg = format!("{input:?}");
+        assert!(!dbg.contains("old-secret-before-mask"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let initial_cap = input.value.capacity();
+        assert!(initial_cap >= 22);
+
+        input.set_value("hunter2");
+        assert_eq!(input.value(), "hunter2");
+        {
+            let vec = unsafe { input.value.as_mut_vec() };
+            assert_eq!(vec.capacity(), initial_cap);
+            for slot in vec.spare_capacity_mut() {
+                assert_eq!(unsafe { slot.assume_init_read() }, 0);
+            }
+        }
+
+        let edit = input.handle_key(TextKey::Backspace, TextModifiers::default(), 2);
+        assert!(edit.changed);
+        assert_eq!(input.value(), "hunter");
+        assert!(input.undo.is_empty());
+        {
+            let vec = unsafe { input.value.as_mut_vec() };
+            for slot in vec.spare_capacity_mut() {
+                assert_eq!(unsafe { slot.assume_init_read() }, 0);
+            }
+        }
+
+        input.set_selection(1, 4);
+        input.set_password(false);
+        assert!(input.is_secret());
+        assert_eq!(input.cursor(), 4);
+        assert_eq!(input.selection(), Some(1..4));
+        assert_eq!(input.surrounding_text(), None);
+        input.set_preedit("ime-secret");
+        assert!(input.preedit.is_empty());
+        input.set_multiline(true);
+        assert!(!input.multiline);
+        assert!(!format!("{input:?}").contains("hunter"));
+        assert!(input.clear(3));
+        assert!(input.value().is_empty());
+        {
+            let vec = unsafe { input.value.as_mut_vec() };
+            assert!(vec.capacity() >= initial_cap);
+            for slot in vec.spare_capacity_mut() {
+                assert_eq!(unsafe { slot.assume_init_read() }, 0);
+            }
+        }
+
+        let mut multiline_secret = TextInput::new("");
+        multiline_secret.set_multiline(true);
+        multiline_secret.set_value("line1\r\nline2\r\r\nline3\x07");
+        assert_eq!(multiline_secret.value(), "line1\nline2\n\nline3");
+        multiline_secret.set_password(true);
+        assert!(!multiline_secret.multiline);
+        assert_eq!(multiline_secret.value(), "line1line2line3");
+    }
+
+    #[test]
+    fn borderless_input_theme_renders_filled_surface_without_focus_ring() {
+        use super::{rect, ColorRole, ControlCanvas, ControlState, ControlTheme, TextInputStyle};
+
+        let palette = crate::Palette::dark_default();
+        let mut engine = kaze_render::text::exact::ExactTextEngine::new();
+        let mut ops = Vec::new();
+        let mut hits = Vec::new();
+        let theme = ControlTheme {
+            input_borders: false,
+            corner_radius_scale: 1.45,
+            ..ControlTheme::default()
+        };
+        let mut canvas = ControlCanvas::new(&mut ops, &mut hits, &palette, theme, &mut engine);
+        let mut input = TextInput::new("");
+        input.placeholder = "Search applications...".to_owned();
+        input.draw(
+            &mut canvas,
+            "search",
+            rect(0.0, 0.0, 320.0, 36.0),
+            TextInputStyle::default(),
+            ControlState {
+                focused: true,
+                ..ControlState::default()
+            },
+            0,
+        );
+        let frame_op = ops.iter().find_map(|op| match op {
+            kaze_render::PaintOp::Rect { style, .. } => Some(style),
+            _ => None,
+        });
+        let style = frame_op.expect("input frame rect");
+        assert_eq!(style.border_width, 0.0);
+        assert_eq!(
+            style.fill,
+            kaze_render::core::styles::FillStyle::Solid(
+                crate::kit_controls::ControlPalette(&palette)
+                    .color(ColorRole::SurfaceContainerHigh),
+            )
+        );
+    }
 }

@@ -81,9 +81,18 @@ impl Rect {
         self.y + self.height
     }
     pub fn is_empty(self) -> bool {
-        self.width <= 0.0 || self.height <= 0.0
+        !(self.width > 0.0 && self.height > 0.0)
+    }
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
     }
     pub fn intersect(self, other: Self) -> Option<Self> {
+        if self.is_empty() || other.is_empty() || !self.is_finite() || !other.is_finite() {
+            return None;
+        }
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
         let right = self.right().min(other.right());
@@ -167,7 +176,17 @@ impl Default for Opacity {
 }
 impl Opacity {
     pub fn combined(self, other: Self) -> Self {
-        Self((self.0 * other.0).clamp(0.0, 1.0))
+        let a = if self.0.is_finite() {
+            self.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let b = if other.0.is_finite() {
+            other.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self((a * b).clamp(0.0, 1.0))
     }
 }
 
@@ -203,7 +222,7 @@ impl DamageRegion {
         }
     }
     pub fn add(&mut self, rect: Rect) {
-        if rect.is_empty() {
+        if rect.is_empty() || !rect.is_finite() {
             return;
         }
         self.bounds = Some(self.bounds.map_or(rect, |bound| bound.union(rect)));

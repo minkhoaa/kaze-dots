@@ -152,6 +152,7 @@ run_relay() {
 }
 
 stop_unresponsive_vm() {
+    [[ "${vm_pid:-}" =~ ^[1-9][0-9]*$ ]] || return 1
     python3 - "$vm_pid" "$OVERLAY_PARENT/guest/arch-bench.qcow2" <<'PY'
 import os
 from pathlib import Path

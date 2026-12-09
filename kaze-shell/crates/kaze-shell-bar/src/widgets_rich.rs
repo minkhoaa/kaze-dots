@@ -75,7 +75,12 @@ pub fn resolve_tray_config(config: Option<&WidgetConfig>) -> TrayWidgetConfig {
         .and_then(|v| v.as_i64())
         .unwrap_or(3)
         .clamp(1, 5) as usize;
-    let drawer_item_size = cfg.get_double("drawer_item_size", 24.0).clamp(8.0, 64.0) as f32;
+    let raw_item_size = cfg.get_double("drawer_item_size", 24.0);
+    let drawer_item_size = if raw_item_size.is_finite() {
+        raw_item_size.clamp(8.0, 64.0) as f32
+    } else {
+        24.0
+    };
     TrayWidgetConfig {
         hide_passive: cfg.get_bool("hide_passive", false),
         drawer: cfg.get_bool("drawer", false),
@@ -92,7 +97,11 @@ pub fn compute_tray_drawer_layout(
     item_count: usize,
 ) -> TrayDrawerLayout {
     let columns = config.drawer_columns.clamp(1, 5);
-    let item_size = config.drawer_item_size.clamp(8.0, 64.0);
+    let item_size = if config.drawer_item_size.is_finite() {
+        config.drawer_item_size.clamp(8.0, 64.0)
+    } else {
+        24.0
+    };
     let cell_size = (item_size + 12.0).max(16.0);
     let spacing = 6.0_f32;
     let padding = 8.0_f32;
@@ -249,7 +258,11 @@ fn audio_visualizer_view(snapshot: &BarSnapshot) -> WidgetView {
                 label: String::new(),
                 tooltip: String::new(),
                 kind: WidgetSubItemKind::SpectrumBar {
-                    level: level.clamp(0.0, 1.0),
+                    level: if level.is_finite() {
+                        level.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                 },
             })
             .collect(),
@@ -516,5 +529,45 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(view.label.as_deref(), Some(long_title));
+    }
+
+    #[test]
+    fn tray_drawer_and_audio_spectrum_sanitize_non_finite_values() {
+        use kaze_config::widget_setting_value::WidgetSettingValue;
+
+        let mut cfg = WidgetConfig::default();
+        cfg.settings.insert(
+            "drawer_item_size".into(),
+            WidgetSettingValue::Float(f64::NAN),
+        );
+        let resolved = resolve_tray_config(Some(&cfg));
+        assert_eq!(resolved.drawer_item_size, 24.0);
+
+        let direct = TrayWidgetConfig {
+            drawer_item_size: f32::NAN,
+            ..TrayWidgetConfig::default()
+        };
+        let layout = compute_tray_drawer_layout(&direct, 2);
+        assert_eq!(layout.item_size, 24.0);
+        assert!(layout.width.is_finite() && layout.height.is_finite());
+        assert!(layout
+            .cell_rects
+            .iter()
+            .all(|(x, y, w, h)| x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()));
+
+        let visualizer = widget("audio-visualizer");
+        let view = visualizer.view(&BarSnapshot {
+            audio_spectrum: vec![f32::NAN, f32::INFINITY, 0.5],
+            ..BarSnapshot::default()
+        });
+        let levels: Vec<f32> = view
+            .sub_items
+            .iter()
+            .map(|item| match item.kind {
+                WidgetSubItemKind::SpectrumBar { level } => level,
+                _ => panic!("expected spectrum bar"),
+            })
+            .collect();
+        assert_eq!(levels, vec![0.0, 0.0, 0.5]);
     }
 }

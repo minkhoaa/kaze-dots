@@ -34,22 +34,59 @@ function M.run_dmenu(entries, opts)
 
     local payload = (#lines > 0) and (table.concat(lines, "\n") .. "\n") or ""
     local tmp_path
+    local tmp_dir = nil
     local rt_dir = fs.private_runtime_dir()
     if rt_dir then
         dmenu_seq = dmenu_seq + 1
         tmp_path = string.format(
-            "%s/dmenu-%d-%d-%d.in",
+            "%s/dmenu-%d-%d-%d-%d.in",
             rt_dir,
             os.time(),
             dmenu_seq,
-            math.floor((os.clock() * 1000000) % 1000000)
+            math.floor((os.clock() * 1000000) % 1000000),
+            math.random(100000, 999999)
         )
     else
-        tmp_path = os.tmpname()
+        local base_tmp = os.getenv("TMPDIR")
+        if not base_tmp or base_tmp == "" or base_tmp:sub(1, 1) ~= "/" then
+            base_tmp = "/tmp"
+        end
+        local created = fs.capture("umask 077; mktemp -d " .. fs.shell_quote(base_tmp .. "/kaze-dmenu.XXXXXX") .. " 2>/dev/null")
+        created = created and created:gsub("[\r\n]+$", "") or ""
+        if created == "" then
+            for _ = 1, 16 do
+                dmenu_seq = dmenu_seq + 1
+                local cand = string.format(
+                    "%s/kaze-dmenu-%d-%d-%d-%d",
+                    base_tmp,
+                    os.time(),
+                    dmenu_seq,
+                    math.floor((os.clock() * 1000000) % 1000000),
+                    math.random(100000, 999999)
+                )
+                if fs.exit_status(os.execute("umask 077; mkdir -m 700 -- " .. fs.shell_quote(cand) .. " 2>/dev/null")) == 0 then
+                    created = cand
+                    break
+                end
+            end
+        end
+        if created == "" then
+            return nil, "failed to create private dmenu temp directory"
+        end
+        tmp_dir = created
+        tmp_path = tmp_dir .. "/dmenu.in"
+    end
+
+    local function cleanup_tmp()
+        os.remove(tmp_path)
+        if tmp_dir then
+            os.execute("rm -rf -- " .. fs.shell_quote(tmp_dir) .. " >/dev/null 2>&1 || true")
+        end
     end
 
     local fh, open_err = io.open(tmp_path, "wb")
     if not fh then
+        cleanup_tmp()
         return nil, "failed to create dmenu input file: " .. tostring(open_err)
     end
     local w_ok, w_err = fh:write(payload)
@@ -58,7 +95,7 @@ function M.run_dmenu(entries, opts)
     end
     local c_ok, c_err = fh:close()
     if not w_ok or not c_ok then
-        os.remove(tmp_path)
+        cleanup_tmp()
         return nil, "failed to write dmenu input file: " .. tostring(w_err or c_err)
     end
 
@@ -74,16 +111,20 @@ function M.run_dmenu(entries, opts)
     local utf8_guard = "case \"${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}\" in *.UTF-8*|*.utf8*) ;; *) export LC_CTYPE=C.UTF-8 ;; esac; "
     local close_cmd = "kaze-shell msg launcher-close >/dev/null 2>&1 || true"
     local cmd
-    if timeout_sec and timeout_sec > 0 then
-        local dur = (timeout_sec == math.floor(timeout_sec))
-            and tostring(math.floor(timeout_sec))
-            or string.format("%.2f", timeout_sec)
+    if timeout_sec and timeout_sec > 0 and timeout_sec < math.huge then
+        local dur
+        if timeout_sec == math.floor(timeout_sec) then
+            dur = tostring(math.floor(timeout_sec))
+        else
+            dur = string.format("%.3f", math.max(0.001, timeout_sec))
+        end
         flag_path = tmp_path .. ".timeout"
         os.remove(flag_path)
         cmd = utf8_guard
             .. string.format(
                 "%s < %s & dm_pid=$!; "
-                    .. "( sleep %s & spid=$!; trap 'kill \"$spid\" 2>/dev/null || true; exit 0' TERM INT; "
+                    .. "( spid=''; trap 'if [ -n \"$spid\" ]; then kill \"$spid\" 2>/dev/null || true; fi; exit 0' TERM INT; "
+                    .. "sleep %s & spid=$!; "
                     .. "wait \"$spid\" 2>/dev/null || exit 0; "
                     .. "if kill -0 \"$dm_pid\" 2>/dev/null; then "
                     .. ": > %s; %s; "
@@ -110,19 +151,19 @@ function M.run_dmenu(entries, opts)
 
     local proc = io.popen(cmd, "r")
     if not proc then
-        os.remove(tmp_path)
         if flag_path then os.remove(flag_path) end
+        cleanup_tmp()
         return nil, "failed to launch kaze-shell dmenu"
     end
     local out = proc:read("*a") or ""
     local ok, why, code = proc:close()
     local rc = fs.exit_status(ok, why, code)
-    os.remove(tmp_path)
     local timed_out = false
     if flag_path then
         timed_out = fs.file_exists(flag_path)
         os.remove(flag_path)
     end
+    cleanup_tmp()
     if timed_out then
         return "", nil, true
     end

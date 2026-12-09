@@ -1,5 +1,3 @@
-# Kaze default XDG MIME associations (clean routing for thunar, imv, zathura)
-
 [Default Applications]
 inode/directory=thunar.desktop;
 application/pdf=org.pwmt.zathura.desktop;
@@ -15,3 +13,9 @@ image/avif=imv.desktop;
 image/jxl=imv.desktop;
 image/heif=imv.desktop;
 image/x-icon=imv.desktop;
+video/mp4=com.google.Chrome.desktop
+x-scheme-handler/slack=slack.desktop
+
+[Added Associations]
+video/mp4=com.google.Chrome.desktop;
+x-scheme-handler/slack=slack.desktop;

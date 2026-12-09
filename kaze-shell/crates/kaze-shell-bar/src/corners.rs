@@ -63,6 +63,18 @@ pub fn concave_corner_scene(edge: HotCornerEdge, size: u32, color: Color) -> Sce
     scene
 }
 
+pub fn solid_frame_strip_scene(width: u32, height: u32, color: Color) -> Scene {
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut scene = Scene::new(w, h);
+    scene.push(RenderCommand::RoundedRect {
+        rect: Rect::new(0.0, 0.0, w as f32, h as f32),
+        radius: CornerRadius::uniform(0.0),
+        color,
+    });
+    scene
+}
+
 pub fn hot_corner_hitbox(edge: HotCornerEdge, width: f32, height: f32, extent: f32) -> Rect {
     let size = extent.max(0.0);
     match edge {
@@ -94,6 +106,27 @@ mod tests {
             assert_eq!(texture.pixels[inner], 0);
         } else {
             panic!("expected image command");
+        }
+    }
+
+    #[test]
+    fn solid_frame_strip_scene_fills_requested_bounds_with_surface_color() {
+        let color = Color::rgba(20, 18, 24, 255);
+        let scene = solid_frame_strip_scene(1872, 10, color);
+        assert_eq!(scene.width, 1872);
+        assert_eq!(scene.height, 10);
+        assert_eq!(scene.commands.len(), 1);
+        match scene.commands[0] {
+            RenderCommand::RoundedRect {
+                rect,
+                radius,
+                color: actual,
+            } => {
+                assert_eq!(rect, Rect::new(0.0, 0.0, 1872.0, 10.0));
+                assert_eq!(radius, CornerRadius::uniform(0.0));
+                assert_eq!(actual, color);
+            }
+            _ => panic!("expected rounded rect command"),
         }
     }
 }

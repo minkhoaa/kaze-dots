@@ -179,7 +179,8 @@ local function convert_mp4_to_gif(mp4_path, gif_path)
     if not fs.command_exists("ffmpeg") then
         return nil, "ffmpeg not found in PATH"
     end
-    if not fs.mkdir_p(fs.dirname(gif_path)) then
+    local mk_ok = pcall(fs.mkdir_p, fs.dirname(gif_path))
+    if not mk_ok then
         return nil, "cannot create output directory"
     end
     local tmp_gif = gif_path .. ".part.gif"
@@ -245,16 +246,20 @@ local function stop_active(dir)
     local path = env and fs.read_env_entry(env, "KAZE_RECORD_FILE")
     local fmt = env and fs.read_env_entry(env, "KAZE_RECORD_FORMAT") or ""
     local gif_path = env and fs.read_env_entry(env, "KAZE_RECORD_GIF_PATH") or ""
-    local stopped = utility.change(unit, "stop") -- synchronous; SIGINT then bounded systemd timeout
+    local stopped = utility.change(unit, "stop")
     local completed = fs.read_file(receipt)
     os.remove(receipt)
     sync_bar_indicator(false)
     if not stopped or not path or completed ~= path .. "\n" then
+        if fmt == "gif" and gif_path ~= "" and not has_data(gif_path) then
+            os.remove(gif_path)
+        end
         fail("recording may be incomplete" .. (path and (": " .. path) or " (see journalctl --user -u " .. unit .. ")"))
     end
     if fmt == "gif" and gif_path ~= "" then
         local out_gif, gif_err = convert_mp4_to_gif(path, gif_path)
         if not out_gif then
+            if not has_data(gif_path) then os.remove(gif_path) end
             fail(gif_err .. " (source MP4 kept at: " .. path .. ")")
         end
         os.remove(path)
@@ -358,7 +363,7 @@ local function start_recording(dir, opts)
         if not has_data(rec_path) then os.remove(rec_path) end
         if gif_path and not has_data(gif_path) then os.remove(gif_path) end
         sync_bar_indicator(false)
-        fail(err and tostring(err) or "recorder could not start; the recording may be incomplete (see journalctl --user -u " .. unit .. ")")
+        fail((not written) and tostring(err) or "recorder could not start; the recording may be incomplete (see journalctl --user -u " .. unit .. ")")
     end
     sync_bar_indicator(true, audio_dev, opts.gif)
 end
@@ -446,7 +451,7 @@ if os.getenv("KAZE_RECORD_LOCKED") ~= "1" then
         forwarded[#forwarded + 1] = q(arg[i])
     end
     local status = fs.exit_status(os.execute(table.concat(forwarded, " ")))
-    os.exit(status == 75 and 0 or status) -- overlapping toggle/selection: ignore the second call
+    os.exit(status == 75 and 0 or status)
 end
 
 local state = get("ActiveState").ActiveState
@@ -473,7 +478,7 @@ if is_running then
 elseif opts.action == "stop" then
     sync_bar_indicator(false)
     if state == "failed" then fail("previous recording may be incomplete; see journalctl --user -u " .. unit) end
-    return -- a stale click must not start a new recording
+    return
 end
 
 start_recording(dir, opts)

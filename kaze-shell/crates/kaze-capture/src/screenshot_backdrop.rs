@@ -116,9 +116,10 @@ pub fn apply_screenshot_backdrop(
     let (cw, ch) = result.dimensions();
     let radius = (style.corner_radius as f32).min(w.min(h) as f32 * 0.5);
     if let Some((a, b, angle)) = style.gradient {
+        let angle = if angle.is_finite() { angle } else { 135.0 };
         let (dx, cy) = angle.to_radians().sin_cos();
         let dy = -cy;
-        let extent = dx.abs() * cw as f32 + dy.abs() * ch as f32;
+        let extent = (dx.abs() * cw as f32 + dy.abs() * ch as f32).max(1.0e-5);
         const BAYER: [[f32; 4]; 4] = [
             [0., 8., 2., 10.],
             [12., 4., 14., 6.],
@@ -136,14 +137,15 @@ pub fn apply_screenshot_backdrop(
                 (f32::from(a[i])
                     + (f32::from(b[i]) - f32::from(a[i])) * t
                     + if i < 3 { dither } else { 0.0 })
-                .round() as u8
+                .round()
+                .clamp(0.0, 255.0) as u8
             }));
         }
     }
     if let Some(shadow) = style
         .shadow
         .as_ref()
-        .filter(|s| s.opacity > 0.0 && s.color[3] > 0)
+        .filter(|s| s.opacity.is_finite() && s.opacity > 0.0 && s.color[3] > 0)
     {
         let left = i64::from(p) + i64::from(shadow.offset.0);
         let top = i64::from(p) + i64::from(shadow.offset.1);

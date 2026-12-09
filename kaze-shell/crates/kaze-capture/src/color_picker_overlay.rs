@@ -483,6 +483,9 @@ impl ColorPickerOverlay {
         let bg = self.image(output)?;
         let buf_w = (f64::from(logical.0) * scale).round().max(1.0) as u32;
         let buf_h = (f64::from(logical.1) * scale).round().max(1.0) as u32;
+        if u64::from(buf_w) * u64::from(buf_h) > 128 * 1024 * 1024 {
+            return None;
+        }
         let mut image = if bg.width() == buf_w && bg.height() == buf_h {
             bg.clone()
         } else if bg.width() > 0 && bg.height() > 0 {

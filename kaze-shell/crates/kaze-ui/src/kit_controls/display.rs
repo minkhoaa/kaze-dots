@@ -34,7 +34,7 @@ impl<'a> Label<'a> {
             text,
             family: "",
             size: FONT_BODY,
-            weight: 400,
+            weight: 600,
             italic: false,
             color: None,
             align: TextAlign::Start,
@@ -579,8 +579,13 @@ impl Spinner {
 
     pub fn advance(&mut self, elapsed_ms: f32) {
         if self.spinning && elapsed_ms.is_finite() {
-            self.elapsed_ms =
-                (self.elapsed_ms + elapsed_ms.max(0.0)).rem_euclid(Self::REVOLUTION_MS);
+            let base = if self.elapsed_ms.is_finite() {
+                self.elapsed_ms.rem_euclid(Self::REVOLUTION_MS)
+            } else {
+                0.0
+            };
+            self.elapsed_ms = (base + elapsed_ms.max(0.0).rem_euclid(Self::REVOLUTION_MS))
+                .rem_euclid(Self::REVOLUTION_MS);
         }
     }
 
@@ -589,6 +594,11 @@ impl Spinner {
         let color = self
             .color
             .unwrap_or_else(|| canvas.color(ColorRole::Primary));
+        let elapsed_ms = if self.elapsed_ms.is_finite() {
+            self.elapsed_ms
+        } else {
+            0.0
+        };
         canvas.spinner(
             centered(bounds, size, size),
             SpinnerStyle {
@@ -597,7 +607,7 @@ impl Spinner {
                 thickness: self.thickness,
                 opacity: 1.0,
             },
-            TAU * self.elapsed_ms.rem_euclid(Self::REVOLUTION_MS) / Self::REVOLUTION_MS,
+            TAU * elapsed_ms.rem_euclid(Self::REVOLUTION_MS) / Self::REVOLUTION_MS,
         );
     }
 }

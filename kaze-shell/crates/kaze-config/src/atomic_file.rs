@@ -85,7 +85,12 @@ pub fn write_text_file_atomic(
     };
     fs::create_dir_all(parent)?;
 
-    let mode = mode.map(|mode| mode & 0o777);
+    let mode = mode.map(|mode| mode & 0o777).or_else(|| {
+        fs::symlink_metadata(&target)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .map(|meta| meta.permissions().mode() & 0o777)
+    });
     let bytes = content.as_bytes();
     let (temporary, file) = match create_staging_file(parent, name, mode.unwrap_or(0o666)) {
         Ok(result) => result,
@@ -131,7 +136,11 @@ fn create_staging_file(
     static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(mode);
+    options
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_CLOEXEC);
     loop {
         let id = NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed);
         let name = format!(".kaze-tmp-{pid}-{id}");
@@ -169,7 +178,7 @@ fn directory_prevents_replacement(parent: &Path) -> bool {
 fn write_existing_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file = OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -345,6 +354,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&target)?, "fallback");
         assert_eq!(metadata.ino(), inode);
         assert_eq!(metadata.mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_existing_file_mode_when_mode_is_none() -> io::Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let target = sandbox.path().join("secret.toml");
+        fs::write(&target, "before")?;
+        fs::set_permissions(&target, Permissions::from_mode(0o600))?;
+        write_text_file_atomic(&target, "after", None, AtomicWriteFallback::None)?;
+        assert_eq!(fs::read_to_string(&target)?, "after");
+        assert_eq!(fs::symlink_metadata(&target)?.mode() & 0o777, 0o600);
         Ok(())
     }
 }

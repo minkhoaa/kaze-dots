@@ -55,7 +55,7 @@ impl Default for TextSpec {
             text: String::new(),
             font_family: String::new(),
             font_size: 14.0,
-            font_weight: 400,
+            font_weight: 600,
             italic: false,
             scale: 1.0,
             max_width: None,
@@ -131,6 +131,25 @@ struct InkBounds {
     bottom: i32,
 }
 
+const MAX_TEXT_RASTER_DIM: i64 = 8192;
+const MAX_TEXT_RASTER_BYTES: usize = 16 * 1024 * 1024;
+
+fn normalize_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.01, 16.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_box_dim(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 65536.0)
+    } else {
+        0.0
+    }
+}
+
 impl InkBounds {
     fn center_offset(self, width: f32, height: f32) -> (f32, f32) {
         glyph_ink_origin(
@@ -146,16 +165,16 @@ impl InkBounds {
     fn include(&mut self, x: i32, y: i32) {
         self.left = self.left.min(x);
         self.top = self.top.min(y);
-        self.right = self.right.max(x + 1);
-        self.bottom = self.bottom.max(y + 1);
+        self.right = self.right.max(x.saturating_add(1));
+        self.bottom = self.bottom.max(y.saturating_add(1));
     }
 
     fn at(x: i32, y: i32) -> Self {
         Self {
             left: x,
             top: y,
-            right: x + 1,
-            bottom: y + 1,
+            right: x.saturating_add(1),
+            bottom: y.saturating_add(1),
         }
     }
 }
@@ -396,25 +415,59 @@ impl Default for ExactTextEngine {
     }
 }
 
+fn canonical_ui_family(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("googlesansflex") {
+        "Google Sans Flex"
+    } else {
+        trimmed
+    }
+}
+
+fn is_thin_or_variable_ui_family(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "inter variable" | "adwaita sans" | "cantarell"
+    )
+}
+
+fn is_monospace_ui_family(db: &cosmic_text::fontdb::Database, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("monospace") {
+        return true;
+    }
+    db.query(&cosmic_text::fontdb::Query {
+        families: &[Family::Name(trimmed)],
+        ..Default::default()
+    })
+    .and_then(|id| db.face(id))
+    .is_some_and(|face| face.monospaced)
+}
+
 impl ExactTextEngine {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
         super::configure_default_families(font_system.db_mut());
         let mut system_font = SystemFont::read();
-        if !system_font.family.is_empty()
-            && !matches!(
-                system_font.family.as_str(),
-                "sans-serif" | "serif" | "monospace"
-            )
-            && font_system
-                .db()
-                .query(&cosmic_text::fontdb::Query {
-                    families: &[Family::Name(system_font.family.as_str())],
-                    ..Default::default()
-                })
-                .is_none()
-        {
+        let canonical = canonical_ui_family(&system_font.family).to_owned();
+        if canonical != system_font.family {
+            system_font.family = canonical;
+        }
+        let reject_system_family = !system_font.family.is_empty()
+            && (is_thin_or_variable_ui_family(&system_font.family)
+                || is_monospace_ui_family(font_system.db(), &system_font.family)
+                || (!matches!(system_font.family.as_str(), "sans-serif" | "serif")
+                    && font_system
+                        .db()
+                        .query(&cosmic_text::fontdb::Query {
+                            families: &[Family::Name(system_font.family.as_str())],
+                            ..Default::default()
+                        })
+                        .is_none()));
+        if reject_system_family {
             system_font.family.clear();
+            system_font.size_px = None;
         }
         Self {
             font_system,
@@ -436,11 +489,33 @@ impl ExactTextEngine {
     }
 
     pub fn trim_idle(&mut self) {
-        self.raster_cache.trim_to(48);
-        self.measure_cache.trim_to(128);
-        if self.swash_ops >= 128 {
+        self.raster_cache.trim_to(16);
+        self.measure_cache.trim_to(64);
+        if self.swash_ops > 0 {
             self.swash_cache = SwashCache::new();
             self.swash_ops = 0;
+        }
+        let has_shared_faces = self
+            .font_system
+            .db()
+            .faces()
+            .any(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)));
+        if has_shared_faces {
+            let empty = FontSystem::new_with_locale_and_db(
+                String::new(),
+                cosmic_text::fontdb::Database::new(),
+            );
+            let prev = std::mem::replace(&mut self.font_system, empty);
+            let (locale, mut db) = prev.into_locale_and_db();
+            let shared_ids: Vec<_> = db
+                .faces()
+                .filter(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)))
+                .map(|face| face.id)
+                .collect();
+            for id in shared_ids {
+                db.make_face_data_unshared(id);
+            }
+            self.font_system = FontSystem::new_with_locale_and_db(locale, db);
         }
     }
 
@@ -467,6 +542,7 @@ impl ExactTextEngine {
         italic: bool,
         scale: f32,
     ) -> FontMetrics {
+        let scale = normalize_scale(scale);
         let key = font_key(size, scale);
         let cache_key = (
             family.to_owned(),
@@ -488,9 +564,14 @@ impl ExactTextEngine {
             ..TextSpec::default()
         };
         let buffer = self.shape(&spec, None);
-        let divisor = scale.max(0.0001);
+        let divisor = scale;
+        let fallback_size = if size.is_finite() {
+            size.clamp(1.0, 512.0)
+        } else {
+            14.0
+        };
         let (baseline, ascent, height) = buffer.layout_runs().next().map_or(
-            (0.0, size.max(1.0) * 0.8 * divisor, size.max(1.0) * divisor),
+            (0.0, fallback_size * 0.8 * divisor, fallback_size * divisor),
             |run| (run.line_y, run.line_y - run.line_top, run.line_height),
         );
         let bounds = self.ink_bounds(&buffer, 1);
@@ -509,13 +590,14 @@ impl ExactTextEngine {
     }
 
     pub fn measure_text(&mut self, spec: &TextSpec) -> MeasuredText {
+        let scale = normalize_scale(spec.scale);
         let measure_key = MeasureCacheKey {
             text: spec.text.clone(),
             family: spec.font_family.clone(),
             weight: spec.font_weight,
             italic: spec.italic,
             size_q: quantize_64(spec.font_size),
-            scale_q: quantize_64(spec.scale),
+            scale_q: quantize_64(scale),
             max_width_q: spec
                 .max_width
                 .filter(|w| w.is_finite() && *w > 0.0)
@@ -530,14 +612,18 @@ impl ExactTextEngine {
         if let Some(cached) = self.measure_cache.get(&measure_key) {
             return *cached;
         }
-        let scale = spec.scale.max(0.0001);
-        let buffer = self.shape(spec, spec.max_width.map(|w| w * scale));
+        let buffer = self.shape(
+            spec,
+            spec.max_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(|w| w * scale),
+        );
         let cap = self.measure_font(
             &spec.font_family,
             spec.font_size,
             spec.font_weight,
             spec.italic,
-            spec.scale,
+            scale,
         );
         let mut width = 0.0_f32;
         let mut height = 0.0;
@@ -578,7 +664,7 @@ impl ExactTextEngine {
                 }
             }
         }
-        x / spec.scale.max(0.0001)
+        x / normalize_scale(spec.scale)
     }
 
     pub fn rasterize_text(
@@ -590,6 +676,9 @@ impl ExactTextEngine {
         baseline_mode: u8,
         color: crate::core::styles::ColorF,
     ) -> RasterizedRun {
+        let scale = normalize_scale(spec.scale);
+        let clean_box_w = sanitize_box_dim(box_w);
+        let clean_box_h = sanitize_box_dim(box_h);
         let color_u32 = pack_color_u32(color);
         let raster_key = RasterCacheKey {
             text: spec.text.clone(),
@@ -597,13 +686,13 @@ impl ExactTextEngine {
             weight: spec.font_weight,
             italic: spec.italic,
             size_q: quantize_64(spec.font_size),
-            scale_q: quantize_64(spec.scale),
+            scale_q: quantize_64(scale),
             max_width_q: spec
                 .max_width
                 .filter(|w| w.is_finite() && *w > 0.0)
                 .map(quantize_64),
-            box_w_q: quantize_64(box_w),
-            box_h_q: quantize_64(box_h),
+            box_w_q: quantize_64(clean_box_w),
+            box_h_q: quantize_64(clean_box_h),
             align,
             baseline_mode,
             max_lines: spec.max_lines,
@@ -617,10 +706,14 @@ impl ExactTextEngine {
         if let Some(cached) = self.raster_cache.get(&raster_key) {
             return cached.clone();
         }
-        let scale = spec.scale.max(0.0001);
-        let box_w = box_w * scale;
-        let box_h = box_h * scale;
-        let buffer = self.shape(spec, spec.max_width.map(|w| w * scale));
+        let box_w = clean_box_w * scale;
+        let box_h = clean_box_h * scale;
+        let buffer = self.shape(
+            spec,
+            spec.max_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(|w| w * scale),
+        );
         let line_y = buffer.layout_runs().next().map_or(0.0, |run| run.line_y);
         let center_ink = spec.single_pua_ink_center && is_single_pua_scalar(&spec.text).is_some();
         let base = Color::rgba(
@@ -676,15 +769,43 @@ impl ExactTextEngine {
             };
             (0.0, y)
         };
-        let width = (ink.right - ink.left) as u32;
-        let height = (ink.bottom - ink.top) as u32;
-        let channels = if is_rgba { 4 } else { 1 };
-        let mut data = vec![0_u8; width as usize * height as usize * channels];
+        let width_i64 = i64::from(ink.right) - i64::from(ink.left);
+        let height_i64 = i64::from(ink.bottom) - i64::from(ink.top);
+        let channels = if is_rgba { 4usize } else { 1usize };
+        let Some(byte_len) = (width_i64 > 0
+            && height_i64 > 0
+            && width_i64 <= MAX_TEXT_RASTER_DIM
+            && height_i64 <= MAX_TEXT_RASTER_DIM)
+            .then(|| {
+                usize::try_from(width_i64)
+                    .ok()?
+                    .checked_mul(usize::try_from(height_i64).ok()?)?
+                    .checked_mul(channels)
+            })
+            .flatten()
+            .filter(|&len| len <= MAX_TEXT_RASTER_BYTES)
+        else {
+            let empty = RasterizedRun::default();
+            self.raster_cache.insert(raster_key, empty.clone());
+            return empty;
+        };
+        let width = width_i64 as u32;
+        let height = height_i64 as u32;
+        let mut data = vec![0_u8; byte_len];
+        let color_a = if color.a.is_finite() {
+            color.a.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         for (x, y, rgba) in pixels {
-            let index =
-                ((y - ink.top) as usize * width as usize + (x - ink.left) as usize) * channels;
+            let dx = i64::from(x) - i64::from(ink.left);
+            let dy = i64::from(y) - i64::from(ink.top);
+            if dx < 0 || dy < 0 || dx >= width_i64 || dy >= height_i64 {
+                continue;
+            }
+            let index = (dy as usize * width as usize + dx as usize) * channels;
             if is_rgba {
-                let alpha = (f32::from(rgba[3]) * color.a.clamp(0.0, 1.0)).round() as u16;
+                let alpha = (f32::from(rgba[3]) * color_a).round() as u16;
                 for (dst, src) in data[index..index + 4]
                     .iter_mut()
                     .zip([rgba[0], rgba[1], rgba[2], 255])
@@ -696,12 +817,12 @@ impl ExactTextEngine {
                 data[index] = data[index].max(rgba[3]);
             }
         }
-        let snap = f32::round;
+        let snap = |v: f32| if v.is_finite() { v.round() as i32 } else { 0 };
         let run = RasterizedRun {
             width,
             height,
-            offset_x: ink.left + snap(x_offset) as i32,
-            offset_y: ink.top + snap(y_offset) as i32,
+            offset_x: ink.left.saturating_add(snap(x_offset)),
+            offset_y: ink.top.saturating_add(snap(y_offset)),
             is_rgba,
             data,
         };
@@ -767,7 +888,11 @@ impl ExactTextEngine {
                     glyph.color_opt.unwrap_or(color),
                     |dx, dy, pixel| {
                         if pixel.a() > 0 {
-                            visit(physical.x + dx, physical.y + dy, pixel);
+                            visit(
+                                physical.x.saturating_add(dx),
+                                physical.y.saturating_add(dy),
+                                pixel,
+                            );
                         }
                     },
                 );
@@ -786,11 +911,7 @@ impl ExactTextEngine {
         } else {
             14.0
         };
-        let scale = if spec.scale.is_finite() {
-            spec.scale.clamp(0.01, 16.0)
-        } else {
-            1.0
-        };
+        let scale = normalize_scale(spec.scale);
         let size = (font_size * text_scale * scale).max(1.0);
         let line_height = (size * 1.25).max(1.0);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_height));
@@ -812,10 +933,12 @@ impl ExactTextEngine {
             "" => self.system_font.family.as_str(),
             family => family,
         };
+        let family = canonical_ui_family(family);
         let family = match family {
             "" | "sans-serif" => Family::SansSerif,
             "serif" => Family::Serif,
             "monospace" => Family::Monospace,
+            family if is_thin_or_variable_ui_family(family) => Family::SansSerif,
             family => {
                 let exists = self
                     .font_system
@@ -1151,8 +1274,16 @@ mod tests {
         assert!(engine.cache_lengths().0 > 128);
         assert!(engine.cache_lengths().1 > 48);
         engine.trim_idle();
-        assert!(engine.cache_lengths().0 <= 128);
-        assert!(engine.cache_lengths().1 <= 48);
+        assert!(engine.cache_lengths().0 <= 64);
+        assert!(engine.cache_lengths().1 <= 16);
+        assert!(
+            !engine
+                .font_system
+                .db()
+                .faces()
+                .any(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..))),
+            "trim_idle must unmap shared font files"
+        );
         let check = TextSpec {
             text: "AfterTrim".to_owned(),
             font_size: 12.0,
@@ -1188,5 +1319,136 @@ mod tests {
                 "weight {weight} resolved to monospace font"
             );
         }
+    }
+
+    #[test]
+    fn default_ui_font_rejects_monospace_and_thin_variable_families_with_real_bold_weight() {
+        let mut engine = ExactTextEngine::new();
+        assert!(!is_monospace_ui_family(
+            engine.font_system.db(),
+            &engine.system_font.family
+        ));
+        assert!(!is_thin_or_variable_ui_family(&engine.system_font.family));
+
+        for requested in ["", "Inter Variable", "Adwaita Sans", "Cantarell"] {
+            for weight in [600_u16, 700] {
+                let spec = TextSpec {
+                    text: "123456 Wi-Fi Recording".to_owned(),
+                    font_family: requested.to_owned(),
+                    font_weight: weight,
+                    ..TextSpec::default()
+                };
+                let buffer = engine.shape(&spec, Some(300.0));
+                let glyph = buffer
+                    .layout_runs()
+                    .flat_map(|run| run.glyphs.iter())
+                    .next()
+                    .expect("shaped glyph");
+                assert!(
+                    !engine.font_system.is_monospace(glyph.font_id),
+                    "family {requested:?} at weight {weight} resolved to monospace"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_google_sans_flex_renders_bold_variable_weight_and_vietnamese() {
+        let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../assets/fonts/google-sans-flex/GoogleSansFlex-VariableFont_GRAD,ROND,opsz,slnt,wdth,wght.ttf");
+        assert!(font_path.is_file(), "missing bundled Google Sans Flex font");
+
+        let mut engine = ExactTextEngine::new();
+        engine
+            .font_system
+            .db_mut()
+            .load_font_file(&font_path)
+            .expect("load Google Sans Flex");
+        crate::text::configure_default_families(engine.font_system.db_mut());
+        engine.system_font = SystemFont::default();
+
+        let white = crate::core::styles::ColorF::white();
+        let ink_sum = |engine: &mut ExactTextEngine, family: &str, weight: u16| -> u64 {
+            let spec = TextSpec {
+                text: "123456 Wi-Fi Recording Ti\u{1ebf}ng Vi\u{1ec7}t".to_owned(),
+                font_family: family.to_owned(),
+                font_size: 16.0,
+                font_weight: weight,
+                ..TextSpec::default()
+            };
+            let buffer = engine.shape(&spec, Some(400.0));
+            for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter()) {
+                assert!(!engine.font_system.is_monospace(glyph.font_id));
+                let face = engine.font_system.db().face(glyph.font_id).expect("face");
+                assert!(
+                    face.families
+                        .iter()
+                        .any(|(name, _)| name == "Google Sans Flex"),
+                    "unexpected family: {:?}",
+                    face.families
+                );
+            }
+            let raster = engine.rasterize_text(&spec, 400.0, 32.0, 0, 0, white);
+            raster.data.iter().map(|&a| u64::from(a)).sum()
+        };
+
+        let w400 = ink_sum(&mut engine, "", 400);
+        let w600 = ink_sum(&mut engine, "", 600);
+        let w700 = ink_sum(&mut engine, "", 700);
+        assert!(
+            w400 > 0 && w600 > w400 && w700 > w600,
+            "{w400} < {w600} < {w700}"
+        );
+        let alias_700 = ink_sum(&mut engine, "GoogleSansFlex", 700);
+        assert_eq!(alias_700, w700);
+    }
+
+    #[test]
+    fn non_finite_scale_and_box_bounds_stay_consistent_and_never_overflow() {
+        let mut engine = ExactTextEngine::new();
+        let white = crate::core::styles::ColorF::white();
+        let base_one = TextSpec {
+            text: "Hello".to_owned(),
+            font_size: 14.0,
+            scale: 1.0,
+            ..TextSpec::default()
+        };
+        let nan_scale = TextSpec {
+            scale: f32::NAN,
+            ..base_one.clone()
+        };
+        let inf_scale = TextSpec {
+            scale: f32::INFINITY,
+            ..base_one.clone()
+        };
+        assert_eq!(
+            engine.measure_text(&nan_scale),
+            engine.measure_text(&base_one)
+        );
+        assert_eq!(
+            engine.measure_text(&inf_scale),
+            engine.measure_text(&base_one)
+        );
+        let cursor_base = engine.measure_cursor_x(&base_one, 3);
+        let cursor_inf = engine.measure_cursor_x(&inf_scale, 3);
+        assert!((cursor_base - cursor_inf).abs() < 0.01);
+
+        let run_inf_box = engine.rasterize_text(&inf_scale, f32::INFINITY, f32::NAN, 1, 0, white);
+        assert!(run_inf_box.width <= MAX_TEXT_RASTER_DIM as u32);
+        assert!(run_inf_box.height <= MAX_TEXT_RASTER_DIM as u32);
+        assert!(run_inf_box.data.len() <= MAX_TEXT_RASTER_BYTES);
+
+        let huge_scale = TextSpec {
+            scale: 64.0,
+            ..base_one.clone()
+        };
+        let max_scale = TextSpec {
+            scale: 16.0,
+            ..base_one
+        };
+        assert_eq!(
+            engine.measure_text(&huge_scale),
+            engine.measure_text(&max_scale)
+        );
     }
 }

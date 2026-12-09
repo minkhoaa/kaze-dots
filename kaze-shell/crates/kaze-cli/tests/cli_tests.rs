@@ -258,3 +258,37 @@ fn message_schema_supports_optional_and_multi_positional_arguments() {
         );
     }
 }
+
+#[test]
+fn parser_rejects_boolean_flag_values_and_supports_double_dash() {
+    let command = Command {
+        flags: vec![Flag {
+            long_name: "--json",
+            ..Default::default()
+        }],
+        positionals: vec![
+            Positional {
+                name: "optional",
+                required: false,
+                ..Default::default()
+            },
+            Positional {
+                name: "target",
+                required: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert_error(
+        parse_args(&command, &["--json=false", "item"]),
+        "error: --json does not take a value",
+    );
+    let parsed = parse_args(&command, &["--json", "--", "--help"]).expect("double dash target");
+    assert!(parsed.has("--json"));
+    assert!(!parsed.help_requested);
+    assert_eq!(parsed.positionals, vec!["--help"]);
+
+    let two = parse_args(&command, &["prefix", "--", "-dash"]).expect("double dash with optional");
+    assert_eq!(two.positionals, vec!["prefix", "-dash"]);
+}

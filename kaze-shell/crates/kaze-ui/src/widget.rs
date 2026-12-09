@@ -70,7 +70,7 @@ pub struct MenuItem {
     pub kind: MenuItemKind,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Widget {
     pub kind: WidgetKind,
     pub rect: Rect,
@@ -80,6 +80,7 @@ pub struct Widget {
     pub caret: usize,
     pub selection: Option<(usize, usize)>,
     pub password: bool,
+    secret: bool,
     pub content_extent: f32,
     pub dragging: bool,
     pub committed: String,
@@ -87,7 +88,52 @@ pub struct Widget {
     pub pressed: bool,
 }
 
+impl std::fmt::Debug for Widget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Widget");
+        if self.is_secret() {
+            s.field("kind", &"[REDACTED]")
+                .field("committed", &"[REDACTED]");
+        } else {
+            s.field("kind", &self.kind)
+                .field("committed", &self.committed);
+        }
+        s.field("rect", &self.rect)
+            .field("children", &self.children)
+            .field("focusable", &self.focusable)
+            .field("dirty", &self.dirty)
+            .field("caret", &self.caret)
+            .field("selection", &self.selection)
+            .field("password", &self.password)
+            .field("secret", &self.secret)
+            .field("content_extent", &self.content_extent)
+            .field("dragging", &self.dragging)
+            .field("hovered", &self.hovered)
+            .field("pressed", &self.pressed)
+            .finish()
+    }
+}
+
+impl Drop for Widget {
+    fn drop(&mut self) {
+        if self.is_secret() {
+            if let WidgetKind::TextInput(value) = &mut self.kind {
+                crate::zeroize_string(value);
+            }
+            crate::zeroize_string(&mut self.committed);
+        }
+    }
+}
+
 impl Widget {
+    pub(crate) fn is_secret(&self) -> bool {
+        self.password || self.secret
+    }
+
+    pub(crate) fn mark_secret(&mut self) {
+        self.secret = true;
+    }
+
     pub fn new(kind: WidgetKind) -> Self {
         let caret = match &kind {
             WidgetKind::TextInput(value) => value.graphemes(true).count(),
@@ -115,6 +161,7 @@ impl Widget {
             caret,
             selection: None,
             password: false,
+            secret: false,
             content_extent: 0.0,
             dragging: false,
             committed: String::new(),
@@ -259,7 +306,14 @@ impl Widget {
             WidgetKind::Slider {
                 value, min, max, ..
             } => {
-                let fraction = ((*value - *min) / (*max - *min).max(f32::EPSILON)).clamp(0.0, 1.0);
+                let fraction =
+                    if value.is_finite() && min.is_finite() && max.is_finite() && *max > *min {
+                        ((f64::from(*value) - f64::from(*min))
+                            / (f64::from(*max) - f64::from(*min)))
+                        .clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
                 let center_y = self.rect.y + self.rect.height * 0.5;
                 let track = Rect {
                     y: center_y - 2.0,
@@ -290,14 +344,21 @@ impl Widget {
                     radius: 6.0,
                 });
             }
-            WidgetKind::Progress(value) => list.push(DrawCommand::FillRect {
-                rect: Rect {
-                    width: self.rect.width * value.clamp(0.0, 1.0),
-                    ..self.rect
-                },
-                color: style.primary,
-                radius: style.radius,
-            }),
+            WidgetKind::Progress(value) => {
+                let progress = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                list.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        width: self.rect.width * progress,
+                        ..self.rect
+                    },
+                    color: style.primary,
+                    radius: style.radius,
+                });
+            }
             WidgetKind::TextInput(value) => {
                 list.push(DrawCommand::FillRect {
                     rect: self.rect,

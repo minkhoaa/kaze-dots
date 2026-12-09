@@ -29,8 +29,11 @@ unsafe extern "C" {
 type Changed = RefCell<BTreeSet<u32>>;
 
 unsafe extern "C" fn changed(user: *mut c_void, id: u32) {
-    unsafe {
-        (*user.cast::<Changed>()).borrow_mut().insert(id);
+    if user.is_null() {
+        return;
+    }
+    if let Ok(mut guard) = unsafe { (*user.cast::<Changed>()).try_borrow_mut() } {
+        guard.insert(id);
     }
 }
 
@@ -56,15 +59,36 @@ pub struct MixerDispatch {
     pub error: Option<PipeWireError>,
 }
 
-#[derive(Default)]
 pub struct WirePlumberMixer {
     native: Option<Native>,
-    changed: Box<Changed>,
+    changed: NonNull<Changed>,
     pending: BTreeMap<u32, Volume>,
     defaults: BTreeMap<&'static CStr, CString>,
     retry: Backoff,
     flags: u32,
     ready_deadline: Option<Instant>,
+}
+
+impl Default for WirePlumberMixer {
+    fn default() -> Self {
+        let changed = Box::into_raw(Box::<Changed>::default());
+        Self {
+            native: None,
+            changed: unsafe { NonNull::new_unchecked(changed) },
+            pending: BTreeMap::new(),
+            defaults: BTreeMap::new(),
+            retry: Backoff::default(),
+            flags: 0,
+            ready_deadline: None,
+        }
+    }
+}
+
+impl Drop for WirePlumberMixer {
+    fn drop(&mut self) {
+        self.native = None;
+        unsafe { drop(Box::from_raw(self.changed.as_ptr())) };
+    }
 }
 
 impl WirePlumberMixer {
@@ -107,13 +131,12 @@ impl WirePlumberMixer {
         let Some(native) = &self.native else {
             return Err(PipeWireError::NotReady);
         };
-        let Some(value) = self.pending.get(&id) else {
+        let Some(value) = self.pending.remove(&id) else {
             return Ok(());
         };
-        if !unsafe { nt_mixer_write(native.0.as_ptr(), id, value) } {
+        if !unsafe { nt_mixer_write(native.0.as_ptr(), id, &value) } {
             return Err(PipeWireError::Node(id));
         }
-        self.pending.remove(&id);
         Ok(())
     }
 
@@ -149,12 +172,7 @@ impl WirePlumberMixer {
         if self.native.is_some() || !self.retry.due(now) {
             return;
         }
-        let pointer = unsafe {
-            nt_mixer_new(
-                changed,
-                ptr::from_ref(self.changed.as_ref()).cast_mut().cast(),
-            )
-        };
+        let pointer = unsafe { nt_mixer_new(changed, self.changed.as_ptr().cast()) };
         self.native = NonNull::new(pointer).map(Native);
         if self.native.is_some() {
             self.retry.deadline = None;
@@ -204,7 +222,9 @@ impl PipeWirePollSource for WirePlumberMixer {
                 .is_some_and(|deadline| now >= deadline && self.flags & 3 != 3)
         {
             self.native = None;
-            self.changed.take();
+            if let Ok(mut guard) = unsafe { self.changed.as_ref() }.try_borrow_mut() {
+                guard.clear();
+            }
             self.flags = 0;
             self.ready_deadline = None;
             self.retry.schedule(now);
@@ -216,7 +236,10 @@ impl PipeWirePollSource for WirePlumberMixer {
             self.retry = Backoff::default();
         }
         output.became_ready = self.ready() && before & VOLUME_READY == 0;
-        output.changed = self.changed.take();
+        output.changed = unsafe { self.changed.as_ref() }
+            .try_borrow_mut()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
         let flush: Vec<_> = self
             .pending
             .keys()
@@ -237,5 +260,47 @@ impl PipeWirePollSource for WirePlumberMixer {
             }
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_ffi_guards_null_pointers_and_reentrant_callback() {
+        unsafe {
+            changed(ptr::null_mut(), 7);
+            let mut fds = ptr::null();
+            let mut timeout = 0;
+            assert_eq!(
+                nt_mixer_poll(ptr::null_mut(), &mut fds, &mut timeout),
+                -libc::EINVAL
+            );
+            assert_eq!(nt_mixer_dispatch(ptr::null_mut(), ptr::null(), 0), 0);
+            let mut vol = 0.0_f32;
+            let mut mute = false;
+            assert!(!nt_mixer_read(ptr::null_mut(), 1, &mut vol, &mut mute));
+            let val = Volume {
+                present: 1,
+                gain: f32::NAN,
+                ..Volume::default()
+            };
+            assert!(!nt_mixer_write(ptr::null_mut(), 1, &val));
+            assert!(!nt_mixer_default(
+                ptr::null_mut(),
+                c"Audio/Sink".as_ptr(),
+                c"sink".as_ptr()
+            ));
+        }
+
+        let mut set: Changed = RefCell::new(BTreeSet::new());
+        let ptr = (&mut set as *mut Changed).cast::<c_void>();
+        unsafe { changed(ptr, 42) };
+        assert!(set.borrow().contains(&42));
+        let _guard = set.borrow_mut();
+        unsafe { changed(ptr, 99) };
+        drop(_guard);
+        assert!(!set.borrow().contains(&99));
     }
 }

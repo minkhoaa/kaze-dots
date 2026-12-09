@@ -1,6 +1,6 @@
 #![deny(clippy::unwrap_used)]
 
-use crate::live_runtime::{notify_wakeup_fd, LiveRuntime, SharedBuses};
+use crate::live_runtime::{notify_wakeup_fd, BusLease, LiveRuntime, SharedBuses};
 use kaze_dbus::{
     logind::logind_service::LogindService,
     power::power_profiles_service::PowerProfilesService,
@@ -174,13 +174,16 @@ impl LivePowerServices {
     }
 
     pub fn new_with_runtime(runtime: &LiveRuntime) -> Self {
+        Self::new_with_buses_and_runtime(runtime, runtime.buses())
+    }
+
+    pub(crate) fn new_with_buses_and_runtime(runtime: &LiveRuntime, buses: SharedBuses) -> Self {
         let (event_sender, events) = mpsc::channel();
         let (brightness_done_tx, brightness_completions) = mpsc::channel();
         let (wake_read, wake_write) = notification_pipe();
         let (command_sender, command_receiver) = tokio_mpsc::unbounded_channel();
         let (job_sender, job_receiver) = tokio_mpsc::unbounded_channel();
         let background_wake = wake_write.map(Arc::new);
-        let buses = runtime.buses();
         runtime.handle().spawn(run_services(
             buses,
             event_sender,
@@ -248,7 +251,7 @@ impl LivePowerServices {
         while let Ok(event) = self.events.try_recv() {
             match &event {
                 LivePowerEvent::PowerProfileChanged(profile) => {
-                    self.snapshot.active_profile = Some(profile.clone());
+                    self.snapshot.active_profile = (!profile.is_empty()).then(|| profile.clone());
                     self.snapshot.power_profile = profile.clone();
                 }
                 LivePowerEvent::PowerProfilesList(list) => {
@@ -381,6 +384,29 @@ impl Default for LivePowerServices {
     }
 }
 
+struct PowerLoopState {
+    lock_before_suspend: bool,
+    caffeine_active: bool,
+    min_brightness: u8,
+    sleep_cycle: u64,
+}
+
+impl Default for PowerLoopState {
+    fn default() -> Self {
+        Self {
+            lock_before_suspend: false,
+            caffeine_active: false,
+            min_brightness: 1,
+            sleep_cycle: 0,
+        }
+    }
+}
+
+enum PowerSessionExit {
+    BusLost,
+    Shutdown,
+}
+
 async fn run_services(
     buses: SharedBuses,
     events: Sender<LivePowerEvent>,
@@ -389,31 +415,174 @@ async fn run_services(
     mut commands: tokio_mpsc::UnboundedReceiver<LivePowerCommand>,
     mut brightness_jobs: tokio_mpsc::UnboundedReceiver<BrightnessJob>,
 ) {
-    let Some(bus) = buses.system().await else {
-        return;
-    };
+    let mut bus_rx = buses.subscribe_system();
+    let _ = buses.system().await;
+    let mut persistent = PowerLoopState::default();
+    loop {
+        let current_lease = bus_rx.borrow_and_update().clone();
+        match current_lease {
+            None => {
+                tokio::select! {
+                    changed = bus_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    command = commands.recv() => {
+                        let Some(command) = command else { break };
+                        handle_offline_power_command(command, &mut persistent, &events, &wake);
+                    }
+                    Some(job) = brightness_jobs.recv() => {
+                        let tx = brightness_done.clone();
+                        let job_wake = wake.clone();
+                        tokio::spawn(async move {
+                            let completion = job.run(None).await;
+                            if tx.send(completion).is_ok() {
+                                notify_wakeup_fd(job_wake.as_ref());
+                            }
+                        });
+                    }
+                }
+            }
+            Some(lease) => {
+                let exit = run_services_connected(
+                    lease,
+                    &buses,
+                    &mut bus_rx,
+                    &events,
+                    &brightness_done,
+                    &wake,
+                    &mut commands,
+                    &mut brightness_jobs,
+                    &mut persistent,
+                )
+                .await;
+                if matches!(exit, PowerSessionExit::Shutdown) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn handle_offline_power_command(
+    command: LivePowerCommand,
+    persistent: &mut PowerLoopState,
+    events: &Sender<LivePowerEvent>,
+    wake: &Option<Arc<OwnedFd>>,
+) {
+    match command {
+        LivePowerCommand::AdjustBrightness(delta) => {
+            let current = read_backlight_percent();
+            let min_b = i32::from(persistent.min_brightness.clamp(1, 100));
+            if let Some(value) = current.map(|v| (i32::from(v) + delta).clamp(min_b, 100) as u8) {
+                let _ = write_backlight_percent(value);
+                send_event(
+                    events,
+                    wake,
+                    LivePowerEvent::BrightnessChanged(read_backlight_percent()),
+                );
+            }
+        }
+        LivePowerCommand::SetBrightness(value) => {
+            let min_b = persistent.min_brightness.clamp(1, 100);
+            let clamped = value.clamp(min_b, 100);
+            let _ = write_backlight_percent(clamped);
+            send_event(
+                events,
+                wake,
+                LivePowerEvent::BrightnessChanged(read_backlight_percent()),
+            );
+        }
+        LivePowerCommand::SetMinBrightness(min_b) => {
+            persistent.min_brightness = min_b.clamp(1, 100);
+        }
+        LivePowerCommand::SetLockBeforeSuspend(enabled) => {
+            persistent.lock_before_suspend = enabled;
+        }
+        LivePowerCommand::SetCaffeine(active) => {
+            persistent.caffeine_active = active;
+            send_event(events, wake, LivePowerEvent::CaffeineChanged(active));
+        }
+        LivePowerCommand::SetChargeThreshold { .. }
+        | LivePowerCommand::KeyboardBacklightSet(_)
+        | LivePowerCommand::KeyboardBacklightAdjust(_)
+        | LivePowerCommand::KeyboardBacklightToggle
+        | LivePowerCommand::CyclePowerProfile(_)
+        | LivePowerCommand::AckSleepPrepared(_)
+        | LivePowerCommand::SetLockedHint(_)
+        | LivePowerCommand::SetPowerProfile(_) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_services_connected(
+    lease: BusLease<kaze_dbus::SystemBus>,
+    buses: &SharedBuses,
+    bus_rx: &mut tokio::sync::watch::Receiver<Option<BusLease<kaze_dbus::SystemBus>>>,
+    events: &Sender<LivePowerEvent>,
+    brightness_done: &Sender<BrightnessCompletion>,
+    wake: &Option<Arc<OwnedFd>>,
+    commands: &mut tokio_mpsc::UnboundedReceiver<LivePowerCommand>,
+    brightness_jobs: &mut tokio_mpsc::UnboundedReceiver<BrightnessJob>,
+    persistent: &mut PowerLoopState,
+) -> PowerSessionExit {
+    let bus_gen = lease.generation;
+    let bus = lease.bus;
     let logind_bus = bus.clone();
     let logind = LogindService::new(bus.clone());
     let profiles = PowerProfilesService::new(bus.clone());
     let upower = UPowerService::new(bus);
+    let mut pump_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let (owner_tx, mut owner_rx) = tokio_mpsc::unbounded_channel::<(String, bool)>();
+    if let Ok(daemon) = kaze_dbus::zbus::fdo::DBusProxy::new(logind_bus.connection()).await {
+        for service in WATCHED_POWER_SERVICES {
+            if let Ok(stream) = daemon
+                .receive_name_owner_changed_with_args(&[(0, service)])
+                .await
+            {
+                let tx = owner_tx.clone();
+                let name = service.to_owned();
+                pump_tasks.push(tokio::spawn(async move {
+                    use kaze_dbus::zbus::export::futures_core::Stream;
+                    let mut stream = std::pin::pin!(stream);
+                    while let Some(signal) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                        if let Ok(args) = signal.args() {
+                            let has_owner = args
+                                .new_owner
+                                .as_ref()
+                                .is_some_and(|owner| !owner.as_str().is_empty());
+                            let _ = tx.send((name.clone(), has_owner));
+                        }
+                    }
+                }));
+            }
+        }
+    }
+    drop(owner_tx);
+    let has_owner_watchers = !pump_tasks.is_empty();
+    let upower_notify = Arc::new(tokio::sync::Notify::new());
+    let mut upower_change_task = spawn_upower_watcher(&upower, &upower_notify).await;
+    let profile_notify = Arc::new(tokio::sync::Notify::new());
+    let mut profile_change_task = spawn_profile_watcher(&profiles, &profile_notify).await;
     if let Ok(power) = upower.snapshot().await {
-        emit_battery_snapshot(&events, &wake, &power);
+        emit_battery_snapshot(events, wake, &power);
     }
     let profile_snapshot = profiles.snapshot().await.ok();
     if let Some(snapshot) = profile_snapshot {
         send_event(
-            &events,
-            &wake,
+            events,
+            wake,
             LivePowerEvent::PowerProfilesList(snapshot.available),
         );
         send_event(
-            &events,
-            &wake,
+            events,
+            wake,
             LivePowerEvent::PowerProfilesInhibited(snapshot.performance_inhibited),
         );
         send_event(
-            &events,
-            &wake,
+            events,
+            wake,
             LivePowerEvent::PowerProfileChanged(snapshot.active),
         );
     }
@@ -424,8 +593,8 @@ async fn run_services(
         .is_ok()
     {
         send_event(
-            &events,
-            &wake,
+            events,
+            wake,
             LivePowerEvent::KeyboardBacklightChanged {
                 level: kbd.brightness(),
                 max: kbd.max_brightness(),
@@ -433,44 +602,6 @@ async fn run_services(
             },
         );
     }
-    let mut pump_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let upower_notify = Arc::new(tokio::sync::Notify::new());
-    let has_upower_changes = if let Ok(stream) = upower.changes().await {
-        let notify = Arc::clone(&upower_notify);
-        pump_tasks.push(tokio::spawn(async move {
-            use kaze_dbus::zbus::export::futures_core::Stream;
-            let mut stream = std::pin::pin!(stream);
-            while poll_fn(|cx| stream.as_mut().poll_next(cx)).await.is_some() {
-                notify.notify_one();
-            }
-        }));
-        true
-    } else {
-        false
-    };
-    let profile_notify = Arc::new(tokio::sync::Notify::new());
-    let has_profile_changes = if let Ok(stream) = profiles.changes().await {
-        let notify = Arc::clone(&profile_notify);
-        pump_tasks.push(tokio::spawn(async move {
-            use kaze_dbus::zbus::export::futures_core::Stream;
-            let mut stream = std::pin::pin!(stream);
-            while let Some((changed, invalidated)) =
-                poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-            {
-                if changed.contains_key("ActiveProfile")
-                    || changed.contains_key("PerformanceInhibited")
-                    || invalidated
-                        .iter()
-                        .any(|name| name == "ActiveProfile" || name == "PerformanceInhibited")
-                {
-                    notify.notify_one();
-                }
-            }
-        }));
-        true
-    } else {
-        false
-    };
     let mut sleep_stream = logind.prepare_for_sleep().await.ok().map(|stream| {
         Box::pin(stream)
             as Pin<Box<dyn kaze_dbus::zbus::export::futures_core::Stream<Item = bool> + Send>>
@@ -488,36 +619,69 @@ async fn run_services(
             }),
         Err(_) => None,
     };
-    let mut lock_before_suspend = false;
-    let mut min_brightness: u8 = 1;
-    let mut sleep_fd = None;
-    let mut idle_inhibit_fd = None;
-    let mut sleep_cycle: u64 = 0;
+    let mut sleep_fd = if persistent.lock_before_suspend {
+        logind.inhibit_sleep_delay().await.ok()
+    } else {
+        None
+    };
+    let mut idle_inhibit_fd = if persistent.caffeine_active {
+        logind.inhibit_idle().await.ok()
+    } else {
+        None
+    };
+    let mut exit = PowerSessionExit::BusLost;
     loop {
+        if bus_rx
+            .borrow()
+            .as_ref()
+            .is_none_or(|current| current.generation != bus_gen)
+        {
+            break;
+        }
         tokio::select! {
+            changed = bus_rx.changed() => {
+                match changed {
+                    Ok(()) => {
+                        let still_same = bus_rx
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|current| current.generation == bus_gen);
+                        if !still_same {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        exit = PowerSessionExit::Shutdown;
+                        break;
+                    }
+                }
+            }
             command = commands.recv() => {
-                let Some(command) = command else { break };
+                let Some(command) = command else {
+                    exit = PowerSessionExit::Shutdown;
+                    break;
+                };
                 match command {
                     LivePowerCommand::AdjustBrightness(delta) => {
                         let current = read_backlight_percent();
-                        let min_b = i32::from(min_brightness.clamp(1, 100));
+                        let min_b = i32::from(persistent.min_brightness.clamp(1, 100));
                         let next = current.map(|value| (i32::from(value) + delta).clamp(min_b, 100) as u8);
                         if let Some(value) = next {
                             let _ = set_backlight_with_logind(&logind, value).await;
-                            send_event(&events, &wake, LivePowerEvent::BrightnessChanged(read_backlight_percent()));
+                            send_event(events, wake, LivePowerEvent::BrightnessChanged(read_backlight_percent()));
                         }
                     }
                     LivePowerCommand::SetBrightness(value) => {
-                        let min_b = min_brightness.clamp(1, 100);
+                        let min_b = persistent.min_brightness.clamp(1, 100);
                         let clamped = value.clamp(min_b, 100);
                         let _ = set_backlight_with_logind(&logind, clamped).await;
-                        send_event(&events, &wake, LivePowerEvent::BrightnessChanged(read_backlight_percent()));
+                        send_event(events, wake, LivePowerEvent::BrightnessChanged(read_backlight_percent()));
                     }
                     LivePowerCommand::SetMinBrightness(min_b) => {
-                        min_brightness = min_b.clamp(1, 100);
+                        persistent.min_brightness = min_b.clamp(1, 100);
                     }
                     LivePowerCommand::SetLockBeforeSuspend(enabled) => {
-                        lock_before_suspend = enabled;
+                        persistent.lock_before_suspend = enabled;
                         if enabled {
                             if sleep_fd.is_none() {
                                 sleep_fd = logind.inhibit_sleep_delay().await.ok();
@@ -529,14 +693,14 @@ async fn run_services(
                     LivePowerCommand::SetChargeThreshold { path, enabled } => {
                         if upower.enable_charge_threshold(&path, enabled).await.is_ok() {
                             if let Ok(power) = upower.snapshot().await {
-                                emit_battery_snapshot(&events, &wake, &power);
+                                emit_battery_snapshot(events, wake, &power);
                             }
                         }
                     }
                     LivePowerCommand::KeyboardBacklightSet(percent) => {
                         let targets = kbd.targets_for_percent(percent);
                         if kbd.set_targets_dbus(logind_bus.connection(), &targets).await {
-                            send_event(&events, &wake, LivePowerEvent::KeyboardBacklightChanged {
+                            send_event(events, wake, LivePowerEvent::KeyboardBacklightChanged {
                                 level: kbd.brightness(),
                                 max: kbd.max_brightness(),
                                 available: kbd.available(),
@@ -546,7 +710,7 @@ async fn run_services(
                     LivePowerCommand::KeyboardBacklightAdjust(delta) => {
                         let targets = kbd.targets_for_adjust(delta);
                         if kbd.set_targets_dbus(logind_bus.connection(), &targets).await {
-                            send_event(&events, &wake, LivePowerEvent::KeyboardBacklightChanged {
+                            send_event(events, wake, LivePowerEvent::KeyboardBacklightChanged {
                                 level: kbd.brightness(),
                                 max: kbd.max_brightness(),
                                 available: kbd.available(),
@@ -556,7 +720,7 @@ async fn run_services(
                     LivePowerCommand::KeyboardBacklightToggle => {
                         let targets = kbd.targets_for_toggle();
                         if kbd.set_targets_dbus(logind_bus.connection(), &targets).await {
-                            send_event(&events, &wake, LivePowerEvent::KeyboardBacklightChanged {
+                            send_event(events, wake, LivePowerEvent::KeyboardBacklightChanged {
                                 level: kbd.brightness(),
                                 max: kbd.max_brightness(),
                                 available: kbd.available(),
@@ -565,10 +729,11 @@ async fn run_services(
                     }
                     LivePowerCommand::CyclePowerProfile(direction) => {
                         if let Ok(Some(profile)) = profiles.cycle(direction).await {
-                            send_event(&events, &wake, LivePowerEvent::PowerProfileChanged(profile));
+                            send_event(events, wake, LivePowerEvent::PowerProfileChanged(profile));
                         }
                     }
                     LivePowerCommand::SetCaffeine(active) => {
+                        persistent.caffeine_active = active;
                         if active {
                             if idle_inhibit_fd.is_none() {
                                 idle_inhibit_fd = logind.inhibit_idle().await.ok();
@@ -576,10 +741,10 @@ async fn run_services(
                         } else {
                             idle_inhibit_fd = None;
                         }
-                        send_event(&events, &wake, LivePowerEvent::CaffeineChanged(active));
+                        send_event(events, wake, LivePowerEvent::CaffeineChanged(active));
                     }
                     LivePowerCommand::AckSleepPrepared(cycle_id) => {
-                        if cycle_id == sleep_cycle {
+                        if cycle_id == persistent.sleep_cycle {
                             sleep_fd = None;
                         }
                     }
@@ -594,7 +759,7 @@ async fn run_services(
                     LivePowerCommand::SetPowerProfile(profile) => {
                         if profiles.set_active(&profile).await.is_ok() {
                             if let Ok(snapshot) = profiles.snapshot().await {
-                                send_event(&events, &wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
+                                send_event(events, wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
                             }
                         }
                     }
@@ -614,44 +779,215 @@ async fn run_services(
             value = next_stream(&mut sleep_stream), if sleep_stream.is_some() => {
                 match value {
                     Some(true) => {
-                        sleep_cycle = sleep_cycle.wrapping_add(1);
-                        send_event(&events, &wake, LivePowerEvent::PrepareForSleep { cycle_id: sleep_cycle, sleeping: true });
+                        persistent.sleep_cycle = persistent.sleep_cycle.wrapping_add(1);
+                        send_event(events, wake, LivePowerEvent::PrepareForSleep { cycle_id: persistent.sleep_cycle, sleeping: true });
                     }
                     Some(false) => {
-                        sleep_cycle = sleep_cycle.wrapping_add(1);
-                        if lock_before_suspend {
+                        persistent.sleep_cycle = persistent.sleep_cycle.wrapping_add(1);
+                        if persistent.lock_before_suspend {
                             sleep_fd = logind.inhibit_sleep_delay().await.ok();
                         }
-                        send_event(&events, &wake, LivePowerEvent::PrepareForSleep { cycle_id: sleep_cycle, sleeping: false });
+                        send_event(events, wake, LivePowerEvent::PrepareForSleep { cycle_id: persistent.sleep_cycle, sleeping: false });
                     }
                     None => sleep_stream = None,
                 }
             }
             value = next_stream(&mut lock_stream), if lock_stream.is_some() => {
                 match value {
-                    Some(locked) => send_event(&events, &wake, LivePowerEvent::SessionLockChanged(locked)),
+                    Some(locked) => send_event(events, wake, LivePowerEvent::SessionLockChanged(locked)),
                     None => lock_stream = None,
                 }
             }
-            _ = upower_notify.notified(), if has_upower_changes => {
+            _ = upower_notify.notified(), if upower_change_task.is_some() => {
                 if let Ok(power) = upower.snapshot().await {
-                    emit_battery_snapshot(&events, &wake, &power);
+                    emit_battery_snapshot(events, wake, &power);
                 }
             }
-            _ = profile_notify.notified(), if has_profile_changes => {
+            _ = profile_notify.notified(), if profile_change_task.is_some() => {
                 if let Ok(snapshot) = profiles.snapshot().await {
-                    send_event(&events, &wake, LivePowerEvent::PowerProfilesList(snapshot.available));
-                    send_event(&events, &wake, LivePowerEvent::PowerProfilesInhibited(snapshot.performance_inhibited));
-                    send_event(&events, &wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
+                    send_event(events, wake, LivePowerEvent::PowerProfilesList(snapshot.available));
+                    send_event(events, wake, LivePowerEvent::PowerProfilesInhibited(snapshot.performance_inhibited));
+                    send_event(events, wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
+                }
+            }
+            owner_ev = owner_rx.recv(), if has_owner_watchers => {
+                match owner_ev {
+                    Some((service, has_owner)) => {
+                        match service.as_str() {
+                            "org.freedesktop.UPower" => {
+                                if let Some(task) = upower_change_task.take() {
+                                    task.abort();
+                                }
+                                if has_owner {
+                                    upower_change_task = spawn_upower_watcher(&upower, &upower_notify).await;
+                                    if let Ok(power) = upower.snapshot().await {
+                                        emit_battery_snapshot(events, wake, &power);
+                                    }
+                                    if kbd.rescan_devices_dbus(logind_bus.connection()).await.is_ok() {
+                                        send_event(
+                                            events,
+                                            wake,
+                                            LivePowerEvent::KeyboardBacklightChanged {
+                                                level: kbd.brightness(),
+                                                max: kbd.max_brightness(),
+                                                available: kbd.available(),
+                                            },
+                                        );
+                                    }
+                                } else {
+                                    emit_cleared_battery(events, wake);
+                                    if kbd.available() {
+                                        kbd.set_devices(Vec::new());
+                                        send_event(
+                                            events,
+                                            wake,
+                                            LivePowerEvent::KeyboardBacklightChanged {
+                                                level: 0,
+                                                max: 0,
+                                                available: false,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            "org.freedesktop.UPower.PowerProfiles" => {
+                                if let Some(task) = profile_change_task.take() {
+                                    task.abort();
+                                }
+                                if has_owner {
+                                    profile_change_task = spawn_profile_watcher(&profiles, &profile_notify).await;
+                                    if let Ok(snapshot) = profiles.snapshot().await {
+                                        send_event(events, wake, LivePowerEvent::PowerProfilesList(snapshot.available));
+                                        send_event(events, wake, LivePowerEvent::PowerProfilesInhibited(snapshot.performance_inhibited));
+                                        send_event(events, wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
+                                    }
+                                } else {
+                                    emit_cleared_power_profiles(events, wake);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {
+                        buses.invalidate_system(bus_gen).await;
+                        break;
+                    }
                 }
             }
         }
+    }
+    if let Some(task) = upower_change_task {
+        task.abort();
+    }
+    if let Some(task) = profile_change_task {
+        task.abort();
     }
     for task in pump_tasks {
         task.abort();
     }
     drop(idle_inhibit_fd);
     drop(sleep_fd);
+    if matches!(exit, PowerSessionExit::BusLost) {
+        emit_cleared_battery(events, wake);
+        emit_cleared_power_profiles(events, wake);
+        if kbd.available() {
+            kbd.set_devices(Vec::new());
+            send_event(
+                events,
+                wake,
+                LivePowerEvent::KeyboardBacklightChanged {
+                    level: 0,
+                    max: 0,
+                    available: false,
+                },
+            );
+        }
+    }
+    exit
+}
+
+const WATCHED_POWER_SERVICES: [&str; 2] = [
+    "org.freedesktop.UPower",
+    "org.freedesktop.UPower.PowerProfiles",
+];
+
+async fn spawn_upower_watcher(
+    upower: &UPowerService,
+    upower_notify: &Arc<tokio::sync::Notify>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let stream = upower.changes().await.ok()?;
+    let notify = Arc::clone(upower_notify);
+    Some(tokio::spawn(async move {
+        use kaze_dbus::zbus::export::futures_core::Stream;
+        let mut stream = std::pin::pin!(stream);
+        while poll_fn(|cx| stream.as_mut().poll_next(cx)).await.is_some() {
+            notify.notify_one();
+        }
+    }))
+}
+
+async fn spawn_profile_watcher(
+    profiles: &PowerProfilesService,
+    profile_notify: &Arc<tokio::sync::Notify>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let stream = profiles.changes().await.ok()?;
+    let notify = Arc::clone(profile_notify);
+    Some(tokio::spawn(async move {
+        use kaze_dbus::zbus::export::futures_core::Stream;
+        let mut stream = std::pin::pin!(stream);
+        while let Some((changed, invalidated)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            if changed.contains_key("ActiveProfile")
+                || changed.contains_key("PerformanceInhibited")
+                || invalidated
+                    .iter()
+                    .any(|name| name == "ActiveProfile" || name == "PerformanceInhibited")
+            {
+                notify.notify_one();
+            }
+        }
+    }))
+}
+
+fn emit_cleared_battery(events: &Sender<LivePowerEvent>, wake: &Option<Arc<OwnedFd>>) {
+    send_event(
+        events,
+        wake,
+        LivePowerEvent::BatteryChanged {
+            percent: None,
+            charging: false,
+            plugged: false,
+            on_battery: None,
+            time_remaining: String::new(),
+            details: String::new(),
+        },
+    );
+    send_event(
+        events,
+        wake,
+        LivePowerEvent::BatteryExtrasChanged {
+            health_percent: None,
+            cycles: None,
+            charge_supported: false,
+            charge_enabled: false,
+            charge_percent: None,
+            battery_path: None,
+            peripherals: Vec::new(),
+        },
+    );
+}
+
+fn emit_cleared_power_profiles(events: &Sender<LivePowerEvent>, wake: &Option<Arc<OwnedFd>>) {
+    send_event(events, wake, LivePowerEvent::PowerProfilesList(Vec::new()));
+    send_event(
+        events,
+        wake,
+        LivePowerEvent::PowerProfilesInhibited(String::new()),
+    );
+    send_event(
+        events,
+        wake,
+        LivePowerEvent::PowerProfileChanged(String::new()),
+    );
 }
 
 fn format_secs_short(secs: i64) -> String {
@@ -674,7 +1010,12 @@ fn emit_battery_snapshot(
     power: &kaze_dbus::upower::upower_service::PowerSnapshot,
 ) {
     let battery = power.primary_battery().or_else(|| power.system_battery());
-    let percent = battery.map(|device| device.percentage.round().clamp(0.0, 100.0) as u8);
+    let percent = battery.and_then(|device| {
+        device
+            .percentage
+            .is_finite()
+            .then(|| device.percentage.round().clamp(0.0, 100.0) as u8)
+    });
     let charging = battery.is_some_and(|device| {
         matches!(
             device.state,
@@ -727,6 +1068,7 @@ fn emit_battery_snapshot(
     let sys_bat = power.system_battery().or(battery);
     let health_percent = sys_bat.and_then(|d| {
         d.health_percent()
+            .filter(|v| v.is_finite())
             .map(|v| v.round().clamp(0.0, 100.0) as u8)
     });
     let cycles = sys_bat.and_then(read_battery_cycles);
@@ -752,7 +1094,11 @@ fn emit_battery_snapshot(
             } else {
                 "Peripheral".to_owned()
             },
-            percent: d.percentage.round().clamp(0.0, 100.0) as u8,
+            percent: if d.percentage.is_finite() {
+                d.percentage.round().clamp(0.0, 100.0) as u8
+            } else {
+                0
+            },
             charging: matches!(
                 d.state,
                 BatteryState::Charging | BatteryState::PendingCharge
@@ -842,7 +1188,8 @@ async fn set_backlight_with_logind(logind: &LogindService, percent: u8) -> std::
     if maximum == 0 {
         return Err(std::io::Error::other("Invalid maximum brightness"));
     }
-    let value = ((maximum * u64::from(percent.clamp(1, 100)) + 50) / 100).max(1) as u32;
+    let value = ((u128::from(maximum) * u128::from(percent.clamp(1, 100)) + 50) / 100)
+        .clamp(1, u128::from(u32::MAX)) as u32;
     let session_path = logind
         .session_path()
         .await
@@ -898,7 +1245,8 @@ fn write_backlight_percent(percent: u8) -> std::io::Result<()> {
     if maximum == 0 {
         return Err(std::io::Error::other("Invalid maximum brightness"));
     }
-    let value = (maximum * u64::from(percent.min(100)) + 50) / 100;
+    let value = ((u128::from(maximum) * u128::from(percent.min(100)) + 50) / 100)
+        .min(u128::from(u64::MAX)) as u64;
     std::fs::write(path.join("brightness"), value.to_string())
 }
 
@@ -1007,5 +1355,244 @@ mod tests {
         assert!(services.snapshot().battery_charging);
         assert_eq!(services.snapshot().on_battery, Some(false));
         assert_eq!(events.len(), 2);
+
+        emit_cleared_battery(&sender, &None);
+        emit_cleared_power_profiles(&sender, &None);
+        let cleared = services.drain_events();
+        assert_eq!(cleared.len(), 5);
+        assert_eq!(services.snapshot().battery_percent, None);
+        assert!(!services.snapshot().battery_charging);
+        assert!(!services.snapshot().battery_plugged);
+        assert_eq!(services.snapshot().on_battery, None);
+        assert!(services.snapshot().battery_details.is_empty());
+        assert!(services.snapshot().peripheral_batteries.is_empty());
+        assert_eq!(services.snapshot().active_profile, None);
+        assert!(services.snapshot().power_profile.is_empty());
+        assert!(services.snapshot().power_profiles.is_empty());
+        assert!(services.snapshot().performance_inhibited.is_empty());
+    }
+
+    #[tokio::test]
+    async fn power_services_recover_from_initial_failure_and_system_bus_drop(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use crate::live_runtime::BusRetryPolicy;
+        use kaze_dbus::zbus;
+        use std::time::Duration;
+
+        async fn spawn_mock_ppd(
+            bus_daemon: &RestartablePrivateBus,
+            initial_profile: &str,
+        ) -> Result<(zbus::Connection, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>>
+        {
+            let conn = bus_daemon
+                .builder()?
+                .name("org.freedesktop.UPower.PowerProfiles")?
+                .build()
+                .await?;
+            let task_conn = conn.clone();
+            let mut active = initial_profile.to_owned();
+            let handle = tokio::spawn(async move {
+                use kaze_dbus::zbus::export::futures_core::Stream;
+                let stream = zbus::MessageStream::from(&task_conn);
+                let mut stream = std::pin::pin!(stream);
+                while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                    if msg.header().message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    let member = msg
+                        .header()
+                        .member()
+                        .map(|m| m.as_str().to_owned())
+                        .unwrap_or_default();
+                    let profiles_val = || -> Vec<kaze_dbus::Properties> {
+                        ["power-saver", "balanced", "performance"]
+                            .into_iter()
+                            .filter_map(|name| {
+                                let val = zbus::zvariant::OwnedValue::try_from(
+                                    zbus::zvariant::Value::from(name),
+                                )
+                                .ok()?;
+                                Some(kaze_dbus::Properties::from([("Profile".to_owned(), val)]))
+                            })
+                            .collect()
+                    };
+                    match member.as_str() {
+                        "GetAll" => {
+                            let mut props = kaze_dbus::Properties::new();
+                            if let Ok(v) = zbus::zvariant::OwnedValue::try_from(
+                                zbus::zvariant::Value::from(active.as_str()),
+                            ) {
+                                props.insert("ActiveProfile".to_owned(), v);
+                            }
+                            if let Ok(v) = zbus::zvariant::OwnedValue::try_from(
+                                zbus::zvariant::Value::from(""),
+                            ) {
+                                props.insert("PerformanceInhibited".to_owned(), v);
+                            }
+                            if let Ok(v) = zbus::zvariant::OwnedValue::try_from(
+                                zbus::zvariant::Value::from(profiles_val()),
+                            ) {
+                                props.insert("Profiles".to_owned(), v);
+                            }
+                            let _ = task_conn.reply(&msg.header(), &props).await;
+                        }
+                        "Get" => {
+                            let prop = msg
+                                .body()
+                                .deserialize::<(String, String)>()
+                                .map(|(_, p)| p)
+                                .unwrap_or_default();
+                            let val = match prop.as_str() {
+                                "ActiveProfile" => zbus::zvariant::OwnedValue::try_from(
+                                    zbus::zvariant::Value::from(active.as_str()),
+                                )
+                                .ok(),
+                                "PerformanceInhibited" => zbus::zvariant::OwnedValue::try_from(
+                                    zbus::zvariant::Value::from(""),
+                                )
+                                .ok(),
+                                "Profiles" => zbus::zvariant::OwnedValue::try_from(
+                                    zbus::zvariant::Value::from(profiles_val()),
+                                )
+                                .ok(),
+                                _ => None,
+                            };
+                            if let Some(v) = val {
+                                let _ = task_conn.reply(&msg.header(), &v).await;
+                            }
+                        }
+                        "Set" => {
+                            if let Ok((_, prop, val)) =
+                                msg.body()
+                                    .deserialize::<(String, String, zbus::zvariant::OwnedValue)>()
+                            {
+                                if prop == "ActiveProfile" {
+                                    if let Ok(next) = String::try_from(val) {
+                                        active = next;
+                                        let mut changed = kaze_dbus::Properties::new();
+                                        if let Ok(v) = zbus::zvariant::OwnedValue::try_from(
+                                            zbus::zvariant::Value::from(active.as_str()),
+                                        ) {
+                                            changed.insert("ActiveProfile".to_owned(), v);
+                                        }
+                                        let _ = task_conn.reply(&msg.header(), &()).await;
+                                        let _ = task_conn
+                                            .emit_signal(
+                                                None::<zbus::names::BusName<'_>>,
+                                                "/org/freedesktop/UPower/PowerProfiles",
+                                                "org.freedesktop.DBus.Properties",
+                                                "PropertiesChanged",
+                                                &(
+                                                    "org.freedesktop.UPower.PowerProfiles",
+                                                    changed,
+                                                    Vec::<String>::new(),
+                                                ),
+                                            )
+                                            .await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            let _ = task_conn.reply(&msg.header(), &()).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok((conn, handle))
+        }
+
+        let mut bus_daemon = RestartablePrivateBus::new_stopped()?;
+        let policy = BusRetryPolicy {
+            initial: Duration::from_millis(25),
+            max: Duration::from_millis(75),
+        };
+        let buses = SharedBuses::with_addresses(None, Some(bus_daemon.address()), policy);
+        let rt = LiveRuntime::new().map_err(std::io::Error::other)?;
+        let mut services = LivePowerServices::new_with_buses_and_runtime(&rt, buses.clone());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(buses.system_reconnect_attempts() >= 1);
+
+        bus_daemon.start()?;
+        let (mock1, mock1_task) = spawn_mock_ppd(&bus_daemon, "performance").await?;
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let _ = services.drain_events();
+            if services.snapshot().active_profile.as_deref() == Some("performance") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            services.snapshot().active_profile.as_deref(),
+            Some("performance")
+        );
+
+        mock1_task.abort();
+        drop(mock1);
+        bus_daemon.stop();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let _ = services.drain_events();
+            if services.snapshot().active_profile.is_none()
+                && services.snapshot().power_profiles.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(services.snapshot().active_profile, None);
+        assert!(services.snapshot().power_profiles.is_empty());
+
+        bus_daemon.start()?;
+        let (_mock2, mock2_task) = spawn_mock_ppd(&bus_daemon, "power-saver").await?;
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let _ = services.drain_events();
+            if services.snapshot().active_profile.as_deref() == Some("power-saver") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            services.snapshot().active_profile.as_deref(),
+            Some("power-saver")
+        );
+
+        services.send_command(LivePowerCommand::SetPowerProfile("balanced".to_owned()));
+        let mut balanced_events = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            for ev in services.drain_events() {
+                if ev == LivePowerEvent::PowerProfileChanged("balanced".to_owned()) {
+                    balanced_events += 1;
+                }
+            }
+            if balanced_events > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for ev in services.drain_events() {
+            if ev == LivePowerEvent::PowerProfileChanged("balanced".to_owned()) {
+                balanced_events += 1;
+            }
+        }
+        assert_eq!(
+            services.snapshot().active_profile.as_deref(),
+            Some("balanced")
+        );
+        assert!(
+            (1..=2).contains(&balanced_events),
+            "expected no runaway duplicate profile listeners, got {balanced_events}"
+        );
+        mock2_task.abort();
+        Ok(())
     }
 }

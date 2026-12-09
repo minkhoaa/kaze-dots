@@ -149,10 +149,10 @@ pub(crate) struct ParsedConfig {
     pub(crate) include_file_origins: Vec<SourceOrigin>,
 }
 
-fn read_config_source(path: &Path) -> io::Result<String> {
+pub(crate) fn read_config_source(path: &Path) -> io::Result<String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {

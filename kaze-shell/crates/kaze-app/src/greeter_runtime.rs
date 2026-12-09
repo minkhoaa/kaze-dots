@@ -4,8 +4,11 @@ use kaze_render::codecs::image_codec::{
     load_scaled_image_texture, load_scaled_image_texture_sync, set_async_image_wakeup,
 };
 use kaze_render::core::Texture;
+use kaze_render::Scene;
 use kaze_shell_session::greeter::{GreeterAction, GreeterView};
-use kaze_shell_session::parity_session::{render_greeter_parity, GreeterParity};
+use kaze_shell_session::parity_session::{
+    control_theme_from_config, render_greeter_parity_with_theme, GreeterParity,
+};
 use kaze_shell_wayland::layer_spec::{Anchor, KeyboardMode, LayerRole, SurfaceSpec};
 use kaze_shell_wayland::WaylandPresenter;
 use kaze_ui::geometry::Point;
@@ -27,11 +30,17 @@ pub struct SessionEntry {
     pub command: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GreeterCache {
     pub theme_mode: Option<String>,
     pub theme_builtin: Option<String>,
     pub wallpaper_path: Option<String>,
+    pub corner_radius_scale: Option<f32>,
+    pub button_borders: Option<bool>,
+    pub card_borders: Option<bool>,
+    pub input_borders: Option<bool>,
+    pub popup_borders: Option<bool>,
+    pub panel_borders: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -64,22 +73,37 @@ enum GreetdResponse {
     },
 }
 
+struct ScrubbedBytes(Vec<u8>);
+
+impl Drop for ScrubbedBytes {
+    fn drop(&mut self) {
+        self.0.clear();
+        for slot in self.0.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn send_greetd_request(
     stream: &mut UnixStream,
     request: &GreetdRequest<'_>,
 ) -> Result<GreetdResponse, String> {
-    let payload = serde_json::to_vec(request).map_err(|err| err.to_string())?;
-    let len =
-        u32::try_from(payload.len()).map_err(|_| "greetd request payload too large".to_owned())?;
+    let payload = ScrubbedBytes(serde_json::to_vec(request).map_err(|err| err.to_string())?);
+    let len = u32::try_from(payload.0.len())
+        .map_err(|_| "greetd request payload too large".to_owned())?;
     stream
         .write_all(&len.to_ne_bytes())
         .map_err(|err| format!("greetd write len failed: {err}"))?;
     stream
-        .write_all(&payload)
+        .write_all(&payload.0)
         .map_err(|err| format!("greetd write payload failed: {err}"))?;
     stream
         .flush()
         .map_err(|err| format!("greetd flush failed: {err}"))?;
+    drop(payload);
 
     let mut len_buf = [0u8; 4];
     stream
@@ -99,14 +123,22 @@ fn send_greetd_request(
 const MAX_GREETD_ROUNDS: usize = 16;
 
 fn scrub_secret_string(secret: &mut String) {
-    let bytes = unsafe { secret.as_bytes_mut() };
-    for b in bytes.iter_mut() {
+    let vec = unsafe { secret.as_mut_vec() };
+    vec.clear();
+    for slot in vec.spare_capacity_mut() {
         unsafe {
-            std::ptr::write_volatile(b, 0);
+            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    secret.clear();
+}
+
+struct GreeterImageWakeupGuard;
+
+impl Drop for GreeterImageWakeupGuard {
+    fn drop(&mut self) {
+        set_async_image_wakeup(None);
+    }
 }
 
 fn ms_until_next_minute(now_ms: u64) -> i32 {
@@ -218,6 +250,10 @@ pub fn load_greeter_cache(cache_dir: &Path) -> GreeterCache {
     };
     let theme = table.get("theme").and_then(toml::Value::as_table);
     let wallpaper = table.get("wallpaper").and_then(toml::Value::as_table);
+    let shell = table.get("shell").and_then(toml::Value::as_table);
+    let panel = shell
+        .and_then(|s| s.get("panel"))
+        .and_then(toml::Value::as_table);
     GreeterCache {
         theme_mode: theme
             .and_then(|t| t.get("mode"))
@@ -232,7 +268,69 @@ pub fn load_greeter_cache(cache_dir: &Path) -> GreeterCache {
             .and_then(toml::Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(ToOwned::to_owned),
+        corner_radius_scale: shell
+            .and_then(|s| s.get("corner_radius_scale"))
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite()),
+        button_borders: shell
+            .and_then(|s| s.get("button_borders"))
+            .and_then(toml::Value::as_bool),
+        card_borders: shell
+            .and_then(|s| s.get("card_borders"))
+            .and_then(toml::Value::as_bool),
+        input_borders: shell
+            .and_then(|s| s.get("input_borders"))
+            .and_then(toml::Value::as_bool),
+        popup_borders: shell
+            .and_then(|s| s.get("popup_borders"))
+            .and_then(toml::Value::as_bool),
+        panel_borders: panel
+            .and_then(|p| p.get("borders"))
+            .and_then(toml::Value::as_bool),
     }
+}
+
+pub fn greeter_config_from_cache(cache: &GreeterCache) -> Config {
+    let mut config = Config::default();
+    if let Some(mode) = cache.theme_mode.as_deref() {
+        config.theme.mode = match mode {
+            "light" => ThemeMode::Light,
+            "auto" => ThemeMode::Auto,
+            _ => ThemeMode::Dark,
+        };
+    }
+    if let Some(builtin) = cache.theme_builtin.as_deref() {
+        config.theme.builtin_palette = builtin.to_owned();
+    }
+    if let Some(scale) = cache.corner_radius_scale.filter(|v| v.is_finite()) {
+        config.shell.corner_radius_scale = scale.clamp(0.0, 2.0);
+    }
+    if let Some(v) = cache.button_borders {
+        config.shell.button_borders = v;
+    }
+    if let Some(v) = cache.card_borders {
+        config.shell.card_borders = v;
+    }
+    if let Some(v) = cache.input_borders {
+        config.shell.input_borders = v;
+    }
+    if let Some(v) = cache.popup_borders {
+        config.shell.popup_borders = v;
+    }
+    if let Some(v) = cache.panel_borders {
+        config.shell.panel.borders = v;
+    }
+    config
+}
+
+pub fn render_greeter_surface(
+    config: &Config,
+    palette: &Palette,
+    state: &GreeterParity<'_>,
+) -> (Scene, Vec<HitRegion>) {
+    let control_theme = control_theme_from_config(config);
+    render_greeter_parity_with_theme(state, palette, control_theme)
 }
 
 pub fn parse_passwd_users(passwd_content: &str) -> Vec<String> {
@@ -530,17 +628,7 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
     }
 
     let cache = load_greeter_cache(&cache_dir);
-    let mut config = Config::default();
-    if let Some(mode) = cache.theme_mode.as_deref() {
-        config.theme.mode = match mode {
-            "light" => ThemeMode::Light,
-            "auto" => ThemeMode::Auto,
-            _ => ThemeMode::Dark,
-        };
-    }
-    if let Some(builtin) = cache.theme_builtin {
-        config.theme.builtin_palette = builtin;
-    }
+    let config = greeter_config_from_cache(&cache);
     let style = LiveFeatures::resolve_theme_style(&config);
     let palette = Palette::from_theme_style(&style);
 
@@ -570,18 +658,18 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             unsafe {
                 (
                     Some(OwnedFd::from_raw_fd(fds[0])),
-                    Some(OwnedFd::from_raw_fd(fds[1])),
+                    Some(Arc::new(OwnedFd::from_raw_fd(fds[1]))),
                 )
             }
         } else {
             (None, None)
         }
     };
-    if let Some(fd) = img_wake_w.as_ref() {
-        let raw = fd.as_raw_fd();
+    let _img_wake_guard = GreeterImageWakeupGuard;
+    if let Some(fd) = img_wake_w.as_ref().map(Arc::clone) {
         set_async_image_wakeup(Some(Arc::new(move || {
             let byte = [1_u8];
-            let _ = unsafe { libc::write(raw, byte.as_ptr().cast(), 1) };
+            let _ = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
         })));
     }
     let has_img_wakeup = img_wake_r.is_some();
@@ -612,7 +700,7 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             unsafe {
                 (
                     Some(OwnedFd::from_raw_fd(fds[0])),
-                    Some(OwnedFd::from_raw_fd(fds[1])),
+                    Some(Arc::new(OwnedFd::from_raw_fd(fds[1]))),
                 )
             }
         } else {
@@ -645,7 +733,9 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                     load_wp(*w, *h, eff_scale, &mut wallpapers);
                 }
                 let wp_tex = wallpapers.get(&(pw, ph)).and_then(Option::as_ref);
-                let (scene, next_hits) = render_greeter_parity(
+                let (scene, next_hits) = render_greeter_surface(
+                    &config,
+                    &palette,
                     &GreeterParity {
                         width: *w,
                         height: *h,
@@ -659,7 +749,6 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         status_error: status_error.as_deref(),
                         now_ms,
                     },
-                    &palette,
                 );
                 let sid = if out_name.is_empty() {
                     "kaze-greeter".to_owned()
@@ -727,10 +816,13 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         let mut timeout_ms = presenter.next_repeat_timeout().map_or(idle_clock_ms, |d| {
             d.as_millis().clamp(1, idle_clock_ms as u128) as i32
         });
-        if presenter.dispatch_pending().unwrap_or(0) > 0 {
+        if authenticating && auth_wake_r.is_none() {
+            timeout_ms = timeout_ms.min(50);
+        }
+        if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
-        let _ = presenter.flush();
+        presenter.flush_nonblocking()?;
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -738,7 +830,6 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            set_async_image_wakeup(None);
             return Err(err.to_string());
         }
         if img_idx.is_some_and(|i| pfds[i].revents != 0) {
@@ -765,21 +856,24 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            for result in auth_rx.try_iter() {
-                match result {
-                    Ok(()) => logged_in = true,
-                    Err(err) => {
-                        status_error = Some(err);
-                        authenticating = false;
-                        dirty = true;
-                    }
+        }
+        for result in auth_rx.try_iter() {
+            match result {
+                Ok(()) => logged_in = true,
+                Err(err) => {
+                    status_error = Some(err);
+                    authenticating = false;
+                    dirty = true;
                 }
             }
-            if logged_in {
-                break;
-            }
+        }
+        if logged_in {
+            break;
         }
         let mut submit_now = false;
+        if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err("Wayland display disconnected".to_owned());
+        }
         if pfds[0].revents != 0 {
             presenter.read_and_dispatch()?;
             let next_primary_scale = presenter.primary_scale().max(1.0);
@@ -821,12 +915,13 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         let _ = presenter.poll_key_repeat();
         for (surface_id, event) in presenter.drain_input_events() {
             match event {
-                InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
+                InputEvent::TextInput(TextEvent::Commit(mut text) | TextEvent::Paste(mut text)) => {
                     if !authenticating {
                         view.push_password_str(&text);
                         status_error = None;
                         dirty = true;
                     }
+                    scrub_secret_string(&mut text);
                 }
                 InputEvent::KeyPress { key, modifiers } => {
                     if authenticating {
@@ -925,14 +1020,15 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         dirty = true;
                         let sock_path = PathBuf::from(sock);
                         let tx = auth_tx.clone();
-                        let wake_fd = auth_wake_w.as_ref().map(AsRawFd::as_raw_fd);
+                        let wake_fd = auth_wake_w.as_ref().map(Arc::clone);
                         std::thread::spawn(move || {
                             let res = authenticate_greetd(&sock_path, &user, &password, &cmd);
                             scrub_secret_string(&mut password);
                             let _ = tx.send(res);
                             if let Some(fd) = wake_fd {
                                 let byte = [1u8];
-                                let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+                                let _ =
+                                    unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
                             }
                         });
                     }
@@ -958,10 +1054,14 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        authenticate_greetd, authenticate_greetd_with_timeout, load_greeter_cache,
-        ms_until_next_minute, parse_desktop_session, parse_passwd_users, scrub_secret_string,
+        authenticate_greetd, authenticate_greetd_with_timeout, greeter_config_from_cache,
+        load_greeter_cache, ms_until_next_minute, parse_desktop_session, parse_passwd_users,
+        render_greeter_surface, scrub_secret_string, GreeterCache, GreeterParity,
         MAX_GREETD_ROUNDS,
     };
+    use crate::live_features::LiveFeatures;
+    use kaze_render::PaintOp;
+    use kaze_ui::Palette;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::thread;
@@ -1060,9 +1160,17 @@ mod tests {
         assert_eq!(ms_until_next_minute(15_250), 44_750);
         assert_eq!(ms_until_next_minute(59_999), 1);
 
-        let mut secret = "super-secret".to_owned();
+        let mut secret = String::with_capacity(32);
+        secret.push_str("super-secret-pass");
+        secret.truncate(5);
+        let cap = secret.capacity();
         scrub_secret_string(&mut secret);
         assert!(secret.is_empty());
+        assert_eq!(secret.capacity(), cap);
+        let vec = unsafe { secret.as_mut_vec() };
+        for slot in vec.spare_capacity_mut() {
+            assert_eq!(unsafe { slot.assume_init_read() }, 0);
+        }
     }
 
     #[test]
@@ -1125,5 +1233,295 @@ mod tests {
             .err()
             .is_some_and(|e| e.contains("exceeded round limit")));
         loop_server.join().expect("loop server join");
+    }
+
+    #[test]
+    fn caelestia_config_activates_m3_greeter_rendering_and_preserves_sharp_preset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("greeter.toml"),
+            "[theme]\nmode = \"dark\"\nbuiltin = \"Kanagawa\"\n[shell]\ncorner_radius_scale = 1.45\nbutton_borders = false\ncard_borders = false\ninput_borders = false\npopup_borders = false\n[shell.panel]\nborders = false\n",
+        )
+        .expect("write caelestia greeter cache");
+        let cache = load_greeter_cache(dir.path());
+        assert_eq!(cache.corner_radius_scale, Some(1.45));
+        assert_eq!(cache.button_borders, Some(false));
+        assert_eq!(cache.card_borders, Some(false));
+        assert_eq!(cache.input_borders, Some(false));
+        assert_eq!(cache.popup_borders, Some(false));
+        assert_eq!(cache.panel_borders, Some(false));
+
+        let caelestia_cfg = greeter_config_from_cache(&cache);
+        let style = LiveFeatures::resolve_theme_style(&caelestia_cfg);
+        let palette = Palette::from_theme_style(&style);
+        let state = GreeterParity {
+            width: 1280,
+            height: 720,
+            clock: "14:05",
+            date: "Wednesday, December 9",
+            ..GreeterParity::default()
+        };
+        let (m3_scene, m3_hits) = render_greeter_surface(&caelestia_cfg, &palette, &state);
+        let m3_paint = m3_scene.paint_scene.as_ref().expect("m3 greeter paint");
+        assert!(
+            m3_paint
+                .ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "14")),
+            "expected M3 split hour text on greeter"
+        );
+        assert!(
+            m3_paint
+                .ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "05")),
+            "expected M3 split minute text on greeter"
+        );
+        assert!(
+            m3_paint.ops.iter().any(|op| matches!(
+                op,
+                PaintOp::Text { payload, .. } if payload.text == "WEDNESDAY, DECEMBER 9"
+            )),
+            "expected M3 uppercase date on greeter"
+        );
+        assert!(
+            m3_paint.ops.iter().any(|op| matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.width - 500.0).abs() < 0.5
+                        && style.radii.tl >= 26.0
+                        && style.border_width == 0.0
+            )),
+            "expected borderless rounded M3 greeter card"
+        );
+        for id in [
+            "user:prev",
+            "user:next",
+            "session:prev",
+            "session:next",
+            "password",
+            "submit",
+            "power:suspend",
+            "power:reboot",
+            "power:poweroff",
+        ] {
+            assert!(
+                m3_hits.iter().any(|h| h.id == id),
+                "missing greeter hit {id}"
+            );
+        }
+
+        let sharp_cfg = greeter_config_from_cache(&GreeterCache {
+            corner_radius_scale: Some(0.0),
+            button_borders: Some(true),
+            card_borders: Some(true),
+            input_borders: Some(true),
+            popup_borders: Some(true),
+            panel_borders: Some(true),
+            ..GreeterCache::default()
+        });
+        let (sharp_scene, _) = render_greeter_surface(&sharp_cfg, &palette, &state);
+        let sharp_paint = sharp_scene
+            .paint_scene
+            .as_ref()
+            .expect("sharp greeter paint");
+        assert!(
+            !sharp_paint
+                .ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "14")),
+            "sharp preset must not activate M3 split clock on greeter"
+        );
+        assert!(
+            sharp_paint.ops.iter().any(|op| matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.width - 480.0).abs() < 0.5
+                        && style.radii.tl == 0.0
+                        && style.border_width >= 1.0
+            )),
+            "sharp preset must keep bordered 0px greeter card"
+        );
+
+        let nan_cfg = greeter_config_from_cache(&GreeterCache {
+            corner_radius_scale: Some(f32::NAN),
+            button_borders: Some(false),
+            card_borders: Some(false),
+            input_borders: Some(false),
+            popup_borders: Some(false),
+            panel_borders: Some(false),
+            ..GreeterCache::default()
+        });
+        assert!((nan_cfg.shell.corner_radius_scale - 1.0).abs() < f32::EPSILON);
+        let (nan_scene, _) = render_greeter_surface(&nan_cfg, &palette, &state);
+        let nan_paint = nan_scene.paint_scene.as_ref().expect("nan greeter paint");
+        assert!(nan_paint.ops.iter().all(|op| {
+            if let PaintOp::Rect { style, .. } = op {
+                style.radii.tl.is_finite()
+                    && style.radii.tr.is_finite()
+                    && style.radii.br.is_finite()
+                    && style.radii.bl.is_finite()
+            } else {
+                true
+            }
+        }));
+    }
+
+    #[test]
+    fn greeter_sync_propagates_caelestia_m3_and_sharp_chrome_to_greeter_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("config");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(cfg_dir.join("master.key"), "DO_NOT_LEAK_GREETER_SECRET")
+            .expect("write secret fixture");
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[theme]\nmode = \"dark\"\nbuiltin = \"Kanagawa\"\n[shell]\ncorner_radius_scale = 1.45\nbutton_borders = false\ncard_borders = false\ninput_borders = false\npopup_borders = false\n[shell.panel]\nborders = false\n",
+        )
+        .expect("write caelestia config.toml");
+
+        let paths = kaze_config::config_service::ConfigPaths {
+            config_dir: cfg_dir.clone(),
+            system_dirs: Vec::new(),
+            settings_path: cfg_dir.join("settings.json"),
+            state_path: cfg_dir.join("state.json"),
+            setup_marker: cfg_dir.join(".setup-complete"),
+        };
+        let manifest_path = crate::cli_dispatch::sync_greeter_to_with_paths(&cache_dir, &paths)
+            .expect("sync caelestia greeter");
+        let raw = std::fs::read_to_string(&manifest_path).expect("read greeter.toml");
+        assert!(!raw.contains("DO_NOT_LEAK_GREETER_SECRET"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&manifest_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+
+        let parsed: toml::Table = toml::from_str(&raw).expect("parse synced greeter.toml");
+        let mut top_keys: Vec<&str> = parsed.keys().map(String::as_str).collect();
+        top_keys.sort();
+        assert_eq!(top_keys, vec!["shell", "theme", "wallpaper"]);
+        let shell_tbl = parsed
+            .get("shell")
+            .and_then(toml::Value::as_table)
+            .expect("shell table");
+        for key in shell_tbl.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "corner_radius_scale"
+                        | "button_borders"
+                        | "card_borders"
+                        | "input_borders"
+                        | "popup_borders"
+                        | "panel"
+                ),
+                "unexpected greeter.toml shell key: {key}"
+            );
+        }
+        let panel_tbl = shell_tbl
+            .get("panel")
+            .and_then(toml::Value::as_table)
+            .expect("shell.panel table");
+        assert_eq!(panel_tbl.keys().count(), 1);
+        assert!(panel_tbl.contains_key("borders"));
+
+        let cache = load_greeter_cache(&cache_dir);
+        let cfg = greeter_config_from_cache(&cache);
+        let style = LiveFeatures::resolve_theme_style(&cfg);
+        let palette = Palette::from_theme_style(&style);
+        let state = GreeterParity {
+            width: 1280,
+            height: 720,
+            clock: "08:30",
+            date: "Wednesday, December 9",
+            ..GreeterParity::default()
+        };
+        let (m3_scene, _) = render_greeter_surface(&cfg, &palette, &state);
+        let m3_paint = m3_scene.paint_scene.as_ref().expect("synced m3 paint");
+        assert!(
+            m3_paint
+                .ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "08")),
+            "greeter-sync must propagate Caelestia chrome so greeter activates M3 split clock"
+        );
+        assert!(
+            m3_paint.ops.iter().any(|op| matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.width - 500.0).abs() < 0.5
+                        && style.radii.tl >= 26.0
+                        && style.border_width == 0.0
+            )),
+            "greeter-sync must propagate Caelestia chrome for borderless rounded M3 greeter card"
+        );
+
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[theme]\nmode = \"dark\"\nbuiltin = \"Kanagawa\"\n[shell]\ncorner_radius_scale = 0.0\nbutton_borders = true\ncard_borders = true\ninput_borders = true\npopup_borders = true\n[shell.panel]\nborders = true\n",
+        )
+        .expect("write sharp config.toml");
+        crate::cli_dispatch::sync_greeter_to_with_paths(&cache_dir, &paths)
+            .expect("sync sharp greeter");
+        let sharp_cfg = greeter_config_from_cache(&load_greeter_cache(&cache_dir));
+        let (sharp_scene, _) = render_greeter_surface(&sharp_cfg, &palette, &state);
+        let sharp_paint = sharp_scene
+            .paint_scene
+            .as_ref()
+            .expect("synced sharp paint");
+        assert!(
+            !sharp_paint
+                .ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "08")),
+            "synced sharp preset must not activate M3 split clock"
+        );
+        assert!(
+            sharp_paint.ops.iter().any(|op| matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.width - 480.0).abs() < 0.5
+                        && style.radii.tl == 0.0
+                        && style.border_width >= 1.0
+            )),
+            "synced sharp preset must keep bordered 0px greeter card"
+        );
+
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[theme]\nmode = \"dark\"\nbuiltin = \"Kanagawa\"\n[shell]\ncorner_radius_scale = 1.45\nbutton_borders = false\ncard_borders = false\ninput_borders = false\npopup_borders = false\n[shell.panel]\nborders = false\n[shell.launcher]\nwidth = -9999\n",
+        )
+        .expect("write fallback config.toml");
+        crate::cli_dispatch::sync_greeter_to_with_paths(&cache_dir, &paths)
+            .expect("sync fallback greeter");
+        let fallback_cfg = greeter_config_from_cache(&load_greeter_cache(&cache_dir));
+        assert!((fallback_cfg.shell.corner_radius_scale - 1.45).abs() < 0.002);
+        assert!(!fallback_cfg.shell.button_borders);
+        assert!(!fallback_cfg.shell.card_borders);
+        assert!(!fallback_cfg.shell.popup_borders);
+        assert!(!fallback_cfg.shell.panel.borders);
+
+        std::fs::write(
+            cache_dir.join("greeter.toml"),
+            "[theme]\nmode = \"dark\"\nbuiltin = \"Kanagawa\"\n[wallpaper]\npath = \"\"\n",
+        )
+        .expect("write legacy greeter.toml");
+        let legacy_cfg = greeter_config_from_cache(&load_greeter_cache(&cache_dir));
+        let (legacy_scene, _) = render_greeter_surface(&legacy_cfg, &palette, &state);
+        let legacy_paint = legacy_scene.paint_scene.as_ref().expect("legacy paint");
+        assert!(
+            !legacy_paint
+                .ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "08")),
+            "legacy greeter.toml without [shell] must remain backward-compatible non-M3"
+        );
     }
 }

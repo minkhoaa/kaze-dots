@@ -8,6 +8,59 @@ impl ShellGuiState {
         let (verb, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
         let rest = rest.trim();
         let target = rest.split_whitespace().next().unwrap_or("");
+        if self.locked {
+            let allowed = matches!((verb, target), ("session", "lock"))
+                || matches!(
+                    (verb, target),
+                    ("window-switcher" | "switcher", "close" | "hide")
+                )
+                || matches!(
+                    verb,
+                    "panel-close"
+                        | "settings-close"
+                        | "window-switcher-close"
+                        | "plugin-layer-close"
+                        | "lockscreen-widgets-exit"
+                        | "desktop-widgets-exit"
+                        | "config-reload"
+                        | "dpms-on"
+                        | "dpms-off"
+                        | "audio-volume-set"
+                        | "audio-volume-up"
+                        | "audio-volume-down"
+                        | "audio-mute-toggle"
+                        | "audio-unmute"
+                        | "audio-volume-osd"
+                        | "mic-mute"
+                        | "mic-unmute"
+                        | "mic-volume-set"
+                        | "mic-volume-up"
+                        | "mic-volume-down"
+                        | "mic-volume-osd"
+                        | "brightness-set"
+                        | "brightness-up"
+                        | "brightness-down"
+                        | "brightness-osd"
+                        | "keyboard-backlight-up"
+                        | "keyboard-backlight-down"
+                        | "keyboard-backlight-toggle"
+                        | "keyboard-backlight-set"
+                        | "keyboard-backlight-osd"
+                        | "osd-show"
+                        | "keyboard-layout-cycle"
+                        | "media"
+                        | "display-status"
+                        | "vm-status"
+                        | "island-activity"
+                        | "island-clear"
+                        | "notification-add"
+                        | "notifications-clear-active"
+                        | "dnd"
+                );
+            if !allowed {
+                return Err(format!("{verb} refused while session is locked"));
+            }
+        }
         match verb {
             "bar-show" => {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -150,14 +203,29 @@ impl ShellGuiState {
             }
             "dock-show" => {
                 self.dock_visible = true;
+                self.settings.config.dock.enabled = true;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "dock.enabled".to_owned(),
+                    value: serde_json::Value::Bool(true),
+                });
                 self.mark_dock_dirty();
             }
             "dock-hide" => {
                 self.dock_visible = false;
+                self.settings.config.dock.enabled = false;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "dock.enabled".to_owned(),
+                    value: serde_json::Value::Bool(false),
+                });
                 self.mark_dock_dirty();
             }
             "dock-toggle" => {
                 self.dock_visible = !self.dock_visible;
+                self.settings.config.dock.enabled = self.dock_visible;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "dock.enabled".to_owned(),
+                    value: serde_json::Value::Bool(self.dock_visible),
+                });
                 self.mark_dock_dirty();
             }
             "panel-close" => {
@@ -275,7 +343,7 @@ impl ShellGuiState {
                     self.panel_manager.active(),
                     Some(PanelId::Custom(name)) if name == "settings"
                 ) {
-                    self.panel_manager.close();
+                    self.close_active_panel_with_cleanup();
                 }
             }
             "window-switcher" | "switcher" => {
@@ -380,11 +448,14 @@ impl ShellGuiState {
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
+                let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                 self.style = style;
                 self.dark_mode = dark;
-                self.trigger_theme_templates(generated, dark);
+                self.trigger_theme_templates(generated, app_dark);
                 self.pending_hooks
                     .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "color-scheme-wallpaper-tonal" | "color-scheme-wallpaper-vibrant" => {
                 let scheme = if verb == "color-scheme-wallpaper-vibrant" {
@@ -399,9 +470,10 @@ impl ShellGuiState {
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
+                let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                 self.style = style;
                 self.dark_mode = dark;
-                self.trigger_theme_templates(generated, dark);
+                self.trigger_theme_templates(generated, app_dark);
                 self.pending_settings_patches.push(SettingsPatch {
                     path: "theme.source".to_owned(),
                     value: serde_json::Value::String("wallpaper".to_owned()),
@@ -410,6 +482,11 @@ impl ShellGuiState {
                     path: "theme.wallpaper_scheme".to_owned(),
                     value: serde_json::Value::String(scheme.to_owned()),
                 });
+                if !self.theme_hub_palettes.is_empty() {
+                    self.populate_theme_hub();
+                }
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "theme-mode" => {
                 let mode = match target {
@@ -423,16 +500,26 @@ impl ShellGuiState {
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
+                let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                 self.dark_mode = dark;
                 self.style = style;
-                self.trigger_theme_templates(generated, dark);
+                self.trigger_theme_templates(generated, app_dark);
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "theme.mode".to_owned(),
+                    value: serde_json::Value::String(target.to_owned()),
+                });
                 self.pending_hooks.push((
                     kaze_hooks::HookKind::ThemeModeChanged,
                     vec![(
                         "KAZE_SHELL_THEME_MODE".to_owned(),
-                        if dark { "dark" } else { "light" }.to_owned(),
+                        if app_dark { "dark" } else { "light" }.to_owned(),
                     )],
                 ));
+                if !self.theme_hub_palettes.is_empty() {
+                    self.populate_theme_hub();
+                }
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "wallpaper-set" => {
                 let (connector_opt, path_str) =
@@ -558,26 +645,52 @@ impl ShellGuiState {
             "notifications-clear" => {
                 self.notifications.clear_all();
                 self.notification_history.clear();
+                self.toast_paused_remaining.clear();
+                self.hovered_toast_id = None;
+                self.toast_reply_state = None;
+                self.cc_reply_state = None;
+                self.cc_expanded_notifications.clear();
                 self.save_persisted_notifications();
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();
+                self.mark_bar_dirty();
+                if matches!(
+                    self.panel_manager.active(),
+                    Some(PanelId::Notifications | PanelId::ControlCenter)
+                ) {
+                    self.mark_panel_dirty();
+                }
             }
             "notifications-clear-active" => {
                 self.notifications.clear_all();
+                self.toast_paused_remaining.clear();
+                self.hovered_toast_id = None;
+                self.toast_reply_state = None;
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();
             }
             "notifications-clear-history" => {
                 self.notification_history.clear();
+                self.cc_reply_state = None;
+                self.cc_expanded_notifications.clear();
                 self.save_persisted_notifications();
-                if self.panel_manager.active() == Some(&PanelId::Notifications) {
+                self.mark_bar_dirty();
+                if matches!(
+                    self.panel_manager.active(),
+                    Some(PanelId::Notifications | PanelId::ControlCenter)
+                ) {
                     self.mark_panel_dirty();
                 }
             }
             "notification-dismiss" => {
                 if let Ok(id) = rest.trim().parse::<u32>() {
-                    self.notifications.dismiss(id);
-                    self.toast_paused_remaining.remove(&id);
-                    self.mark_toast_dirty();
-                    if self.panel_manager.active() == Some(&PanelId::Notifications) {
+                    self.dismiss_notification(id);
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Notifications | PanelId::ControlCenter)
+                    ) {
                         self.mark_panel_dirty();
                     }
                 }
@@ -657,31 +770,42 @@ impl ShellGuiState {
                 self.pending_gamma_sync = true;
             }
             "theme-mode-toggle" => {
-                self.dark_mode = !self.dark_mode;
-                self.settings.config.theme.mode = if self.dark_mode {
+                let current_dark = self.effective_theme_mode_dark();
+                let next_app_dark = !current_dark;
+                let next_mode_str = if next_app_dark { "dark" } else { "light" };
+                self.settings.config.theme.mode = if next_app_dark {
                     kaze_config::config_types::ThemeMode::Dark
                 } else {
                     kaze_config::config_types::ThemeMode::Light
                 };
-                let (style, dark) = theme_style_with_wallpaper(
+                let (style, generated, dark) = LiveFeatures::resolve_theme_style_with_wallpaper(
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
                 self.style = style;
                 self.dark_mode = dark;
-                if self.live_mode {
-                    LiveFeatures::sync_color_scheme_async(&self.settings.config, dark);
-                }
+                self.trigger_theme_templates(generated, next_app_dark);
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "theme.mode".to_owned(),
+                    value: serde_json::Value::String(next_mode_str.to_owned()),
+                });
                 self.pending_hooks.push((
                     kaze_hooks::HookKind::ThemeModeChanged,
-                    vec![(
-                        "KAZE_SHELL_THEME_MODE".to_owned(),
-                        if dark { "dark" } else { "light" }.to_owned(),
-                    )],
+                    vec![("KAZE_SHELL_THEME_MODE".to_owned(), next_mode_str.to_owned())],
                 ));
+                if !self.theme_hub_palettes.is_empty() {
+                    self.populate_theme_hub();
+                }
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "audio-volume-set" => {
-                let value = parse_percent_arg(target, self.audio_volume);
+                let max_vol = if self.settings.config.audio.enable_overdrive {
+                    150
+                } else {
+                    100
+                };
+                let value = parse_percent_arg_capped(target, self.audio_volume, max_vol);
                 self.set_volume_live(value);
             }
             "audio-volume-up" => {
@@ -835,7 +959,12 @@ impl ShellGuiState {
                     OsdKind::CapsLock => f32::from(u8::from(self.caps_lock)),
                     _ => f32::from(self.audio_volume) / 100.0,
                 };
-                self.show_osd(kind, val, self.audio_muted);
+                let muted = match kind {
+                    OsdKind::Volume => self.audio_muted,
+                    OsdKind::Microphone | OsdKind::MicVolume => self.control_center.mic_muted,
+                    _ => false,
+                };
+                self.show_osd(kind, val, muted);
             }
             "osd-enable" => {
                 self.settings.config.osd.enabled = true;
@@ -969,7 +1098,7 @@ impl ShellGuiState {
                         } else {
                             100
                         };
-                        let value = parse_percent_arg(media_arg, self.audio_volume).min(max_vol);
+                        let value = parse_percent_arg_capped(media_arg, self.audio_volume, max_vol);
                         self.set_volume_live(value);
                         self.show_osd(
                             OsdKind::Volume,
@@ -1037,8 +1166,9 @@ impl ShellGuiState {
                 let ssid = parts.next().unwrap_or("").trim();
                 let pw = parts
                     .next()
-                    .map(|p| p.trim().to_owned())
-                    .filter(|p| !p.is_empty());
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| kaze_security::SecureBuffer::from_bytes(p.as_bytes()));
                 if let Some(ap) = self
                     .access_points
                     .iter()
@@ -1108,6 +1238,8 @@ impl ShellGuiState {
             }
             "annotate" | "screenshot-annotate" => {
                 if verb == "annotate" && !rest.trim().is_empty() {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    const MAX_ANNOTATE_BYTES: u64 = 64 * 1024 * 1024;
                     let raw = rest.trim();
                     let unquoted = kaze_core::util::string_utils::split_shell_words(raw)
                         .ok()
@@ -1115,8 +1247,36 @@ impl ShellGuiState {
                         .and_then(|mut tokens| tokens.pop())
                         .unwrap_or_else(|| raw.to_owned());
                     let path = Path::new(&unquoted);
-                    let bytes = std::fs::read(path)
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                        .open(path)
                         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+                    let meta = file
+                        .metadata()
+                        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "failed to read {}: not a regular file",
+                            path.display()
+                        ));
+                    }
+                    if meta.len() > MAX_ANNOTATE_BYTES {
+                        return Err(format!(
+                            "failed to read {}: file exceeds 64 MiB limit",
+                            path.display()
+                        ));
+                    }
+                    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+                    file.take(MAX_ANNOTATE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+                    if bytes.len() as u64 > MAX_ANNOTATE_BYTES {
+                        return Err(format!(
+                            "failed to read {}: file exceeds 64 MiB limit",
+                            path.display()
+                        ));
+                    }
                     let tex = kaze_render::codecs::image_codec::decode_image(&bytes)
                         .map_err(|err| format!("failed to decode {}: {err}", path.display()))?;
                     let image = kaze_capture::ScreencopyImage::from_raw(
@@ -1360,9 +1520,6 @@ impl ShellGuiState {
                 }
             }
             "color-pick" => {
-                if self.locked {
-                    return Err("color-pick refused while session is locked".to_owned());
-                }
                 if self.live_mode && rest.trim() == "screen" {
                     self.pending_eyedropper_capture = true;
                 } else {
@@ -1429,7 +1586,7 @@ impl ShellGuiState {
                     self.panel_manager.active(),
                     Some(PanelId::Custom(name)) if name == "plugin-layer"
                 ) {
-                    self.panel_manager.close();
+                    self.close_active_panel_with_cleanup();
                 }
             }
             "confirm-open" => {
@@ -1546,6 +1703,7 @@ impl ShellGuiState {
                 }
             }
             "clipboard-clear" => {
+                self.owned_clipboard_selection = None;
                 if self.live_mode {
                     spawn_detached_wl_copy_clear();
                     self.pending_clipboard_ops
@@ -1565,6 +1723,8 @@ impl ShellGuiState {
                 self.clipboard.entries = kept_entries;
                 self.clipboard_meta = kept_meta;
                 self.clipboard.selected = 0;
+                self.clipboard_confirm_delete = None;
+                self.clipboard_confirm_clear = false;
             }
             "clipboard-pause" => {
                 let next = match rest.trim() {
@@ -1586,9 +1746,285 @@ impl ShellGuiState {
         {
             self.dmenu_finished = Some(None);
         }
+        self.cleanup_departing_panel_state(prev_panel.as_ref());
         self.sync_panel_lifecycle(prev_panel.as_ref());
         self.cancel_polkit_if_inactive();
         self.dirty = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+
+    #[test]
+    fn lockscreen_refuses_mutating_actions_and_allows_lock_safe_verbs() {
+        let mut state = ShellGuiState::new();
+        assert!(state.begin_lock(false));
+        assert!(state.locked);
+
+        let refused = [
+            "panel-open launcher",
+            "settings-open",
+            "session shutdown",
+            "session menu",
+            "caffeine true",
+            "dock-hide",
+            "bar-hide",
+            "clipboard-copy secret",
+            "screenshot-fullscreen",
+            "annotate",
+            "timer-start {\"secs\":60}",
+            "wifi-disable",
+            "nightlight-toggle",
+            "power-set performance",
+            "notification-dismiss 1",
+            "notifications-clear",
+            "color-pick screen",
+        ];
+        for cmd in refused {
+            let err = state
+                .handle_action(cmd)
+                .expect_err(&format!("expected lock refusal for '{cmd}'"));
+            assert!(
+                err.contains("locked"),
+                "expected 'locked' in error for '{cmd}', got: {err}"
+            );
+        }
+
+        let allowed = [
+            "audio-volume-up 5",
+            "notifications-clear-active",
+            "keyboard-layout-cycle",
+            "dpms-off",
+            "session lock",
+            "panel-close",
+            "media play-pause",
+            "window-switcher close",
+            "osd-show volume",
+            "dnd true",
+        ];
+        for cmd in allowed {
+            assert!(
+                state.handle_action(cmd).is_ok(),
+                "expected '{cmd}' to be allowed while locked"
+            );
+        }
+        assert!(state.pending_layout_cycle);
+        assert_eq!(state.pending_dpms, Some(false));
+    }
+
+    #[test]
+    fn volume_set_and_media_volume_set_respect_overdrive_and_ignore_nan() {
+        let mut state = ShellGuiState::new();
+        state.audio_volume = 50;
+        state.settings.config.audio.enable_overdrive = false;
+
+        assert!(state.handle_action("audio-volume-set 135").is_ok());
+        assert_eq!(state.audio_volume, 100);
+        assert!(state.handle_action("media volume-set 140").is_ok());
+        assert_eq!(state.audio_volume, 100);
+
+        state.settings.config.audio.enable_overdrive = true;
+        assert!(state.handle_action("audio-volume-set 135").is_ok());
+        assert_eq!(state.audio_volume, 135);
+        assert!(state.handle_action("media volume-set 140").is_ok());
+        assert_eq!(state.audio_volume, 140);
+        assert!(state.handle_action("audio-volume-set NaN").is_ok());
+        assert_eq!(state.audio_volume, 140);
+        assert!(state.handle_action("media volume-set inf").is_ok());
+        assert_eq!(state.audio_volume, 140);
+    }
+
+    #[test]
+    fn annotate_rejects_dev_zero_directories_and_fifos_without_blocking() {
+        let mut state = ShellGuiState::new();
+        let err_zero = state
+            .handle_action("annotate /dev/zero")
+            .expect_err("/dev/zero must fail");
+        assert!(err_zero.contains("not a regular file"));
+
+        let err_dir = state
+            .handle_action("annotate /tmp")
+            .expect_err("/tmp must fail");
+        assert!(err_dir.contains("not a regular file"));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fifo = tmp.path().join("pipe.fifo");
+        let c_fifo =
+            std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("cstring fifo");
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+        let err_fifo = state
+            .handle_action(&format!("annotate {}", fifo.display()))
+            .expect_err("fifo must fail immediately");
+        assert!(err_fifo.contains("not a regular file"));
+
+        let oversized = tmp.path().join("huge.png");
+        let huge = std::fs::File::create(&oversized).expect("create sparse file");
+        huge.set_len(64 * 1024 * 1024 + 1)
+            .expect("set sparse length");
+        drop(huge);
+        let err_huge = state
+            .handle_action(&format!("annotate {}", oversized.display()))
+            .expect_err("oversized file must fail");
+        assert!(err_huge.contains("64 MiB"));
+    }
+
+    #[test]
+    fn notification_actions_sync_backend_clean_reply_state_and_dirty_surfaces() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.notification.keep_dismissed_in_history = false;
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.push_notification(1, "App".to_owned(), "One".to_owned(), "Body".to_owned());
+        state.push_notification(2, "App".to_owned(), "Two".to_owned(), "Body".to_owned());
+        state.hovered_toast_id = Some(1);
+        state
+            .toast_paused_remaining
+            .insert(1, Duration::from_secs(3));
+        state.toast_reply_state = Some((1, TextInput::new("a"), "r".to_owned()));
+        state.cc_reply_state = Some((1, TextInput::new("b"), "r".to_owned()));
+        state.cc_expanded_notifications.insert(1);
+        state.pending_notification_ops.clear();
+        state.dirty_surfaces.clear();
+
+        assert!(state.handle_action("notification-dismiss 1").is_ok());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(!state.toast_paused_remaining.contains_key(&1));
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.cc_reply_state.is_none());
+        assert!(!state.cc_expanded_notifications.contains(&1));
+        assert!(matches!(
+            state.pending_notification_ops.last(),
+            Some(NotificationSyncOp::Dismiss(1))
+        ));
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+
+        state.hovered_toast_id = Some(2);
+        state
+            .toast_paused_remaining
+            .insert(2, Duration::from_secs(2));
+        state.toast_reply_state = Some((2, TextInput::new("x"), "r".to_owned()));
+        state.pending_notification_ops.clear();
+        state.dirty_surfaces.clear();
+        assert!(state.handle_action("notifications-clear-active").is_ok());
+        assert!(state.notifications.items.is_empty());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(state.toast_paused_remaining.is_empty());
+        assert!(state.toast_reply_state.is_none());
+        assert!(matches!(
+            state.pending_notification_ops.last(),
+            Some(NotificationSyncOp::ClearAll)
+        ));
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+
+        state.cc_reply_state = Some((2, TextInput::new("y"), "r".to_owned()));
+        state.cc_expanded_notifications.insert(2);
+        state.dirty_surfaces.clear();
+        assert!(state.handle_action("notifications-clear-history").is_ok());
+        assert!(state.notification_history.is_empty());
+        assert!(state.cc_reply_state.is_none());
+        assert!(state.cc_expanded_notifications.is_empty());
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+
+        state.push_notification(3, "App".to_owned(), "Three".to_owned(), "Body".to_owned());
+        state.hovered_toast_id = Some(3);
+        state.toast_reply_state = Some((3, TextInput::new("z"), "r".to_owned()));
+        state.cc_reply_state = Some((3, TextInput::new("w"), "r".to_owned()));
+        state.cc_expanded_notifications.insert(3);
+        state.pending_notification_ops.clear();
+        state.dirty_surfaces.clear();
+        assert!(state.handle_action("notifications-clear").is_ok());
+        assert!(state.notifications.items.is_empty());
+        assert!(state.notification_history.is_empty());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.cc_reply_state.is_none());
+        assert!(state.cc_expanded_notifications.is_empty());
+        assert!(matches!(
+            state.pending_notification_ops.last(),
+            Some(NotificationSyncOp::ClearAll)
+        ));
+        assert!(state.dirty_surfaces.contains("kaze-toast"));
+        assert!(state.dirty_surfaces.contains("kaze-bar"));
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+    }
+
+    #[test]
+    fn panel_close_toggle_switch_cleans_departing_state_without_clobbering_confirm_open() {
+        let mut state = ShellGuiState::new();
+        assert!(state.handle_action("settings-open").is_ok());
+        state.settings_scrollbar_drag.active_id = Some("settings-scrollbar".to_owned());
+        state.settings_sidebar_drag.active_id = Some("sidebar-scroll".to_owned());
+        state.settings_menu_open = true;
+        state.settings_text_input = Some(("theme.mode".to_owned(), TextInput::new("dark")));
+
+        assert!(state.handle_action("settings-close").is_ok());
+        assert!(state.panel_manager.active().is_none());
+        assert!(state.settings_scrollbar_drag.active_id.is_none());
+        assert!(state.settings_sidebar_drag.active_id.is_none());
+        assert!(!state.settings_menu_open);
+        assert!(state.settings_text_input.is_none());
+
+        assert!(state.handle_action("settings-open").is_ok());
+        state.settings_menu_open = true;
+        assert!(state.handle_action("settings-toggle").is_ok());
+        assert!(state.panel_manager.active().is_none());
+        assert!(!state.settings_menu_open);
+
+        assert!(state.handle_action("settings-open").is_ok());
+        state.settings_menu_open = true;
+        assert!(state
+            .handle_action("confirm-open Title|Proceed?|panel-close")
+            .is_ok());
+        assert!(!state.settings_menu_open);
+        assert!(state.confirm_dialog.is_some());
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("confirm".to_owned()))
+        );
+
+        assert!(state.handle_action("panel-open launcher").is_ok());
+        assert!(state.confirm_dialog.is_none());
+
+        assert!(state.handle_action("plugin-layer-open demo").is_ok());
+        assert!(state.plugin_layer_tree.is_some());
+        assert!(state.handle_action("plugin-layer-close").is_ok());
+        assert!(state.plugin_layer_tree.is_none());
+        assert!(state.panel_manager.active().is_none());
+    }
+
+    #[test]
+    fn osd_show_uses_kind_specific_mute_state() {
+        let mut state = ShellGuiState::new();
+        state.audio_muted = true;
+        state.control_center.mic_muted = false;
+
+        assert!(state.handle_action("osd-show volume").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Volume);
+        assert!(state.osd.muted);
+
+        assert!(state.handle_action("osd-show mic").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Microphone);
+        assert!(!state.osd.muted);
+
+        state.control_center.mic_muted = true;
+        state.audio_muted = false;
+        assert!(state.handle_action("osd-show microphone").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Microphone);
+        assert!(state.osd.muted);
+
+        state.audio_muted = true;
+        assert!(state.handle_action("osd-show brightness").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Brightness);
+        assert!(!state.osd.muted);
+
+        assert!(state.handle_action("osd-show capslock").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::CapsLock);
+        assert!(!state.osd.muted);
     }
 }

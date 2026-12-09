@@ -86,10 +86,12 @@ impl NotificationImageData {
     }
 
     pub fn from_rgba(image: RgbaImage) -> Self {
+        let width = i32::try_from(image.width()).unwrap_or(0);
+        let height = i32::try_from(image.height()).unwrap_or(0);
         Self {
-            width: image.width() as i32,
-            height: image.height() as i32,
-            row_stride: image.width() as i32 * 4,
+            width,
+            height,
+            row_stride: width.saturating_mul(4),
             has_alpha: true,
             bits_per_sample: 8,
             channels: 4,

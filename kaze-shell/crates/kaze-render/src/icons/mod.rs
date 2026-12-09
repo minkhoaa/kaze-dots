@@ -276,19 +276,33 @@ pub fn rasterize_icon_mask(
 ) -> Option<RasterizedRun> {
     let (symbol, filled) = resolve_symbol(name)?;
     let scale = if scale.is_finite() && scale > 0.0 {
-        scale
+        scale.clamp(0.01, 16.0)
     } else {
         1.0
     };
-    let px_size = (size.max(1.0) * scale).round().clamp(1.0, 512.0);
-    let box_px_w = (box_w.max(0.0) * scale).round();
-    let box_px_h = (box_h.max(0.0) * scale).round();
+    let clean_size = if size.is_finite() {
+        size.clamp(1.0, 512.0)
+    } else {
+        1.0
+    };
+    let px_size = (clean_size * scale).round().clamp(1.0, 512.0);
+    let clean_box = |v: f32| {
+        if v.is_finite() {
+            (v.clamp(0.0, 65535.0) * scale)
+                .round()
+                .clamp(0.0, u16::MAX as f32)
+        } else {
+            0.0
+        }
+    };
+    let box_px_w = clean_box(box_w);
+    let box_px_h = clean_box(box_h);
     let key: IconMaskKey = (
         symbol,
         filled,
         px_size as u16,
-        box_px_w.clamp(0.0, u16::MAX as f32) as u16,
-        box_px_h.clamp(0.0, u16::MAX as f32) as u16,
+        box_px_w as u16,
+        box_px_h as u16,
     );
     if let Ok(guard) = icon_mask_cache().lock() {
         if let Some((_, cached)) = guard.iter().find(|(k, _)| *k == key) {
@@ -353,8 +367,8 @@ pub fn rasterize_icon_mask(
             data.push(raw[((y * canvas_w + x) * 4 + 3) as usize]);
         }
     }
-    let offset_x = base_x as i32 + min_x as i32;
-    let offset_y = base_y as i32 + min_y as i32;
+    let offset_x = (base_x as i32).saturating_add(min_x as i32);
+    let offset_y = (base_y as i32).saturating_add(min_y as i32);
     let run = RasterizedRun {
         width: out_w,
         height: out_h,
@@ -379,23 +393,32 @@ pub fn draw_icon_pixmap(
     color: Color,
     scale: f32,
 ) -> bool {
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return false;
+    }
     let side = rect.width.min(rect.height).max(1.0);
     let Some(run) = rasterize_icon_mask(name, side * 0.88, scale, rect.width, rect.height) else {
         return false;
     };
-    let dst_x = (rect.x * scale).round() as i32 + run.offset_x;
-    let dst_y = (rect.y * scale).round() as i32 + run.offset_y;
+    let dst_x = i64::from((rect.x * scale).round() as i32) + i64::from(run.offset_x);
+    let dst_y = i64::from((rect.y * scale).round() as i32) + i64::from(run.offset_y);
     let pw = pixmap.width();
     let ph = pixmap.height();
     let data = pixmap.data_mut();
     for row in 0..run.height {
-        let py = dst_y + row as i32;
-        if py < 0 || py >= ph as i32 {
+        let py = dst_y + i64::from(row);
+        if py < 0 || py >= i64::from(ph) {
             continue;
         }
         for col in 0..run.width {
-            let px = dst_x + col as i32;
-            if px < 0 || px >= pw as i32 {
+            let px = dst_x + i64::from(col);
+            if px < 0 || px >= i64::from(pw) {
                 continue;
             }
             let cov = u16::from(run.data[(row * run.width + col) as usize]);
@@ -682,5 +705,14 @@ mod tests {
                 "empty alpha mask for icon {name}"
             );
         }
+    }
+
+    #[test]
+    fn icon_mask_handles_extreme_and_non_finite_dimensions() {
+        let huge = rasterize_icon_mask("close", 16.0, 1.0, 1.0e12, 1.0e12);
+        assert!(huge.is_some());
+        let non_finite =
+            rasterize_icon_mask("close", f32::NAN, f32::INFINITY, f32::INFINITY, f32::NAN);
+        assert!(non_finite.is_some());
     }
 }

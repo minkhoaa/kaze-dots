@@ -143,6 +143,10 @@ local VALID_DISPLAYS = {
     sdl = true,
 }
 
+local function is_int(v)
+    return type(v) == "number" and v == v and v > -math.huge and v < math.huge and math.tointeger(v) ~= nil
+end
+
 local function copy_entry(src)
     local dst = {}
     for k, v in pairs(src) do
@@ -356,10 +360,10 @@ function M.resolve_distro(id, overrides)
     if not VALID_CLOUD_INIT_STYLES[entry.cloud_init_style] then
         return nil, "invalid cloud_init_style for distro " .. id
     end
-    if type(entry.default_cpus) ~= "number" or entry.default_cpus < 1 or math.floor(entry.default_cpus) ~= entry.default_cpus then
+    if not is_int(entry.default_cpus) or entry.default_cpus < 1 then
         return nil, "invalid default_cpus for distro " .. id
     end
-    if type(entry.default_mem_mb) ~= "number" or entry.default_mem_mb < 64 or math.floor(entry.default_mem_mb) ~= entry.default_mem_mb then
+    if not is_int(entry.default_mem_mb) or entry.default_mem_mb < 64 then
         return nil, "invalid default_mem_mb for distro " .. id
     end
     local ok_disk, disk_err = M.validate_disk_size(entry.default_disk)
@@ -551,7 +555,7 @@ end
 
 function M.allocate_ssh_port(used_ports, base_port)
     local start_port = base_port or 22300
-    if type(start_port) ~= "number" or math.floor(start_port) ~= start_port then
+    if not is_int(start_port) or start_port < 1 or start_port > 65535 then
         return nil, "base_port must be an integer"
     end
     local used = {}
@@ -634,6 +638,9 @@ function M.render_seed(spec)
     if created_at == nil then
         created_at = 0
     elseif type(created_at) == "number" then
+        if created_at ~= created_at or created_at <= -math.huge or created_at >= math.huge then
+            return nil, "invalid created_at"
+        end
         created_at = math.floor(created_at)
     elseif type(created_at) == "string" then
         if created_at == "" or has_ctrl_or_non_ascii(created_at) or has_yaml_unsafe(created_at) or created_at:find("%s") then
@@ -777,17 +784,17 @@ function M.plan_qemu(instance, host_caps, opts)
     end
 
     local cpus = instance.cpus or 2
-    if type(cpus) ~= "number" or cpus < 1 or math.floor(cpus) ~= cpus then
+    if not is_int(cpus) or cpus < 1 then
         return nil, "cpus must be a positive integer"
     end
 
     local mem_mb = instance.mem_mb or 1024
-    if type(mem_mb) ~= "number" or mem_mb < 64 or math.floor(mem_mb) ~= mem_mb then
+    if not is_int(mem_mb) or mem_mb < 64 then
         return nil, "mem_mb must be an integer >= 64"
     end
 
     local ssh_port = instance.ssh_port
-    if type(ssh_port) ~= "number" or ssh_port < 1 or ssh_port > 65535 or math.floor(ssh_port) ~= ssh_port then
+    if not is_int(ssh_port) or ssh_port < 1 or ssh_port > 65535 then
         return nil, "ssh_port must be a valid TCP port"
     end
 
@@ -972,7 +979,7 @@ function M.plan_qemu(instance, host_caps, opts)
             end
             local h = tonumber(pf.host)
             local g = tonumber(pf.guest)
-            if not h or not g or math.floor(h) ~= h or math.floor(g) ~= g then
+            if not is_int(h) or not is_int(g) then
                 return nil, "invalid port forward entry"
             end
             if h < 1024 or h > 65535 or g < 1 or g > 65535 then

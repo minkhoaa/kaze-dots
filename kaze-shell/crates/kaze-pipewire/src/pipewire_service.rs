@@ -139,7 +139,9 @@ impl Routes {
             self.active.clear();
             return;
         };
-        if let Some(old) = self.active.iter_mut().find(|r| r.index == route.index) {
+        if let Some(old) = self.active.iter_mut().find(|r| {
+            r.index == route.index && r.device == route.device && r.direction == route.direction
+        }) {
             *old = route;
         } else {
             self.active.push(route);
@@ -944,6 +946,9 @@ impl PipeWireService {
         }
         match command {
             AudioCommand::Set { input, volume } => {
+                if !volume.is_finite() {
+                    return Err(PipeWireError::Argument);
+                }
                 self.set_default_volume(input, volume.min(max), now)
             }
             AudioCommand::Adjust {
@@ -1009,7 +1014,7 @@ impl PipeWireService {
         if !volume.is_finite() {
             return Err(PipeWireError::Argument);
         }
-        let volume = volume.clamp(0., VOLUME_LIMIT);
+        let volume = volume.clamp(0., VOLUME_LIMIT) + 0.;
         let node = self.control_node(id)?;
         let (device, channels) = (node.device(), node.channels);
         if device {
@@ -1158,7 +1163,10 @@ impl PipeWirePollSource for PipeWireService {
             plan.deadline = plan.deadline.into_iter().chain(camera.deadline()).min();
         }
         if let Some(context) = &self.context {
-            plan.fds.insert(0, PollFd::readable(context.fd()));
+            let fd = context.fd();
+            if fd >= 0 {
+                plan.fds.insert(0, PollFd::readable(fd));
+            }
         }
         plan.deadline = plan
             .deadline
@@ -1379,5 +1387,88 @@ mod tests {
         assert_eq!(node.volume, 0.8);
         node.update_props(stale, now + WRITE_GUARD);
         assert!((node.volume - 0.5).abs() < VOLUME_EPSILON);
+    }
+
+    #[test]
+    fn execute_rejects_nan_and_normalizes_negative_zero_and_route_keys() {
+        let now = Instant::now();
+        let mut service = PipeWireService {
+            connected: true,
+            ..Default::default()
+        };
+        service.graph.event(
+            node(
+                7,
+                &[
+                    ("media.class", SINK),
+                    ("node.name", "sink"),
+                    ("object.serial", "400"),
+                ],
+            ),
+            now,
+        );
+        service.graph.event(
+            Event::Metadata(
+                0,
+                Some("default.audio.sink".into()),
+                Some("{\"name\":\"sink\"}".into()),
+            ),
+            now,
+        );
+        service.rebuild();
+
+        assert!(matches!(
+            service.execute(
+                AudioCommand::Set {
+                    input: false,
+                    volume: f32::NAN,
+                },
+                1.5,
+                now,
+            ),
+            Err(PipeWireError::Argument)
+        ));
+        assert!(matches!(
+            service.execute(
+                AudioCommand::Set {
+                    input: false,
+                    volume: f32::INFINITY,
+                },
+                1.5,
+                now,
+            ),
+            Err(PipeWireError::Argument)
+        ));
+        let preview = service
+            .execute(
+                AudioCommand::Set {
+                    input: false,
+                    volume: -0.0,
+                },
+                1.5,
+                now,
+            )
+            .expect("negative zero normalized");
+        assert_eq!(preview.volume, 0.0);
+        assert!(!preview.volume.is_sign_negative());
+
+        let mut routes = Routes::default();
+        routes.update(Some(RawRoute {
+            index: 1,
+            device: 0,
+            direction: 0,
+            available: 2,
+            priority: 10,
+            volume: Volume::default(),
+        }));
+        routes.update(Some(RawRoute {
+            index: 1,
+            device: 0,
+            direction: 1,
+            available: 2,
+            priority: 20,
+            volume: Volume::default(),
+        }));
+        assert_eq!(routes.active.len(), 2);
     }
 }

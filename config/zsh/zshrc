@@ -53,8 +53,69 @@ if [[ -r "$XDG_CONFIG_HOME/zsh/user.zsh" ]]; then
     source "$XDG_CONFIG_HOME/zsh/user.zsh"
 fi
 
+_kaze_is_dry_switch() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run|--check|-h|--help) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+_kaze_prepare_switch_dir() {
+    local dir="$1"
+    shift
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --) break ;;
+            --dir|--dir=*|--dry-run|--check|-h|--help) return 0 ;;
+        esac
+    done
+    if [[ -d "$dir/.git" ]] && command -v git >/dev/null 2>&1; then
+        if [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null || true)" ]]; then
+            git -C "$dir" reset --hard --quiet HEAD >/dev/null 2>&1 || true
+            git -C "$dir" clean -fdq >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+_kaze_materialize_checkout_links() {
+    local dir="$1"
+    [[ -d "$dir" ]] || return 0
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local real_dir target tmp p
+    real_dir="$(realpath -m -- "$dir" 2>/dev/null || printf '%s' "$dir")"
+    for p in "$HOME/.zshrc" "$HOME/.zprofile" "$cfg/mimeapps.list" "$cfg/gtk-3.0/settings.ini" "$cfg/Thunar/uca.xml"; do
+        [[ -L "$p" ]] || continue
+        target="$(readlink -f -- "$p" 2>/dev/null || true)"
+        [[ "$target" == "$real_dir/"* && -f "$target" ]] || continue
+        tmp="$(mktemp -- "${p}.kaze.XXXXXXXX" 2>/dev/null || true)"
+        [[ -n "$tmp" ]] || continue
+        if cp -- "$target" "$tmp" && chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$p"; then
+            :
+        else
+            rm -f -- "$tmp" 2>/dev/null || true
+        fi
+    done
+}
+
+_kaze_preserve_switch_helpers() {
+    local rc="$HOME/.zshrc"
+    [[ -f "$rc" && ! -L "$rc" ]] || return 0
+    grep -Eq '^kaze-switch-reskin[[:space:]]*\(\)' "$rc" 2>/dev/null && return 0
+    {
+        printf '\n'
+        functions _kaze_is_dry_switch _kaze_prepare_switch_dir _kaze_materialize_checkout_links _kaze_preserve_switch_helpers kaze-switch-reskin kaze-switch-legacy kaze-fast-install
+    } >> "$rc" 2>/dev/null || true
+}
+
 kaze-switch-reskin() {
-    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --dir "$HOME/kaze-dots-reskin" --profile full --style omarchy-rail --yes "$@" || return $?
+    _kaze_prepare_switch_dir "$HOME/kaze-dots-reskin" "$@"
+    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --dir "$HOME/kaze-dots-reskin" --profile full --style omarchy-rail --fast --no-reload "$@" || return $?
+    _kaze_is_dry_switch "$@" && return 0
+    _kaze_materialize_checkout_links "$HOME/kaze-dots-reskin"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     systemctl --user stop kaze-noctalia.service >/dev/null 2>&1 || true
     systemctl --user restart kaze-shell.service >/dev/null 2>&1 || true
@@ -62,11 +123,30 @@ kaze-switch-reskin() {
 }
 
 kaze-switch-legacy() {
+    _kaze_prepare_switch_dir "$HOME/kaze-dots-legacy" "$@"
     bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/legacy-noctalia/scripts/bootstrap.sh) --branch legacy-noctalia --dir "$HOME/kaze-dots-legacy" --profile full --style omarchy-rail --yes "$@" || return $?
+    _kaze_is_dry_switch "$@" && return 0
+    _kaze_materialize_checkout_links "$HOME/kaze-dots-legacy"
+    _kaze_preserve_switch_helpers
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     systemctl --user stop kaze-shell.service >/dev/null 2>&1 || true
     systemctl --user restart kaze-noctalia.service >/dev/null 2>&1 || true
     command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
+}
+
+kaze-fast-install() {
+    local repo="${1:-$PWD}"
+    if [[ -x "$repo/scripts/install.sh" ]]; then
+        shift 2>/dev/null || true
+    elif [[ -x "$HOME/Projects/kaze-dots/scripts/install.sh" ]]; then
+        repo="$HOME/Projects/kaze-dots"
+    elif [[ -x "$HOME/kaze-dots-reskin/scripts/install.sh" ]]; then
+        repo="$HOME/kaze-dots-reskin"
+    else
+        echo "kaze-fast-install: pass path to a kaze-dots checkout" >&2
+        return 1
+    fi
+    "$repo/scripts/install.sh" --fast "$@"
 }
 
 if [[ -r /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then

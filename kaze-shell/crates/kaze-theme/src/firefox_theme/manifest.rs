@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use serde_json::{json, Value};
 
 use super::write_json;
@@ -33,7 +34,7 @@ pub fn inspect(path: &Path) -> Inspection {
         ownership: Ownership::Foreign,
         host_path: None,
     };
-    if let Ok(bytes) = fs::read(path) {
+    if let Ok(bytes) = read_regular_file_bounded(path, 1024 * 1024, false) {
         if let Ok(root) = serde_json::from_slice::<Value>(&bytes) {
             result.host_path = root.get("path").and_then(Value::as_str).map(PathBuf::from);
             if matches!(

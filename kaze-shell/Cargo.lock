@@ -833,12 +833,9 @@ version = "0.1.0"
 dependencies = [
  "kaze-core",
  "libc",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror",
- "tokio",
- "zbus",
 ]
 
 [[package]]
@@ -895,7 +892,6 @@ dependencies = [
  "mlua",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "toml",
@@ -911,7 +907,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "zeroize",

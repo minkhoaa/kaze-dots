@@ -2,9 +2,11 @@ use crate::pipewire_context::{Context, Stream, StreamData, StreamSpec};
 use crate::pipewire_error::PipeWireError;
 use libc::{c_char, c_int, c_void};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -27,6 +29,8 @@ const DRAIN_MARGIN: Duration = Duration::from_secs(5);
 const MAX_ACTIVE: usize = 16;
 const MAX_SAMPLES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_SAMPLES: usize = 16 * 1024 * 1024;
+const MAX_SOUND_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 256 * 1024;
 
 #[repr(C)]
 #[derive(Default)]
@@ -41,17 +45,20 @@ struct SoundInfo {
 
 #[link(name = "sndfile")]
 unsafe extern "C" {
-    fn sf_open(path: *const c_char, mode: c_int, info: *mut SoundInfo) -> *mut c_void;
+    fn sf_open_fd(fd: c_int, mode: c_int, info: *mut SoundInfo, close_desc: c_int) -> *mut c_void;
     fn sf_close(file: *mut c_void) -> c_int;
     fn sf_readf_float(file: *mut c_void, samples: *mut f32, frames: i64) -> i64;
     fn sf_strerror(file: *mut c_void) -> *const c_char;
 }
 
-struct SoundFile(NonNull<c_void>);
+struct SoundFile {
+    handle: NonNull<c_void>,
+    _file: fs::File,
+}
 
 impl Drop for SoundFile {
     fn drop(&mut self) {
-        unsafe { sf_close(self.0.as_ptr()) };
+        unsafe { sf_close(self.handle.as_ptr()) };
     }
 }
 
@@ -74,17 +81,36 @@ pub struct SoundBuffer {
 
 impl SoundBuffer {
     pub fn decode(path: &Path) -> Result<Self, SoundError> {
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| SoundError::Format)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| SoundError::Open(error.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| SoundError::Open(error.to_string()))?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SOUND_FILE_BYTES {
+            return Err(SoundError::Format);
+        }
+        let raw_fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        }
         let mut info = SoundInfo::default();
-        let raw = unsafe { sf_open(path.as_ptr(), 0x10, &mut info) };
-        let file = NonNull::new(raw).map(SoundFile).ok_or_else(|| {
+        let raw = unsafe { sf_open_fd(raw_fd, 0x10, &mut info, 0) };
+        let Some(handle) = NonNull::new(raw) else {
             let error = unsafe { sf_strerror(ptr::null_mut()) };
-            SoundError::Open(if error.is_null() {
+            return Err(SoundError::Open(if error.is_null() {
                 String::new()
             } else {
                 unsafe { CStr::from_ptr(error).to_string_lossy().into_owned() }
-            })
-        })?;
+            }));
+        };
+        let file = SoundFile {
+            handle,
+            _file: file,
+        };
         if !(1..=64).contains(&info.channels)
             || !(1_000..=384_000).contains(&info.rate)
             || info.frames <= 0
@@ -98,7 +124,8 @@ impl SoundBuffer {
             .filter(|&count| count <= MAX_SAMPLES)
             .ok_or(SoundError::Format)?;
         let mut samples = vec![0.; size];
-        let frames = unsafe { sf_readf_float(file.0.as_ptr(), samples.as_mut_ptr(), info.frames) };
+        let frames =
+            unsafe { sf_readf_float(file.handle.as_ptr(), samples.as_mut_ptr(), info.frames) };
         if frames <= 0 || frames > info.frames {
             return Err(SoundError::Format);
         }
@@ -141,10 +168,24 @@ type Index = BTreeMap<String, BTreeMap<String, String>>;
 fn read_index(path: &Path) -> Option<Index> {
     let mut result = Index::new();
     let mut section = String::new();
-    if fs::metadata(path).ok()?.len() > 256 * 1024 {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_INDEX_BYTES {
         return None;
     }
-    for line in fs::read_to_string(path).ok()?.lines().map(str::trim) {
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    for line in text.lines().map(str::trim) {
         if let Some(name) = line
             .strip_prefix('[')
             .and_then(|line| line.strip_suffix(']'))
@@ -365,7 +406,11 @@ impl SoundPlayer {
             .chain(self.plugins.values())
             .map(|value| value.samples.len())
             .sum();
-        if total.saturating_sub(replaced) + audio.samples.len() > MAX_CACHE_SAMPLES {
+        if total
+            .saturating_sub(replaced)
+            .saturating_add(audio.samples.len())
+            > MAX_CACHE_SAMPLES
+        {
             return Err(SoundError::Capacity);
         }
         Ok(Rc::new(audio))
@@ -532,6 +577,47 @@ mod tests {
             find_theme_sound(dirs, "private", "../power"),
             ThemeSound::Missing
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_and_read_index_reject_fifos_and_decode_valid_wav() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("pipe.wav");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes())
+            .map_err(std::io::Error::other)?;
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            SoundBuffer::decode(&fifo),
+            Err(SoundError::Format)
+        ));
+        assert!(read_index(&fifo).is_none());
+
+        let wav = dir.path().join("tone.wav");
+        let mut data = Vec::new();
+        let samples = 4u32;
+        let data_bytes = samples * 2;
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        data.extend_from_slice(b"WAVE");
+        data.extend_from_slice(b"fmt ");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&8000u32.to_le_bytes());
+        data.extend_from_slice(&16000u32.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&16u16.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in [0i16, 16384, -16384, 0] {
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&wav, &data)?;
+        let decoded = SoundBuffer::decode(&wav).expect("valid wav");
+        assert_eq!(decoded.rate, 8000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.samples.len(), 4);
         Ok(())
     }
 }

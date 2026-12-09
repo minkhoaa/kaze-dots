@@ -42,7 +42,12 @@ pub fn slider(value: f32, min: f32, max: f32, step: f32) -> Widget {
     })
 }
 pub fn progress_bar(value: f32) -> Widget {
-    Widget::new(WidgetKind::Progress(value.clamp(0.0, 1.0)))
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Widget::new(WidgetKind::Progress(clamped))
 }
 pub fn text_input(value: impl Into<String>) -> Widget {
     Widget::new(WidgetKind::TextInput(value.into()))

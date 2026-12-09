@@ -24,7 +24,18 @@ pub fn normalize_notify_expire_timeout(expire_timeout: i32) -> i32 {
 }
 
 const MAX_LIVE: usize = 100;
+const MAX_QUEUED_EVENTS: usize = 4096;
+const MAX_FIELD_BYTES: usize = 1024;
+const MAX_BODY_BYTES: usize = 4096;
+const MAX_ACTION_BYTES: usize = 256;
 const INLINE_REPLY: &str = "inline-reply";
+
+fn truncate_utf8(value: &mut String, max_bytes: usize) {
+    if value.len() > max_bytes {
+        let end = value.floor_char_boundary(max_bytes);
+        value.truncate(end);
+    }
+}
 
 type Handler = Box<dyn FnMut(&str, &str)>;
 
@@ -72,6 +83,24 @@ impl NotificationManager {
     pub fn take_events(&mut self) -> Vec<NotificationEvent> {
         std::mem::take(&mut self.events)
     }
+
+    pub fn trim_idle(&mut self) {
+        self.events.clear();
+        self.events.shrink_to_fit();
+        self.live.shrink_to_fit();
+        self.history.entries.shrink_to_fit();
+        self.suppressed.shrink_to_fit();
+        self.pending.shrink_to_fit();
+        self.handlers.shrink_to_fit();
+    }
+
+    fn push_event(&mut self, event: NotificationEvent) {
+        if self.events.len() >= MAX_QUEUED_EVENTS {
+            let drop_count = MAX_QUEUED_EVENTS / 2;
+            self.events.drain(..drop_count);
+        }
+        self.events.push(event);
+    }
     pub fn set_filters(&mut self, filters: Vec<FilterRule>) {
         self.filters = NotificationFilters::new(filters);
     }
@@ -81,7 +110,7 @@ impl NotificationManager {
     pub fn set_dnd(&mut self, value: bool) {
         if self.dnd != value {
             self.dnd = value;
-            self.events.push(NotificationEvent::DndChanged(value));
+            self.push_event(NotificationEvent::DndChanged(value));
         }
     }
 
@@ -107,6 +136,8 @@ impl NotificationManager {
             self.history.next_id = id.wrapping_add(1).max(1);
             if !self.live.iter().any(|n| n.id == id)
                 && !self.suppressed.iter().any(|s| s.0 == id)
+                && !self.pending.contains_key(&id)
+                && !self.handlers.contains_key(&id)
                 && !self.history.entries.iter().any(|e| e.notification.id == id)
             {
                 return id;
@@ -142,9 +173,24 @@ impl NotificationManager {
         wall_ms: i64,
         forced_id: Option<u32>,
     ) -> u32 {
+        truncate_utf8(&mut request.app_name, MAX_FIELD_BYTES);
+        truncate_utf8(&mut request.summary, MAX_FIELD_BYTES);
+        truncate_utf8(&mut request.body, MAX_BODY_BYTES);
+        if let Some(category) = request.category.as_mut() {
+            truncate_utf8(category, MAX_FIELD_BYTES);
+        }
+        if let Some(icon) = request.icon.as_mut() {
+            truncate_utf8(icon, MAX_FIELD_BYTES);
+        }
+        if let Some(desktop_entry) = request.desktop_entry.as_mut() {
+            truncate_utf8(desktop_entry, MAX_FIELD_BYTES);
+        }
         request
             .actions
             .truncate((request.actions.len().min(12) / 2) * 2);
+        for item in &mut request.actions {
+            truncate_utf8(item, MAX_ACTION_BYTES);
+        }
         if request
             .image_data
             .as_mut()
@@ -209,7 +255,7 @@ impl NotificationManager {
         if !toast && !save {
             if let Some(index) = replace {
                 self.live.remove(index);
-                self.events.push(NotificationEvent::Closed {
+                self.push_event(NotificationEvent::Closed {
                     id: request.replaces_id,
                     reason: CloseReason::ClosedByCall,
                 });
@@ -303,15 +349,15 @@ impl NotificationManager {
         if let Some(i) = replace {
             self.live[i] = notification;
             if changed && show_toast {
-                self.events.push(NotificationEvent::Updated(id));
+                self.push_event(NotificationEvent::Updated(id));
             }
         } else {
             self.live.push_back(notification);
             if show_toast {
-                self.events.push(NotificationEvent::Added(id));
+                self.push_event(NotificationEvent::Added(id));
             }
             if play_sound {
-                self.events.push(NotificationEvent::PlaySound);
+                self.push_event(NotificationEvent::PlaySound);
             }
         }
         id
@@ -319,7 +365,7 @@ impl NotificationManager {
 
     fn touch_history(&mut self) {
         self.history.change_serial = self.history.change_serial.wrapping_add(1);
-        self.events.push(NotificationEvent::HistoryChanged);
+        self.push_event(NotificationEvent::HistoryChanged);
     }
 
     fn complete_pending(&mut self, id: u32, reason: CloseReason) -> bool {
@@ -328,8 +374,7 @@ impl NotificationManager {
         };
         self.handlers.remove(&id);
         if !sender.is_empty() {
-            self.events
-                .push(NotificationEvent::ExternalClose { id, reason, sender });
+            self.push_event(NotificationEvent::ExternalClose { id, reason, sender });
         }
         true
     }
@@ -400,7 +445,7 @@ impl NotificationManager {
             .position(|n| n.id == id)
             .and_then(|i| self.live.remove(i));
         if let Some(n) = live {
-            self.events.push(NotificationEvent::Closed { id, reason });
+            self.push_event(NotificationEvent::Closed { id, reason });
             if history.is_some()
                 && reason == CloseReason::Expired
                 && n.data
@@ -414,7 +459,7 @@ impl NotificationManager {
             } else {
                 self.handlers.remove(&id);
                 if n.data.origin == Origin::External {
-                    self.events.push(NotificationEvent::ExternalClose {
+                    self.push_event(NotificationEvent::ExternalClose {
                         id,
                         reason,
                         sender: n.data.sender,
@@ -472,7 +517,8 @@ impl NotificationManager {
         }
     }
 
-    pub fn update_body(&mut self, id: u32, body: String) -> bool {
+    pub fn update_body(&mut self, id: u32, mut body: String) -> bool {
+        truncate_utf8(&mut body, MAX_BODY_BYTES);
         let Some(n) = self
             .live
             .iter_mut()
@@ -490,7 +536,7 @@ impl NotificationManager {
             row.notification.data.body.clone_from(&n.data.body);
             self.touch_history();
         }
-        self.events.push(NotificationEvent::Updated(id));
+        self.push_event(NotificationEvent::Updated(id));
         true
     }
 
@@ -519,7 +565,7 @@ impl NotificationManager {
             return false;
         };
         if origin == Origin::External {
-            self.events.push(NotificationEvent::Action {
+            self.push_event(NotificationEvent::Action {
                 id,
                 key: key.into(),
                 token: token.into(),
@@ -541,7 +587,7 @@ impl NotificationManager {
         let Some((Origin::External, sender)) = self.invokable(id, INLINE_REPLY) else {
             return false;
         };
-        self.events.push(NotificationEvent::Reply {
+        self.push_event(NotificationEvent::Reply {
             id,
             text: text.into(),
             token: token.into(),
@@ -613,5 +659,41 @@ mod tests {
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].notification.data.summary, "Bob");
         Ok(())
+    }
+
+    #[test]
+    fn notification_churn_2500_cycles_remains_bounded_after_expiry_and_trim_idle() {
+        let mut manager = NotificationManager::default();
+        let start = Instant::now();
+        for idx in 0u32..2500 {
+            let now = start + Duration::from_millis(u64::from(idx) * 20);
+            let _ = manager.add_or_replace(
+                NotificationRequest {
+                    origin: Origin::External,
+                    app_name: "SoakApp".into(),
+                    summary: format!("Soak {idx}"),
+                    body: format!("Payload body {idx}"),
+                    sender: format!(":1.{}", idx % 64),
+                    timeout: 500,
+                    persist_in_history: true,
+                    ..Default::default()
+                },
+                now,
+                i64::from(idx) * 20,
+            );
+            if idx % 25 == 0 {
+                manager.expire(now + Duration::from_millis(600));
+            }
+        }
+        assert!(manager.events.len() <= MAX_QUEUED_EVENTS);
+        manager.expire(start + Duration::from_secs(3600));
+        manager.trim_idle();
+        assert!(manager.all().is_empty());
+        assert_eq!(manager.all().capacity(), 0);
+        assert!(manager.history().entries.len() <= MAX_HISTORY_ENTRIES);
+        assert!(manager.events.is_empty());
+        assert_eq!(manager.events.capacity(), 0);
+        assert!(manager.pending.is_empty());
+        assert!(manager.handlers.is_empty());
     }
 }

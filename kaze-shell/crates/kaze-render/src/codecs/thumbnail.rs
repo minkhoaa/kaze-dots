@@ -1,12 +1,19 @@
-use crate::codecs::{decode_image, CodecError};
+use crate::codecs::image_codec::open_regular_file_nonblocking;
+use crate::codecs::{decode_dynamic_image_oriented, decode_image, CodecError};
 use crate::core::Texture;
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+const MAX_THUMBNAIL_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_THUMBNAIL_DIM: u32 = 8192;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -90,7 +97,14 @@ impl ThumbnailService {
     }
 
     pub fn load_cached_thumbnail(cache_path: &Path) -> Option<Texture> {
-        let bytes = fs::read(cache_path).ok()?;
+        let file = open_regular_file_nonblocking(cache_path, MAX_THUMBNAIL_FILE_BYTES as u64)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_THUMBNAIL_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > MAX_THUMBNAIL_FILE_BYTES {
+            return None;
+        }
         decode_image(&bytes).ok()
     }
 
@@ -113,12 +127,32 @@ impl ThumbnailService {
         {
             return false;
         }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".thumb-{}-{seq}.tmp", std::process::id()));
-        if fs::write(&tmp_path, &encoded).is_err() {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".thumb-{}-{seq}.tmp", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+        }
+        let Some((tmp_path, mut file)) = created else {
+            return false;
+        };
+        if file.write_all(&encoded).is_err() {
+            drop(file);
             let _ = fs::remove_file(&tmp_path);
             return false;
         }
+        drop(file);
         if fs::rename(&tmp_path, cache_path).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return false;
@@ -127,6 +161,10 @@ impl ThumbnailService {
     }
 
     fn insert_mem(&mut self, id: u64, texture: Texture) {
+        if let Some(prev) = self.entries.remove(&id) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.pixels.len());
+            self.order.retain(|entry| *entry != id);
+        }
         let size = texture.pixels.len();
         if size <= self.capacity_bytes {
             while self.used_bytes.saturating_add(size) > self.capacity_bytes {
@@ -137,7 +175,7 @@ impl ThumbnailService {
                     self.used_bytes = self.used_bytes.saturating_sub(removed.pixels.len());
                 }
             }
-            self.used_bytes += size;
+            self.used_bytes = self.used_bytes.saturating_add(size);
             self.order.push_back(id);
             self.entries.insert(id, texture);
         }
@@ -166,7 +204,12 @@ impl ThumbnailService {
         if width == 0 || height == 0 {
             return Err(CodecError::InvalidDimensions);
         }
+        let width = width.min(MAX_THUMBNAIL_DIM);
+        let height = height.min(MAX_THUMBNAIL_DIM);
         let meta = fs::metadata(source_path).map_err(image::ImageError::IoError)?;
+        if !meta.is_file() {
+            return Err(CodecError::InvalidDimensions);
+        }
         let modified = meta
             .modified()
             .ok()
@@ -190,7 +233,8 @@ impl ThumbnailService {
             self.insert_mem(id, texture.clone());
             return Ok(texture);
         }
-        let source = image::open(source_path)?;
+        let source =
+            decode_dynamic_image_oriented(source_path).ok_or(CodecError::InvalidDimensions)?;
         let resized = source
             .resize_to_fill(width, height, image::imageops::FilterType::Triangle)
             .to_rgba8();
@@ -251,5 +295,30 @@ mod tests {
             ThumbnailService::disk_cache_path_in(&cache_dir, &source, 12, 12, true).expect("path2");
         assert_ne!(invalidated_path, disk_path);
         assert!(svc2.get_or_decode_cover(&source, 12, 12).is_err());
+    }
+
+    #[test]
+    fn duplicate_insert_keeps_used_bytes_exact_and_rejects_non_file() {
+        let mut svc = ThumbnailService::new(256);
+        let tex_a = Texture::new(4, 4, vec![1u8; 64]).expect("tex_a");
+        let tex_b = Texture::new(2, 2, vec![2u8; 16]).expect("tex_b");
+        svc.insert_mem(42, tex_a);
+        assert_eq!(svc.used_bytes(), 64);
+        svc.insert_mem(42, tex_b);
+        assert_eq!(svc.used_bytes(), 16);
+        assert_eq!(svc.len(), 1);
+        assert_eq!(svc.order.len(), 1);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(svc.get_or_decode_cover(dir.path(), 16, 16).is_err());
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("thumb.fifo");
+            let c_fifo =
+                std::ffi::CString::new(fifo.to_str().expect("fifo utf8")).expect("fifo cstring");
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(ThumbnailService::load_cached_thumbnail(&fifo).is_none());
+        }
     }
 }

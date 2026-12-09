@@ -15,7 +15,7 @@ use kaze_shell_bar::auto_hide::{
 use kaze_shell_bar::backdrop::{BackdropSurfaceModel, BACKDROP_NAMESPACE};
 use kaze_shell_bar::bar::Workspace;
 use kaze_shell_bar::bar_layout::ConfiguredBar;
-use kaze_shell_bar::corners::{concave_corner_scene, HotCornerEdge};
+use kaze_shell_bar::corners::{concave_corner_scene, solid_frame_strip_scene, HotCornerEdge};
 use kaze_shell_bar::dock::{
     Dock, DockApp, DockAppMeta, DockClickOutcome, DockContextMenuEntry, DockDesktopAction,
     DockDragState, DockState, DockWindowInfo,
@@ -156,6 +156,48 @@ use timer_notifications::*;
 
 pub use system_helpers::{load_desktop_entries, parse_hyprland_snapshot, read_battery_percentage};
 pub use wayland_loop::run_live_wayland_shell;
+
+pub(super) struct ScrubbedSecret(String);
+
+impl ScrubbedSecret {
+    pub(super) fn new(secret: String) -> Self {
+        Self(secret)
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(super) fn into_inner(mut self) -> String {
+        let vec = unsafe { self.0.as_mut_vec() };
+        for slot in vec.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for ScrubbedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScrubbedSecret([REDACTED])")
+    }
+}
+
+impl Drop for ScrubbedSecret {
+    fn drop(&mut self) {
+        let vec = unsafe { self.0.as_mut_vec() };
+        vec.clear();
+        for slot in vec.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone, Debug)]
 enum PendingAudioOp {
@@ -452,11 +494,11 @@ type EyedropperOverlayState = (
     Vec<(String, u64, u32, u32)>,
     bool,
 );
-type RegionOverlayState = (
-    kaze_capture::ScreenshotRegionOverlay,
-    Option<kaze_capture::ScreencopyImage>,
-    (i32, i32, u32, u32),
-);
+pub(super) struct RegionOverlayState {
+    pub(super) overlay: kaze_capture::ScreenshotRegionOverlay,
+    pub(super) backdrop: Option<kaze_render::core::Texture>,
+    pub(super) hovered_action: Option<kaze_capture::RegionOverlayAction>,
+}
 type WallpaperPaletteRx = std::sync::mpsc::Receiver<(
     String,
     ThemeStyle,
@@ -549,6 +591,7 @@ pub struct ShellGuiState {
     pub dock_visible: bool,
     pub locked: bool,
     pub lock_confirmed: bool,
+    pub lock_auth_generation: u64,
     pub active_workspace: i32,
     pub audio_volume: u8,
     pub audio_muted: bool,
@@ -654,6 +697,7 @@ pub struct ShellGuiState {
     pending_launcher_cache_clear: bool,
     pending_settings_patches: Vec<SettingsPatch>,
     pending_wallpaper_writes: Vec<(Option<String>, String)>,
+    pending_wallpaper_favorite_ops: Vec<(String, bool)>,
     pending_notification_ops: Vec<NotificationSyncOp>,
     pending_dbus_notif_closes: Vec<u32>,
     pending_workspace_switch: Option<String>,
@@ -726,6 +770,7 @@ pub struct ShellGuiState {
     clipboard_preview_scroll: f32,
     clipboard_cursor: usize,
     clipboard_paused: bool,
+    owned_clipboard_selection: Option<Option<String>>,
     clipboard_selected_classify: Option<ClipboardClassifyCache>,
     switcher_shortcut: WindowSwitcherShortcutState,
     switcher_scope: String,
@@ -746,7 +791,7 @@ pub struct ShellGuiState {
     polkit_prompt: String,
     polkit_authenticating: bool,
     polkit_agent_enabled: bool,
-    pending_lock_password: Option<String>,
+    pending_lock_password: Option<ScrubbedSecret>,
     lock_started_boottime_secs: Option<u64>,
     lock_grace_revoked: bool,
     lock_last_pointer_pos: Option<Point>,
@@ -774,8 +819,10 @@ pub struct ShellGuiState {
     pending_eyedropper_capture: bool,
     eyedropper_overlay: Option<EyedropperOverlayState>,
     pending_region_capture: bool,
+    pending_region_post_capture: Option<PendingRegionPostCapture>,
     pending_region_geom_tx: Option<std::sync::mpsc::Sender<String>>,
     region_overlay: Option<RegionOverlayState>,
+    screen_capture: ScreenCaptureCoordinator,
     last_region_rect: Option<kaze_capture::screenshot_geometry::LogicalRect>,
     pin_overlay: Option<PinOverlayState>,
     pin_trim_pending: bool,
@@ -999,10 +1046,6 @@ pub struct ShellGuiState {
     focus_grab_transition_grace_until: Option<Instant>,
 }
 
-fn theme_style_from_config(config: &kaze_config::config_types::Config) -> ThemeStyle {
-    LiveFeatures::resolve_theme_style(config)
-}
-
 fn theme_style_with_wallpaper(
     config: &kaze_config::config_types::Config,
     wallpaper_path: Option<&str>,
@@ -1055,7 +1098,7 @@ impl ShellGuiState {
             .and_then(|v| v.as_strings())
             .map(|s| s.to_vec())
             .unwrap_or_default();
-        let style = theme_style_from_config(&config);
+        let (style, initial_dark) = theme_style_with_wallpaper(&config, None);
         let bar_cfg = config.bars.first();
         let bar_visible = bar_cfg.is_none_or(|bar| bar.enabled);
         let bar_height = bar_cfg.map_or(38, |bar| bar.thickness.clamp(28, 72) as u32);
@@ -1076,6 +1119,25 @@ impl ShellGuiState {
             .unwrap_or_default();
         let initial_polkit_enabled = config.shell.polkit_agent;
         let setup_palette = config.theme.builtin_palette.clone();
+        let color_picker_state = parity_session::ColorPickerState {
+            theme: parity_session::control_theme_from_config(&config),
+            ..parity_session::ColorPickerState::default()
+        };
+        let mut wallpaper_panel = WallpaperPanel::new();
+        wallpaper_panel.fill_mode = config.wallpaper.fill_mode.as_str().to_owned();
+        let wallpaper_favorites: HashSet<String> = config_service
+            .as_ref()
+            .map(|service| {
+                service
+                    .wallpaper()
+                    .favorites
+                    .iter()
+                    .map(|fav| fav.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut wallpaper_shuffle_state = WallpaperShuffleState::default();
+        wallpaper_shuffle_state.favorites = wallpaper_favorites.clone();
         let mut state = Self {
             style,
             bar_visible,
@@ -1083,6 +1145,7 @@ impl ShellGuiState {
             dock_visible,
             locked: false,
             lock_confirmed: false,
+            lock_auth_generation: 0,
             active_workspace: 0,
             audio_volume: 0,
             audio_muted: false,
@@ -1103,7 +1166,7 @@ impl ShellGuiState {
                 ..CalendarPanel::default()
             },
             clipboard: ClipboardPanel::default(),
-            wallpaper_panel: WallpaperPanel::new(),
+            wallpaper_panel,
             osd: Osd::new(OsdKind::Volume, 0.5, Duration::ZERO),
             overview: Overview {
                 columns: 3,
@@ -1147,7 +1210,7 @@ impl ShellGuiState {
             nightlight_active: false,
             nightlight_temp_override: None,
             nightlight_forced: false,
-            dark_mode: true,
+            dark_mode: initial_dark,
             theme_initialized: false,
             settings_target_widget: None,
             workspace_alerts: Vec::new(),
@@ -1173,7 +1236,7 @@ impl ShellGuiState {
             hostname,
             wallpaper_sort_mode: 0,
             wallpaper_flatten: false,
-            wallpaper_favorites: HashSet::new(),
+            wallpaper_favorites,
             wallpaper_favorites_only: false,
             wallpaper_keyboard_selected: false,
             monitor_w: 1920,
@@ -1202,6 +1265,7 @@ impl ShellGuiState {
             pending_launcher_cache_clear: false,
             pending_settings_patches: Vec::new(),
             pending_wallpaper_writes: Vec::new(),
+            pending_wallpaper_favorite_ops: Vec::new(),
             pending_notification_ops: Vec::new(),
             pending_dbus_notif_closes: Vec::new(),
             pending_workspace_switch: None,
@@ -1274,6 +1338,7 @@ impl ShellGuiState {
             clipboard_preview_scroll: 0.0,
             clipboard_cursor: 0,
             clipboard_paused: false,
+            owned_clipboard_selection: None,
             clipboard_selected_classify: None,
             switcher_shortcut: WindowSwitcherShortcutState::default(),
             switcher_scope: "all".to_owned(),
@@ -1306,7 +1371,7 @@ impl ShellGuiState {
             settings_expanded_groups: None,
             pending_settings_clears: Vec::new(),
             pending_toplevel_move: false,
-            color_picker_state: parity_session::ColorPickerState::default(),
+            color_picker_state,
             settings_menu_open: false,
             settings_subview: 0,
             settings_search_input: TextInput::new(""),
@@ -1322,8 +1387,10 @@ impl ShellGuiState {
             pending_eyedropper_capture: false,
             eyedropper_overlay: None,
             pending_region_capture: false,
+            pending_region_post_capture: None,
             pending_region_geom_tx: None,
             region_overlay: None,
+            screen_capture: ScreenCaptureCoordinator::new(),
             last_region_rect: None,
             pin_overlay: None,
             pin_trim_pending: false,
@@ -1530,7 +1597,7 @@ impl ShellGuiState {
             wallpaper_target_monitor: "ALL".to_owned(),
             wallpaper_subdir: None,
             wallpaper_dirs: HashSet::new(),
-            wallpaper_shuffle_state: WallpaperShuffleState::default(),
+            wallpaper_shuffle_state,
             switcher_grid_row: 0,
             workspace_outputs: HashMap::new(),
             launcher_context_menu_index: None,
@@ -1777,6 +1844,9 @@ impl ShellGuiState {
         for out in self.output_sizes.keys().cloned().collect::<Vec<_>>() {
             self.mark_dirty(&format!("kaze-lockscreen:{out}"));
         }
+        for out in self.lock_output_sizes.keys().cloned().collect::<Vec<_>>() {
+            self.mark_dirty(&format!("kaze-lockscreen:{out}"));
+        }
     }
 
     fn mark_desktop_widgets_dirty(&mut self) {
@@ -1899,11 +1969,13 @@ impl ShellGuiState {
                     }
                     LiveBackendEvent::TrayChanged(items) => {
                         self.tray_items = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayItemsChanged(items) => {
                         self.tray_items = items.iter().map(|i| i.id.clone()).collect();
                         self.tray_meta = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayMenuLoaded {
@@ -1954,6 +2026,7 @@ impl ShellGuiState {
             }
             if manager_mutated {
                 self.sync_notifications_from_backend(services);
+                let _ = services.notifications.take_events();
             }
         } else {
             for event in events {
@@ -1996,11 +2069,13 @@ impl ShellGuiState {
                     }
                     LiveBackendEvent::TrayChanged(items) => {
                         self.tray_items = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayItemsChanged(items) => {
                         self.tray_items = items.iter().map(|i| i.id.clone()).collect();
                         self.tray_meta = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayMenuLoaded {
@@ -2061,9 +2136,27 @@ impl ShellGuiState {
     ) {
         let wallpaper_writes = std::mem::take(&mut self.pending_wallpaper_writes);
         for (connector, wp_path) in wallpaper_writes {
-            let _ = services
+            if let Err(err) = services
                 .config
-                .set_wallpaper_path(connector.as_deref(), &wp_path);
+                .set_wallpaper_path(connector.as_deref(), &wp_path)
+            {
+                eprintln!("[kaze-shell] failed to persist wallpaper path '{wp_path}': {err}");
+            }
+        }
+        let favorite_ops = std::mem::take(&mut self.pending_wallpaper_favorite_ops);
+        if !favorite_ops.is_empty() {
+            for (path, added) in favorite_ops {
+                let res = if added {
+                    services.config.add_wallpaper_favorite(&path, None)
+                } else {
+                    services.config.remove_wallpaper_favorite(&path)
+                };
+                if let Err(err) = res {
+                    eprintln!("[kaze-shell] failed to persist wallpaper favorite '{path}': {err}");
+                }
+            }
+            self.sync_wallpaper_favorites(services.config.wallpaper());
+            self.settings_overridden_paths = services.config.overridden_paths();
         }
         let patches = std::mem::take(&mut self.pending_settings_patches);
         let clears = std::mem::take(&mut self.pending_settings_clears);
@@ -2074,8 +2167,18 @@ impl ShellGuiState {
                     .split('.')
                     .filter(|segment| !segment.is_empty())
                     .collect();
-                if !segments.is_empty() && services.config.clear_override(&segments).is_ok() {
-                    applied = true;
+                if segments.is_empty() {
+                    continue;
+                }
+                match services.config.clear_override(&segments) {
+                    Ok(changed) => {
+                        if changed {
+                            applied = true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[kaze-shell] failed to clear setting override '{path}': {err}");
+                    }
                 }
             }
             for patch in patches {
@@ -2087,9 +2190,25 @@ impl ShellGuiState {
                 if segments.is_empty() {
                     continue;
                 }
-                if let Some(value) = json_to_toml(&patch.value) {
-                    if services.config.set_override(&segments, value).is_ok() {
-                        applied = true;
+                match json_to_toml(&patch.value) {
+                    Some(value) => match services.config.set_override(&segments, value) {
+                        Ok(changed) => {
+                            if changed {
+                                applied = true;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[kaze-shell] failed to persist setting override '{}': {err}",
+                                patch.path
+                            );
+                        }
+                    },
+                    None => {
+                        eprintln!(
+                            "[kaze-shell] skipped unsupported setting override value for '{}'",
+                            patch.path
+                        );
                     }
                 }
             }
@@ -2103,6 +2222,7 @@ impl ShellGuiState {
                         .to_owned(),
                 )
                 .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+                self.sync_wallpaper_favorites(services.config.wallpaper());
                 self.apply_config(services.config.config().clone(), wallpaper);
             }
         }
@@ -2110,20 +2230,6 @@ impl ShellGuiState {
             self.pending_mark_setup_complete = false;
             let _ = services.config.mark_setup_wizard_completed();
             mark_setup_complete();
-        }
-        if self.pending_config_reload {
-            self.pending_config_reload = false;
-            services.reconfigure_storage_key_provider();
-            let wallpaper = Some(
-                services
-                    .config
-                    .wallpaper()
-                    .default_wallpaper_path(None)
-                    .to_owned(),
-            )
-            .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
-            self.settings_overridden_paths = services.config.overridden_paths();
-            self.apply_config(services.config.config().clone(), wallpaper);
         }
         let problem_text = services.config.problem().map(|p| p.to_string());
         if problem_text != self.last_config_problem {
@@ -2141,7 +2247,7 @@ impl ShellGuiState {
         }
         self.sync_notifications_from_config(services);
         let pending_actions = std::mem::take(&mut self.pending_notif_actions);
-        if !pending_actions.is_empty() {
+        if !self.locked && !pending_actions.is_empty() {
             if let (Some(map), Some(live)) = (dbus_to_mgr.as_deref(), live_backends) {
                 for (mgr_id, action_key, reply_text, token) in pending_actions {
                     if let Some((&dbus_id, _)) = map.iter().find(|(_, &m)| m == mgr_id) {
@@ -2198,19 +2304,42 @@ impl ShellGuiState {
                 }
             }
             self.sync_notifications_from_backend(services);
+            let _ = services.notifications.take_events();
         }
         if std::mem::take(&mut self.pending_save_encrypted_notifications) {
             let _ = services.save_encrypted_notification_history();
         }
     }
 
+    pub(super) fn trim_idle_state(&mut self) {
+        self.pin_trim_pending = false;
+        self.last_panel_scene = None;
+        self.last_panel_spec = None;
+        self.last_panel_hits.clear();
+        self.last_panel_hits.shrink_to_fit();
+        self.last_wallpaper_scene = None;
+        self.clipboard_tex_cache.clear();
+        self.clipboard_tex_cache.shrink_to_fit();
+        self.clipboard_tex_order.clear();
+        self.clipboard_tex_order.shrink_to_fit();
+        self.async_tex_cache.clear();
+        self.switcher_thumbnails.clear();
+        self.switcher_thumbnails.shrink_to_fit();
+        self.notification_history.shrink_to_fit();
+        self.notifications.items.shrink_to_fit();
+        self.cc_expanded_notifications.shrink_to_fit();
+        self.toast_paused_remaining.shrink_to_fit();
+        self.clipboard.entries.shrink_to_fit();
+        self.clipboard_meta.shrink_to_fit();
+    }
+
     fn has_pending_backend_work(&self) -> bool {
         self.pending_save_encrypted_notifications
             || !self.pending_wallpaper_writes.is_empty()
+            || !self.pending_wallpaper_favorite_ops.is_empty()
             || !self.pending_settings_patches.is_empty()
             || !self.pending_settings_clears.is_empty()
             || self.pending_mark_setup_complete
-            || self.pending_config_reload
             || !self.pending_notification_ops.is_empty()
             || !self.pending_notif_actions.is_empty()
     }
@@ -2474,6 +2603,7 @@ impl ShellGuiState {
 
     fn enqueue_copy_text(&mut self, text: String) {
         if self.live_mode {
+            self.owned_clipboard_selection = Some(Some(text.clone()));
             spawn_detached_wl_copy_text(text.clone());
         }
         self.pending_clipboard_ops
@@ -2529,6 +2659,9 @@ impl ShellGuiState {
                 );
             }
             CaptureJobResult::PinPngCopied(png) => {
+                if self.live_mode {
+                    self.owned_clipboard_selection = Some(None);
+                }
                 self.pending_clipboard_ops
                     .push(PendingClipboardOp::CopyImagePng(png.clone()));
                 if self.live_mode {
@@ -2677,6 +2810,12 @@ impl ShellGuiState {
                 let max = self.vm_hub_max_scroll();
                 self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
                 self.mark_panel_dirty();
+            }
+            CaptureJobResult::ScreenCaptureReady {
+                generation,
+                payload,
+            } => {
+                self.apply_screen_capture_result(generation, payload);
             }
         }
     }
@@ -2973,33 +3112,41 @@ impl ShellGuiState {
     }
 
     pub fn flush_compositor(&mut self, compositor: &mut LiveCompositor) {
-        if let Some(target) = self.pending_workspace_switch.take() {
-            let _ = compositor.switch_workspace(&target);
-            compositor.refresh();
-            self.sync_from_compositor(compositor);
-        }
-        if let Some(window_id) = self.pending_focus_window.take() {
-            let _ = compositor.focus_window(&window_id);
-            compositor.refresh();
-            self.sync_from_compositor(compositor);
-        }
-        if let Some(window_id) = self.pending_minimize_window.take() {
-            let _ = compositor.minimize_window(&window_id);
-            compositor.refresh();
-            self.sync_from_compositor(compositor);
-        }
-        let mut closed_any = false;
-        if let Some(window_id) = self.pending_close_window.take() {
-            let _ = compositor.close_window(&window_id);
-            closed_any = true;
-        }
-        for window_id in std::mem::take(&mut self.pending_close_windows) {
-            let _ = compositor.close_window(&window_id);
-            closed_any = true;
-        }
-        if closed_any {
-            compositor.refresh();
-            self.sync_from_compositor(compositor);
+        if self.locked {
+            self.pending_workspace_switch = None;
+            self.pending_focus_window = None;
+            self.pending_minimize_window = None;
+            self.pending_close_window = None;
+            self.pending_close_windows.clear();
+        } else {
+            if let Some(target) = self.pending_workspace_switch.take() {
+                let _ = compositor.switch_workspace(&target);
+                compositor.refresh();
+                self.sync_from_compositor(compositor);
+            }
+            if let Some(window_id) = self.pending_focus_window.take() {
+                let _ = compositor.focus_window(&window_id);
+                compositor.refresh();
+                self.sync_from_compositor(compositor);
+            }
+            if let Some(window_id) = self.pending_minimize_window.take() {
+                let _ = compositor.minimize_window(&window_id);
+                compositor.refresh();
+                self.sync_from_compositor(compositor);
+            }
+            let mut closed_any = false;
+            if let Some(window_id) = self.pending_close_window.take() {
+                let _ = compositor.close_window(&window_id);
+                closed_any = true;
+            }
+            for window_id in std::mem::take(&mut self.pending_close_windows) {
+                let _ = compositor.close_window(&window_id);
+                closed_any = true;
+            }
+            if closed_any {
+                compositor.refresh();
+                self.sync_from_compositor(compositor);
+            }
         }
         if self.pending_layout_cycle {
             self.pending_layout_cycle = false;
@@ -3198,7 +3345,9 @@ impl ShellGuiState {
             }
         }
         if let Some((provider_id, item_id)) = self.pending_dmenu_activate.take() {
-            let _ = features.activate_dmenu_result(&provider_id, &item_id);
+            if !self.locked {
+                let _ = features.activate_dmenu_result(&provider_id, &item_id);
+            }
         }
         if let Some((provider, id)) = self.pending_usage_record.take() {
             let _ = self.launcher_usage.record(&provider, &id);
@@ -3272,8 +3421,12 @@ impl ShellGuiState {
             self.sync_launcher_from_config();
             self.mark_panel_dirty();
         }
-        for cmd in std::mem::take(&mut self.pending_bar_exec_commands) {
-            let _ = crate::live_features::spawn_detached_shell_command(&cmd);
+        if self.locked {
+            self.pending_bar_exec_commands.clear();
+        } else {
+            for cmd in std::mem::take(&mut self.pending_bar_exec_commands) {
+                let _ = crate::live_features::spawn_detached_shell_command(&cmd);
+            }
         }
         if let Some((generated, dark)) = self.pending_theme_templates.take() {
             features.sync_theme(&self.settings.config, self.wallpaper_path.as_deref());
@@ -3381,28 +3534,31 @@ impl ShellGuiState {
         self.resolve_needed_icons(backends);
         if let Some(mode) = self.pending_screenshot.take() {
             let delay_ms = std::mem::take(&mut self.pending_screenshot_delay_ms);
-            let cfg_snap = self.settings.config.clone();
-            let tx = self.capture_job_tx.clone();
-            let wakeup = self.wallpaper_scan_wakeup.clone();
-            let _ = std::thread::Builder::new()
-                .name("kaze-screenshot".to_owned())
-                .spawn(move || {
-                    if delay_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(delay_ms));
-                    }
-                    let res =
-                        LiveFeatures::take_screenshot_with_config(&cfg_snap, &mode).map(|path| {
-                            if path.as_os_str().is_empty() {
-                                "Copied screenshot to clipboard.".to_owned()
-                            } else {
-                                path.display().to_string()
-                            }
-                        });
-                    let _ = tx.send(CaptureJobResult::RegionSaved(res));
-                    if let Some(wake) = wakeup {
-                        wake();
-                    }
-                });
+            if !self.locked {
+                let cfg_snap = self.settings.config.clone();
+                let tx = self.capture_job_tx.clone();
+                let wakeup = self.wallpaper_scan_wakeup.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kaze-screenshot".to_owned())
+                    .spawn(move || {
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        let res = LiveFeatures::take_screenshot_with_config(&cfg_snap, &mode).map(
+                            |path| {
+                                if path.as_os_str().is_empty() {
+                                    "Copied screenshot to clipboard.".to_owned()
+                                } else {
+                                    path.display().to_string()
+                                }
+                            },
+                        );
+                        let _ = tx.send(CaptureJobResult::RegionSaved(res));
+                        if let Some(wake) = wakeup {
+                            wake();
+                        }
+                    });
+            }
         }
     }
 
@@ -3490,6 +3646,7 @@ impl ShellGuiState {
             media_playing: self.media_playing,
             keyboard_layout: (!self.keyboard_layout.is_empty())
                 .then_some(self.keyboard_layout.as_str()),
+            theme: parity_session::control_theme_from_config(&self.settings.config),
             ..LockscreenParity::default()
         }
     }
@@ -3498,19 +3655,106 @@ impl ShellGuiState {
         if !self.settings.config.lockscreen.enabled {
             return false;
         }
+        let was_locked = self.locked;
         self.locked = true;
-        self.lockscreen.reset_for_lock();
-        self.lock_started_boottime_secs = Some(live_session::clock_boottime_secs());
-        self.lock_grace_revoked = from_suspend;
-        self.lock_last_pointer_pos = None;
-        self.pending_lock_password = None;
-        self.close_panel_and_sync();
-        if self.active_tray_menu.is_some() {
-            self.close_tray_menu();
+        if from_suspend {
+            self.lock_grace_revoked = true;
+            self.lock_started_boottime_secs = None;
+        } else if !was_locked {
+            self.lock_grace_revoked = false;
+            self.lock_started_boottime_secs = Some(live_session::clock_boottime_secs());
         }
+        if !was_locked || from_suspend {
+            self.lock_auth_generation = self.lock_auth_generation.wrapping_add(1);
+            self.lockscreen.reset_for_lock();
+            self.lock_last_pointer_pos = None;
+            drop(self.pending_lock_password.take());
+        }
+        let had_dmenu = self.dmenu_active || self.dmenu_finished.is_some();
+        self.hot_corner_armed = None;
+        self.hot_corner_triggered = None;
+        self.dock_drag_press = None;
+        self.pending_bar_exec_commands.clear();
+        self.pending_dmenu_activate = None;
+        self.pending_launcher_query = None;
+        self.pending_screenshot = None;
+        self.pending_screenshot_delay_ms = 0;
+        self.pending_toplevel_move = false;
+        self.pending_eyedropper_capture = false;
+        self.pending_region_capture = false;
+        self.pending_region_post_capture = None;
+        self.pending_annotation_capture = false;
+        self.pending_switcher_capture = false;
+        self.pending_clipboard_auto_paste = false;
+        self.pending_blocking_session = None;
+        self.pending_workspace_switch = None;
+        self.pending_focus_window = None;
+        self.pending_minimize_window = None;
+        self.pending_close_window = None;
+        self.pending_close_windows.clear();
+        self.pending_notif_actions.clear();
+        self.pending_tray_commands
+            .retain(|cmd| matches!(cmd, LiveTrayCommand::CloseMenu { .. }));
+        self.desktop_widgets.set_edit_mode(false);
+        self.lockscreen_widgets_editing = false;
+        self.toast_reply_state = None;
+        self.hovered_toast_id = None;
+        self.toast_paused_remaining.clear();
+        self.pressed_target = None;
+        self.panel_slider = None;
+        self.active_scrollbar = None;
+        self.panel_hover = None;
+        self.slider_dirty_pending = false;
+        self.settings_focus = None;
+        self.settings_preedit.clear();
+        self.clipboard_preedit.clear();
+        self.color_picker_state.focused_field = None;
+        self.color_picker_state.dragging = None;
+        self.vm_hub_armed_delete = None;
+        self.vm_hub_armed_snap_delete = None;
+        self.panel_keyboard_relax_at = None;
+        self.panel_keyboard_relaxed = false;
+        self.focus_grab_transition_grace_until = None;
+        self.switcher_shortcut.reset();
+        self.bar_hover_by_output.clear();
+        self.dock_hover_by_output.clear();
+        self.bar_scroll_accum.clear();
+        if let Some(pin) = self.pin_overlay.as_mut() {
+            pin.drag_grab = None;
+            pin.pending_drag_pos = None;
+            pin.hovered = false;
+            pin.hover_btn = None;
+        }
+        self.clear_tooltip();
+        self.tooltip_from_dock = false;
+        self.tooltip_output = None;
+        self.close_active_panel_with_cleanup();
+        if had_dmenu {
+            self.dmenu_finished = Some(None);
+        }
+        self.plugin_layer_title.clear();
+        self.dmenu_active = false;
+        self.last_bar_exec_command = None;
+        self.last_bar_exec_anchor = None;
+        self.suppress_bar_exec_dmenu_until = None;
+        self.close_tray_menu();
         self.cancel_polkit_if_inactive();
-        self.dirty = true;
+        self.mark_all_dirty();
         true
+    }
+
+    fn finish_unlock_cleanup(&mut self) {
+        self.locked = false;
+        self.lock_confirmed = false;
+        self.lock_started_boottime_secs = None;
+        self.lock_grace_revoked = false;
+        self.lock_last_pointer_pos = None;
+        self.pending_suspend_after_lock = false;
+        self.lockscreen_widgets_editing = false;
+        drop(self.pending_lock_password.take());
+        self.lock_auth_generation = self.lock_auth_generation.wrapping_add(1);
+        self.lockscreen.reset_for_lock();
+        self.mark_all_dirty();
     }
 
     fn run_session_action(&mut self, sa: SessionAction) -> Result<(), String> {
@@ -3572,6 +3816,12 @@ impl ShellGuiState {
     }
 
     fn tick_session_countdown(&mut self, now: Instant) -> bool {
+        if self.locked {
+            self.session_countdown = None;
+            self.session_pending_entry = None;
+            self.session_menu.cancel_confirmation();
+            return false;
+        }
         let Some((idx, deadline, _)) = self.session_countdown else {
             return false;
         };
@@ -3600,6 +3850,10 @@ impl ShellGuiState {
     }
 
     fn update_tooltip_candidate(&mut self, target: Option<(String, Rect)>, from_dock: bool) {
+        if self.locked {
+            self.clear_tooltip();
+            return;
+        }
         match target {
             Some((text, rect)) if !text.is_empty() => {
                 self.tooltip_from_dock = from_dock;
@@ -3634,6 +3888,10 @@ impl ShellGuiState {
     }
 
     fn tick_tooltip(&mut self, now: Instant) -> bool {
+        if self.locked {
+            self.clear_tooltip();
+            return false;
+        }
         if let Some(hide_at) = self.tooltip_hide_deadline {
             if now >= hide_at {
                 self.clear_tooltip();
@@ -3810,6 +4068,9 @@ impl ShellGuiState {
         if prev == curr.as_ref() {
             return;
         }
+        if curr.is_some() {
+            self.cancel_pending_screen_capture();
+        }
         if curr.is_some() && self.active_tray_menu.is_some() {
             self.close_tray_menu();
         }
@@ -3865,12 +4126,16 @@ impl ShellGuiState {
             self.cc_sidebar_scroll = 0.0;
             self.control_center.active_tab = ControlCenterTab::Home;
             self.control_center.focused_hit = None;
+            self.cc_keyboard_focused_hit = None;
             self.cc_audio_menu = None;
-            self.cc_network_prompt = None;
-            self.cc_bluetooth_pairing = None;
+            self.cancel_pending_network_and_bluetooth_prompts();
             self.cc_reply_state = None;
             self.proc_prev_ticks.clear();
             self.proc_prev_total_ticks = 0;
+        }
+        if prev == Some(&PanelId::Notifications) && curr != Some(PanelId::Notifications) {
+            self.cancel_pending_network_and_bluetooth_prompts();
+            self.cc_reply_state = None;
         }
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();
@@ -3942,6 +4207,21 @@ impl ShellGuiState {
             self.session_pending_entry = None;
             self.session_menu.cancel_confirmation();
             self.session_keyboard_selected = false;
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "polkit")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "polkit")
+        {
+            if let Some(cookie) = self.polkit_cookie.take() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::CancelPolkit { cookie });
+            }
+            self.polkit_authenticating = false;
+            self.polkit.set_password("");
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "settings")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "settings")
+        {
+            self.avatar_file_dialog = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "color-picker") {
             self.color_picker_state.focused_field = None;
@@ -4055,20 +4335,59 @@ impl ShellGuiState {
             Some(id) if id == "kaze-lockscreen" || id.starts_with("kaze-lockscreen:") => {
                 CursorShape::Text
             }
-            Some("kaze-panel") => match self.panel_hover.as_deref() {
-                Some("header-drag") => CursorShape::Grab,
-                Some("canvas") => CursorShape::Crosshair,
-                Some(id)
-                    if matches!(id, "search" | "input" | "filter" | "password" | "hex")
-                        || id.starts_with("text:") =>
-                {
-                    CursorShape::Text
+            Some(id)
+                if id.starts_with("kaze-region-capture:") || id.starts_with("kaze-eyedropper:") =>
+            {
+                CursorShape::Crosshair
+            }
+            Some("kaze-panel") => {
+                let active = self.panel_manager.active();
+                if matches!(
+                    active,
+                    Some(PanelId::Custom(name)) if name == "region-capture" || name == "eyedropper"
+                ) {
+                    return CursorShape::Crosshair;
                 }
-                Some(_) => CursorShape::Pointer,
-                None => CursorShape::Default,
-            },
+                match self.panel_hover.as_deref() {
+                    Some("header-drag") => CursorShape::Grab,
+                    Some("canvas") => CursorShape::Crosshair,
+                    Some(id)
+                        if matches!(id, "search" | "input" | "filter" | "password" | "hex")
+                            || id.starts_with("text:") =>
+                    {
+                        CursorShape::Text
+                    }
+                    Some(_) => CursorShape::Pointer,
+                    None if matches!(active, Some(PanelId::Custom(name)) if name == "annotate") => {
+                        CursorShape::Crosshair
+                    }
+                    None => CursorShape::Default,
+                }
+            }
             _ => CursorShape::Default,
         }
+    }
+
+    pub(super) fn effective_theme_mode_dark(&self) -> bool {
+        if self.settings.config.theme.shell_mode
+            == kaze_config::config_types::ShellThemeMode::Follow
+        {
+            self.dark_mode
+        } else {
+            LiveFeatures::resolve_app_theme_dark(&self.settings.config)
+        }
+    }
+
+    pub(super) fn sync_wallpaper_favorites(
+        &mut self,
+        wallpaper: &kaze_config::config_overrides::WallpaperState,
+    ) {
+        self.wallpaper_favorites = wallpaper
+            .favorites
+            .iter()
+            .map(|fav| fav.path.clone())
+            .collect();
+        self.wallpaper_shuffle_state.favorites = self.wallpaper_favorites.clone();
     }
 
     fn apply_config(
@@ -4077,30 +4396,44 @@ impl ShellGuiState {
         wallpaper_path: Option<String>,
     ) {
         let bar_cfg = config.bars.first();
+        let prev_wallpaper = self.wallpaper_path.clone();
         if wallpaper_path.is_some() {
             self.wallpaper_path = wallpaper_path;
         }
         let prev_dark = self.dark_mode;
-        let (next_style, resolved_dark) =
-            theme_style_with_wallpaper(&config, self.wallpaper_path.as_deref());
+        let prev_app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
+        let app_dark = LiveFeatures::resolve_app_theme_dark(&config);
+        let (next_style, generated, resolved_dark) =
+            LiveFeatures::resolve_theme_style_with_wallpaper(
+                &config,
+                self.wallpaper_path.as_deref(),
+            );
+        let theme_changed = self.settings.config.theme != config.theme
+            || self.settings.config.accessibility.high_contrast
+                != config.accessibility.high_contrast
+            || app_dark != prev_app_dark
+            || resolved_dark != prev_dark
+            || (config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper
+                && self.wallpaper_path != prev_wallpaper);
         self.style = next_style;
         self.dark_mode = resolved_dark;
         let was_theme_initialized = self.theme_initialized;
         self.theme_initialized = true;
-        if self.live_mode && was_theme_initialized && resolved_dark != prev_dark {
-            LiveFeatures::sync_color_scheme_async(&config, resolved_dark);
-            self.pending_hooks.push((
-                kaze_hooks::HookKind::ThemeModeChanged,
-                vec![(
-                    "KAZE_SHELL_THEME_MODE".to_owned(),
-                    if resolved_dark { "dark" } else { "light" }.to_owned(),
-                )],
-            ));
-        }
-        if was_theme_initialized {
+        if was_theme_initialized && theme_changed {
+            self.trigger_theme_templates(generated, app_dark);
+            if self.live_mode && app_dark != prev_app_dark {
+                self.pending_hooks.push((
+                    kaze_hooks::HookKind::ThemeModeChanged,
+                    vec![(
+                        "KAZE_SHELL_THEME_MODE".to_owned(),
+                        if app_dark { "dark" } else { "light" }.to_owned(),
+                    )],
+                ));
+            }
             self.pending_hooks
                 .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
         }
+        self.wallpaper_panel.fill_mode = config.wallpaper.fill_mode.as_str().to_owned();
         self.nightlight_active = config.nightlight.enabled;
         self.nightlight_forced = config.nightlight.force;
         self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
@@ -4164,6 +4497,11 @@ impl ShellGuiState {
                 config.lockscreen.enabled && config.lockscreen.lock_before_suspend,
             ));
         self.settings.config = config;
+        self.color_picker_state.theme =
+            parity_session::control_theme_from_config(&self.settings.config);
+        if theme_changed && !self.theme_hub_palettes.is_empty() {
+            self.populate_theme_hub();
+        }
         self.sync_launcher_from_config();
         self.sync_desktop_widgets_from_config();
         self.mark_all_dirty();
@@ -4245,6 +4583,11 @@ impl ShellGuiState {
     }
 
     fn trigger_hot_corner(&mut self, edge: HotCornerEdge) {
+        if self.locked {
+            self.hot_corner_armed = None;
+            self.hot_corner_triggered = None;
+            return;
+        }
         let cfg = self.hot_corner_config(edge).clone();
         let action = cfg.action.trim().to_ascii_lowercase();
         if action.is_empty() || action == "none" {
@@ -4293,6 +4636,11 @@ impl ShellGuiState {
     }
 
     fn tick_hot_corners(&mut self, now: Instant) {
+        if self.locked {
+            self.hot_corner_armed = None;
+            self.hot_corner_triggered = None;
+            return;
+        }
         if let Some((edge, deadline)) = self.hot_corner_armed {
             if now >= deadline {
                 self.trigger_hot_corner(edge);
@@ -4304,6 +4652,7 @@ impl ShellGuiState {
         if let Ok(service) = ConfigService::with_watch(ConfigPaths::from_environment(), false) {
             let wallpaper = Some(service.wallpaper().default_wallpaper_path(None).to_owned())
                 .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+            self.sync_wallpaper_favorites(service.wallpaper());
             self.apply_config(service.config().clone(), wallpaper);
         }
     }
@@ -4785,9 +5134,10 @@ impl ShellGuiState {
         } else {
             let (style, generated, dark) =
                 LiveFeatures::resolve_theme_style_with_wallpaper(&self.settings.config, Some(path));
+            let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
             self.style = style;
             self.dark_mode = dark;
-            self.trigger_theme_templates(generated, dark);
+            self.trigger_theme_templates(generated, app_dark);
         }
     }
 
@@ -4861,6 +5211,9 @@ impl ShellGuiState {
         page: Option<&str>,
         anchor: Option<(f32, f32)>,
     ) {
+        if self.locked {
+            return;
+        }
         if self.active_tray_menu.is_some() {
             self.close_tray_menu();
         }
@@ -4992,6 +5345,27 @@ impl ShellGuiState {
                 _ => {}
             }
             self.finalize_panel_open_anchor(&id, prev_active.as_ref(), prev_anchor, anchor);
+        }
+    }
+
+    fn cancel_pending_network_and_bluetooth_prompts(&mut self) {
+        if let Some(prompt) = self.cc_network_prompt.take() {
+            if !prompt.id.is_empty() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::RespondNetworkSecret {
+                        id: prompt.id,
+                        username: String::new(),
+                        password: None,
+                    });
+            }
+        }
+        if let Some(pair) = self.cc_bluetooth_pairing.take() {
+            self.pending_media_net
+                .push(LiveMediaNetCommand::RespondBluetoothPairing {
+                    id: pair.id,
+                    accepted: false,
+                    response: String::new(),
+                });
         }
     }
 
@@ -5142,5 +5516,307 @@ impl ShellGuiState {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod p0_lockscreen_hardening_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static SESSION_RUNNER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn spy_session_runner(_action: SessionAction) -> Result<(), String> {
+        SESSION_RUNNER_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[test]
+    fn begin_lock_clears_transient_overlays_menus_drags_replies_edits_and_countdowns() {
+        let mut state = ShellGuiState::new();
+        let now = Instant::now();
+        let initial_gen = state.lock_auth_generation;
+
+        state.panel_manager.open(PanelId::Launcher);
+        state.hot_corner_armed = Some((HotCornerEdge::TopLeft, now + Duration::from_secs(1)));
+        state.hot_corner_triggered = Some(HotCornerEdge::TopRight);
+        state.dock_drag_press = Some(DockDragPress {
+            surface_id: "kaze-dock".to_owned(),
+            output_key: "__primary__".to_owned(),
+            app_index: 0,
+            start_pos: Point { x: 10.0, y: 10.0 },
+            hold_deadline: now + Duration::from_millis(200),
+            active: None,
+        });
+        state
+            .pending_bar_exec_commands
+            .push("kaze-display --menu".to_owned());
+        state.dock_context_menu = Some((
+            "app.desktop".to_owned(),
+            vec![DockContextMenuEntry {
+                id: kaze_shell_bar::dock::DockMenuEntryId::CloseWindow("win-1".to_owned()),
+                label: "Close".to_owned(),
+                icon: None,
+                enabled: true,
+            }],
+        ));
+        state.active_tray_menu = Some(ActiveTrayMenu {
+            item_id: "__tray_drawer__".to_owned(),
+            menu_path: String::new(),
+            anchor_x: 10,
+            anchor_y: 10,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView { items: Vec::new() },
+        });
+        state.launcher_context_menu_index = Some(1);
+        state.launcher_drag_source = Some(0);
+        state.launcher_reorder_target = Some(2);
+        state.plugin_layer_title = "Plugin".to_owned();
+        state.plugin_layer_tree = Some(UiTreeNode {
+            kind: "column".to_owned(),
+            key: "root".to_owned(),
+            props: std::collections::BTreeMap::new(),
+            children: Vec::new(),
+        });
+        state.confirm_dialog = Some((ConfirmDialog::new("Confirm", "Run"), "act".to_owned()));
+        state.desktop_widgets.set_edit_mode(true);
+        state.lockscreen_widgets_editing = true;
+        state.dmenu_active = false;
+        state.dmenu_finished = Some(Some("picked-item".to_owned()));
+        state.pending_dmenu_activate = Some(("dmenu.test".to_owned(), "item-1".to_owned()));
+        state.active_dmenu_source_command = Some("kaze-keys --menu".to_owned());
+        state.pending_blocking_session =
+            Some((kaze_hooks::HookKind::ShuttingDown, SessionAction::Shutdown));
+        state.pending_screenshot = Some("fullscreen".to_owned());
+        state.pending_screenshot_delay_ms = 2000;
+        state.pending_region_post_capture = Some(PendingRegionPostCapture {
+            rect: kaze_capture::screenshot_geometry::LogicalRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            confirm: kaze_capture::ConfirmAction::Default,
+            focused_output: None,
+            show_cursor: false,
+        });
+        state.pending_switcher_capture = true;
+        state.pending_clipboard_auto_paste = true;
+        state.pending_workspace_switch = Some("2".to_owned());
+        state.pending_focus_window = Some("win-1".to_owned());
+        state.pending_minimize_window = Some("win-1".to_owned());
+        state.pending_close_window = Some("win-1".to_owned());
+        state.pending_close_windows.push("win-2".to_owned());
+        state
+            .pending_notif_actions
+            .push((7, "default".to_owned(), String::new(), String::new()));
+        state.pending_tray_commands.push(LiveTrayCommand::Activate {
+            id: ":1.5".to_owned(),
+            x: 10,
+            y: 10,
+        });
+        state.settings_focus = Some("search".to_owned());
+        state.settings_preedit = "pre".to_owned();
+        state.clipboard_preedit = "clip".to_owned();
+        state.panel_hover = Some("btn".to_owned());
+        state.slider_dirty_pending = true;
+        state.vm_hub_armed_delete = Some("vm-1".to_owned());
+        state.vm_hub_armed_snap_delete = Some("snap-1".to_owned());
+        state.toast_reply_state = Some((7, TextInput::new("draft"), "inline-reply".to_owned()));
+        state.cc_reply_state = Some((8, TextInput::new("cc draft"), "inline-reply".to_owned()));
+        state.hovered_toast_id = Some(7);
+        state
+            .toast_paused_remaining
+            .insert(7, Duration::from_secs(3));
+        let tip_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 20.0,
+        };
+        state.tooltip_shown = Some(("Tip".to_owned(), tip_rect));
+        state.tooltip_candidate = Some(("Tip".to_owned(), tip_rect, now));
+        state.settings_scrollbar_drag.active_id = Some("settings-scrollbar".to_owned());
+        state.settings_sidebar_drag.active_id = Some("sidebar-scrollbar".to_owned());
+        state.settings_menu_open = true;
+        state.settings_text_input = Some(("theme.mode".to_owned(), TextInput::new("dark")));
+        state.wallpaper_monitor_menu_open = true;
+        state.wallpaper_palette_menu_open = true;
+        state.wallpaper_color_picker_open = true;
+        state.clipboard_confirm_delete = Some(0);
+        state.clipboard_confirm_clear = true;
+        state.session_countdown = Some((0, now + Duration::from_secs(5), 5.0));
+        state.session_pending_entry = Some(0);
+        state.pending_lock_password = Some(ScrubbedSecret::new("stale-secret".to_owned()));
+
+        assert!(state.begin_lock(false));
+        assert!(state.locked);
+        assert_eq!(state.lock_auth_generation, initial_gen.wrapping_add(1));
+        assert!(state.panel_manager.active().is_none());
+        assert!(state.hot_corner_armed.is_none());
+        assert!(state.hot_corner_triggered.is_none());
+        assert!(state.dock_drag_press.is_none());
+        assert!(state.pending_bar_exec_commands.is_empty());
+        assert!(state.pending_blocking_session.is_none());
+        assert!(state.pending_screenshot.is_none());
+        assert_eq!(state.pending_screenshot_delay_ms, 0);
+        assert!(state.pending_region_post_capture.is_none());
+        assert!(!state.pending_switcher_capture);
+        assert!(!state.pending_clipboard_auto_paste);
+        assert!(state.pending_workspace_switch.is_none());
+        assert!(state.pending_focus_window.is_none());
+        assert!(state.pending_minimize_window.is_none());
+        assert!(state.pending_close_window.is_none());
+        assert!(state.pending_close_windows.is_empty());
+        assert!(state.pending_notif_actions.is_empty());
+        assert!(state
+            .pending_tray_commands
+            .iter()
+            .all(|cmd| matches!(cmd, LiveTrayCommand::CloseMenu { .. })));
+        assert!(state.settings_focus.is_none());
+        assert!(state.settings_preedit.is_empty());
+        assert!(state.clipboard_preedit.is_empty());
+        assert!(state.panel_hover.is_none());
+        assert!(!state.slider_dirty_pending);
+        assert!(state.vm_hub_armed_delete.is_none());
+        assert!(state.vm_hub_armed_snap_delete.is_none());
+        assert!(state.dock_context_menu.is_none());
+        assert!(state.active_tray_menu.is_none());
+        assert!(state.launcher_context_menu_index.is_none());
+        assert!(state.launcher_drag_source.is_none());
+        assert!(state.launcher_reorder_target.is_none());
+        assert!(state.plugin_layer_title.is_empty());
+        assert!(state.plugin_layer_tree.is_none());
+        assert!(state.confirm_dialog.is_none());
+        assert!(!state.desktop_widgets.is_editing());
+        assert!(!state.lockscreen_widgets_editing);
+        assert!(!state.dmenu_active);
+        assert_eq!(state.dmenu_finished, Some(None));
+        assert!(state.pending_dmenu_activate.is_none());
+        assert!(state.active_dmenu_source_command.is_none());
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.cc_reply_state.is_none());
+        assert!(state.hovered_toast_id.is_none());
+        assert!(state.toast_paused_remaining.is_empty());
+        assert!(state.tooltip_shown.is_none());
+        assert!(state.tooltip_candidate.is_none());
+        assert!(state.settings_scrollbar_drag.active_id.is_none());
+        assert!(state.settings_sidebar_drag.active_id.is_none());
+        assert!(!state.settings_menu_open);
+        assert!(state.settings_text_input.is_none());
+        assert!(!state.wallpaper_monitor_menu_open);
+        assert!(!state.wallpaper_palette_menu_open);
+        assert!(!state.wallpaper_color_picker_open);
+        assert!(state.clipboard_confirm_delete.is_none());
+        assert!(!state.clipboard_confirm_clear);
+        assert!(state.session_countdown.is_none());
+        assert!(state.session_pending_entry.is_none());
+        assert!(state.pending_lock_password.is_none());
+        assert!(state.dirty);
+        assert!(state.dirty_all);
+    }
+
+    #[test]
+    fn duplicate_begin_lock_preserves_expired_or_revoked_grace_and_suspend_revokes_permanently() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.grace_period_seconds = 30;
+
+        assert!(state.begin_lock(false));
+        let gen_after_lock = state.lock_auth_generation;
+        state.lock_started_boottime_secs = Some(1);
+        state.lockscreen.set_password("partial");
+
+        assert!(state.begin_lock(false));
+        assert_eq!(state.lock_started_boottime_secs, Some(1));
+        assert!(!state.lock_grace_revoked);
+        assert_eq!(state.lock_auth_generation, gen_after_lock);
+        assert_eq!(state.lockscreen.password_text(), "partial");
+
+        assert!(state.begin_lock(true));
+        assert!(state.lock_grace_revoked);
+        assert!(state.lock_started_boottime_secs.is_none());
+        assert_eq!(state.lock_auth_generation, gen_after_lock.wrapping_add(1));
+        assert!(state.lockscreen.password_text().is_empty());
+
+        assert!(state.begin_lock(false));
+        assert!(state.lock_grace_revoked);
+        assert!(state.lock_started_boottime_secs.is_none());
+    }
+
+    #[test]
+    fn locked_tooltip_and_panel_open_noop_and_mark_lock_dirty_covers_lock_outputs() {
+        let mut state = ShellGuiState::new();
+        assert!(state.begin_lock(false));
+        let now = Instant::now();
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 30.0,
+            height: 20.0,
+        };
+        state.update_tooltip_candidate(Some(("Tip".to_owned(), rect)), false);
+        assert!(state.tooltip_candidate.is_none());
+        state.tooltip_candidate = Some(("Tip".to_owned(), rect, now - Duration::from_secs(1)));
+        assert!(!state.tick_tooltip(now));
+        assert!(state.tooltip_shown.is_none());
+        assert!(state.tooltip_candidate.is_none());
+
+        state.open_or_toggle_panel(false, "launcher", None, None);
+        assert!(state.panel_manager.active().is_none());
+
+        state.dirty_surfaces.clear();
+        state
+            .lock_output_sizes
+            .insert("HDMI-A-1".to_owned(), (1920, 1080));
+        state.mark_lock_dirty();
+        assert!(state.dirty_surfaces.contains("kaze-lockscreen:HDMI-A-1"));
+    }
+
+    #[test]
+    fn hot_corners_and_session_countdown_noop_while_locked() {
+        let mut state = ShellGuiState::new();
+        state.session_runner = spy_session_runner;
+        state.settings.config.hot_corners.enabled = true;
+        state.settings.config.hot_corners.top_left.action = "launcher".to_owned();
+        state.settings.config.hot_corners.top_right.action = "command".to_owned();
+        let marker = std::env::temp_dir().join(format!(
+            "kaze-p0-locked-hot-corner-{}.marker",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        state.settings.config.hot_corners.top_right.command =
+            format!("touch '{}'", marker.display());
+
+        assert!(state.begin_lock(false));
+        state.dirty = false;
+
+        let now = Instant::now();
+        state.hot_corner_armed = Some((HotCornerEdge::TopLeft, now - Duration::from_secs(1)));
+        state.tick_hot_corners(now);
+        assert!(state.hot_corner_armed.is_none());
+        assert!(state.hot_corner_triggered.is_none());
+        assert!(state.panel_manager.active().is_none());
+        assert!(!state.dirty);
+
+        state.trigger_hot_corner(HotCornerEdge::TopLeft);
+        assert!(state.hot_corner_triggered.is_none());
+        assert!(state.panel_manager.active().is_none());
+
+        state.trigger_hot_corner(HotCornerEdge::TopRight);
+        assert!(state.hot_corner_triggered.is_none());
+        assert!(!marker.exists());
+
+        let calls_before = SESSION_RUNNER_CALLS.load(Ordering::SeqCst);
+        state.session_countdown = Some((0, now - Duration::from_secs(1), 5.0));
+        state.session_pending_entry = Some(0);
+        assert!(!state.tick_session_countdown(now));
+        assert!(state.session_countdown.is_none());
+        assert!(state.session_pending_entry.is_none());
+        assert_eq!(SESSION_RUNNER_CALLS.load(Ordering::SeqCst), calls_before);
+        let _ = std::fs::remove_file(&marker);
     }
 }

@@ -284,3 +284,19 @@ fn recognizes_only_native_launch_argument_slots() {
         manifest::EXTENSION_ID
     ]));
 }
+
+#[test]
+fn rejects_fifo_inputs_without_blocking() -> io::Result<()> {
+    let dir = tempdir()?;
+    let fifo = dir.path().join("pipe");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("cstr");
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    assert!(load_colors(&fifo).is_err());
+    assert!(settings::get(&fifo, "theme_mode").is_none());
+    assert_eq!(
+        manifest::inspect(&fifo).ownership,
+        manifest::Ownership::Foreign
+    );
+    Ok(())
+}

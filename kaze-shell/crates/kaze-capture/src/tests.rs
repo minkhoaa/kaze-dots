@@ -738,3 +738,354 @@ fn color_picker_overlay_loupe_paint_zoom_nudge_and_inputs() {
     );
     assert!(!picker.is_active());
 }
+
+#[test]
+fn screencopy_v3_and_image_copy_negotiate_preferred_and_ten_bit_formats() -> Result<()> {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+
+    let mut transport = FbTransport::default();
+    let mut cap = ScreencopyCapture::new(3, later);
+    cap.event(FrameEvent::Buffer(spec(1, 1, 4, 1)), &mut transport, now)?;
+    cap.event(FrameEvent::Buffer(spec(1, 1, 4, 0)), &mut transport, now)?;
+    cap.event(
+        FrameEvent::Buffer(spec(1, 1, 2, raw(*b"RG16"))),
+        &mut transport,
+        now,
+    )?;
+    cap.event(FrameEvent::BufferDone, &mut transport, now)?;
+    assert_eq!(transport.format, Some(0));
+
+    let mut unsupported_cap = ScreencopyCapture::new(3, later);
+    let mut unsupported_transport = FbTransport::default();
+    unsupported_cap.event(
+        FrameEvent::Buffer(spec(1, 1, 2, raw(*b"RG16"))),
+        &mut unsupported_transport,
+        now,
+    )?;
+    assert!(matches!(
+        unsupported_cap.event(FrameEvent::BufferDone, &mut unsupported_transport, now),
+        Err(CaptureError::Format(_))
+    ));
+
+    let mut hdr_session = ImageCopySession::new(later, false);
+    let mut hdr_transport = FbTransport::default();
+    hdr_session.event(SessionEvent::BufferSize(1, 1), &mut hdr_transport, now)?;
+    hdr_session.event(
+        SessionEvent::ShmFormat(raw(*b"XB30")),
+        &mut hdr_transport,
+        now,
+    )?;
+    hdr_session.event(
+        SessionEvent::ShmFormat(raw(*b"AR30")),
+        &mut hdr_transport,
+        now,
+    )?;
+    hdr_session.event(SessionEvent::Done, &mut hdr_transport, now)?;
+    assert_eq!(hdr_transport.format, Some(raw(*b"AR30")));
+
+    let mut rgb24_session = ImageCopySession::new(later, false);
+    let mut rgb24_transport = FbTransport::default();
+    rgb24_session.event(SessionEvent::BufferSize(2, 1), &mut rgb24_transport, now)?;
+    rgb24_session.event(
+        SessionEvent::ShmFormat(raw(*b"BG24")),
+        &mut rgb24_transport,
+        now,
+    )?;
+    rgb24_session.event(SessionEvent::Done, &mut rgb24_transport, now)?;
+    assert_eq!(rgb24_transport.format, Some(raw(*b"BG24")));
+    Ok(())
+}
+
+#[test]
+fn backdrop_nan_annotation_bounds_and_save_only_delivery_are_safe() -> Result<()> {
+    let source = solid(8, 8, [10, 20, 30, 255]);
+    let backdrop = ScreenshotBackdrop {
+        gradient: Some(([255, 0, 0, 255], [0, 0, 255, 255], f32::NAN)),
+        padding: 4,
+        corner_radius: 2,
+        shadow: Some(crate::screenshot_backdrop::BackdropShadow {
+            color: [0, 0, 0, 255],
+            opacity: f32::NAN,
+            blur: 4,
+            offset: (1, 1),
+        }),
+    };
+    let rendered = apply_screenshot_backdrop(&source, &backdrop)?;
+    assert_eq!(rendered.get_pixel(0, 0)[3], 255);
+
+    let mut doc = AnnotationDocument::default();
+    let mut brush = Annotation::new(Tool::Brush, Point::new(0.1, 0.1));
+    brush.width = 3.0;
+    brush
+        .points
+        .push(Point::new(11.999_999_999_999, 11.999_999_999_999));
+    brush.points.push(Point::new(-2.0, 14.0));
+    doc.push(brush);
+    let exported = compose_export(
+        Some(&solid(12, 12, [255; 4])),
+        (12.0, 12.0),
+        &doc,
+        &BitmapText,
+    )?;
+    assert_eq!(exported.dimensions(), (12, 12));
+
+    let mut img = solid(12, 12, [0, 0, 0, 255]);
+    crate::annotation_raster::fill_rounded_rect(
+        &mut img,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::NAN,
+            height: f64::NAN,
+        },
+        f64::NAN,
+        Rgba([255, 255, 255, 255]),
+    );
+    crate::annotation_raster::stroke_rect(
+        &mut img,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            height: 8.0,
+        },
+        f64::NAN,
+        Rgba([255, 255, 255, 255]),
+    );
+    crate::annotation_raster::fill_rect_alpha(
+        &mut img,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::INFINITY,
+            height: 4.0,
+        },
+        Rgba([255, 255, 255, 255]),
+    );
+    crate::annotation_raster::draw_bitmap_text(
+        &mut img,
+        "HI",
+        0.0,
+        0.0,
+        f64::INFINITY,
+        Rgba([255, 255, 255, 255]),
+    );
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255]);
+
+    let temp = tempfile::tempdir()?;
+    let explicit = temp.path().join("nested").join("exact-output.png");
+    let options = OutputOptions {
+        save_to_file: true,
+        save_only_path: Some(explicit.clone()),
+        ..Default::default()
+    };
+    let mut host = Host::default();
+    let report = deliver(
+        &mut host,
+        solid(4, 4, [9, 8, 7, 255]),
+        &options,
+        "region",
+        0,
+    )?;
+    assert_eq!(report.saved.as_deref(), Some(explicit.as_path()));
+    assert!(explicit.is_file());
+
+    let bomb_path = temp.path().join("bomb.png");
+    let mut bomb = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&32_768u32.to_be_bytes());
+    ihdr.extend_from_slice(&32_768u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let crc = |data: &[u8]| -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    };
+    bomb.extend_from_slice(&13u32.to_be_bytes());
+    bomb.extend_from_slice(&ihdr);
+    bomb.extend_from_slice(&crc(&ihdr).to_be_bytes());
+    bomb.extend_from_slice(&0u32.to_be_bytes());
+    bomb.extend_from_slice(b"IEND");
+    bomb.extend_from_slice(&crc(b"IEND").to_be_bytes());
+    std::fs::write(&bomb_path, &bomb)?;
+    struct DummyBackend;
+    impl crate::screenshot_capture::CaptureBackend for DummyBackend {
+        fn available(&self) -> bool {
+            false
+        }
+        fn cursor_available(&self) -> bool {
+            false
+        }
+        fn output_frame(
+            &mut self,
+            _: OutputId,
+            _: Option<LogicalRect>,
+            _: bool,
+            _: Instant,
+        ) -> Result<ScreencopyImage> {
+            Err(CaptureError::Unavailable)
+        }
+        fn cursor_frame(&mut self, _: OutputId, _: Instant) -> Result<CapturedCursor> {
+            Err(CaptureError::Unavailable)
+        }
+        fn toplevel_frame(&mut self, _: &str, _: Instant) -> Result<ScreencopyImage> {
+            Err(CaptureError::Unavailable)
+        }
+    }
+    let service = crate::screenshot_service::ScreenshotService::new(DummyBackend, Host::default());
+    assert!(service
+        .open_file(&bomb_path, OutputOptions::default())
+        .is_err());
+
+    #[cfg(unix)]
+    {
+        let fifo_path = temp.path().join("shot.fifo");
+        let c_fifo =
+            std::ffi::CString::new(fifo_path.to_str().expect("fifo utf8")).expect("fifo cstring");
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(service
+            .open_file(&fifo_path, OutputOptions::default())
+            .is_err());
+    }
+
+    crate::annotation_raster::draw_bitmap_text(
+        &mut img,
+        "HI",
+        4_294_967_296.0,
+        0.0,
+        1.0e308,
+        Rgba([255, 255, 255, 255]),
+    );
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    assert_eq!(
+        crate::screenshot_geometry::device_bounds(f64::NAN, 10.0, 1.0, 100),
+        (0, 0)
+    );
+    assert_eq!(
+        crate::screenshot_geometry::device_bounds(-2.0, -10.0, -1.0, 100),
+        (0, 0)
+    );
+    assert!(compose_global_region(
+        rect(0, 0, 10, 10),
+        vec![CapturePiece {
+            rect: rect(0, 0, 10, 10),
+            scale: (1.0, 1.0),
+            frame: ScreenshotImage::default(),
+        }],
+        false,
+    )
+    .is_err());
+
+    let bad_view = ViewTransform {
+        zoom: f64::NAN,
+        pan: Point::new(f64::NAN, f64::INFINITY),
+    };
+    let clamped = bad_view.clamp_pan(
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -10.0,
+            height: 0.0,
+        },
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -5.0,
+            height: f64::NAN,
+        },
+    );
+    assert!(clamped.zoom.is_finite() && clamped.pan.finite());
+
+    let neg_editor = AnnotationOverlay::new(
+        AnnotationMode::Live,
+        (-10.0, f64::NAN),
+        None,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -10.0,
+            height: -10.0,
+        },
+    );
+    assert_eq!(neg_editor.display_rect().width, 0.0);
+
+    let mut resize_drag_editor = AnnotationOverlay::new(
+        AnnotationMode::Live,
+        (20.0, 20.0),
+        None,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        },
+    );
+    resize_drag_editor.press(Point::new(5.0, 5.0), false);
+    resize_drag_editor.resize(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    });
+    resize_drag_editor.motion(Point::new(10.0, 10.0), true);
+    assert!(resize_drag_editor
+        .document
+        .annotations()
+        .iter()
+        .all(|a| a.points.iter().all(|p| p.finite())));
+
+    let drag = crate::screenshot_region_gesture::RegionDrag {
+        mode: crate::screenshot_region_gesture::DragMode::Move,
+        start: Point::new(0.0, 0.0),
+        original: rect(1, 1, 5, 5).as_rect(),
+    };
+    assert_eq!(
+        drag.update(
+            Point::new(5.0, 5.0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: -10.0,
+                height: 10.0,
+            },
+        ),
+        rect(1, 1, 5, 5).as_rect()
+    );
+
+    let huge_bg = solid(4, 4, [1, 2, 3, 255]);
+    let overlay = ScreenshotRegionOverlay::new(rect(0, 0, 100, 100), None, true, false);
+    assert!(overlay
+        .paint_output(
+            rect(0, 0, 50_000, 50_000),
+            16.0,
+            Some(&huge_bg),
+            false,
+            None
+        )
+        .is_err());
+    let picker = ColorPickerOverlay::new(
+        vec![FrozenScreenshot {
+            output: OutputId(1),
+            image: ScreenshotImage {
+                image: huge_bg,
+                ..Default::default()
+            },
+        }],
+        Some(OutputId(1)),
+    );
+    assert!(picker
+        .paint_output(OutputId(1), (50_000, 50_000), 16.0)
+        .is_none());
+    Ok(())
+}

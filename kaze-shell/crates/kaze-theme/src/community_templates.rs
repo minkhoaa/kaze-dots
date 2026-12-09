@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kaze_core::util::file_utils::state_dir;
+use kaze_core::util::file_utils::{read_regular_file_bounded, state_dir};
 use serde_json::Value;
 use toml::{Table, Value as Toml};
 
@@ -454,7 +454,8 @@ fn available(
 }
 
 fn read_table(path: &Path) -> Option<Table> {
-    fs::read_to_string(path).ok()?.parse().ok()
+    let bytes = read_regular_file_bounded(path, 4 * 1024 * 1024, false).ok()?;
+    String::from_utf8(bytes).ok()?.parse().ok()
 }
 
 fn append_outputs(item: &mut AvailableTemplate, root: &Table) {
@@ -596,7 +597,9 @@ fn parse_catalog(bytes: &[u8]) -> io::Result<Vec<Info>> {
 }
 
 fn read_catalog(dir: &Path) -> Vec<Info> {
-    match fs::read(dir.join("catalog.json")).and_then(|bytes| parse_catalog(&bytes)) {
+    match read_regular_file_bounded(dir.join("catalog.json"), 8 * 1024 * 1024, false)
+        .and_then(|bytes| parse_catalog(&bytes))
+    {
         Ok(catalog) => catalog,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
@@ -621,7 +624,7 @@ fn encode_path(path: &str) -> String {
 
 fn read_metadata(dir: &Path) -> Metadata {
     let mut metadata = Metadata::default();
-    let bytes = match fs::read(dir.join(METADATA)) {
+    let bytes = match read_regular_file_bounded(dir.join(METADATA), 4 * 1024 * 1024, false) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return metadata,
         Err(error) => {
@@ -702,7 +705,7 @@ fn sync_manifest(info: &Info, dir: &Path, metadata: &mut Metadata) -> io::Result
         ),
     );
     let desired = toml::to_string(&root).map_err(io::Error::other)?;
-    match fs::read(&path) {
+    match read_regular_file_bounded(&path, 4 * 1024 * 1024, false) {
         Ok(current) => {
             if current == desired.as_bytes() {
                 metadata.sha256.insert(MANIFEST.into(), sha256(&current));
@@ -766,7 +769,7 @@ fn download_needed(
     };
     let legacy_path = sidecar(path);
     let bytes = (file.digest.len() == 32 || !metadata.sha256.contains_key(&file.name))
-        .then(|| fs::read(path).ok())
+        .then(|| read_regular_file_bounded(path, 8 * 1024 * 1024, false).ok())
         .flatten();
     let matches_current = |digest: &str| {
         current == digest
@@ -780,7 +783,9 @@ fn download_needed(
         .or_else(|| metadata.md5.get(&file.name))
         .map(String::as_str);
     let legacy = if tracked.is_none() {
-        fs::read_to_string(&legacy_path).ok()
+        read_regular_file_bounded(&legacy_path, 4096, false)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
     } else {
         None
     };

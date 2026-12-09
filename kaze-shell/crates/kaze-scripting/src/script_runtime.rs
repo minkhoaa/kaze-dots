@@ -80,6 +80,31 @@ struct Shared {
     mailbox: Mutex<Mailbox>,
 }
 
+struct ProcessGuard<'a> {
+    shared: &'a Arc<Shared>,
+    worker: &'a mut WorkerState,
+    stop: bool,
+    armed: bool,
+}
+
+impl Drop for ProcessGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.worker.remove(&self.shared.id);
+        let mut mailbox = self.shared.lock();
+        mailbox.scheduled = false;
+        if !mailbox.events.is_empty() {
+            let _ = self.shared.schedule(&mut mailbox, true);
+        }
+        drop(mailbox);
+        if self.stop {
+            self.shared.notify();
+        }
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Mailbox> {
         self.mailbox
@@ -177,11 +202,19 @@ impl Shared {
         };
         let stop = matches!(event.kind, ScriptEventKind::Stop { .. });
         let generation = event.generation;
-        let state = worker.entry(self.id).or_default();
+        let mut guard = ProcessGuard {
+            shared: &self,
+            worker,
+            stop,
+            armed: true,
+        };
+        let state = guard.worker.entry(self.id).or_default();
         let result = state.dispatch(&self, event);
         if stop {
-            worker.remove(&self.id);
+            guard.worker.remove(&self.id);
         }
+        guard.armed = false;
+        drop(guard);
         let mut mailbox = self.lock();
         let mut notify = stop;
         if let Some(mut result) =
@@ -492,5 +525,48 @@ impl ScriptRuntime {
 impl Drop for ScriptRuntime {
     fn drop(&mut self) {
         let _ = self.stop(ScriptExitReason::Shutdown, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        plugin_api::CURRENT_PLUGIN_API_VERSION, plugin_i18n::PluginTranslationCatalog,
+        plugin_manifest::PluginEntryKind, script_api_context::ScriptApiContext,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn process_guard_clears_scheduled_flag_and_worker_state_on_panic() {
+        let pool = ScriptRuntimePool::new(1, 4).expect("pool");
+        let cx = PluginRuntimeContext {
+            entry_id: "test/demo:widget".into(),
+            kind: PluginEntryKind::Widget,
+            plugin_api: CURRENT_PLUGIN_API_VERSION,
+            plugin_dir: PathBuf::from("."),
+            data_dir: None,
+            source_path: PathBuf::from("main.luau"),
+            api: ScriptApiContext::default(),
+            translations: PluginTranslationCatalog::default(),
+        };
+        let rt = pool.runtime(cx, LuauLimits::default(), None);
+        let shared = Arc::clone(&rt.shared);
+        let mut worker = WorkerState::new();
+        worker.insert(shared.id, RuntimeState::default());
+        shared.lock().scheduled = true;
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ProcessGuard {
+                shared: &shared,
+                worker: &mut worker,
+                stop: false,
+                armed: true,
+            };
+            panic!("simulated dispatch panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!shared.lock().scheduled);
+        assert!(!worker.contains_key(&shared.id));
     }
 }

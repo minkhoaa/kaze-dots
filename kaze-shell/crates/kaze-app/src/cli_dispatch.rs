@@ -458,52 +458,131 @@ fn run_greeter_sync(args: &[String]) -> ExitCode {
     }
 }
 
+fn sanitize_greeter_radius_scale(scale: f32) -> f64 {
+    if scale.is_finite() {
+        let clamped = scale.clamp(0.0, 2.0);
+        (f64::from(clamped) * 1000.0).round() / 1000.0
+    } else {
+        1.0
+    }
+}
+
 pub fn sync_greeter_to(target: &std::path::Path) -> Result<PathBuf, String> {
     let paths = kaze_config::config_service::ConfigPaths::from_environment();
-    let (theme_mode, theme_builtin, raw_wallpaper) =
-        if let Ok(service) = kaze_config::ConfigService::with_watch(paths.clone(), false) {
-            let cfg = service.config();
-            let mode = match cfg.theme.mode {
-                kaze_config::config_types::ThemeMode::Light => "light",
-                kaze_config::config_types::ThemeMode::Auto => "auto",
-                kaze_config::config_types::ThemeMode::Dark => "dark",
-            }
+    sync_greeter_to_with_paths(target, &paths)
+}
+
+pub fn sync_greeter_to_with_paths(
+    target: &std::path::Path,
+    paths: &kaze_config::config_service::ConfigPaths,
+) -> Result<PathBuf, String> {
+    let defaults = kaze_config::config_types::Config::default();
+    let (
+        theme_mode,
+        theme_builtin,
+        raw_wallpaper,
+        corner_radius_scale,
+        button_borders,
+        card_borders,
+        input_borders,
+        popup_borders,
+        panel_borders,
+    ) = if let Ok(service) = kaze_config::ConfigService::with_watch(paths.clone(), false) {
+        let cfg = service.config();
+        let mode = match cfg.theme.mode {
+            kaze_config::config_types::ThemeMode::Light => "light",
+            kaze_config::config_types::ThemeMode::Auto => "auto",
+            kaze_config::config_types::ThemeMode::Dark => "dark",
+        }
+        .to_owned();
+        let builtin = cfg.theme.builtin_palette.clone();
+        let wp = service.wallpaper().default_wallpaper_path(None).to_owned();
+        (
+            mode,
+            builtin,
+            wp,
+            sanitize_greeter_radius_scale(cfg.shell.corner_radius_scale),
+            cfg.shell.button_borders,
+            cfg.shell.card_borders,
+            cfg.shell.input_borders,
+            cfg.shell.popup_borders,
+            cfg.shell.panel.borders,
+        )
+    } else {
+        let table = std::fs::read_to_string(paths.config_dir.join("config.toml"))
+            .ok()
+            .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok());
+        let theme_mode = table
+            .as_ref()
+            .and_then(|t| t.get("theme"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("mode"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("dark")
             .to_owned();
-            let builtin = cfg.theme.builtin_palette.clone();
-            let wp = service.wallpaper().default_wallpaper_path(None).to_owned();
-            (mode, builtin, wp)
-        } else {
-            let table = std::fs::read_to_string(paths.config_dir.join("config.toml"))
-                .ok()
-                .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok());
-            let theme_mode = table
-                .as_ref()
-                .and_then(|t| t.get("theme"))
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get("mode"))
-                .and_then(toml::Value::as_str)
-                .unwrap_or("dark")
-                .to_owned();
-            let theme_builtin = table
-                .as_ref()
-                .and_then(|t| t.get("theme"))
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get("builtin"))
-                .and_then(toml::Value::as_str)
-                .unwrap_or("Kaze Shell")
-                .to_owned();
-            let wallpaper_path = table
-                .as_ref()
-                .and_then(|t| t.get("wallpaper"))
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get("default"))
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get("path"))
-                .and_then(toml::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            (theme_mode, theme_builtin, wallpaper_path)
-        };
+        let theme_builtin = table
+            .as_ref()
+            .and_then(|t| t.get("theme"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("builtin"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("Kaze Shell")
+            .to_owned();
+        let wallpaper_path = table
+            .as_ref()
+            .and_then(|t| t.get("wallpaper"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("default"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("path"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let shell = table
+            .as_ref()
+            .and_then(|t| t.get("shell"))
+            .and_then(toml::Value::as_table);
+        let panel = shell
+            .and_then(|s| s.get("panel"))
+            .and_then(toml::Value::as_table);
+        let radius_scale = shell
+            .and_then(|s| s.get("corner_radius_scale"))
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(defaults.shell.corner_radius_scale);
+        let button_borders = shell
+            .and_then(|s| s.get("button_borders"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(defaults.shell.button_borders);
+        let card_borders = shell
+            .and_then(|s| s.get("card_borders"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(defaults.shell.card_borders);
+        let input_borders = shell
+            .and_then(|s| s.get("input_borders"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(defaults.shell.input_borders);
+        let popup_borders = shell
+            .and_then(|s| s.get("popup_borders"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(defaults.shell.popup_borders);
+        let panel_borders = panel
+            .and_then(|p| p.get("borders"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(defaults.shell.panel.borders);
+        (
+            theme_mode,
+            theme_builtin,
+            wallpaper_path,
+            sanitize_greeter_radius_scale(radius_scale),
+            button_borders,
+            card_borders,
+            input_borders,
+            popup_borders,
+            panel_borders,
+        )
+    };
     std::fs::create_dir_all(target)
         .map_err(|err| format!("failed to create {}: {err}", target.display()))?;
     let staged_wallpaper =
@@ -532,9 +611,34 @@ pub fn sync_greeter_to(target: &std::path::Path) -> Result<PathBuf, String> {
     theme_table.insert("builtin".to_owned(), toml::Value::String(theme_builtin));
     let mut wp_table = toml::Table::new();
     wp_table.insert("path".to_owned(), toml::Value::String(staged_wallpaper));
+    let mut panel_table = toml::Table::new();
+    panel_table.insert("borders".to_owned(), toml::Value::Boolean(panel_borders));
+    let mut shell_table = toml::Table::new();
+    shell_table.insert(
+        "corner_radius_scale".to_owned(),
+        toml::Value::Float(corner_radius_scale),
+    );
+    shell_table.insert(
+        "button_borders".to_owned(),
+        toml::Value::Boolean(button_borders),
+    );
+    shell_table.insert(
+        "card_borders".to_owned(),
+        toml::Value::Boolean(card_borders),
+    );
+    shell_table.insert(
+        "input_borders".to_owned(),
+        toml::Value::Boolean(input_borders),
+    );
+    shell_table.insert(
+        "popup_borders".to_owned(),
+        toml::Value::Boolean(popup_borders),
+    );
+    shell_table.insert("panel".to_owned(), toml::Value::Table(panel_table));
     let mut root = toml::Table::new();
     root.insert("theme".to_owned(), toml::Value::Table(theme_table));
     root.insert("wallpaper".to_owned(), toml::Value::Table(wp_table));
+    root.insert("shell".to_owned(), toml::Value::Table(shell_table));
     let body = toml::to_string(&root)
         .map_err(|err| format!("failed to serialize greeter config: {err}"))?;
     write_public_file_atomic(&out_path, body.as_bytes())

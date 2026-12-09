@@ -2,10 +2,12 @@ local ctx = require("kaze._ctx")
 local cfg = ctx.cfg
 
 local home = os.getenv("HOME") or ""
-local local_bin = home .. "/.local/bin"
-local cur_path = os.getenv("PATH") or "/usr/local/bin:/usr/bin:/bin"
-if not (":" .. cur_path .. ":"):find(":" .. local_bin .. ":", 1, true) then
-    hl.env("PATH", local_bin .. ":" .. cur_path)
+if home ~= "" then
+    local local_bin = home .. "/.local/bin"
+    local cur_path = os.getenv("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    if not (":" .. cur_path .. ":"):find(":" .. local_bin .. ":", 1, true) then
+        hl.env("PATH", local_bin .. ":" .. cur_path)
+    end
 end
 
 local uwsm_active = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
@@ -31,11 +33,17 @@ local _, all, ctype = require("kaze.fs").utf8_locale()
 if all ~= (os.getenv("LC_ALL") or "") then hl.env("LC_ALL", all) end
 if ctype ~= os.getenv("LC_CTYPE") then hl.env("LC_CTYPE", ctype) end
 
-hl.env("XCURSOR_THEME", cfg.cursor_theme)
-hl.env("XCURSOR_SIZE", tostring(cfg.cursor_size))
-hl.env("HYPRCURSOR_THEME", cfg.cursor_theme)
-hl.env("HYPRCURSOR_SIZE", tostring(cfg.cursor_size))
-hl.env("TERMINAL", cfg.terminal)
+local cursor_theme = (type(cfg.cursor_theme) == "string" and cfg.cursor_theme ~= "") and cfg.cursor_theme or "Adwaita"
+local raw_cursor_size = tonumber(cfg.cursor_size)
+local cursor_size = (raw_cursor_size and raw_cursor_size == raw_cursor_size and raw_cursor_size > 0 and raw_cursor_size < math.huge)
+    and tostring(math.floor(raw_cursor_size))
+    or "24"
+local terminal = (type(cfg.terminal) == "string" and cfg.terminal ~= "") and cfg.terminal or "kaze-footclient"
+hl.env("XCURSOR_THEME", cursor_theme)
+hl.env("XCURSOR_SIZE", cursor_size)
+hl.env("HYPRCURSOR_THEME", cursor_theme)
+hl.env("HYPRCURSOR_SIZE", cursor_size)
+hl.env("TERMINAL", terminal)
 local config_home = os.getenv("XDG_CONFIG_HOME")
 if not config_home or config_home == "" then
     config_home = home .. "/.config"

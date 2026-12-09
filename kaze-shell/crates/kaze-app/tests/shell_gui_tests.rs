@@ -7,7 +7,95 @@ use kaze_render::SoftwareRenderer;
 use kaze_system::desktop_entry::DesktopSources;
 use kaze_ui::geometry::Point;
 use kaze_ui::input::InputEvent;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvOverrides {
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvOverrides {
+    fn set(vars: &[(&'static str, Option<&OsStr>)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for (key, value) in vars {
+            saved.push((*key, std::env::var_os(key)));
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvOverrides {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+struct IsolatedConfigEnv {
+    _env: EnvOverrides,
+    _dir: tempfile::TempDir,
+}
+
+impl IsolatedConfigEnv {
+    fn new_unlocked() -> Self {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("{error}"),
+        };
+        let cfg = dir.path().join("config");
+        let state = dir.path().join("state");
+        let sys = dir.path().join("sys");
+        if let Err(error) = fs::create_dir_all(&cfg) {
+            panic!("{error}");
+        }
+        if let Err(error) = fs::create_dir_all(&state) {
+            panic!("{error}");
+        }
+        if let Err(error) = fs::create_dir_all(&sys) {
+            panic!("{error}");
+        }
+        let env = EnvOverrides::set(&[
+            ("KAZE_SHELL_CONFIG_HOME", None),
+            ("KAZE_SHELL_STATE_HOME", None),
+            ("XDG_CONFIG_HOME", Some(cfg.as_os_str())),
+            ("XDG_STATE_HOME", Some(state.as_os_str())),
+            ("XDG_CONFIG_DIRS", Some(sys.as_os_str())),
+        ]);
+        Self {
+            _env: env,
+            _dir: dir,
+        }
+    }
+}
+
+struct IsolatedConfigGuard {
+    _isolated: IsolatedConfigEnv,
+    _lock: MutexGuard<'static, ()>,
+}
+
+fn isolated_shell_gui() -> (IsolatedConfigGuard, ShellGuiState) {
+    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let isolated = IsolatedConfigEnv::new_unlocked();
+    let gui = ShellGuiState::new();
+    (
+        IsolatedConfigGuard {
+            _isolated: isolated,
+            _lock: lock,
+        },
+        gui,
+    )
+}
 
 #[test]
 fn parses_live_hyprland_workspace_and_active_window_json() {
@@ -24,6 +112,7 @@ fn parses_live_hyprland_workspace_and_active_window_json() {
 
 #[test]
 fn reads_battery_capacity_from_sysfs_fixture() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir();
     assert!(root.is_ok());
     let root = match root {
@@ -38,6 +127,7 @@ fn reads_battery_capacity_from_sysfs_fixture() {
 
 #[test]
 fn loads_desktop_entries_from_configured_application_directories() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir();
     assert!(root.is_ok());
     let root = match root {
@@ -65,7 +155,7 @@ fn loads_desktop_entries_from_configured_application_directories() {
 
 #[test]
 fn shell_gui_renders_wallpaper_bar_dock_and_panels_to_pixels() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     gui.dock_visible = true;
     let base = gui.render_surface_specs(1920, 1080);
     assert_eq!(base.len(), 3);
@@ -105,7 +195,7 @@ fn shell_gui_renders_wallpaper_bar_dock_and_panels_to_pixels() {
 
 #[test]
 fn shell_gui_panel_shield_closes_active_panel() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     assert!(gui.handle_action("panel-open launcher").is_ok());
     assert!(gui.handle_input(
         "kaze-panel-shield",
@@ -122,7 +212,7 @@ fn shell_gui_panel_shield_closes_active_panel() {
 
 #[test]
 fn bar_open_session_opens_session_menu() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     gui.settings.config.bars = vec![kaze_config::config_types::BarConfig::default()];
     let bar_w = gui
         .render_surface_specs(1920, 1080)
@@ -166,7 +256,7 @@ fn bar_open_session_opens_session_menu() {
 
 #[test]
 fn control_center_power_profile_toggle_preserves_theme_and_cycles_profile() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     assert!(gui.handle_action("panel-open control-center").is_ok());
     let initial_surface = gui.style.surface;
     assert!(gui.handle_input(
@@ -182,7 +272,7 @@ fn control_center_power_profile_toggle_preserves_theme_and_cycles_profile() {
 
 #[test]
 fn shell_gui_bar_click_switches_workspace_and_toggles_launcher() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     gui.settings.config.bars = vec![kaze_config::config_types::BarConfig::default()];
     let clicked = gui.handle_input(
         "kaze-bar",
@@ -201,7 +291,7 @@ fn lockscreen_refuses_escape_and_wrong_password_and_unlocks_on_valid_password() 
     fn verify(password: &str) -> Result<bool, String> {
         Ok(password == "bench-pass")
     }
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     gui.set_password_verifier(verify);
     assert!(gui.handle_action("session lock").is_ok());
     assert!(gui.locked);
@@ -248,7 +338,7 @@ fn lockscreen_refuses_escape_and_wrong_password_and_unlocks_on_valid_password() 
 
 #[test]
 fn gui_handles_ipc_live_sync_and_audio_brightness_actions() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     assert!(gui.handle_action("theme-mode light").is_ok());
     assert!(gui.style.surface.r > 0.5);
     assert!(gui.handle_action("theme-mode dark").is_ok());
@@ -284,6 +374,7 @@ fn gui_handles_ipc_live_sync_and_audio_brightness_actions() {
 
 #[test]
 fn unified_backend_services_prevent_config_overwrite_and_notification_id_collision() {
+    let (_env, mut gui) = isolated_shell_gui();
     let dir = tempfile::tempdir();
     assert!(dir.is_ok());
     let dir = match dir {
@@ -297,7 +388,6 @@ fn unified_backend_services_prevent_config_overwrite_and_notification_id_collisi
         Ok(services) => services,
         Err(error) => panic!("{error}"),
     };
-    let mut gui = ShellGuiState::new();
     let ipc_id = services.notifications.add_or_replace(
         kaze_notification::NotificationRequest {
             origin: kaze_notification::Origin::Internal,
@@ -389,7 +479,7 @@ fn unified_backend_services_prevent_config_overwrite_and_notification_id_collisi
 
 #[test]
 fn switcher_renders_window_list_and_navigates_with_keyboard() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     assert!(gui.handle_action("window-switcher").is_ok());
     gui.switcher.windows = vec![
         ("0x1".to_owned(), "Terminal".to_owned()),
@@ -426,7 +516,7 @@ fn switcher_renders_window_list_and_navigates_with_keyboard() {
 
 #[test]
 fn clipboard_typing_p_does_not_pin_and_settings_enter_does_not_mutate_config() {
-    let mut gui = ShellGuiState::new();
+    let (_env, mut gui) = isolated_shell_gui();
     gui.clipboard
         .entries
         .push(kaze_shell_panels::clipboard_panel::ClipboardEntry {
@@ -466,4 +556,57 @@ fn clipboard_typing_p_does_not_pin_and_settings_enter_does_not_mutate_config() {
     );
     let after = serde_json::to_value(&gui.settings.config).expect("config json");
     assert_eq!(before, after);
+}
+
+#[test]
+fn isolated_shell_gui_ignores_external_config_env_overrides() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let poisoned = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("{error}"),
+    };
+    let poisoned_cfg = poisoned.path().join("cfg");
+    let poisoned_kaze = poisoned_cfg.join("kaze-shell");
+    let poisoned_state = poisoned.path().join("state");
+    let poisoned_state_kaze = poisoned_state.join("kaze-shell");
+    let poisoned_sys = poisoned.path().join("sys");
+    let poisoned_sys_kaze = poisoned_sys.join("kaze-shell");
+    assert!(fs::create_dir_all(&poisoned_kaze).is_ok());
+    assert!(fs::create_dir_all(&poisoned_state_kaze).is_ok());
+    assert!(fs::create_dir_all(&poisoned_sys_kaze).is_ok());
+    assert!(fs::write(
+        poisoned_kaze.join("config.toml"),
+        "[shell.screen_corners]\nenabled = true\n",
+    )
+    .is_ok());
+    assert!(fs::write(
+        poisoned_state_kaze.join("settings.toml"),
+        "[shell]\nscreen_time_enabled = true\n",
+    )
+    .is_ok());
+    assert!(fs::write(
+        poisoned_sys_kaze.join("config.toml"),
+        "[osd]\nenabled = false\n",
+    )
+    .is_ok());
+    let _poison_env = EnvOverrides::set(&[
+        ("KAZE_SHELL_CONFIG_HOME", Some(poisoned_cfg.as_os_str())),
+        ("KAZE_SHELL_STATE_HOME", Some(poisoned_state.as_os_str())),
+        ("XDG_CONFIG_HOME", Some(poisoned_cfg.as_os_str())),
+        ("XDG_STATE_HOME", Some(poisoned_state.as_os_str())),
+        ("XDG_CONFIG_DIRS", Some(poisoned_sys.as_os_str())),
+    ]);
+    let leaked = ShellGuiState::new();
+    assert!(leaked.settings.config.shell.screen_corners.enabled);
+    assert!(leaked.settings.config.shell.screen_time_enabled);
+    assert!(!leaked.settings.config.osd.enabled);
+
+    let _isolated = IsolatedConfigEnv::new_unlocked();
+    let mut gui = ShellGuiState::new();
+    assert!(!gui.settings.config.shell.screen_corners.enabled);
+    assert!(!gui.settings.config.shell.screen_time_enabled);
+    assert!(gui.settings.config.osd.enabled);
+    gui.dock_visible = true;
+    let base = gui.render_surface_specs(1920, 1080);
+    assert_eq!(base.len(), 3);
 }

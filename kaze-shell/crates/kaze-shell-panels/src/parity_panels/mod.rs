@@ -102,6 +102,64 @@ impl PanelRenderStyle {
             content_scale: self.scale(),
         }
     }
+
+    pub(super) fn is_tonal_expressive(&self) -> bool {
+        self.runtime.corner_radius_scale() > 1.0
+            && !self.runtime.card_borders
+            && !self.runtime.button_borders
+            && !self.runtime.popup_borders
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SurfaceLevel {
+    #[default]
+    Panel,
+    Card,
+    CardHigh,
+    Secondary,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StyledButton<'a> {
+    id: &'a str,
+    label: &'a str,
+    leading: Option<&'a str>,
+    variant: ButtonVariant,
+    state: ControlState,
+    surface: SurfaceLevel,
+    font_size: Option<f32>,
+    glyph_size: Option<f32>,
+    padding_x: Option<f32>,
+    radii: Option<Radii>,
+    pill: bool,
+}
+
+impl<'a> StyledButton<'a> {
+    fn new(id: &'a str, label: &'a str, variant: ButtonVariant) -> Self {
+        Self {
+            id,
+            label,
+            leading: None,
+            variant,
+            state: ControlState::default(),
+            surface: SurfaceLevel::Panel,
+            font_size: None,
+            glyph_size: None,
+            padding_x: None,
+            radii: None,
+            pill: true,
+        }
+    }
+}
+
+struct SegmentControl<'a> {
+    id: &'a str,
+    bounds: Rect,
+    labels: &'a [&'a str],
+    selected: usize,
+    compact: bool,
+    on_card: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,6 +191,50 @@ impl<'a> Painter<'a> {
         token * self.style.scale()
     }
 
+    fn tonal_expressive(self) -> bool {
+        self.style.is_tonal_expressive()
+    }
+
+    fn panel_radius(self, canvas: &ControlCanvas<'_>) -> f32 {
+        if self.tonal_expressive() {
+            canvas.theme.radius(19.35).min(self.px(28.0))
+        } else {
+            canvas.theme.radius(Style::RADIUS_XL)
+        }
+    }
+
+    fn card_radius(self, canvas: &ControlCanvas<'_>) -> f32 {
+        if self.tonal_expressive() {
+            canvas.theme.radius(12.5).min(self.px(20.0))
+        } else {
+            canvas.theme.radius(Style::RADIUS_XL)
+        }
+    }
+
+    fn row_radius(self, canvas: &ControlCanvas<'_>) -> f32 {
+        if self.tonal_expressive() {
+            canvas.theme.radius(11.0).min(self.px(16.0))
+        } else {
+            canvas.theme.radius(Style::RADIUS_MD)
+        }
+    }
+
+    fn tonal_fill(
+        self,
+        canvas: &ControlCanvas<'_>,
+        parent: ColorRole,
+        preferred: ColorRole,
+        fallback: ColorRole,
+    ) -> ColorF {
+        let base = canvas.color(parent);
+        let pref = canvas.color(preferred);
+        if color_delta(base, pref) >= 0.018 {
+            pref
+        } else {
+            canvas.color(fallback)
+        }
+    }
+
     fn label(
         self,
         canvas: &ControlCanvas<'_>,
@@ -141,28 +243,352 @@ impl<'a> Painter<'a> {
         weight: u16,
         role: ColorRole,
     ) -> Label<'a> {
+        let resolved_weight = if self.tonal_expressive() {
+            match weight {
+                0..=450 => 500,
+                451..=600 => 600,
+                _ => 700,
+            }
+        } else {
+            match weight {
+                0..=550 => 600,
+                551..=650 => 700,
+                _ => 800,
+            }
+        };
         Label {
             family: &self.style.font_family,
             size: self.px(size),
-            weight,
+            weight: resolved_weight,
             color: Some(canvas.color(role)),
             ellipsis: true,
             ..Label::new(text)
         }
     }
 
-    fn card(self, canvas: &mut ControlCanvas<'_>, bounds: Rect) {
+    fn card_surface(
+        self,
+        canvas: &mut ControlCanvas<'_>,
+        bounds: Rect,
+        role: ColorRole,
+        radius: f32,
+    ) {
         canvas.frame(
             bounds,
-            Radii::uniform(canvas.theme.radius(Style::RADIUS_XL)),
+            Radii::uniform(radius),
             canvas
-                .color(ColorRole::SurfaceContainer)
+                .color(role)
                 .multiply_alpha(self.style.card_opacity.clamp(0.0, 1.0)),
             canvas
                 .theme
                 .card_borders
                 .then(|| (canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
         );
+    }
+
+    fn card(self, canvas: &mut ControlCanvas<'_>, bounds: Rect) {
+        self.card_surface(
+            canvas,
+            bounds,
+            ColorRole::SurfaceContainer,
+            self.card_radius(canvas),
+        );
+    }
+
+    fn nested_row(self, canvas: &mut ControlCanvas<'_>, bounds: Rect) {
+        if self.tonal_expressive() {
+            let fill = self
+                .tonal_fill(
+                    canvas,
+                    ColorRole::SurfaceContainer,
+                    ColorRole::SurfaceContainerHigh,
+                    ColorRole::SurfaceContainerHighest,
+                )
+                .multiply_alpha(self.style.card_opacity.clamp(0.0, 1.0));
+            canvas.rect(bounds, self.row_radius(canvas), fill);
+        } else {
+            canvas.rect(
+                bounds,
+                canvas.theme.radius(Style::RADIUS_MD),
+                canvas.color(ColorRole::Surface),
+            );
+        }
+    }
+
+    fn pill_input_frame(
+        self,
+        canvas: &mut ControlCanvas<'_>,
+        bounds: Rect,
+        surface: SurfaceLevel,
+        focused: bool,
+        hovered: bool,
+    ) {
+        let fill = match surface {
+            SurfaceLevel::Panel => {
+                if focused || hovered {
+                    self.tonal_fill(
+                        canvas,
+                        ColorRole::SurfaceContainer,
+                        ColorRole::SurfaceContainerHigh,
+                        ColorRole::SurfaceContainerHighest,
+                    )
+                } else {
+                    canvas.color(ColorRole::SurfaceContainer)
+                }
+            }
+            SurfaceLevel::Card | SurfaceLevel::CardHigh | SurfaceLevel::Secondary => {
+                if focused {
+                    canvas.color(ColorRole::SurfaceContainerHighest)
+                } else {
+                    self.tonal_fill(
+                        canvas,
+                        ColorRole::SurfaceContainer,
+                        ColorRole::SurfaceContainerHigh,
+                        ColorRole::SurfaceContainerHighest,
+                    )
+                }
+            }
+        };
+        let border = (focused && canvas.theme.input_borders).then(|| {
+            (
+                canvas.color(ColorRole::Primary),
+                self.px(Style::FOCUS_RING_WIDTH),
+            )
+        });
+        canvas.frame(
+            bounds,
+            Radii::uniform(pill_radius(bounds)),
+            fill.multiply_alpha(self.style.card_opacity.clamp(0.0, 1.0)),
+            border,
+        );
+    }
+
+    fn draw_button(self, canvas: &mut ControlCanvas<'_>, button: StyledButton<'_>, bounds: Rect) {
+        if !self.tonal_expressive() {
+            Button {
+                leading: button.leading,
+                state: button.state,
+                font_size: button.font_size,
+                glyph_size: button.glyph_size,
+                padding_x: button.padding_x,
+                radii: button.radii,
+                ..Button::new(button.id, button.label, button.variant)
+            }
+            .draw(canvas, bounds);
+            return;
+        }
+        let state = button.state;
+        let radius = if button.pill {
+            Radii::uniform(pill_radius(bounds))
+        } else {
+            button
+                .radii
+                .unwrap_or_else(|| Radii::uniform(self.row_radius(canvas)))
+        };
+        let opacity = self.style.card_opacity.clamp(0.0, 1.0);
+        let (base_fill, hover_fill, hover_fg) = match button.surface {
+            SurfaceLevel::Panel => (
+                canvas.color(ColorRole::SurfaceContainer),
+                self.tonal_fill(
+                    canvas,
+                    ColorRole::SurfaceContainer,
+                    ColorRole::SurfaceContainerHigh,
+                    ColorRole::SurfaceContainerHighest,
+                ),
+                canvas.color(ColorRole::OnSurface),
+            ),
+            SurfaceLevel::Card => {
+                let base = self.tonal_fill(
+                    canvas,
+                    ColorRole::SurfaceContainer,
+                    ColorRole::SurfaceContainerHigh,
+                    ColorRole::SurfaceContainerHighest,
+                );
+                let highest = canvas.color(ColorRole::SurfaceContainerHighest);
+                let (hover, fg) = if color_delta(base, highest) >= 0.018 {
+                    (highest, canvas.color(ColorRole::OnSurface))
+                } else {
+                    (
+                        canvas.color(ColorRole::SecondaryContainer),
+                        canvas.color(ColorRole::OnSecondaryContainer),
+                    )
+                };
+                (base, hover, fg)
+            }
+            SurfaceLevel::CardHigh => (
+                canvas.color(ColorRole::SurfaceContainerHighest),
+                canvas.color(ColorRole::SecondaryContainer),
+                canvas.color(ColorRole::OnSecondaryContainer),
+            ),
+            SurfaceLevel::Secondary => (
+                canvas.color(ColorRole::Surface).multiply_alpha(0.22),
+                canvas.color(ColorRole::Primary).multiply_alpha(0.18),
+                canvas.color(ColorRole::OnSecondaryContainer),
+            ),
+        };
+        let (mut fill, mut content) = match button.variant {
+            ButtonVariant::Primary | ButtonVariant::TabActive => {
+                let bg = canvas.color(ColorRole::Primary);
+                let fg = canvas.color(ColorRole::OnPrimary);
+                let bg = if state.disabled {
+                    bg
+                } else if state.pressed {
+                    bg.lerp_srgb(fg, 0.16)
+                } else if state.hovered {
+                    bg.lerp_srgb(fg, 0.08)
+                } else {
+                    bg
+                };
+                (bg, fg)
+            }
+            ButtonVariant::Danger => {
+                if !state.disabled && (state.hovered || state.pressed) {
+                    let bg = canvas.color(ColorRole::Error);
+                    let fg = canvas.color(ColorRole::OnError);
+                    let bg = if state.pressed {
+                        bg.lerp_srgb(fg, 0.12)
+                    } else {
+                        bg
+                    };
+                    (bg, fg)
+                } else {
+                    (
+                        canvas.color(ColorRole::ErrorContainer),
+                        canvas.color(ColorRole::OnErrorContainer),
+                    )
+                }
+            }
+            ButtonVariant::Tonal | ButtonVariant::Secondary | ButtonVariant::Outline => {
+                if !state.disabled && state.pressed {
+                    (
+                        canvas.color(ColorRole::SecondaryContainer),
+                        canvas.color(ColorRole::OnSecondaryContainer),
+                    )
+                } else if !state.disabled && state.hovered {
+                    (hover_fill.multiply_alpha(opacity), hover_fg)
+                } else {
+                    let fg = if button.surface == SurfaceLevel::Secondary {
+                        canvas.color(ColorRole::OnSecondaryContainer)
+                    } else {
+                        canvas.color(ColorRole::OnSurface)
+                    };
+                    (base_fill.multiply_alpha(opacity), fg)
+                }
+            }
+            ButtonVariant::Ghost | ButtonVariant::IconOnly | ButtonVariant::Tab => {
+                if !state.disabled && state.pressed {
+                    (
+                        canvas.color(ColorRole::SecondaryContainer),
+                        canvas.color(ColorRole::OnSecondaryContainer),
+                    )
+                } else if !state.disabled && state.hovered {
+                    (hover_fill.multiply_alpha(opacity), hover_fg)
+                } else {
+                    let fg = if button.surface == SurfaceLevel::Secondary {
+                        canvas.color(ColorRole::OnSecondaryContainer)
+                    } else if button.label.is_empty() {
+                        canvas.color(ColorRole::OnSurfaceVariant)
+                    } else {
+                        canvas.color(ColorRole::OnSurface)
+                    };
+                    (ColorF::transparent(), fg)
+                }
+            }
+        };
+        if state.disabled {
+            fill = fill.multiply_alpha(Style::DISABLED_ALPHA);
+            content = content.multiply_alpha(Style::DISABLED_ALPHA);
+        }
+        let border = (state.focused && !state.disabled).then(|| {
+            (
+                canvas.color(ColorRole::Primary),
+                self.px(Style::FOCUS_RING_WIDTH),
+            )
+        });
+        canvas.frame(bounds, radius, fill, border);
+        canvas.hit(button.id, bounds, state);
+        let text = if button.variant == ButtonVariant::IconOnly {
+            ""
+        } else {
+            button.label
+        };
+        let font = button
+            .font_size
+            .unwrap_or_else(|| self.px(Style::FONT_SIZE_BODY));
+        let glyph_size = button
+            .glyph_size
+            .unwrap_or_else(|| self.px(Style::BASE_GLYPH_SIZE))
+            .round();
+        let pad_x = button
+            .padding_x
+            .unwrap_or_else(|| {
+                self.px(if text.is_empty() {
+                    Style::SPACE_XS
+                } else {
+                    Style::SPACE_MD
+                })
+            })
+            .min(bounds.width * 0.35);
+        let row = inset(bounds, pad_x, 0.0);
+        let gap = self.px(Style::SPACE_XS);
+        let label = Label {
+            family: &self.style.font_family,
+            size: font,
+            weight: if matches!(
+                button.variant,
+                ButtonVariant::Primary | ButtonVariant::TabActive
+            ) {
+                700
+            } else {
+                600
+            },
+            color: Some(content),
+            ellipsis: true,
+            align: TextAlign::Center,
+            ..Label::new(text)
+        };
+        canvas.clipped(bounds, 0.0, |canvas| {
+            match (button.leading, text.is_empty()) {
+                (Some(glyph), true) => {
+                    canvas.glyph(bounds, glyph, glyph_size, content);
+                }
+                (None, false) => {
+                    label.draw(canvas, row);
+                }
+                (Some(glyph), false) => {
+                    let avail_text = (row.width - glyph_size - gap).max(0.0);
+                    if avail_text < self.px(8.0) {
+                        canvas.glyph(bounds, glyph, glyph_size, content);
+                    } else {
+                        let label_w = label.measure(canvas, None).width.min(avail_text);
+                        let total_w = glyph_size + gap + label_w;
+                        let start_x = row.x + ((row.width - total_w) * 0.5).max(0.0);
+                        let glyph_y = row.y + (row.height - glyph_size) * 0.5;
+                        if canvas.rtl {
+                            label.draw(canvas, rect(start_x, row.y, label_w, row.height));
+                            canvas.glyph(
+                                rect(start_x + label_w + gap, glyph_y, glyph_size, glyph_size),
+                                glyph,
+                                glyph_size,
+                                content,
+                            );
+                        } else {
+                            canvas.glyph(
+                                rect(start_x, glyph_y, glyph_size, glyph_size),
+                                glyph,
+                                glyph_size,
+                                content,
+                            );
+                            label.draw(
+                                canvas,
+                                rect(start_x + glyph_size + gap, row.y, label_w, row.height),
+                            );
+                        }
+                    }
+                }
+                (None, true) => {}
+            }
+        });
     }
 
     fn icon(
@@ -173,13 +599,35 @@ impl<'a> Painter<'a> {
         bounds: Rect,
         variant: ButtonVariant,
     ) {
-        Button {
-            leading: Some(glyph),
-            state: self.interaction.state(id),
-            glyph_size: Some(self.px(Style::BASE_GLYPH_SIZE)),
-            ..Button::new(id, "", variant)
-        }
-        .draw(canvas, bounds);
+        self.icon_on(canvas, id, glyph, bounds, variant, SurfaceLevel::Panel);
+    }
+
+    fn card_icon(
+        self,
+        canvas: &mut ControlCanvas<'_>,
+        id: &str,
+        glyph: &str,
+        bounds: Rect,
+        variant: ButtonVariant,
+    ) {
+        self.icon_on(canvas, id, glyph, bounds, variant, SurfaceLevel::Card);
+    }
+
+    fn icon_on(
+        self,
+        canvas: &mut ControlCanvas<'_>,
+        id: &str,
+        glyph: &str,
+        bounds: Rect,
+        variant: ButtonVariant,
+        surface: SurfaceLevel,
+    ) {
+        let mut button = StyledButton::new(id, "", variant);
+        button.leading = Some(glyph);
+        button.state = self.interaction.state(id);
+        button.glyph_size = Some(self.px(Style::BASE_GLYPH_SIZE));
+        button.surface = surface;
+        self.draw_button(canvas, button, bounds);
     }
 
     fn segments(
@@ -191,6 +639,138 @@ impl<'a> Painter<'a> {
         selected: usize,
         compact: bool,
     ) {
+        self.draw_segments(
+            canvas,
+            SegmentControl {
+                id,
+                bounds,
+                labels,
+                selected,
+                compact,
+                on_card: false,
+            },
+        );
+    }
+
+    fn segments_on_card(
+        self,
+        canvas: &mut ControlCanvas<'_>,
+        id: &str,
+        bounds: Rect,
+        labels: &[&str],
+        selected: usize,
+        compact: bool,
+    ) {
+        self.draw_segments(
+            canvas,
+            SegmentControl {
+                id,
+                bounds,
+                labels,
+                selected,
+                compact,
+                on_card: true,
+            },
+        );
+    }
+
+    fn draw_segments(self, canvas: &mut ControlCanvas<'_>, seg_bar: SegmentControl<'_>) {
+        let SegmentControl {
+            id,
+            bounds,
+            labels,
+            selected,
+            compact,
+            on_card,
+        } = seg_bar;
+        if self.tonal_expressive() {
+            if labels.is_empty() {
+                return;
+            }
+            let track_role = if on_card {
+                ColorRole::SurfaceContainerLow
+            } else {
+                ColorRole::SurfaceContainer
+            };
+            let track_r = pill_radius(bounds);
+            canvas.rect(
+                bounds,
+                track_r,
+                canvas
+                    .color(track_role)
+                    .multiply_alpha(self.style.card_opacity.clamp(0.0, 1.0)),
+            );
+            let pad = self
+                .px(3.0)
+                .min(bounds.height * 0.2)
+                .min(bounds.width * 0.15);
+            let inner = inset(bounds, pad, pad);
+            let count = labels.len();
+            let gap = self
+                .px(2.0)
+                .min((inner.width / count as f32) * 0.2)
+                .max(0.0);
+            let seg_w =
+                ((inner.width - gap * count.saturating_sub(1) as f32) / count as f32).max(0.0);
+            let font_size = if compact {
+                Style::FONT_SIZE_CAPTION
+            } else {
+                Style::FONT_SIZE_BODY
+            };
+            canvas.clipped(bounds, track_r, |canvas| {
+                for (index, &text) in labels.iter().enumerate() {
+                    let slot = if canvas.rtl { count - 1 - index } else { index };
+                    let sx = inner.x + slot as f32 * (seg_w + gap);
+                    let sw = seg_w.min((right(inner) - sx).max(0.0));
+                    let seg = rect(sx, inner.y, sw, inner.height);
+                    let seg_id = format!("{id}:{index}");
+                    let state = self.interaction.state(&seg_id);
+                    let active = index == selected;
+                    let seg_r = pill_radius(seg);
+                    let role = if active {
+                        canvas.rect(seg, seg_r, canvas.color(ColorRole::Primary));
+                        ColorRole::OnPrimary
+                    } else if state.pressed {
+                        canvas.rect(seg, seg_r, canvas.color(ColorRole::SecondaryContainer));
+                        ColorRole::OnSecondaryContainer
+                    } else if state.hovered {
+                        let hover_bg = self.tonal_fill(
+                            canvas,
+                            track_role,
+                            ColorRole::SurfaceContainerHigh,
+                            ColorRole::SurfaceContainerHighest,
+                        );
+                        canvas.rect(seg, seg_r, hover_bg);
+                        ColorRole::OnSurface
+                    } else {
+                        ColorRole::OnSurfaceVariant
+                    };
+                    if state.focused && !active {
+                        canvas.border(
+                            seg,
+                            seg_r,
+                            canvas.color(ColorRole::Primary),
+                            self.px(Style::FOCUS_RING_WIDTH),
+                        );
+                    }
+                    if seg.width > 0.0 && seg.height > 0.0 {
+                        canvas.hit(&seg_id, seg, state);
+                    }
+                    centered_label(self.label(
+                        canvas,
+                        text,
+                        font_size,
+                        if active { 700 } else { 600 },
+                        role,
+                    ))
+                    .draw(
+                        canvas,
+                        inset(seg, self.px(Style::SPACE_XS).min(seg.width * 0.25), 0.0),
+                    );
+                }
+            });
+            return;
+        }
         let items: Vec<_> = labels
             .iter()
             .enumerate()
@@ -254,16 +834,27 @@ impl<'a> Painter<'a> {
                 canvas.rtl,
                 self.style.scale(),
             ) {
-                canvas.rect(
-                    bar.track,
-                    bar.radius,
-                    ColorSpec::SCROLLBAR_TRACK.resolve(canvas.palette.0),
-                );
-                canvas.rect(
-                    bar.thumb,
-                    bar.radius,
-                    ColorSpec::SCROLLBAR_THUMB.resolve(canvas.palette.0),
-                );
+                let (track_color, thumb_color) = if self.tonal_expressive() {
+                    (
+                        canvas
+                            .color(ColorRole::SurfaceContainerHigh)
+                            .multiply_alpha(if active { 0.65 } else { 0.32 }),
+                        canvas
+                            .color(if active {
+                                ColorRole::Primary
+                            } else {
+                                ColorRole::OnSurfaceVariant
+                            })
+                            .multiply_alpha(if active { 0.72 } else { 0.42 }),
+                    )
+                } else {
+                    (
+                        ColorSpec::SCROLLBAR_TRACK.resolve(canvas.palette.0),
+                        ColorSpec::SCROLLBAR_THUMB.resolve(canvas.palette.0),
+                    )
+                };
+                canvas.rect(bar.track, bar.radius, track_color);
+                canvas.rect(bar.thumb, bar.radius, thumb_color);
                 let clamp_to_view = |r: Rect| {
                     let x0 = r.x.max(view.x);
                     let x1 = right(r).min(right(view));
@@ -292,7 +883,11 @@ fn render_panel(
     let bounds = popup.content_rect();
     let bleed = popup.bleed();
     let theme = style.theme();
-    let radius = theme.radius(Style::RADIUS_XL);
+    let radius = if style.is_tonal_expressive() {
+        theme.radius(19.35).min(style.scale() * 28.0)
+    } else {
+        theme.radius(Style::RADIUS_XL)
+    };
     let opacity = style.background_opacity.clamp(0.0, 1.0);
     let mut builder = UiPaintBuilder::new(palette, &style.runtime);
     if bleed.left > 0 {
@@ -337,6 +932,36 @@ fn render_panel(
         }),
         hits,
     )
+}
+
+fn pill_radius(bounds: Rect) -> f32 {
+    bounds.height.min(bounds.width) * 0.5
+}
+
+fn color_delta(a: ColorF, b: ColorF) -> f32 {
+    (a.r - b.r)
+        .abs()
+        .max((a.g - b.g).abs())
+        .max((a.b - b.b).abs())
+}
+
+fn clip_hits_to_rect(hits: &mut Vec<HitRegion>, start: usize, clip: Rect) {
+    let mut write = start;
+    for read in start..hits.len() {
+        let mut hit = hits[read].clone();
+        let x0 = hit.rect.x.max(clip.x);
+        let y0 = hit.rect.y.max(clip.y);
+        let x1 = right(hit.rect).min(right(clip));
+        let y1 = bottom(hit.rect).min(bottom(clip));
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w > 0.5 && h > 0.5 {
+            hit.rect = rect(x0, y0, w, h);
+            hits[write] = hit;
+            write += 1;
+        }
+    }
+    hits.truncate(write);
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
@@ -1092,5 +1717,1096 @@ mod tests {
         let metrics = launcher_layout_metrics(&config, 0, 12);
         assert!(metrics.visible_rows >= 1);
         assert!(metrics.content_extent > 0.0);
+    }
+
+    fn caelestia_style() -> PanelRenderStyle {
+        let mut runtime = RuntimeStyle::default();
+        runtime.set_corner_radius_scale(1.45);
+        runtime.button_borders = false;
+        runtime.card_borders = false;
+        runtime.input_borders = false;
+        runtime.popup_borders = false;
+        PanelRenderStyle {
+            runtime,
+            font_family: "Google Sans Flex".into(),
+            ..PanelRenderStyle::default()
+        }
+    }
+
+    fn sharp_style() -> PanelRenderStyle {
+        let mut runtime = RuntimeStyle::default();
+        runtime.set_corner_radius_scale(0.0);
+        PanelRenderStyle {
+            runtime,
+            ..PanelRenderStyle::default()
+        }
+    }
+
+    fn solid_color_eq(fill: &kaze_render::core::styles::FillStyle, expected: ColorF) -> bool {
+        match fill {
+            kaze_render::core::styles::FillStyle::Solid(c) => {
+                (c.r - expected.r).abs() < 0.005
+                    && (c.g - expected.g).abs() < 0.005
+                    && (c.b - expected.b).abs() < 0.005
+                    && (c.a - expected.a).abs() < 0.005
+            }
+            _ => false,
+        }
+    }
+
+    fn role_color(palette: &Palette, role: ColorRole) -> ColorF {
+        let c = palette.color(role);
+        ColorF::rgba(c.r, c.g, c.b, c.a)
+    }
+
+    #[test]
+    fn caelestia_launcher_bottom_pill_search_selection_and_metrics() {
+        let style = caelestia_style();
+        assert!(style.is_tonal_expressive());
+        for (palette, rtl) in [
+            (Palette::dark_default(), false),
+            (Palette::light_default(), false),
+            (Palette::dark_default(), true),
+        ] {
+            let mut st = style.clone();
+            st.runtime.rtl = rtl;
+            let config = LauncherRenderConfig {
+                compact: true,
+                search_position: SearchPosition::Bottom,
+                layout: LauncherLayout::Simple,
+                style: st.clone(),
+                ..LauncherRenderConfig::default()
+            };
+            let items: Vec<_> = (0..12)
+                .map(|i| LauncherResult {
+                    id: format!("app-{i}"),
+                    title: format!("Application {i}"),
+                    subtitle: "Utility".into(),
+                    pinned: i == 0,
+                    ..LauncherResult::default()
+                })
+                .collect();
+            let state = LauncherRenderState {
+                query: "app",
+                results: &items,
+                selected: Some(0),
+                search_focused: true,
+                ..LauncherRenderState::default()
+            };
+            let (scene, hits) = render_launcher(&config, &state, &palette);
+            verify_inside(&hits, config.content_bounds());
+            verify_scene(&scene, 588, 530);
+
+            let search_hit = hit(&hits, "search").rect;
+            let r0 = hit(&hits, "result:0").rect;
+            let r1 = hit(&hits, "result:1").rect;
+            assert!(search_hit.y > r0.y);
+            assert!(search_hit.height >= Style::CONTROL_HEIGHT_LG - 0.1);
+            let metrics = launcher_layout_metrics(&config, 0, items.len());
+            assert!((metrics.row_height - r0.height).abs() < 0.01);
+            assert!((metrics.stride - (r1.y - r0.y)).abs() < 0.01);
+            assert!((metrics.list_viewport.y - r0.y).abs() < 0.01);
+
+            let ops = &scene.paint_scene.as_ref().expect("paint scene").ops;
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if (rect.width - 560.0).abs() < 0.5
+                            && (style.radii.tl - 28.0).abs() < 0.5
+                            && style.border_width == 0.0
+                )
+            }));
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if (rect.y - search_hit.y).abs() < 0.5
+                            && (rect.height - search_hit.height).abs() < 0.5
+                            && style.radii.tl >= search_hit.height * 0.49
+                            && style.border_width == 0.0
+                )
+            }));
+            assert!(ops.iter().any(|op| {
+                matches!(op, PaintOp::Glyph { payload, .. } if payload.name == "search")
+            }));
+            let sec_container = role_color(&palette, ColorRole::SecondaryContainer);
+            let primary = role_color(&palette, ColorRole::Primary);
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if (rect.y - r0.y).abs() < 0.5
+                            && solid_color_eq(&style.fill, sec_container)
+                            && style.radii.tl >= 15.5
+                )
+            }));
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if rect.width <= 4.5
+                            && rect.height >= 14.0
+                            && solid_color_eq(&style.fill, primary)
+                )
+            }));
+            let (_, glide_hits) = render_launcher(
+                &config,
+                &LauncherRenderState {
+                    selection_glide: Some(0.5),
+                    ..state
+                },
+                &palette,
+            );
+            verify_inside(&glide_hits, config.content_bounds());
+
+            let browser = LauncherRenderConfig {
+                style: st.clone(),
+                ..LauncherRenderConfig::browser()
+            };
+            let providers = [LauncherProviderOverviewItem {
+                id: "clip",
+                title: "Clipboard",
+                prefix: "/clip",
+                description: "History",
+                glyph: "clipboard",
+            }];
+            let actions = [("open", "Open")];
+            let browser_state = LauncherRenderState {
+                query: "term",
+                results: &items,
+                selected: Some(0),
+                providers_overview: &providers,
+                context_menu: Some(LauncherContextMenu {
+                    index: 0,
+                    title: "Application 0",
+                    pinned: true,
+                    actions: &actions,
+                    can_move_up: false,
+                    can_move_down: true,
+                    anchor_rect: None,
+                }),
+                ..LauncherRenderState::default()
+            };
+            let (b_scene, b_hits) = render_launcher(&browser, &browser_state, &palette);
+            verify_inside(&b_hits, browser.content_bounds());
+            verify_scene(&b_scene, 588, 530);
+            let b_ops = &b_scene.paint_scene.as_ref().expect("browser paint").ops;
+            let surface_high = role_color(&palette, ColorRole::SurfaceContainerHigh);
+            assert!(b_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { style, .. }
+                        if solid_color_eq(&style.fill, surface_high)
+                            && style.border_width == 0.0
+                            && style.radii.tl >= 16.0
+                )
+            }));
+            for id in [
+                "seg:0",
+                "seg:1",
+                "seg:2",
+                "power",
+                "search:clear",
+                "ctx:launch",
+                "ctx:pin",
+            ] {
+                hit(&b_hits, id);
+            }
+            let grid = LauncherRenderConfig {
+                layout: LauncherLayout::Grid,
+                style: st,
+                ..LauncherRenderConfig::browser()
+            };
+            let (g_scene, g_hits) = render_launcher(
+                &grid,
+                &LauncherRenderState {
+                    context_menu: None,
+                    ..browser_state
+                },
+                &palette,
+            );
+            verify_inside(&g_hits, grid.content_bounds());
+            verify_scene(&g_scene, 588, 530);
+        }
+    }
+
+    #[test]
+    fn caelestia_control_center_dashboard_tonal_hierarchy_and_pills() {
+        let style = caelestia_style();
+        for (palette, sidebar) in [
+            (Palette::dark_default(), SidebarMode::Compact),
+            (Palette::light_default(), SidebarMode::Compact),
+            (Palette::dark_default(), SidebarMode::Full),
+        ] {
+            let config = ControlCenterRenderConfig {
+                sidebar,
+                username: "khoa".into(),
+                host: "kaze".into(),
+                uptime: "up 2h".into(),
+                style: style.clone(),
+                ..ControlCenterRenderConfig::default()
+            };
+            let model = ControlCenter {
+                wifi: true,
+                bluetooth: false,
+                media_playing: true,
+                media_title: "Night Drive".into(),
+                weather_temp: "24C".into(),
+                weather_desc: "Clear".into(),
+                ..ControlCenter::default()
+            };
+            let state = ControlCenterRenderState {
+                model,
+                time_text: "09:42",
+                ..ControlCenterRenderState::default()
+            };
+            let (scene, hits) = render_control_center(&config, &state, &palette);
+            verify_inside(&hits, config.content_bounds());
+            verify_scene(&scene, 538, 550);
+
+            let ops = &scene.paint_scene.as_ref().expect("cc paint").ops;
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if (rect.width - 510.0).abs() < 0.5
+                            && style.radii.tl > 24.0
+                            && style.border_width == 0.0
+                )
+            }));
+            let home_tab = hit(&hits, "tab:home").rect;
+            let primary = role_color(&palette, ColorRole::Primary);
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if (rect.x - home_tab.x).abs() < 0.5
+                            && (rect.y - home_tab.y).abs() < 0.5
+                            && solid_color_eq(&style.fill, primary)
+                            && (style.radii.tl - home_tab.height * 0.5).abs() < 0.5
+                )
+            }));
+            let wifi_tile = hit(&hits, "toggle:0").rect;
+            let bt_tile = hit(&hits, "toggle:1").rect;
+            let wifi_r = ops.iter().find_map(|op| match op {
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.x - wifi_tile.x).abs() < 0.5
+                        && (rect.y - wifi_tile.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, primary) =>
+                {
+                    Some(style.radii.tl)
+                }
+                _ => None,
+            });
+            let surface_container = role_color(&palette, ColorRole::SurfaceContainer);
+            let bt_r = ops.iter().find_map(|op| match op {
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.x - bt_tile.x).abs() < 0.5
+                        && (rect.y - bt_tile.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, surface_container) =>
+                {
+                    Some(style.radii.tl)
+                }
+                _ => None,
+            });
+            let Some(wifi_r) = wifi_r else {
+                panic!("missing active toggle:0 rect")
+            };
+            let Some(bt_r) = bt_r else {
+                panic!("missing inactive toggle:1 rect")
+            };
+            assert!(wifi_r > bt_r, "active {wifi_r} should exceed idle {bt_r}");
+            assert!(wifi_r >= (wifi_tile.height * 0.42).min(24.0));
+            let preset_btn = hit(&hits, "timer-preset:25").rect;
+            let card_bg = role_color(&palette, ColorRole::SurfaceContainer);
+            assert!(ops.iter().any(|op| {
+                matches!(
+                    op,
+                    PaintOp::Rect { rect, style, .. }
+                        if (rect.x - preset_btn.x).abs() < 0.5
+                            && (rect.y - preset_btn.y).abs() < 0.5
+                            && style.radii.tl >= preset_btn.height * 0.49
+                            && style.border_width == 0.0
+                            && matches!(
+                                style.fill,
+                                kaze_render::core::styles::FillStyle::Solid(c)
+                                    if color_delta(c, card_bg) >= 0.018
+                            )
+                )
+            }));
+        }
+    }
+
+    #[test]
+    fn caelestia_notifications_drawer_pills_groups_and_actions() {
+        let palette = Palette::dark_default();
+        let style = caelestia_style();
+        let config = ControlCenterRenderConfig {
+            sidebar: SidebarMode::None,
+            height: 620.0,
+            style,
+            ..ControlCenterRenderConfig::default()
+        };
+        let empty_state = ControlCenterRenderState {
+            model: ControlCenter {
+                active_tab: ControlCenterTab::Notifications,
+                ..ControlCenter::default()
+            },
+            ..ControlCenterRenderState::default()
+        };
+        let (empty_scene, empty_hits) = render_control_center(&config, &empty_state, &palette);
+        verify_inside(&empty_hits, config.content_bounds());
+        verify_scene(&empty_scene, 538, 650);
+        let empty_ops = &empty_scene.paint_scene.as_ref().expect("empty notif").ops;
+        assert!(empty_ops
+            .iter()
+            .any(|op| { matches!(op, PaintOp::Glyph { payload, .. } if payload.name == "bell") }));
+
+        let notifs = [
+            NotificationEntry {
+                id: "10",
+                title: "Build Complete",
+                body: "Workspace checks succeeded.",
+                glyph: "bell",
+                period: NotificationPeriod::Today,
+            },
+            NotificationEntry {
+                id: "11",
+                title: "Tests Passed",
+                body: "All parity checks clean.",
+                glyph: "bell",
+                period: NotificationPeriod::Today,
+            },
+        ];
+        let meta = [
+            NotificationMeta {
+                id: "10",
+                app_name: "Cargo",
+                timestamp_text: "now",
+                icon: None,
+                actions: &[("open", "Open"), ("reply", "Reply")],
+                expanded: false,
+            },
+            NotificationMeta {
+                id: "11",
+                app_name: "Cargo",
+                timestamp_text: "1m",
+                icon: None,
+                actions: &[],
+                expanded: false,
+            },
+        ];
+        let state = ControlCenterRenderState {
+            model: ControlCenter {
+                active_tab: ControlCenterTab::Notifications,
+                notification_count: 2,
+                ..ControlCenter::default()
+            },
+            notifications: &notifs,
+            notification_meta: &meta,
+            notifications_grouped: true,
+            replying_notification_id: Some(10),
+            ..ControlCenterRenderState::default()
+        };
+        let (scene, hits) = render_control_center(&config, &state, &palette);
+        verify_inside(&hits, config.content_bounds());
+        verify_scene(&scene, 538, 650);
+
+        let filter0 = hit(&hits, "notification-filter:0").rect;
+        let ops = &scene.paint_scene.as_ref().expect("notif paint").ops;
+        let primary = role_color(&palette, ColorRole::Primary);
+        let surface_highest = role_color(&palette, ColorRole::SurfaceContainerHighest);
+        let sec_container = role_color(&palette, ColorRole::SecondaryContainer);
+        assert!(ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.x - filter0.x).abs() < 0.5
+                        && (rect.y - filter0.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, primary)
+                        && style.radii.tl >= filter0.height * 0.49
+            )
+        }));
+        assert!(!ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, .. }
+                    if rect.y >= filter0.y - 4.0
+                        && rect.y <= bottom(filter0) + 4.0
+                        && (rect.width - 1.0).abs() < 0.1
+                        && rect.height >= 20.0
+            )
+        }));
+        let action_btn = hit(&hits, "notification-action:10:open").rect;
+        assert!(ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.x - action_btn.x).abs() < 0.5
+                        && (rect.y - action_btn.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, surface_highest)
+                        && style.radii.tl >= action_btn.height * 0.49
+            )
+        }));
+        assert!(ops
+            .iter()
+            .any(|op| { matches!(op, PaintOp::Text { payload, .. } if payload.text == "2") }));
+        assert!(ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { style, .. }
+                    if solid_color_eq(&style.fill, sec_container) && style.radii.tl >= 10.0
+            )
+        }));
+        for id in [
+            "notification-group:Cargo",
+            "notification-group-mute:Cargo",
+            "notification-group-clear:Cargo",
+            "notification-reply-input",
+            "notification-reply-send:10",
+            "notification-reply-cancel:10",
+            "dnd",
+            "clear-notifications",
+        ] {
+            hit(&hits, id);
+        }
+    }
+
+    #[test]
+    fn caelestia_subtabs_tonal_visibility_and_sharp_preset_isolation() {
+        let palette = Palette::dark_default();
+        let config = ControlCenterRenderConfig {
+            height: 620.0,
+            style: caelestia_style(),
+            ..ControlCenterRenderConfig::default()
+        };
+        let surface_container = role_color(&palette, ColorRole::SurfaceContainer);
+        let surface_high = role_color(&palette, ColorRole::SurfaceContainerHigh);
+        let surface_low = role_color(&palette, ColorRole::SurfaceContainerLow);
+        let sec_container = role_color(&palette, ColorRole::SecondaryContainer);
+
+        let aps = [
+            NetworkAccessPoint {
+                id: "ap-conn",
+                ssid: "Home5G",
+                signal: 90,
+                secure: true,
+                saved: true,
+                connected: true,
+            },
+            NetworkAccessPoint {
+                id: "ap-idle",
+                ssid: "Guest",
+                signal: 60,
+                secure: false,
+                saved: false,
+                connected: false,
+            },
+        ];
+        let (net_scene, net_hits) = render_control_center(
+            &config,
+            &ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Network,
+                    wifi: true,
+                    ..ControlCenter::default()
+                },
+                network_available: true,
+                access_points: &aps,
+                ..ControlCenterRenderState::default()
+            },
+            &palette,
+        );
+        verify_inside(&net_hits, config.content_bounds());
+        verify_scene(&net_scene, 538, 650);
+        let net_ops = &net_scene.paint_scene.as_ref().expect("net paint").ops;
+        let conn_row = hit(&net_hits, "ap:ap-conn").rect;
+        let idle_row = hit(&net_hits, "ap:ap-idle").rect;
+        assert!(net_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.y - conn_row.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, sec_container)
+            )
+        }));
+        assert!(net_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.y - idle_row.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, surface_container)
+            )
+        }));
+
+        let (cap_scene, cap_hits) = render_control_center(
+            &config,
+            &ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Capture,
+                    ..ControlCenter::default()
+                },
+                ..ControlCenterRenderState::default()
+            },
+            &palette,
+        );
+        verify_inside(&cap_hits, config.content_bounds());
+        verify_scene(&cap_scene, 538, 650);
+        let cap_btn = hit(&cap_hits, "cap-record:full").rect;
+        let cap_ops = &cap_scene.paint_scene.as_ref().expect("cap paint").ops;
+        assert!(cap_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.x - cap_btn.x).abs() < 0.5
+                        && (rect.y - cap_btn.y).abs() < 0.5
+                        && solid_color_eq(&style.fill, surface_high)
+                        && style.radii.tl >= cap_btn.height * 0.49
+            )
+        }));
+
+        let (pwr_scene, pwr_hits) = render_control_center(
+            &config,
+            &ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Power,
+                    battery_percent: Some(72),
+                    power_profile_name: "balanced".into(),
+                    ..ControlCenter::default()
+                },
+                power_profiles: &["Power Saver", "Balanced", "Performance"],
+                ..ControlCenterRenderState::default()
+            },
+            &palette,
+        );
+        verify_inside(&pwr_hits, config.content_bounds());
+        verify_scene(&pwr_scene, 538, 650);
+        let pwr_ops = &pwr_scene.paint_scene.as_ref().expect("pwr paint").ops;
+        assert!(pwr_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { style, .. } if solid_color_eq(&style.fill, surface_low)
+            )
+        }));
+
+        let (cal_scene, cal_hits) = render_control_center(
+            &config,
+            &ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Calendar,
+                    ..ControlCenter::default()
+                },
+                calendar_year: 2026,
+                calendar_month: 5,
+                calendar_today: Some(5),
+                ..ControlCenterRenderState::default()
+            },
+            &palette,
+        );
+        verify_inside(&cal_hits, config.content_bounds());
+        verify_scene(&cal_scene, 538, 650);
+        let cal_ops = &cal_scene.paint_scene.as_ref().expect("cal paint").ops;
+        assert!(cal_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.width - 28.0).abs() < 0.5
+                        && (rect.height - 28.0).abs() < 0.5
+                        && solid_color_eq(&style.fill, sec_container)
+                        && (style.radii.tl - 14.0).abs() < 0.5
+            )
+        }));
+
+        let sharp = sharp_style();
+        assert!(!sharp.is_tonal_expressive());
+        let sharp_cfg = ControlCenterRenderConfig {
+            style: sharp,
+            ..ControlCenterRenderConfig::default()
+        };
+        let (sharp_scene, sharp_hits) =
+            render_control_center(&sharp_cfg, &ControlCenterRenderState::default(), &palette);
+        verify_inside(&sharp_hits, sharp_cfg.content_bounds());
+        verify_scene(&sharp_scene, 538, 550);
+        let sharp_ops = &sharp_scene.paint_scene.as_ref().expect("sharp paint").ops;
+        assert!(sharp_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.width - 510.0).abs() < 0.5
+                        && style.radii.tl == 0.0
+                        && style.border_width > 0.0
+            )
+        }));
+    }
+
+    fn caelestia_palette(dark: bool) -> Palette {
+        use kaze_theme::color::RgbaColor;
+        if dark {
+            Palette {
+                primary: RgbaColor::rgb_hex(0xd0bcff),
+                on_primary: RgbaColor::rgb_hex(0x381e72),
+                primary_container: RgbaColor::rgb_hex(0x4f378b),
+                on_primary_container: RgbaColor::rgb_hex(0xeaddff),
+                secondary: RgbaColor::rgb_hex(0xccc2dc),
+                on_secondary: RgbaColor::rgb_hex(0x332d41),
+                secondary_container: RgbaColor::rgb_hex(0x4a4458),
+                on_secondary_container: RgbaColor::rgb_hex(0xe8def8),
+                tertiary: RgbaColor::rgb_hex(0xefb8c8),
+                on_tertiary: RgbaColor::rgb_hex(0x492532),
+                error: RgbaColor::rgb_hex(0xf2b8b5),
+                on_error: RgbaColor::rgb_hex(0x601410),
+                error_container: RgbaColor::rgb_hex(0x8c1d18),
+                on_error_container: RgbaColor::rgb_hex(0xf9dedc),
+                surface: RgbaColor::rgb_hex(0x141218),
+                on_surface: RgbaColor::rgb_hex(0xe6e0e9),
+                on_surface_variant: RgbaColor::rgb_hex(0xcac4d0),
+                surface_container_low: RgbaColor::rgb_hex(0x1d1b20),
+                surface_container: RgbaColor::rgb_hex(0x211f26),
+                surface_container_high: RgbaColor::rgb_hex(0x2b2930),
+                surface_container_highest: RgbaColor::rgb_hex(0x36343b),
+                outline_variant: RgbaColor::rgb_hex(0x49454f),
+                ..Palette::dark_default()
+            }
+        } else {
+            Palette {
+                primary: RgbaColor::rgb_hex(0x6750a4),
+                on_primary: RgbaColor::rgb_hex(0xffffff),
+                primary_container: RgbaColor::rgb_hex(0xeaddff),
+                on_primary_container: RgbaColor::rgb_hex(0x21005d),
+                secondary: RgbaColor::rgb_hex(0x625b71),
+                on_secondary: RgbaColor::rgb_hex(0xffffff),
+                secondary_container: RgbaColor::rgb_hex(0xe8def8),
+                on_secondary_container: RgbaColor::rgb_hex(0x1d192b),
+                tertiary: RgbaColor::rgb_hex(0x7d5260),
+                on_tertiary: RgbaColor::rgb_hex(0xffffff),
+                error: RgbaColor::rgb_hex(0xb3261e),
+                on_error: RgbaColor::rgb_hex(0xffffff),
+                error_container: RgbaColor::rgb_hex(0xf9dedc),
+                on_error_container: RgbaColor::rgb_hex(0x410e0b),
+                surface: RgbaColor::rgb_hex(0xfef7ff),
+                on_surface: RgbaColor::rgb_hex(0x1d1b20),
+                on_surface_variant: RgbaColor::rgb_hex(0x49454f),
+                surface_container_low: RgbaColor::rgb_hex(0xf7f2fa),
+                surface_container: RgbaColor::rgb_hex(0xf3edf7),
+                surface_container_high: RgbaColor::rgb_hex(0xece6f0),
+                surface_container_highest: RgbaColor::rgb_hex(0xe6e0e9),
+                outline_variant: RgbaColor::rgb_hex(0xcac4d0),
+                ..Palette::light_default()
+            }
+        }
+    }
+
+    #[test]
+    fn caelestia_borderless_inputs_rtl_narrow_scales_and_semantic_contrast() {
+        let style = caelestia_style();
+        let dark = caelestia_palette(true);
+        let light_caelestia = caelestia_palette(false);
+        let light_default = Palette::light_default();
+
+        let items = [LauncherResult {
+            id: "app-0".into(),
+            title: "Terminal".into(),
+            subtitle: "Shell".into(),
+            badge: "Term".into(),
+            pinned: true,
+            ..LauncherResult::default()
+        }];
+        let search_cfg = LauncherRenderConfig {
+            compact: true,
+            search_position: SearchPosition::Bottom,
+            style: style.clone(),
+            ..LauncherRenderConfig::default()
+        };
+        let (l_scene, l_hits) = render_launcher(
+            &search_cfg,
+            &LauncherRenderState {
+                query: "term",
+                results: &items,
+                selected: Some(0),
+                search_focused: true,
+                ..LauncherRenderState::default()
+            },
+            &dark,
+        );
+        let search_rect = hit(&l_hits, "search").rect;
+        let l_ops = &l_scene.paint_scene.as_ref().expect("paint").ops;
+        assert!(l_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.y - search_rect.y).abs() < 0.5
+                        && (rect.height - search_rect.height).abs() < 0.5
+                        && style.border_width == 0.0
+                        && style.radii.tl >= search_rect.height * 0.49
+            )
+        }));
+
+        let (empty_l_scene, empty_l_hits) = render_launcher(
+            &search_cfg,
+            &LauncherRenderState {
+                query: "nonexistent",
+                results: &[],
+                selected: None,
+                search_focused: true,
+                ..LauncherRenderState::default()
+            },
+            &dark,
+        );
+        verify_inside(&empty_l_hits, search_cfg.content_bounds());
+        let empty_l_ops = &empty_l_scene.paint_scene.as_ref().expect("empty").ops;
+        assert!(empty_l_ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "No results")));
+
+        let mut rtl_style = style.clone();
+        rtl_style.runtime.rtl = true;
+        let rtl_cfg = LauncherRenderConfig {
+            compact: true,
+            search_position: SearchPosition::Bottom,
+            style: rtl_style.clone(),
+            ..LauncherRenderConfig::default()
+        };
+        let (rtl_scene, rtl_hits) = render_launcher(
+            &rtl_cfg,
+            &LauncherRenderState {
+                query: "t",
+                results: &items,
+                selected: Some(0),
+                ..LauncherRenderState::default()
+            },
+            &dark,
+        );
+        verify_inside(&rtl_hits, rtl_cfg.content_bounds());
+        let r0 = hit(&rtl_hits, "result:0").rect;
+        let pin_drag = hit(&rtl_hits, "pinned-drag:0").rect;
+        assert!(
+            pin_drag.x + pin_drag.width * 0.5 < r0.x + r0.width * 0.5,
+            "rtl pinned-drag should be on left side: drag={pin_drag:?} row={r0:?}"
+        );
+        let rtl_ops = &rtl_scene.paint_scene.as_ref().expect("rtl ops").ops;
+        assert!(rtl_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Text { payload, transform, .. }
+                    if payload.text == "^1" && transform.m[2] < r0.x + r0.width * 0.5
+            )
+        }));
+
+        let providers: Vec<_> = (0..12)
+            .map(|i| LauncherProviderOverviewItem {
+                id: if i == 0 { "clip" } else { "win" },
+                title: "Clipboard",
+                prefix: "/clip",
+                description: "History",
+                glyph: "clipboard",
+            })
+            .collect();
+        let rtl_browser = LauncherRenderConfig {
+            style: rtl_style.clone(),
+            ..LauncherRenderConfig::browser()
+        };
+        let (rb_scene, rb_hits) = render_launcher(
+            &rtl_browser,
+            &LauncherRenderState {
+                query: "t",
+                results: &items,
+                section: 2,
+                selected: Some(0),
+                providers_overview: &providers,
+                ..LauncherRenderState::default()
+            },
+            &dark,
+        );
+        verify_inside(&rb_hits, rtl_browser.content_bounds());
+        let pwr_rect = hit(&rb_hits, "power").rect;
+        let rb_bounds = rtl_browser.content_bounds();
+        assert!(
+            pwr_rect.x + pwr_rect.width * 0.5 < rb_bounds.x + rb_bounds.width * 0.5,
+            "rtl browser power button should sit on left side: {pwr_rect:?}"
+        );
+        let rb_ops = &rb_scene.paint_scene.as_ref().expect("rb").ops;
+        assert!(rb_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Text { payload, transform, .. }
+                    if payload.text == "/clip"
+                        && transform.m[2] < rb_bounds.x + rb_bounds.width * 0.5
+            )
+        }));
+
+        let narrow_launcher = LauncherRenderConfig {
+            width: 280.0,
+            height: 240.0,
+            style: PanelRenderStyle {
+                content_scale: 1.5,
+                ..style.clone()
+            },
+            ..LauncherRenderConfig::browser()
+        };
+        let (_, nl_hits) = render_launcher(
+            &narrow_launcher,
+            &LauncherRenderState {
+                query: "test",
+                results: &items,
+                ..LauncherRenderState::default()
+            },
+            &dark,
+        );
+        verify_inside(&nl_hits, narrow_launcher.content_bounds());
+
+        let notifs = [
+            NotificationEntry {
+                id: "10",
+                title: "Long Notification Title Example",
+                body: "Detailed notification body.",
+                glyph: "bell",
+                period: NotificationPeriod::Today,
+            },
+            NotificationEntry {
+                id: "11",
+                title: "Second Notification",
+                body: "Another body.",
+                glyph: "bell",
+                period: NotificationPeriod::Today,
+            },
+        ];
+        let meta = [
+            NotificationMeta {
+                id: "10",
+                app_name: "Visual Studio Code Insiders Development Build Very Long Name",
+                timestamp_text: "12m ago",
+                icon: None,
+                actions: &[("open", "Open"), ("reply", "Reply")],
+                expanded: false,
+            },
+            NotificationMeta {
+                id: "11",
+                app_name: "Visual Studio Code Insiders Development Build Very Long Name",
+                timestamp_text: "15m ago",
+                icon: None,
+                actions: &[],
+                expanded: false,
+            },
+        ];
+        let aps = [NetworkAccessPoint {
+            id: "ap-1",
+            ssid: "VeryLongOfficeNetworkSSID",
+            signal: 90,
+            secure: true,
+            saved: true,
+            connected: true,
+        }];
+        let bts = [BluetoothDevice {
+            id: "bt-1",
+            title: "LongBluetoothHeadphonesName",
+            glyph: "headphones",
+            state: BluetoothDeviceState::Connected,
+            battery: Some(80),
+        }];
+
+        for (scale, width, height, rtl) in [
+            (1.0, 320.0, 240.0, false),
+            (0.75, 510.0, 520.0, false),
+            (1.5, 320.0, 240.0, false),
+            (1.0, 510.0, 520.0, true),
+        ] {
+            let mut st_style = style.clone();
+            st_style.content_scale = scale;
+            st_style.runtime.rtl = rtl;
+            let cfg = ControlCenterRenderConfig {
+                width,
+                height,
+                sidebar: SidebarMode::Full,
+                username: "khoa".into(),
+                host: "kaze".into(),
+                uptime: "up 3h".into(),
+                style: st_style,
+                ..ControlCenterRenderConfig::default()
+            };
+            let bounds = cfg.content_bounds();
+            for tab in TABS {
+                let st = ControlCenterRenderState {
+                    model: ControlCenter {
+                        active_tab: tab,
+                        wifi: true,
+                        bluetooth: true,
+                        battery_percent: Some(50),
+                        power_profile_name: "balanced".into(),
+                        media_playing: true,
+                        media_title: "Long Track Title".into(),
+                        weather_temp: "22C".into(),
+                        weather_desc: "Clear".into(),
+                        notification_count: 2,
+                        ..ControlCenter::default()
+                    },
+                    time_text: "10:25",
+                    network_available: true,
+                    access_points: &aps,
+                    bluetooth_devices: &bts,
+                    notifications: &notifs,
+                    notification_meta: &meta,
+                    notifications_grouped: true,
+                    replying_notification_id: Some(10),
+                    calendar_year: 2026,
+                    calendar_month: 5,
+                    calendar_today: Some(5),
+                    calendar_selected_day: Some(6),
+                    ..ControlCenterRenderState::default()
+                };
+                let (sc, hs) = render_control_center(&cfg, &st, &dark);
+                verify_inside(&hs, bounds);
+                if tab == ControlCenterTab::Home {
+                    let ops = &sc.paint_scene.as_ref().expect("home").ops;
+                    let t0 = hit(&hs, "toggle:0").rect;
+                    let t1 = hit(&hs, "toggle:1").rect;
+                    let primary = role_color(&dark, ColorRole::Primary);
+                    let sc_col = role_color(&dark, ColorRole::SurfaceContainer);
+                    let r0 = ops.iter().find_map(|op| match op {
+                        PaintOp::Rect { rect, style, .. }
+                            if (rect.x - t0.x).abs() < 0.5
+                                && (rect.y - t0.y).abs() < 0.5
+                                && solid_color_eq(&style.fill, primary) =>
+                        {
+                            Some(style.radii.tl)
+                        }
+                        _ => None,
+                    });
+                    let r1 = ops.iter().find_map(|op| match op {
+                        PaintOp::Rect { rect, style, .. }
+                            if (rect.x - t1.x).abs() < 0.5
+                                && (rect.y - t1.y).abs() < 0.5
+                                && solid_color_eq(&style.fill, sc_col) =>
+                        {
+                            Some(style.radii.tl)
+                        }
+                        _ => None,
+                    });
+                    if let (Some(a), Some(b)) = (r0, r1) {
+                        assert!(a >= b, "active {a} should be >= idle {b}");
+                        assert!(b <= t1.width.min(t1.height) * 0.5 + 0.1);
+                    }
+                    if let (Some(s), Some(tab_home)) = (
+                        hs.iter().find(|h| h.id == "settings"),
+                        hs.iter().find(|h| h.id == "tab:home"),
+                    ) {
+                        if rtl {
+                            assert!(right(s.rect) <= tab_home.rect.x + 0.1);
+                        } else {
+                            assert!(s.rect.x >= right(tab_home.rect) - 0.1);
+                        }
+                    }
+                }
+                if tab == ControlCenterTab::Calendar {
+                    let ops = &sc.paint_scene.as_ref().expect("cal").ops;
+                    if let Some(d5) = hs.iter().find(|h| h.id == "cc-cal-day:5") {
+                        let sec = role_color(&dark, ColorRole::SecondaryContainer);
+                        if let Some(bw) = ops.iter().find_map(|op| match op {
+                            PaintOp::Rect { rect, style, .. }
+                                if solid_color_eq(&style.fill, sec)
+                                    && (rect.x + rect.width * 0.5
+                                        - (d5.rect.x + d5.rect.width * 0.5))
+                                        .abs()
+                                        < 2.0 =>
+                            {
+                                Some(rect.width)
+                            }
+                            _ => None,
+                        }) {
+                            assert!(bw <= d5.rect.width + 0.1);
+                        }
+                    }
+                }
+            }
+        }
+
+        let cap_cfg = ControlCenterRenderConfig {
+            style: style.clone(),
+            ..ControlCenterRenderConfig::default()
+        };
+        let (cap_scene, _) = render_control_center(
+            &cap_cfg,
+            &ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Capture,
+                    ..ControlCenter::default()
+                },
+                recording_active: true,
+                recording_label: "REC 00:12",
+                ..ControlCenterRenderState::default()
+            },
+            &dark,
+        );
+        let cap_ops = &cap_scene.paint_scene.as_ref().expect("cap").ops;
+        let expected_on_err = role_color(&dark, ColorRole::OnError);
+        assert!(cap_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Text { payload, .. }
+                    if payload.text == "REC 00:12"
+                        && color_delta(payload.color, expected_on_err) < 0.02
+            )
+        }));
+
+        for light_pal in [&light_default, &light_caelestia] {
+            let (light_cc, light_hits) =
+                render_control_center(&cap_cfg, &ControlCenterRenderState::default(), light_pal);
+            verify_inside(&light_hits, cap_cfg.content_bounds());
+            verify_scene(&light_cc, 538, 550);
+            let preset_rect = hit(&light_hits, "timer-preset:25").rect;
+            let lcc_ops = &light_cc.paint_scene.as_ref().expect("light").ops;
+            let card_bg = role_color(light_pal, ColorRole::SurfaceContainer);
+            let preset_fill = lcc_ops.iter().find_map(|op| match op {
+                PaintOp::Rect { rect, style, .. }
+                    if (rect.x - preset_rect.x).abs() < 0.5
+                        && (rect.y - preset_rect.y).abs() < 0.5 =>
+                {
+                    match style.fill {
+                        kaze_render::core::styles::FillStyle::Solid(c) => Some(c),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+            let Some(pf) = preset_fill else {
+                panic!("missing timer-preset:25 rect")
+            };
+            assert!(
+                color_delta(pf, card_bg) >= 0.02,
+                "light timer preset must be clearly visible on card: {pf:?} vs {card_bg:?}"
+            );
+        }
+
+        let (cal_scene, _) = render_control_center(
+            &cap_cfg,
+            &ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Calendar,
+                    ..ControlCenter::default()
+                },
+                calendar_year: 2026,
+                calendar_month: 5,
+                calendar_today: Some(5),
+                ..ControlCenterRenderState::default()
+            },
+            &dark,
+        );
+        let cal_ops = &cal_scene.paint_scene.as_ref().expect("cal").ops;
+        let on_sec = role_color(&dark, ColorRole::OnSecondaryContainer);
+        let tertiary = role_color(&dark, ColorRole::Tertiary);
+        assert!(cal_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Text { payload, .. }
+                    if payload.text == "5" && color_delta(payload.color, on_sec) < 0.02
+            )
+        }));
+        assert!(cal_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Text { payload, .. }
+                    if payload.text == "Sa" && color_delta(payload.color, tertiary) < 0.02
+            )
+        }));
     }
 }

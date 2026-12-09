@@ -116,6 +116,21 @@ pub struct ShellState {
     pub idle_events: Vec<(u64, bool)>,
 }
 
+impl Drop for ShellState {
+    fn drop(&mut self) {
+        for (_, (ctrl, _)) in self.gamma_controls.drain() {
+            if ctrl.is_alive() {
+                ctrl.destroy();
+            }
+        }
+        for (_, watch) in self.idle_watches.drain() {
+            if watch.is_alive() {
+                watch.destroy();
+            }
+        }
+    }
+}
+
 pub struct ShellWayland {
     pub state: ShellState,
     queue: EventQueue<ShellState>,
@@ -231,7 +246,9 @@ impl ShellWayland {
         self.state.gamma_target_kelvin = kelvin;
         let Some(kelvin) = kelvin else {
             for (_, (ctrl, _)) in self.state.gamma_controls.drain() {
-                ctrl.destroy();
+                if ctrl.is_alive() {
+                    ctrl.destroy();
+                }
             }
             if let Some(conn) = core.live_connection() {
                 let _ = conn.flush();
@@ -255,18 +272,26 @@ impl ShellWayland {
                 continue;
             };
             live_ids.push(out.name);
+            if self
+                .state
+                .gamma_controls
+                .get(&out.name)
+                .is_some_and(|(ctrl, _)| !ctrl.is_alive())
+            {
+                self.state.gamma_controls.remove(&out.name);
+            }
             let entry = self
                 .state
                 .gamma_controls
                 .entry(out.name)
                 .or_insert_with(|| (manager.get_gamma_control(wl_out, &qh, out.name), 0));
-            if entry.1 > 0 {
+            if entry.1 > 0 && entry.0.is_alive() {
                 let _ = upload_gamma_ramp(&entry.0, entry.1, kelvin);
             }
         }
         self.state.gamma_controls.retain(|id, (ctrl, _)| {
             let keep = live_ids.contains(id);
-            if !keep {
+            if !keep && ctrl.is_alive() {
                 ctrl.destroy();
             }
             keep
@@ -321,7 +346,9 @@ impl ShellWayland {
 
     pub fn disarm_idle_watch(&mut self, tag: u64) {
         if let Some(watch) = self.state.idle_watches.remove(&tag) {
-            watch.destroy();
+            if watch.is_alive() {
+                watch.destroy();
+            }
         }
     }
 
@@ -330,9 +357,19 @@ impl ShellWayland {
     }
 }
 
-fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bool {
-    if size == 0 {
-        return false;
+const MAX_GAMMA_SIZE: u32 = 65_536;
+
+fn sanitize_gamma_size(size: u32) -> u32 {
+    if size > 0 && size <= MAX_GAMMA_SIZE {
+        size
+    } else {
+        0
+    }
+}
+
+fn build_gamma_ramp_bytes(size: u32, kelvin: i32) -> Option<Vec<u8>> {
+    if sanitize_gamma_size(size) == 0 {
+        return None;
     }
     let temp = f64::from(kelvin.clamp(1000, 10000)) / 100.0;
     let (r, g, b) = if temp <= 66.0 {
@@ -361,7 +398,13 @@ fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bo
         ramp[count + i] = (g * base).clamp(0.0, 65535.0) as u16;
         ramp[2 * count + i] = (b * base).clamp(0.0, 65535.0) as u16;
     }
-    let bytes: Vec<u8> = ramp.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    Some(ramp.iter().flat_map(|v| v.to_ne_bytes()).collect())
+}
+
+fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bool {
+    let Some(bytes) = build_gamma_ramp_bytes(size, kelvin) else {
+        return false;
+    };
     let Ok(name) = CString::new("kaze-gamma") else {
         return false;
     };
@@ -382,7 +425,13 @@ fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bo
                 bytes.len() - written,
             )
         };
-        if n <= 0 {
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
             return false;
         }
         written += n as usize;
@@ -406,15 +455,28 @@ impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
         match event {
             zwlr_gamma_control_v1::Event::GammaSize { size } => {
                 if let Some((ctrl, stored_size)) = state.gamma_controls.get_mut(output_name) {
-                    *stored_size = size;
-                    if let Some(kelvin) = state.gamma_target_kelvin {
-                        let _ = upload_gamma_ramp(ctrl, size, kelvin);
+                    if ctrl.id() == proxy.id() {
+                        let valid_size = sanitize_gamma_size(size);
+                        *stored_size = valid_size;
+                        if valid_size > 0 {
+                            if let Some(kelvin) = state.gamma_target_kelvin {
+                                let _ = upload_gamma_ramp(ctrl, valid_size, kelvin);
+                            }
+                        }
                     }
                 }
             }
             zwlr_gamma_control_v1::Event::Failed => {
-                state.gamma_controls.remove(output_name);
-                proxy.destroy();
+                if state
+                    .gamma_controls
+                    .get(output_name)
+                    .is_some_and(|(ctrl, _)| ctrl.id() == proxy.id())
+                {
+                    state.gamma_controls.remove(output_name);
+                }
+                if proxy.is_alive() {
+                    proxy.destroy();
+                }
             }
             _ => {}
         }
@@ -424,12 +486,19 @@ impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
 impl Dispatch<ExtIdleNotificationV1, u64> for ShellState {
     fn event(
         state: &mut Self,
-        _: &ExtIdleNotificationV1,
+        proxy: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
         tag: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state
+            .idle_watches
+            .get(tag)
+            .is_some_and(|watch| watch.id() == proxy.id())
+        {
+            return;
+        }
         match event {
             ext_idle_notification_v1::Event::Idled => {
                 state.idle_events.push((*tag, true));
@@ -505,3 +574,132 @@ ignore_events!(
     ExtForeignToplevelImageCaptureSourceManagerV1,
     ExtOutputImageCaptureSourceManagerV1
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{build_gamma_ramp_bytes, sanitize_gamma_size, MAX_GAMMA_SIZE};
+
+    #[test]
+    fn gamma_ramp_builder_enforces_size_bounds() {
+        assert_eq!(sanitize_gamma_size(0), 0);
+        assert_eq!(sanitize_gamma_size(MAX_GAMMA_SIZE + 1), 0);
+        assert_eq!(sanitize_gamma_size(u32::MAX), 0);
+        assert_eq!(sanitize_gamma_size(256), 256);
+        assert!(build_gamma_ramp_bytes(0, 6500).is_none());
+        assert!(build_gamma_ramp_bytes(MAX_GAMMA_SIZE + 1, 6500).is_none());
+        assert!(build_gamma_ramp_bytes(u32::MAX, 6500).is_none());
+
+        let ramp = build_gamma_ramp_bytes(256, 4500).expect("valid ramp");
+        assert_eq!(ramp.len(), 256 * 3 * 2);
+        let max_ramp = build_gamma_ramp_bytes(MAX_GAMMA_SIZE, 6500).expect("max valid ramp");
+        assert_eq!(max_ramp.len(), (MAX_GAMMA_SIZE as usize) * 3 * 2);
+    }
+
+    #[test]
+    fn shell_state_drop_destroys_live_gamma_controls_and_idle_watches() {
+        use crate::{
+            core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection},
+            shell_wl::{state::ShellWayland, wayland_protocol_policy::CompositorKind},
+        };
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+        use wayland_client::Connection;
+        fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_ne_bytes)
+        }
+        fn read_req(peer: &mut UnixStream) -> Option<(u32, u16, Vec<u8>)> {
+            let mut header = [0; 8];
+            match peer.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+                Err(e) => panic!("unexpected wire read error: {e}"),
+            }
+            let mut h = words(&header);
+            let sender = h.next().expect("sender");
+            let size_op = h.next().expect("size_op");
+            let mut body = vec![0; (size_op >> 16) as usize - 8];
+            peer.read_exact(&mut body).expect("body");
+            Some((sender, size_op as u16, body))
+        }
+        fn send_event(peer: &mut UnixStream, obj: u32, op: u16, args: &[u8]) {
+            peer.write_all(&obj.to_ne_bytes()).expect("obj");
+            let hdr = ((args.len() as u32 + 8) << 16) | u32::from(op);
+            peer.write_all(&hdr.to_ne_bytes()).expect("hdr");
+            peer.write_all(args).expect("args");
+        }
+        fn announce(peer: &mut UnixStream, reg: u32, name: u32, iface: &str, ver: u32) {
+            let len = iface.len() + 1;
+            let mut data = name.to_ne_bytes().to_vec();
+            data.extend_from_slice(&(len as u32).to_ne_bytes());
+            data.extend_from_slice(iface.as_bytes());
+            data.resize(8 + len.next_multiple_of(4), 0);
+            data.extend_from_slice(&ver.to_ne_bytes());
+            send_event(peer, reg, 0, &data);
+        }
+
+        let (client, mut peer) = UnixStream::pair().expect("socket pair");
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let conn = Connection::from_socket(client).expect("wayland conn");
+        let mut core = WaylandConnection::from_connection(conn.clone(), ConnectionPurpose::Primary);
+        let mut shell = ShellWayland::new(&core, CompositorKind::Hyprland).expect("shell");
+        conn.flush().expect("flush");
+        let (_, _, body) = read_req(&mut peer).expect("get_registry");
+        let reg = words(&body).next().expect("reg id");
+        announce(&mut peer, reg, 1, "wl_seat", 7);
+        announce(&mut peer, reg, 2, "wl_output", 4);
+        announce(&mut peer, reg, 3, "zwlr_gamma_control_manager_v1", 1);
+        announce(&mut peer, reg, 4, "ext_idle_notifier_v1", 1);
+        conn.prepare_read().expect("prep").read().expect("read");
+        core.dispatch_pending().expect("core dispatch");
+        shell.synchronize(&mut core);
+        assert!(shell.set_gamma_kelvin(&core, Some(4500)));
+        assert!(shell.arm_idle_watch(&core, 77, 1000, false));
+        conn.flush().expect("flush requests");
+        peer.set_nonblocking(true).expect("nonblocking");
+        let mut gamma_id = None;
+        let mut watch_id = None;
+        let mut gamma_mgr = None;
+        let mut idle_mgr = None;
+        while let Some((sender, op, body)) = read_req(&mut peer) {
+            if sender == reg && op == 0 {
+                let name = words(&body).next().expect("gname");
+                let new_id = words(&body).last().expect("new_id");
+                if name == 3 {
+                    gamma_mgr = Some(new_id);
+                } else if name == 4 {
+                    idle_mgr = Some(new_id);
+                }
+            } else if Some(sender) == gamma_mgr && op == 0 {
+                gamma_id = words(&body).next();
+            } else if Some(sender) == idle_mgr && op == 1 {
+                watch_id = words(&body).next();
+            }
+        }
+        let gamma_id = gamma_id.expect("gamma control id");
+        let watch_id = watch_id.expect("idle watch id");
+
+        drop(shell);
+        conn.flush().expect("flush drop");
+        let mut destroyed_gamma = false;
+        let mut destroyed_watch = false;
+        while let Some((sender, op, _)) = read_req(&mut peer) {
+            if sender == gamma_id && op == 1 {
+                destroyed_gamma = true;
+            }
+            if sender == watch_id && op == 0 {
+                destroyed_watch = true;
+            }
+        }
+        assert!(destroyed_gamma);
+        assert!(destroyed_watch);
+    }
+}

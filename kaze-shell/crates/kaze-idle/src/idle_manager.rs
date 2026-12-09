@@ -193,6 +193,9 @@ impl IdleManager {
         notifier: &mut impl IdleNotifier,
     ) {
         self.cancel_grace(false);
+        for index in 0..self.behaviors.len() {
+            self.resume(index);
+        }
         self.disarm(notifier);
         self.behaviors = behaviors
             .into_iter()

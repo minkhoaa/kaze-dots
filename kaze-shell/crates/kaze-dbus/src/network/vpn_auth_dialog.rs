@@ -1,5 +1,8 @@
+use kaze_core::util::file_utils::read_regular_file_bounded;
+use kaze_security::SecureBuffer;
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -32,6 +35,14 @@ pub struct Request {
     pub secrets: StringMap,
 }
 
+impl Drop for Request {
+    fn drop(&mut self) {
+        for value in self.secrets.values_mut() {
+            SecureBuffer::zeroize_string(value);
+        }
+    }
+}
+
 pub struct Field {
     pub key: String,
     pub label: String,
@@ -40,12 +51,26 @@ pub struct Field {
     pub echo: bool,
 }
 
+impl Drop for Field {
+    fn drop(&mut self) {
+        SecureBuffer::zeroize_string(&mut self.value);
+    }
+}
+
 #[derive(Default)]
 pub struct Prompt {
     pub title: String,
     pub message: String,
     pub fields: Vec<Field>,
     pub known: StringMap,
+}
+
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        for value in self.known.values_mut() {
+            SecureBuffer::zeroize_string(value);
+        }
+    }
 }
 
 fn unescape(value: &str) -> io::Result<String> {
@@ -116,6 +141,14 @@ pub fn plugin_directories() -> Vec<PathBuf> {
     .collect()
 }
 
+struct ZeroizingString(String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        SecureBuffer::zeroize_string(&mut self.0);
+    }
+}
+
 pub fn find_plugin(service: &str, directories: &[PathBuf]) -> Option<Plugin> {
     if service.is_empty() {
         return None;
@@ -135,7 +168,8 @@ pub fn find_plugin(service: &str, directories: &[PathBuf]) -> Option<Plugin> {
         files.sort();
         for file in files {
             let found = (|| {
-                let data = std::fs::read_to_string(file).ok()?;
+                let raw = read_regular_file_bounded(&file, LIMIT as u64, false).ok()?;
+                let data = String::from_utf8(raw).ok()?;
                 let groups = key_file(&data).ok()?;
                 let connection = &groups
                     .iter()
@@ -167,13 +201,21 @@ pub fn find_plugin(service: &str, directories: &[PathBuf]) -> Option<Plugin> {
 }
 
 pub fn dialog_input(request: &Request) -> io::Result<String> {
-    let mut input = String::new();
+    let cap = request
+        .data
+        .iter()
+        .chain(request.secrets.iter())
+        .map(|(k, v)| k.len() + v.len() + 32)
+        .sum::<usize>()
+        + 16;
+    let mut input = String::with_capacity(cap);
     for (prefix, entries) in [("DATA", &request.data), ("SECRET", &request.secrets)] {
         for (key, value) in entries {
             if key.contains(['\r', '\n', '\0']) || value.contains(['\r', '\n', '\0']) {
+                SecureBuffer::zeroize_string(&mut input);
                 return Err(io::Error::other("Invalid VPN dialog field"));
             }
-            input.push_str(&format!("{prefix}_KEY={key}\n{prefix}_VAL={value}\n\n"));
+            let _ = write!(input, "{prefix}_KEY={key}\n{prefix}_VAL={value}\n\n");
         }
     }
     input.push_str("DONE\n\nQUIT\n\n");
@@ -195,7 +237,8 @@ pub fn parse_external_ui(text: &str) -> io::Result<Prompt> {
     let mut prompt = Prompt {
         title: ui.remove("Title").unwrap_or_default(),
         message: ui.remove("Description").unwrap_or_default(),
-        ..Default::default()
+        fields: Vec::new(),
+        known: StringMap::new(),
     };
     for (key, mut group) in groups {
         let value = group.remove("Value").unwrap_or_default();
@@ -241,7 +284,7 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
     if !Path::new(&plugin.dialog).is_absolute() {
         return Err(io::Error::other("VPN dialog path must be absolute"));
     }
-    let input = dialog_input(request)?;
+    let input = ZeroizingString(dialog_input(request)?);
     let mut command = Command::new(&plugin.dialog);
     command.args([
         "-u",
@@ -261,7 +304,7 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
         command.arg("-r");
     }
     if plugin.supports_hints {
-        for hint in &request.hints {
+        for hint in request.hints.iter().take(64) {
             command.args(["-t", hint]);
         }
     }
@@ -282,16 +325,16 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
     let ((), output) = tokio::time::timeout(Duration::from_secs(180), async {
         tokio::try_join!(
             async {
-                stdin.write_all(input.as_bytes()).await?;
+                stdin.write_all(input.0.as_bytes()).await?;
                 stdin.shutdown().await
             },
             async {
-                let mut output = String::new();
+                let mut output = ZeroizingString(String::new());
                 stdout
                     .take((LIMIT + 1) as u64)
-                    .read_to_string(&mut output)
+                    .read_to_string(&mut output.0)
                     .await?;
-                if output.len() > LIMIT {
+                if output.0.len() > LIMIT {
                     return Err(io::Error::other("VPN dialog output exceeds limit"));
                 }
                 if !child.wait().await?.success() {
@@ -303,11 +346,13 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
     })
     .await??;
     if plugin.external_ui {
-        parse_external_ui(&output)
+        parse_external_ui(&output.0)
     } else {
         Ok(Prompt {
-            known: parse_legacy(&output),
-            ..Default::default()
+            title: String::new(),
+            message: String::new(),
+            fields: Vec::new(),
+            known: parse_legacy(&output.0),
         })
     }
 }
@@ -328,6 +373,27 @@ mod tests {
             Some("existing")
         );
         assert!(parse_external_ui("[VPN Plugin UI]\nVersion=1\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dialog_input_formats_without_control_chars() -> io::Result<()> {
+        let mut req = Request {
+            uuid: "u".into(),
+            name: "n".into(),
+            service: "s".into(),
+            flags: 0,
+            hints: Vec::new(),
+            data: StringMap::from([("gateway".into(), "vpn.example".into())]),
+            secrets: StringMap::from([("password".into(), "s3cr3t".into())]),
+        };
+        let encoded = dialog_input(&req)?;
+        assert_eq!(
+            encoded,
+            "DATA_KEY=gateway\nDATA_VAL=vpn.example\n\nSECRET_KEY=password\nSECRET_VAL=s3cr3t\n\nDONE\n\nQUIT\n\n"
+        );
+        req.secrets.insert("bad".into(), "line1\nline2".into());
+        assert!(dialog_input(&req).is_err());
         Ok(())
     }
 }

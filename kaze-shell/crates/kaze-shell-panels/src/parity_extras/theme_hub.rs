@@ -417,6 +417,60 @@ fn draw_preset_wireframe(canvas: &mut ControlCanvas<'_>, area: Rect, preset_id: 
                     wp.sec,
                 );
             }
+            "caelestia" => {
+                let rail_w = 15.0;
+                let frame = 4.0;
+                canvas.rect(rect(area.x, area.y, w, h), 0.0, wp.bar);
+                let inner = rect(
+                    area.x + rail_w,
+                    area.y + frame,
+                    (w - rail_w - frame).max(1.0),
+                    (h - 2.0 * frame).max(1.0),
+                );
+                canvas.rect(inner, 7.0, wp.bg);
+                canvas.rect(rect(area.x + 5.0, area.y + 5.0, 5.0, 5.0), 2.5, wp.pri);
+                canvas.rect(rect(area.x + 3.0, area.y + 13.0, 9.0, 22.0), 4.5, wp.win);
+                canvas.rect(rect(area.x + 5.0, area.y + 15.5, 5.0, 8.0), 2.5, wp.pri);
+                canvas.rect(rect(area.x + 5.5, area.y + 25.5, 4.0, 3.0), 1.5, wp.sec);
+                canvas.rect(rect(area.x + 6.0, area.y + 30.0, 3.0, 3.0), 1.5, wp.muted);
+                canvas.rect(
+                    rect(area.x + 6.5, area.y + h * 0.48, 2.0, 12.0),
+                    1.0,
+                    wp.muted,
+                );
+                canvas.rect(
+                    rect(area.x + 3.0, bottom(area) - 24.0, 9.0, 16.0),
+                    4.5,
+                    wp.win,
+                );
+                canvas.rect(
+                    rect(area.x + 5.0, bottom(area) - 21.0, 5.0, 3.0),
+                    1.5,
+                    wp.sec,
+                );
+                canvas.rect(
+                    rect(area.x + 5.0, bottom(area) - 16.0, 5.0, 3.0),
+                    1.5,
+                    wp.pri,
+                );
+                let g = 4.0;
+                let ww = ((inner.width - 3.0 * g) * 0.5).max(1.0);
+                let wh = (inner.height - 2.0 * g).max(1.0);
+                draw_window_stub(
+                    canvas,
+                    rect(inner.x + g, inner.y + g, ww, wh),
+                    5.0,
+                    &wp,
+                    wp.pri,
+                );
+                draw_window_stub(
+                    canvas,
+                    rect(inner.x + 2.0 * g + ww, inner.y + g, ww, wh),
+                    5.0,
+                    &wp,
+                    wp.sec,
+                );
+            }
             "tui-hacker" => {
                 let bar_h = 11.0;
                 canvas.rect(rect(area.x, area.y, w, bar_h), 0.0, wp.bar);

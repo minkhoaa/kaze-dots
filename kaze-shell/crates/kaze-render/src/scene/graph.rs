@@ -185,7 +185,7 @@ impl PaintOp {
 }
 
 pub fn translate_paint_ops(ops: &mut [PaintOp], dx: f32, dy: f32) {
-    if dx.abs() <= 0.001 && dy.abs() <= 0.001 {
+    if !dx.is_finite() || !dy.is_finite() || (dx.abs() <= 0.001 && dy.abs() <= 0.001) {
         return;
     }
     for op in ops {
@@ -320,7 +320,11 @@ impl SceneGraph {
 
     pub fn set_opacity(&mut self, id: NodeId, opacity: f32) {
         if let Some(node) = self.nodes.get_mut(&id) {
-            let value = opacity.clamp(0.0, 1.0);
+            let value = if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             if node.opacity != value {
                 node.opacity = value;
                 node.dirty |= Invalidation::PAINT;
@@ -353,9 +357,14 @@ impl SceneGraph {
 
     pub fn set_clip(&mut self, id: NodeId, clip_children: bool, clip_radius: f32) {
         if let Some(node) = self.nodes.get_mut(&id) {
-            if node.clip_children != clip_children || node.clip_radius != clip_radius {
+            let radius = if clip_radius.is_finite() {
+                clip_radius.max(0.0)
+            } else {
+                0.0
+            };
+            if node.clip_children != clip_children || node.clip_radius != radius {
                 node.clip_children = clip_children;
-                node.clip_radius = clip_radius.max(0.0);
+                node.clip_radius = radius;
                 node.dirty |= Invalidation::PAINT;
             }
         }
@@ -413,7 +422,7 @@ impl SceneGraph {
             _ => return,
         };
         let world = multiply(parent, local_transform(node));
-        if node.opacity <= 0.0 {
+        if !node.opacity.is_finite() || node.opacity <= 0.0 || try_inverse(world).is_none() {
             return;
         }
         if node.opacity < 1.0 {
@@ -496,11 +505,22 @@ impl SceneGraph {
                 Some(hit_id) => hit_id,
                 None => continue,
             };
-            let point = transform_point(inverse(world), x, y);
+            let Some(inv) = try_inverse(world) else {
+                continue;
+            };
+            let point = transform_point(inv, x, y);
             let inside = if node.hit_circle {
-                let dx = point.0 - node.rect.width * 0.5;
-                let dy = point.1 - node.rect.height * 0.5;
-                dx * dx + dy * dy <= (node.rect.width.min(node.rect.height) * 0.5).powi(2)
+                if !node.rect.width.is_finite()
+                    || !node.rect.height.is_finite()
+                    || node.rect.width <= 0.0
+                    || node.rect.height <= 0.0
+                {
+                    false
+                } else {
+                    let dx = point.0 - node.rect.width * 0.5;
+                    let dy = point.1 - node.rect.height * 0.5;
+                    dx * dx + dy * dy <= (node.rect.width.min(node.rect.height) * 0.5).powi(2)
+                }
             } else {
                 point.0 >= 0.0
                     && point.0 < node.rect.width
@@ -522,10 +542,13 @@ impl SceneGraph {
         result: &mut Vec<(NodeId, Mat3, Vec<(Rect, Mat3)>)>,
     ) {
         let node = match self.nodes.get(&id) {
-            Some(node) if node.visible && node.opacity > 0.0 => node,
+            Some(node) if node.visible && node.opacity.is_finite() && node.opacity > 0.0 => node,
             _ => return,
         };
         let world = multiply(parent, local_transform(node));
+        if try_inverse(world).is_none() {
+            return;
+        }
         let mut clips = self.ancestor_clips(id);
         if node.clip_children {
             clips.push((node.rect, world));
@@ -617,27 +640,8 @@ fn local_transform(node: &NodeState) -> Mat3 {
     )
 }
 
-fn inverse(matrix: Mat3) -> Mat3 {
-    let m = matrix.m;
-    let det = m[0] * (m[4] * m[8] - m[7] * m[5]) - m[3] * (m[1] * m[8] - m[7] * m[2])
-        + m[6] * (m[1] * m[5] - m[4] * m[2]);
-    if det.abs() <= 0.000001 {
-        return identity();
-    }
-    let d = 1.0 / det;
-    Mat3 {
-        m: [
-            (m[4] * m[8] - m[7] * m[5]) * d,
-            (m[7] * m[2] - m[1] * m[8]) * d,
-            (m[1] * m[5] - m[4] * m[2]) * d,
-            (m[6] * m[5] - m[3] * m[8]) * d,
-            (m[0] * m[8] - m[6] * m[2]) * d,
-            (m[3] * m[2] - m[0] * m[5]) * d,
-            (m[3] * m[7] - m[6] * m[4]) * d,
-            (m[6] * m[1] - m[0] * m[7]) * d,
-            (m[0] * m[4] - m[3] * m[1]) * d,
-        ],
-    }
+fn try_inverse(matrix: Mat3) -> Option<Mat3> {
+    matrix.inverse()
 }
 
 fn transform_point(matrix: Mat3, x: f32, y: f32) -> (f32, f32) {
@@ -648,7 +652,10 @@ fn transform_point(matrix: Mat3, x: f32, y: f32) -> (f32, f32) {
 }
 
 fn inside_rect(rect: Rect, transform: Mat3, x: f32, y: f32) -> bool {
-    let point = transform_point(inverse(transform), x, y);
+    let Some(inv) = try_inverse(transform) else {
+        return false;
+    };
+    let point = transform_point(inv, x, y);
     point.0 >= 0.0 && point.0 < rect.width && point.1 >= 0.0 && point.1 < rect.height
 }
 
@@ -745,5 +752,94 @@ mod tests {
         assert_eq!(radii, vec![1.0, 2.0, 3.0]);
         let hit_order: Vec<_> = graph.roots.to_vec();
         assert_eq!(hit_order, vec![low, high, mid]);
+    }
+
+    #[test]
+    fn singular_transform_never_matches_hit_test_or_clip() {
+        let mut graph = SceneGraph::default();
+        let collapsed = graph.create_node(NodeKind::Group);
+        graph.set_rect(collapsed, Rect::new(0.0, 0.0, 50.0, 50.0));
+        graph.set_transform(collapsed, 0.0, 1.0, 0.0);
+        graph.set_hit_id(collapsed, Some(String::from("collapsed")), false);
+        assert!(graph.hit_test(10.0, 10.0).is_none());
+
+        let clip_parent = graph.create_node(NodeKind::Group);
+        let child = graph.create_node(NodeKind::Group);
+        graph.set_rect(clip_parent, Rect::new(0.0, 0.0, 50.0, 50.0));
+        graph.set_transform(clip_parent, 1.0, 0.0, 0.0);
+        graph.set_clip(clip_parent, true, 0.0);
+        graph.set_rect(child, Rect::new(0.0, 0.0, 50.0, 50.0));
+        graph.set_hit_id(child, Some(String::from("child")), false);
+        assert!(graph.append_child(clip_parent, child));
+        assert!(graph.hit_test(10.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn non_finite_opacity_and_negative_clip_radius_are_sanitized() {
+        let mut graph = SceneGraph::default();
+        let id = graph.create_node(NodeKind::Group);
+        graph.set_opacity(id, f32::NAN);
+        assert_eq!(graph.node(id).map(|n| n.opacity), Some(0.0));
+        graph.clear_dirty();
+        graph.set_opacity(id, f32::NAN);
+        assert_eq!(graph.node(id).map(|n| n.dirty), Some(0));
+
+        graph.set_clip(id, true, -8.0);
+        assert_eq!(graph.node(id).map(|n| n.clip_radius), Some(0.0));
+        graph.clear_dirty();
+        graph.set_clip(id, true, -8.0);
+        assert_eq!(graph.node(id).map(|n| n.dirty), Some(0));
+    }
+
+    #[test]
+    fn negative_hit_circle_nan_opacity_and_singular_subtree_are_excluded() {
+        let mut graph = SceneGraph::default();
+        let circle = graph.create_node(NodeKind::Group);
+        graph.set_rect(circle, Rect::new(0.0, 0.0, -20.0, -20.0));
+        graph.set_hit_id(circle, Some(String::from("neg-circle")), true);
+        assert!(graph.hit_test(-10.0, -10.0).is_none());
+
+        let collapsed = graph.create_node(NodeKind::Text(TextPayload {
+            text: "Collapsed".to_owned(),
+            font_family: String::new(),
+            font_size: 14.0,
+            font_weight: 400,
+            italic: false,
+            color: ColorF::white(),
+            align: TextAlign::Start,
+            wrap: TextWrap::None,
+            max_lines: 1,
+            ellipsis: false,
+            baseline_mode: TextBaselineMode::CapCentered,
+            single_pua_ink_center: false,
+        }));
+        graph.set_rect(collapsed, Rect::new(0.0, 0.0, 80.0, 24.0));
+        graph.set_transform(collapsed, 0.0, 1.0, 0.0);
+
+        let nan_node = graph.create_node(NodeKind::Rect(RectStyle::default()));
+        graph.set_rect(nan_node, Rect::new(0.0, 0.0, 40.0, 40.0));
+        if let Some(node) = graph.node_mut(nan_node) {
+            node.opacity = f32::NAN;
+        }
+        let paint = graph.flatten(100, 100, 1.0);
+        assert!(paint.ops.is_empty());
+
+        let overflow = graph.create_node(NodeKind::Rect(RectStyle::default()));
+        graph.set_rect(overflow, Rect::new(1.0e38, 0.0, 20.0, 20.0));
+        graph.set_transform(overflow, 1.0e-2, 1.0e-2, 0.0);
+        graph.set_hit_id(overflow, Some(String::from("overflow")), false);
+        assert!(graph.hit_test(1.0e38, 10.0).is_none());
+        assert!(graph.flatten(100, 100, 1.0).ops.is_empty());
+
+        let mut ops = vec![PaintOp::Rect {
+            rect: Rect::new(5.0, 6.0, 10.0, 10.0),
+            style: RectStyle::default(),
+            transform: Mat3::identity(),
+        }];
+        translate_paint_ops(&mut ops, f32::NAN, f32::INFINITY);
+        match &ops[0] {
+            PaintOp::Rect { rect, .. } => assert_eq!(*rect, Rect::new(5.0, 6.0, 10.0, 10.0)),
+            _ => panic!("expected rect op"),
+        }
     }
 }

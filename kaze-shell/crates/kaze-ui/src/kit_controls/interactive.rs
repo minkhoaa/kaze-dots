@@ -177,6 +177,7 @@ impl<'a> Button<'a> {
         let text = self.label_text();
         let label = Label {
             size: font,
+            weight: 700,
             ..Label::new(text)
         }
         .measure(canvas, None);
@@ -214,6 +215,7 @@ impl<'a> Button<'a> {
         let row = inset(bounds, pad, 0.0);
         let label = Label {
             size: font,
+            weight: 700,
             color: Some(colors.content),
             ellipsis: true,
             ..Label::new(self.label_text())
@@ -235,6 +237,7 @@ impl<'a> Button<'a> {
                     .with_alpha(1.0);
                 let label = Label {
                     size: canvas.theme.px(FONT_CAPTION * 0.85),
+                    weight: 700,
                     color: Some(badge_color),
                     align: TextAlign::Center,
                     ..Label::new(text)
@@ -1245,6 +1248,7 @@ impl Stepper {
             let text = self.value.to_string();
             Label {
                 size: font,
+                weight: 700,
                 align: TextAlign::Center,
                 ellipsis: true,
                 ..Label::new(&text)
@@ -1570,6 +1574,7 @@ impl Collapsible {
             }
             Label {
                 size: side,
+                weight: 700,
                 align: if canvas.rtl {
                     TextAlign::End
                 } else {

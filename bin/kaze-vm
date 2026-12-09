@@ -38,9 +38,33 @@ local json = require("kaze.json")
 local popups = require("kaze.popups")
 local vm = require("kaze.vm")
 
+local DIE_THROW_TAG = {}
+local die_throws = false
+
 local function die(code, msg)
+    if die_throws then
+        error({ tag = DIE_THROW_TAG, code = code or 1, msg = msg }, 0)
+    end
     io.stderr:write("kaze-vm: " .. tostring(msg) .. "\n")
     os.exit(code or 1)
+end
+
+local function die_silent(code)
+    if die_throws then
+        error({ tag = DIE_THROW_TAG, code = code or 1, silent = true }, 0)
+    end
+    os.exit(code or 1)
+end
+
+local function parse_pos_int(v)
+    if type(v) ~= "string" or not v:match("^[1-9][0-9]*$") then
+        return nil
+    end
+    local n = tonumber(v)
+    if not n or not (n >= 1 and n <= 2147483647) then
+        return nil
+    end
+    return math.tointeger(n)
 end
 
 local function log_step(opts, msg)
@@ -221,7 +245,7 @@ local function send_desktop_notify(summary, body)
     if fs.command_exists("kaze-shell") then
         run_cmd_status("kaze-shell msg notification-show " .. q(summary) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
     elseif fs.command_exists("notify-send") then
-        run_cmd_status("notify-send -a kaze-vm -t 3500 " .. q(summary) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
+        run_cmd_status("notify-send -a kaze-vm -t 3500 -- " .. q(summary) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
     end
 end
 
@@ -519,16 +543,21 @@ local function parse_mem_mb(val)
         return nil
     end
     local n = tonumber(num)
-    if not n then
+    if not n or not (n >= 1 and n < math.huge) or math.tointeger(n) == nil then
         return nil
     end
     if unit == "G" then
+        if n > 1048576 then
+            return nil
+        end
         n = n * 1024
-    end
-    if n < 64 or math.floor(n) ~= n then
+    elseif n > 1073741824 then
         return nil
     end
-    return n
+    if n < 64 or math.tointeger(n) == nil then
+        return nil
+    end
+    return math.tointeger(n)
 end
 
 local function format_disk_spec_from_bytes(bytes)
@@ -589,11 +618,11 @@ local function verify_file_checksum(path, alg, expected_hex)
     if not fs.command_exists(tool) then
         return false, tool .. " not found in PATH"
     end
-    local out, rc = capture_with_status(tool .. " " .. fs.shell_quote(path) .. " 2>/dev/null")
+    local out, rc = capture_with_status(tool .. " -- " .. fs.shell_quote(path) .. " 2>/dev/null")
     if rc ~= 0 or not out then
         return false, tool .. " failed for " .. path
     end
-    local actual = out:match("^([0-9a-fA-F]+)")
+    local actual = out:match("^\\?([0-9a-fA-F]+)%s+")
     if not actual then
         return false, "could not parse " .. tool .. " output"
     end
@@ -882,7 +911,7 @@ local function ensure_image(opts, overrides)
         if rc == 75 then
             die(75, "lock timeout waiting for image cache: " .. req.image_key)
         end
-        os.exit(rc)
+        die_silent(rc)
     end
     local raw = fs.read_file(req.meta_path)
     local ok, meta = pcall(json.decode, raw or "")
@@ -940,7 +969,7 @@ local function ensure_ssh_keypair()
         if rc == 75 then
             die(75, "lock timeout on " .. PATHS.port_lock)
         end
-        os.exit(rc)
+        die_silent(rc)
     end
     local pub = fs.read_file(PATHS.ssh_pubkey)
     if not pub or not pub:find("%S") then
@@ -1075,7 +1104,7 @@ local function allocate_port_for_vm(name, ip, update_existing_meta)
         if rc == 75 then
             die(75, "lock timeout on " .. PATHS.port_lock)
         end
-        os.exit(rc)
+        die_silent(rc)
     end
     local port = out and tonumber(out:match("^(%d+)")) or nil
     if not port then
@@ -1098,9 +1127,6 @@ local function provision_vm(name, opts, overrides)
 
     local created_dir = false
     local function fail_provision(code, msg)
-        if created_dir then
-            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
-        end
         die(code, msg)
     end
 
@@ -1178,127 +1204,145 @@ local function provision_vm(name, opts, overrides)
     run_cmd_status("chmod 0700 -- " .. fs.shell_quote(ip.dir))
     created_dir = true
 
-    if firmware == "uefi" then
-        local cp_rc = run_cmd_status("cp -- " .. fs.shell_quote(host_caps.ovmf_vars) .. " " .. fs.shell_quote(ip.ovmf_vars))
-        if cp_rc ~= 0 then
-            fail_provision(1, "failed to copy OVMF_VARS to " .. ip.ovmf_vars)
-        end
-        run_cmd_status("chmod 0600 -- " .. fs.shell_quote(ip.ovmf_vars))
-    end
-
-    if disk_path then
-        log_step(opts, string.format("creating %s disk (%s) for %s...", opts.copy_disk and "standalone" or "CoW qcow2", tostring(disk_spec), name))
-        if opts.copy_disk then
-            local cp_rc = run_cmd_status("qemu-img convert -O qcow2 " .. fs.shell_quote(backing_path) .. " " .. fs.shell_quote(disk_path))
+    local meta = nil
+    local prev_prov_throws = die_throws
+    die_throws = true
+    local ok_prov, prov_err = pcall(function()
+        if firmware == "uefi" then
+            local cp_rc = run_cmd_status("cp -- " .. fs.shell_quote(host_caps.ovmf_vars) .. " " .. fs.shell_quote(ip.ovmf_vars))
             if cp_rc ~= 0 then
-                fail_provision(1, "qemu-img convert failed for standalone disk")
+                fail_provision(1, "failed to copy OVMF_VARS to " .. ip.ovmf_vars)
             end
-            run_cmd_status("chmod 0600 -- " .. fs.shell_quote(disk_path))
-            local info = qemu_img_info(disk_path)
-            local cur_vsize = info and tonumber(info["virtual-size"]) or 0
-            if disk_bytes > cur_vsize then
-                local r_rc = run_cmd_status("qemu-img resize " .. fs.shell_quote(disk_path) .. " " .. fs.shell_quote(disk_spec) .. " >/dev/null 2>&1")
-                if r_rc ~= 0 then
-                    fail_provision(1, "qemu-img resize failed")
-                end
-            end
-        else
-            local c_rc = run_cmd_status(string.format(
-                "qemu-img create -q -f qcow2 -F qcow2 -b %s %s %s",
-                fs.shell_quote(backing_path),
-                fs.shell_quote(disk_path),
-                fs.shell_quote(disk_spec)
-            ))
-            if c_rc ~= 0 then
-                fail_provision(1, "qemu-img create overlay failed")
-            end
-            run_cmd_status("chmod 0600 -- " .. fs.shell_quote(disk_path))
+            run_cmd_status("chmod 0600 -- " .. fs.shell_quote(ip.ovmf_vars))
         end
-    end
 
-    local created_at = os.time()
-    local seed_path = nil
-    if disk_path or fs.command_exists("xorriso") or (fs.command_exists("mkfs.vfat") and fs.command_exists("mcopy")) then
-        log_step(opts, "generating cloud-init seed media for " .. name .. "...")
-        local pubkey = ensure_ssh_keypair()
-        local sp, serr = build_seed_media(ip, {
+        if disk_path then
+            log_step(opts, string.format("creating %s disk (%s) for %s...", opts.copy_disk and "standalone" or "CoW qcow2", tostring(disk_spec), name))
+            if opts.copy_disk then
+                local cp_rc = run_cmd_status("qemu-img convert -O qcow2 " .. fs.shell_quote(backing_path) .. " " .. fs.shell_quote(disk_path))
+                if cp_rc ~= 0 then
+                    fail_provision(1, "qemu-img convert failed for standalone disk")
+                end
+                run_cmd_status("chmod 0600 -- " .. fs.shell_quote(disk_path))
+                local info = qemu_img_info(disk_path)
+                local cur_vsize = info and tonumber(info["virtual-size"]) or 0
+                if disk_bytes > cur_vsize then
+                    local r_rc = run_cmd_status("qemu-img resize " .. fs.shell_quote(disk_path) .. " " .. fs.shell_quote(disk_spec) .. " >/dev/null 2>&1")
+                    if r_rc ~= 0 then
+                        fail_provision(1, "qemu-img resize failed")
+                    end
+                end
+            else
+                local c_rc = run_cmd_status(string.format(
+                    "qemu-img create -q -f qcow2 -F qcow2 -b %s %s %s",
+                    fs.shell_quote(backing_path),
+                    fs.shell_quote(disk_path),
+                    fs.shell_quote(disk_spec)
+                ))
+                if c_rc ~= 0 then
+                    fail_provision(1, "qemu-img create overlay failed")
+                end
+                run_cmd_status("chmod 0600 -- " .. fs.shell_quote(disk_path))
+            end
+        end
+
+        local created_at = os.time()
+        local seed_path = nil
+        if disk_path or fs.command_exists("xorriso") or (fs.command_exists("mkfs.vfat") and fs.command_exists("mcopy")) then
+            log_step(opts, "generating cloud-init seed media for " .. name .. "...")
+            local pubkey = ensure_ssh_keypair()
+            local sp, serr = build_seed_media(ip, {
+                name = name,
+                user = user,
+                ssh_pubkey = pubkey,
+                share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
+                share_readonly = opts.share_readonly == true,
+                cloud_init_style = entry.cloud_init_style,
+                created_at = created_at,
+            })
+            if not sp then
+                if disk_path then
+                    fail_provision(1, serr)
+                end
+            else
+                seed_path = sp
+            end
+        end
+
+        local ssh_port = allocate_port_for_vm(name, ip, false)
+        meta = {
             name = name,
+            distro = entry.id,
+            cloud_init_style = entry.cloud_init_style,
+            image_key = image_key,
+            backing = backing_path,
+            source_path = opts.image and canonicalize_path(opts.image) or nil,
+            url = (not opts.image and img_req.url) or nil,
+            disk = disk_path,
+            disk_size = disk_path and disk_spec or nil,
+            copy_disk = opts.copy_disk == true,
+            seed = seed_path,
+            seeded = false,
+            ovmf_vars = (firmware == "uefi") and ip.ovmf_vars or nil,
+            machine = machine,
+            firmware = firmware,
+            cpus = cpus,
+            mem_mb = mem_mb,
             user = user,
-            ssh_pubkey = pubkey,
+            ssh_port = ssh_port,
+            kernel = opts.kernel and canonicalize_path(opts.kernel) or nil,
+            initrd = opts.initrd and canonicalize_path(opts.initrd) or nil,
+            append = opts.append,
             share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
             share_readonly = opts.share_readonly == true,
-            cloud_init_style = entry.cloud_init_style,
+            port_forwards = (opts.port_forwards and #opts.port_forwards > 0) and opts.port_forwards or nil,
+            qmp = ip.qmp,
+            pid = ip.pid,
+            serial = ip.serial,
             created_at = created_at,
-        })
-        if not sp then
-            if disk_path then
-                fail_provision(1, serr)
-            end
-        else
-            seed_path = sp
+        }
+
+        local test_plan = {
+            name = meta.name,
+            cpus = meta.cpus,
+            mem_mb = meta.mem_mb,
+            machine = meta.machine,
+            firmware = meta.firmware,
+            ssh_port = meta.ssh_port,
+            disk = meta.disk,
+            seed = meta.seed,
+            seeded = meta.seeded,
+            ovmf_vars = meta.ovmf_vars,
+            qmp = meta.qmp,
+            pid = meta.pid,
+            serial = meta.serial,
+            kernel = meta.kernel,
+            initrd = meta.initrd,
+            append = meta.append,
+            share_dir = meta.share_dir,
+            share_readonly = meta.share_readonly,
+            port_forwards = meta.port_forwards,
+        }
+        local plan, plan_err = vm.plan_qemu(test_plan, host_caps, { allow_tcg = true })
+        if not plan then
+            fail_provision(2, plan_err)
         end
+
+        write_meta(ip, meta)
+    end)
+    die_throws = prev_prov_throws
+    if not ok_prov then
+        if created_dir then
+            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
+        end
+        if type(prov_err) == "table" and prov_err.tag == DIE_THROW_TAG then
+            if prov_err.silent then
+                die_silent(prov_err.code)
+            end
+            die(prov_err.code, prov_err.msg)
+        end
+        die(1, tostring(prov_err))
     end
-
-    local ssh_port = allocate_port_for_vm(name, ip, false)
-    local meta = {
-        name = name,
-        distro = entry.id,
-        cloud_init_style = entry.cloud_init_style,
-        image_key = image_key,
-        backing = backing_path,
-        source_path = opts.image and canonicalize_path(opts.image) or nil,
-        url = (not opts.image and img_req.url) or nil,
-        disk = disk_path,
-        disk_size = disk_path and disk_spec or nil,
-        copy_disk = opts.copy_disk == true,
-        seed = seed_path,
-        seeded = false,
-        ovmf_vars = (firmware == "uefi") and ip.ovmf_vars or nil,
-        machine = machine,
-        firmware = firmware,
-        cpus = cpus,
-        mem_mb = mem_mb,
-        user = user,
-        ssh_port = ssh_port,
-        kernel = opts.kernel and canonicalize_path(opts.kernel) or nil,
-        initrd = opts.initrd and canonicalize_path(opts.initrd) or nil,
-        append = opts.append,
-        share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
-        share_readonly = opts.share_readonly == true,
-        port_forwards = (opts.port_forwards and #opts.port_forwards > 0) and opts.port_forwards or nil,
-        qmp = ip.qmp,
-        pid = ip.pid,
-        serial = ip.serial,
-        created_at = created_at,
-    }
-
-    local test_plan = {
-        name = meta.name,
-        cpus = meta.cpus,
-        mem_mb = meta.mem_mb,
-        machine = meta.machine,
-        firmware = meta.firmware,
-        ssh_port = meta.ssh_port,
-        disk = meta.disk,
-        seed = meta.seed,
-        seeded = meta.seeded,
-        ovmf_vars = meta.ovmf_vars,
-        qmp = meta.qmp,
-        pid = meta.pid,
-        serial = meta.serial,
-        kernel = meta.kernel,
-        initrd = meta.initrd,
-        append = meta.append,
-        share_dir = meta.share_dir,
-        share_readonly = meta.share_readonly,
-        port_forwards = meta.port_forwards,
-    }
-    local plan, plan_err = vm.plan_qemu(test_plan, host_caps, { allow_tcg = true })
-    if not plan then
-        fail_provision(2, plan_err)
-    end
-
-    write_meta(ip, meta)
     sync_shell_vm_status()
     log_step(opts, string.format("provisioned %s (distro=%s, cpus=%d, mem=%dM, ssh_port=%d)", name, tostring(meta.distro), meta.cpus, meta.mem_mb, meta.ssh_port))
     return ip, meta
@@ -1454,10 +1498,7 @@ local function start_vm_locked(name, opts)
         write_meta(ip, meta)
     end
 
-    if opts.port_forwards and #opts.port_forwards > 0 then
-        meta.port_forwards = opts.port_forwards
-        write_meta(ip, meta)
-    end
+    local planned_forwards = (opts.port_forwards and #opts.port_forwards > 0) and opts.port_forwards or meta.port_forwards
     local plan_inst = {
         name = name,
         cpus = meta.cpus,
@@ -1477,7 +1518,7 @@ local function start_vm_locked(name, opts)
         append = meta.append,
         share_dir = meta.share_dir,
         share_readonly = meta.share_readonly == true,
-        port_forwards = meta.port_forwards,
+        port_forwards = planned_forwards,
     }
     local display_mode = opts.display or "none"
     local plan, plan_err = vm.plan_qemu(plan_inst, host_caps, {
@@ -1487,6 +1528,10 @@ local function start_vm_locked(name, opts)
     })
     if not plan then
         die(1, plan_err)
+    end
+    if opts.port_forwards and #opts.port_forwards > 0 then
+        meta.port_forwards = opts.port_forwards
+        write_meta(ip, meta)
     end
 
     for i = 1, #(plan.warnings or {}) do
@@ -1509,7 +1554,7 @@ local function start_vm_locked(name, opts)
     if display_mode == "console" then
         local rc = run_cmd_status(qemu_cmd)
         if rc ~= 0 then
-            os.exit(rc)
+            die_silent(rc)
         end
         return ip, meta
     end
@@ -2093,12 +2138,14 @@ local function cmd_images(args, overrides)
             if not url or url == "" then die(2, "--url requires a value") end
         elseif a:sub(1, 6) == "--url=" then
             url = a:sub(7)
+            if url == "" then die(2, "--url requires a value") end
         elseif a == "--image" then
             idx = idx + 1
             image_path = args[idx]
             if not image_path or image_path == "" then die(2, "--image requires a value") end
         elseif a:sub(1, 8) == "--image=" then
             image_path = a:sub(9)
+            if image_path == "" then die(2, "--image requires a value") end
         elseif a == "--sha256" then
             idx = idx + 1
             sha256 = args[idx]
@@ -2128,6 +2175,9 @@ local function cmd_images(args, overrides)
 
     if sha256 and sha512 then
         die(2, "--sha256 and --sha512 cannot be combined")
+    end
+    if image_path and url then
+        die(2, "--image and --url cannot be combined")
     end
 
     if sub == "list" then
@@ -2355,8 +2405,8 @@ local function parse_vm_options(args, mode)
             opts.sha512 = v:lower()
         elseif a == "--cpus" or a:sub(1, 7) == "--cpus=" then
             local v = split_eq(a, "--cpus=") or need_val("--cpus")
-            local n = tonumber(v)
-            if not n or n < 1 or math.floor(n) ~= n then die(2, "--cpus must be a positive integer") end
+            local n = parse_pos_int(v)
+            if not n then die(2, "--cpus must be a positive integer") end
             opts.cpus = n
             opts.explicit_cpus = n
             opts.explicit_creation = true
@@ -2449,8 +2499,8 @@ local function parse_vm_options(args, mode)
             opts.notify = true
         elseif a == "--timeout" or a:sub(1, 10) == "--timeout=" then
             local v = split_eq(a, "--timeout=") or need_val("--timeout")
-            local n = tonumber(v)
-            if not n or n < 1 or math.floor(n) ~= n then die(2, "--timeout must be a positive integer") end
+            local n = parse_pos_int(v)
+            if not n then die(2, "--timeout must be a positive integer") end
             opts.timeout = n
         elseif a == "--json" then
             opts.json = true
@@ -2602,7 +2652,7 @@ local function open_up_window(rest)
         elseif a == "--image" or a == "--url" or a == "--sha256" or a == "--sha512"
             or a == "--cpus" or a == "--mem" or a == "--disk" or a == "--user"
             or a == "--machine" or a == "--kernel" or a == "--initrd" or a == "--append"
-            or a == "--share" or a == "--display" or a == "--timeout" then
+            or a == "--share" or a == "--forward" or a == "--display" or a == "--timeout" then
             i = i + 1
         end
         i = i + 1
@@ -2618,7 +2668,7 @@ local function open_up_window(rest)
                 or prev == "--sha256" or prev == "--sha512" or prev == "--cpus"
                 or prev == "--mem" or prev == "--disk" or prev == "--user"
                 or prev == "--machine" or prev == "--kernel" or prev == "--initrd"
-                or prev == "--append" or prev == "--share" or prev == "--display"
+                or prev == "--append" or prev == "--share" or prev == "--forward" or prev == "--display"
                 or prev == "--timeout"
             if not is_flag_val then
                 resolved_rest[#resolved_rest + 1] = pick_auto_vm_name(distro_hint or "alpine")
@@ -2809,7 +2859,11 @@ local function cmd_snapshot(rest)
         end
         local snaps = parse_qemu_img_snapshots(out)
         if as_json then
-            io.stdout:write(json.encode({ vm = vm_name, snapshots = snaps }) .. "\n")
+            local payload = json.encode({ vm = vm_name, snapshots = snaps })
+            if #snaps == 0 then
+                payload = payload:gsub('"snapshots": {}', '"snapshots": []')
+            end
+            io.stdout:write(payload .. "\n")
         elseif #snaps == 0 then
             io.stdout:write("no snapshots for " .. vm_name .. "\n")
         else
@@ -2879,14 +2933,21 @@ local function cmd_sandbox(rest, overrides)
     if not entry then
         die(2, err)
     end
-    math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
-    local sandbox_name = string.format("sandbox-%s-%d-%04d", entry.id, os.time(), math.random(0, 9999))
+    local addr = tonumber(tostring({}):match("0x(%x+)"), 16) or 0
+    math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000) + addr)
+    local safe_id = tostring(entry.id or "vm"):gsub("[^A-Za-z0-9._-]", "-"):sub(1, 32)
+    if safe_id == "" or not safe_id:match("^[A-Za-z0-9]") then
+        safe_id = "vm"
+    end
+    local sandbox_name = string.format("sandbox-%s-%d-%04d", safe_id, os.time(), math.random(0, 9999))
     local up_args = { sandbox_name, "--distro", entry.id }
     for _, fa in ipairs(forward_args) do
         up_args[#up_args + 1] = fa
     end
     local name, opts = parse_vm_options(up_args, "up")
     local ssh_rc = 0
+    local prev_die_throws = die_throws
+    die_throws = true
     local ok_run, run_err = pcall(function()
         provision_vm(name, opts, overrides)
         opts.quiet_if_running = true
@@ -2901,7 +2962,14 @@ local function cmd_sandbox(rest, overrides)
             rm_vm_locked(name, { force = true, json = false })
         end)
     end
+    die_throws = prev_die_throws
     if not ok_run then
+        if type(run_err) == "table" and run_err.tag == DIE_THROW_TAG then
+            if run_err.silent then
+                die_silent(run_err.code)
+            end
+            die(run_err.code, run_err.msg)
+        end
         die(1, tostring(run_err))
     end
     return ssh_rc
@@ -3260,8 +3328,8 @@ local function main()
                     i = i + 1
                     v = rest[i]
                 end
-                local n = tonumber(v)
-                if not n or n < 1 or math.floor(n) ~= n then
+                local n = parse_pos_int(v)
+                if not n then
                     die(2, "--timeout must be a positive integer")
                 end
                 stop_opts.timeout = n

@@ -1,6 +1,7 @@
+use crate::SecretString;
 use kaze_ui::input::InputEvent;
 use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
-use zeroize::Zeroize;
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthState {
@@ -11,7 +12,7 @@ pub enum AuthState {
     FingerprintPrompt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LockScreenAction {
     SubmitPassword(String),
     Suspend,
@@ -19,10 +20,36 @@ pub enum LockScreenAction {
     Shutdown,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl fmt::Debug for LockScreenAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitPassword(_) => f
+                .debug_tuple("SubmitPassword")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Suspend => f.write_str("Suspend"),
+            Self::Reboot => f.write_str("Reboot"),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub enum LockAction {
     SubmitPassword(String),
     Media(String),
+}
+
+impl fmt::Debug for LockAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitPassword(_) => f
+                .debug_tuple("SubmitPassword")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Media(action) => f.debug_tuple("Media").field(action).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +67,7 @@ pub struct LockScreenView {
     pub user_name: String,
     pub auth_state: AuthState,
     pub error_shake_offset: f32,
-    password: String,
+    password: SecretString,
     error_text: String,
     pub media_controls: Vec<String>,
     pub caps_lock: bool,
@@ -88,10 +115,7 @@ impl LockScreenView {
                     self.error_text.clear();
                     self.error_shake_offset = 0.0;
                 }
-                self.password.extend(
-                    text.chars()
-                        .filter(|character| !character.is_ascii_control()),
-                );
+                self.password.push_filtered(text);
                 None
             }
             InputEvent::KeyPress { key, modifiers } => match key.as_str() {
@@ -130,7 +154,8 @@ impl LockScreenView {
                         && self.auth_state != AuthState::Authenticating
                         && !self.authenticating =>
                 {
-                    let password = std::mem::take(&mut self.password);
+                    let password = self.password.take();
+                    self.password_revealed = false;
                     self.auth_state = AuthState::Authenticating;
                     self.authenticating = true;
                     self.error_text.clear();
@@ -151,19 +176,23 @@ impl LockScreenView {
                             && self.auth_state != AuthState::Authenticating
                             && !self.authenticating =>
                     {
-                        let password = std::mem::take(&mut self.password);
+                        let password = self.password.take();
+                        self.password_revealed = false;
                         self.auth_state = AuthState::Authenticating;
                         self.authenticating = true;
                         self.error_text.clear();
                         Some(LockScreenAction::SubmitPassword(password))
                     }
                     (Some(LockScreenHit::Suspend), Some(LockScreenHit::Suspend)) => {
+                        self.clear_password();
                         Some(LockScreenAction::Suspend)
                     }
                     (Some(LockScreenHit::Reboot), Some(LockScreenHit::Reboot)) => {
+                        self.clear_password();
                         Some(LockScreenAction::Reboot)
                     }
                     (Some(LockScreenHit::Shutdown), Some(LockScreenHit::Shutdown)) => {
+                        self.clear_password();
                         Some(LockScreenAction::Shutdown)
                     }
                     _ => None,
@@ -203,8 +232,12 @@ impl LockScreenView {
         self.fingerprint_error = false;
     }
     pub fn current_keyboard_layout(&self) -> Option<&str> {
+        if self.keyboard_layouts.is_empty() {
+            return None;
+        }
+        let idx = self.keyboard_layout_index % self.keyboard_layouts.len();
         self.keyboard_layouts
-            .get(self.keyboard_layout_index)
+            .get(idx)
             .map(String::as_str)
             .filter(|layout| !layout.is_empty())
     }
@@ -215,7 +248,8 @@ impl LockScreenView {
         if self.keyboard_layouts.len() <= 1 {
             return None;
         }
-        self.keyboard_layout_index = (self.keyboard_layout_index + 1) % self.keyboard_layouts.len();
+        self.keyboard_layout_index = (self.keyboard_layout_index % self.keyboard_layouts.len() + 1)
+            % self.keyboard_layouts.len();
         self.current_keyboard_layout()
     }
     pub fn handle_keyboard_layout_press(&mut self, position: Point, bounds: Rect) -> Option<&str> {
@@ -231,14 +265,13 @@ impl LockScreenView {
         &self.error_text
     }
     pub fn password_text(&self) -> &str {
-        &self.password
+        self.password.as_str()
     }
     pub fn set_password(&mut self, password: &str) {
-        self.password.zeroize();
-        self.password.push_str(password);
+        self.password.set(password);
     }
     pub fn password_mask(&self) -> String {
-        "*".repeat(self.password.chars().count())
+        "*".repeat(self.password.chars_count())
     }
     pub fn submit(&mut self) -> Option<LockAction> {
         if self.password.is_empty()
@@ -247,7 +280,8 @@ impl LockScreenView {
         {
             return None;
         }
-        let password = std::mem::take(&mut self.password);
+        let password = self.password.take();
+        self.password_revealed = false;
         self.auth_state = AuthState::Authenticating;
         self.authenticating = true;
         self.error_text.clear();
@@ -257,11 +291,12 @@ impl LockScreenView {
         self.auth_state = AuthState::Failed;
         self.authenticating = false;
         self.error_shake_offset = 8.0;
+        self.error_text.clear();
         self.clear_password();
     }
     pub fn clear_password(&mut self) {
-        self.password.zeroize();
         self.password.clear();
+        self.password_revealed = false;
     }
     pub fn media_action(&self, action: &str) -> Option<LockAction> {
         self.media_controls
@@ -576,6 +611,9 @@ impl LockScreenView {
 }
 
 fn lockscreen_hit_at(position: Point, bounds: Rect) -> Option<LockScreenHit> {
+    if !bounds.contains(position) {
+        return None;
+    }
     if unlock_rect(bounds).contains(position) {
         Some(LockScreenHit::Unlock)
     } else if position.y >= bounds.y + bounds.height - 64.0 {
@@ -789,5 +827,212 @@ mod tests {
             ),
             Some(LockScreenAction::Suspend)
         );
+    }
+
+    #[test]
+    fn lockscreen_redacts_action_debug_and_zeroizes_password_capacity() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut view = LockScreenView::default();
+        view.set_password("lock-secret-12345");
+        let _ = view.handle_input(
+            &InputEvent::KeyPress {
+                key: "BackSpace".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            bounds,
+        );
+        let _ = view.handle_input(
+            &InputEvent::TextInput(kaze_ui::input::TextEvent::DeleteSurrounding {
+                before_bytes: 4,
+                after_bytes: 0,
+            }),
+            bounds,
+        );
+        view.password.assert_spare_capacity_zeroed();
+
+        let screen_action = LockScreenAction::SubmitPassword("top-secret-pw".to_owned());
+        let screen_dbg = format!("{screen_action:?}");
+        assert!(screen_dbg.contains("REDACTED"));
+        assert!(!screen_dbg.contains("top-secret-pw"));
+
+        let lock_action = view.submit().expect("submit");
+        let lock_dbg = format!("{lock_action:?}");
+        assert!(lock_dbg.contains("REDACTED"));
+        assert!(!lock_dbg.contains("lock-secret"));
+
+        view.reset_for_lock();
+        view.set_password("another-lock-secret");
+        let cap = view.password.capacity();
+        view.clear_password();
+        assert_eq!(view.password.capacity(), cap);
+        view.password.assert_spare_capacity_zeroed();
+    }
+
+    #[test]
+    fn password_reveal_error_power_bounds_and_layout_index_are_hardened() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+        let mut view = LockScreenView::default();
+
+        view.set_password("pw1");
+        view.password_revealed = true;
+        assert_eq!(
+            view.handle_input(
+                &InputEvent::KeyPress {
+                    key: "Enter".to_owned(),
+                    modifiers: kaze_ui::input::Modifiers::default(),
+                },
+                bounds
+            ),
+            Some(LockScreenAction::SubmitPassword("pw1".to_owned()))
+        );
+        assert!(!view.password_revealed);
+
+        view.set_auth_failed("Invalid password");
+        assert_eq!(view.error_text(), "Invalid password");
+        view.password_revealed = true;
+        view.authentication_failed();
+        assert!(!view.password_revealed);
+        assert!(view.error_text().is_empty());
+
+        view.set_password("pw2");
+        view.password_revealed = true;
+        let unlock = unlock_rect(bounds);
+        let unlock_pt = Point {
+            x: unlock.x + 10.0,
+            y: unlock.y + 10.0,
+        };
+        let _ = view.handle_input(
+            &InputEvent::Press {
+                position: unlock_pt,
+                button: 1,
+            },
+            bounds,
+        );
+        assert_eq!(
+            view.handle_input(
+                &InputEvent::Release {
+                    position: unlock_pt,
+                    button: 1,
+                },
+                bounds
+            ),
+            Some(LockScreenAction::SubmitPassword("pw2".to_owned()))
+        );
+        assert!(!view.password_revealed);
+
+        view.reset_for_lock();
+        view.set_password("pw3");
+        view.password_revealed = true;
+        assert_eq!(
+            view.submit(),
+            Some(LockAction::SubmitPassword("pw3".to_owned()))
+        );
+        assert!(!view.password_revealed);
+
+        view.reset_for_lock();
+        view.set_password("pw4");
+        view.password_revealed = true;
+        let _ = view.handle_input(
+            &InputEvent::KeyPress {
+                key: "Escape".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            bounds,
+        );
+        assert!(!view.password_revealed);
+        assert!(view.password_text().is_empty());
+
+        view.set_password("pw5");
+        view.password_revealed = true;
+        let _ = view.handle_input(
+            &InputEvent::KeyPress {
+                key: "u".to_owned(),
+                modifiers: kaze_ui::input::Modifiers {
+                    control: true,
+                    ..kaze_ui::input::Modifiers::default()
+                },
+            },
+            bounds,
+        );
+        assert!(!view.password_revealed);
+        assert!(view.password_text().is_empty());
+
+        for (offset, expected) in [
+            (-64.0, LockScreenAction::Suspend),
+            (0.0, LockScreenAction::Reboot),
+            (64.0, LockScreenAction::Shutdown),
+        ] {
+            view.set_password("secret-before-power");
+            view.password_revealed = true;
+            let pt = Point {
+                x: bounds.width * 0.5 + offset,
+                y: bounds.height - 20.0,
+            };
+            let _ = view.handle_input(
+                &InputEvent::Press {
+                    position: pt,
+                    button: 1,
+                },
+                bounds,
+            );
+            assert_eq!(
+                view.handle_input(
+                    &InputEvent::Release {
+                        position: pt,
+                        button: 1,
+                    },
+                    bounds
+                ),
+                Some(expected)
+            );
+            assert!(!view.password_revealed);
+            assert!(view.password_text().is_empty());
+            view.password.assert_spare_capacity_zeroed();
+        }
+
+        let below_bounds = Point {
+            x: bounds.width * 0.5,
+            y: bounds.height + 200.0,
+        };
+        assert_eq!(lockscreen_hit_at(below_bounds, bounds), None);
+        assert_eq!(
+            lockscreen_hit_at(Point { x: 0.0, y: 0.0 }, Rect::default()),
+            None
+        );
+        let short_bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 100.0,
+        };
+        let short_unlock = unlock_rect(short_bounds);
+        assert_eq!(
+            lockscreen_hit_at(
+                Point {
+                    x: short_unlock.x + 10.0,
+                    y: short_unlock.y + 10.0,
+                },
+                short_bounds,
+            ),
+            None
+        );
+
+        view.keyboard_layouts = vec!["US".to_owned(), "DE".to_owned(), "FR".to_owned()];
+        view.keyboard_layout_index = usize::MAX;
+        assert!(view.current_keyboard_layout().is_some());
+        assert!(view.cycle_keyboard_layout().is_some());
+        view.keyboard_layouts.truncate(1);
+        view.keyboard_layout_index = 5;
+        assert_eq!(view.current_keyboard_layout(), Some("US"));
     }
 }

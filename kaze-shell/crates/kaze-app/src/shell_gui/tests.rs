@@ -2692,7 +2692,7 @@ fn region_capture_copy_queues_clipboard_png_without_host_spawn() {
     state.monitor_w = 100;
     state.monitor_h = 100;
     let pixels = vec![0x44u8; 100 * 100 * 4];
-    let frozen = kaze_capture::ScreencopyImage::from_raw(100, 100, pixels);
+    let frozen = kaze_render::core::Texture::new(100, 100, pixels);
     assert!(frozen.is_some());
     state.finish_region_outcome(
         kaze_capture::RegionOutcome::Selected(
@@ -4181,8 +4181,8 @@ fn region_capture_annotate_action_opens_annotation_studio_with_cropped_image() {
     let mut state = ShellGuiState::new();
     state.monitor_w = 200;
     state.monitor_h = 100;
-    let frozen =
-        ScreencopyImage::from_raw(200, 100, vec![80u8; 200 * 100 * 4]).expect("valid frozen image");
+    let frozen = kaze_render::core::Texture::new(200, 100, vec![80u8; 200 * 100 * 4])
+        .expect("valid frozen image");
     let rect = LogicalRect {
         x: 20,
         y: 10,
@@ -4597,4 +4597,3111 @@ fn control_center_screenshot_buttons_use_native_region_overlay_and_close_panel()
     assert!(state.panel_manager.active().is_none());
     assert_eq!(state.pending_screenshot.as_deref(), Some("fullscreen"));
     assert!(state.pending_screenshot_delay_ms >= 100);
+}
+
+#[test]
+fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::{ScreencopyImage, ScreenshotRegionOverlay};
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 200;
+    state.monitor_h = 100;
+    state.click_on_release = true;
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 100,
+    };
+    let frozen =
+        ScreencopyImage::from_raw(200, 100, vec![90u8; 200 * 100 * 4]).expect("frozen image");
+    let backdrop =
+        kaze_render::core::Texture::new(frozen.width(), frozen.height(), frozen.into_raw());
+    state.region_overlay = Some(RegionOverlayState {
+        overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+        backdrop,
+        hovered_action: None,
+    });
+    state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+    let surfaces = state.render_surface_specs(200, 100);
+    assert_eq!(
+        state.rendered_panel,
+        Some(PanelId::Custom("region-capture".to_owned()))
+    );
+    assert!(!state.motion.has_panel_animations());
+    assert!(!surfaces
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-panel-shield"));
+    assert_eq!(
+        state.desired_cursor_shape(Some("kaze-panel")),
+        CursorShape::Crosshair
+    );
+
+    assert!(!state.handle_input("kaze-panel", InputEvent::Move(Point { x: 10.0, y: 10.0 })));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 20.0, y: 15.0 },
+            button: 0x110,
+        }
+    ));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 120.0, y: 75.0 })));
+    let drag_sel = state
+        .region_overlay
+        .as_ref()
+        .and_then(|region| region.overlay.valid_selection())
+        .expect("selection updated during drag");
+    assert_eq!(drag_sel.width, 100);
+    assert_eq!(drag_sel.height, 60);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: Point { x: 120.0, y: 75.0 },
+            button: 0x110,
+        }
+    ));
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.region_overlay.is_none());
+    assert_eq!(state.last_region_rect, Some(drag_sel));
+    assert!(state
+        .pending_clipboard_ops
+        .iter()
+        .any(|op| matches!(op, PendingClipboardOp::CopyImagePng(bytes) if !bytes.is_empty())));
+
+    state.region_overlay = Some(RegionOverlayState {
+        overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+        backdrop: None,
+        hovered_action: None,
+    });
+    state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+    let _ = state.render_surface_specs(200, 100);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 30.0, y: 30.0 },
+            button: 0x111,
+        }
+    ));
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.region_overlay.is_none());
+}
+
+#[test]
+fn region_capture_gpu_scene_reuses_backdrop_arc_and_crops_exact_pixels() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::{ScreencopyImage, ScreenshotRegionOverlay};
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 160;
+    state.monitor_h = 100;
+    let mut raw = vec![0u8; 160 * 100 * 4];
+    for y in 0..100usize {
+        for x in 0..160usize {
+            let off = (y * 160 + x) * 4;
+            raw[off] = (x & 0xff) as u8;
+            raw[off + 1] = (y & 0xff) as u8;
+            raw[off + 2] = 42;
+            raw[off + 3] = 255;
+        }
+    }
+    let frozen = ScreencopyImage::from_raw(160, 100, raw).expect("frozen image");
+    let backdrop =
+        kaze_render::core::Texture::new(frozen.width(), frozen.height(), frozen.into_raw())
+            .expect("backdrop texture");
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 100,
+    };
+    state.region_overlay = Some(RegionOverlayState {
+        overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+        backdrop: Some(backdrop.clone()),
+        hovered_action: None,
+    });
+    state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 20.0, y: 10.0 },
+            button: 0x110,
+        }
+    ));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 80.0, y: 50.0 })));
+    let scene_a = state.render_region_capture_scene(None, 160, 100);
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 100.0, y: 60.0 })));
+    let scene_b = state.render_region_capture_scene(None, 160, 100);
+
+    let tex_ptr = |scene: &kaze_render::Scene| {
+        scene
+            .paint_scene
+            .as_ref()
+            .and_then(|paint| {
+                paint.ops.iter().find_map(|op| match op {
+                    kaze_render::PaintOp::Image { texture, .. } => Some(texture.pixels.clone()),
+                    _ => None,
+                })
+            })
+            .expect("paint scene backdrop image op")
+    };
+    let ptr_a = tex_ptr(&scene_a);
+    let ptr_b = tex_ptr(&scene_b);
+    assert!(Arc::ptr_eq(&backdrop.pixels, &ptr_a));
+    assert!(Arc::ptr_eq(&ptr_a, &ptr_b));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: Point { x: 100.0, y: 60.0 },
+            button: 0x110,
+        }
+    ));
+    let png = state
+        .pending_clipboard_ops
+        .iter()
+        .find_map(|op| match op {
+            PendingClipboardOp::CopyImagePng(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .expect("cropped png in clipboard");
+    let decoded = kaze_render::codecs::image_codec::decode_image(png).expect("decode cropped png");
+    assert_eq!(decoded.width, 80);
+    assert_eq!(decoded.height, 50);
+    assert_eq!(&decoded.pixels[0..4], &[20, 10, 42, 255]);
+    let last_off = (49 * 80 + 79) * 4;
+    assert_eq!(&decoded.pixels[last_off..last_off + 4], &[99, 59, 42, 255]);
+}
+
+#[test]
+fn coalesce_pointer_moves_collapses_motion_bursts_without_dropping_clicks() {
+    let events = vec![
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Press {
+                position: Point { x: 10.0, y: 10.0 },
+                button: 0x110,
+            },
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Move(Point { x: 20.0, y: 20.0 }),
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Move(Point { x: 45.0, y: 35.0 }),
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Move(Point { x: 90.0, y: 70.0 }),
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Release {
+                position: Point { x: 90.0, y: 70.0 },
+                button: 0x110,
+            },
+            (),
+        ),
+    ];
+    let coalesced = super::wayland_loop::coalesce_pointer_moves(events);
+    assert_eq!(coalesced.len(), 3);
+    assert!(matches!(coalesced[0].1, InputEvent::Press { .. }));
+    assert!(matches!(
+        coalesced[1].1,
+        InputEvent::Move(Point { x, y }) if (x - 90.0).abs() < 0.01 && (y - 70.0).abs() < 0.01
+    ));
+    assert!(matches!(coalesced[2].1, InputEvent::Release { .. }));
+}
+
+#[test]
+fn eyedropper_and_annotate_pointer_motion_reach_handlers_when_rendered() {
+    use kaze_capture::screenshot_image::{CursorToggleStatus, FrozenScreenshot, ScreenshotImage};
+    use kaze_capture::{ColorPickerOverlay, ScreencopyImage};
+    use kaze_wayland::core_wl::wayland_connection::OutputId;
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 200;
+    state.monitor_h = 100;
+    state.click_on_release = true;
+    let img = ScreencopyImage::from_raw(200, 100, vec![120u8; 200 * 100 * 4]).expect("img");
+    let frame = FrozenScreenshot {
+        output: OutputId(1),
+        image: ScreenshotImage {
+            image: img.clone(),
+            alternative: None,
+            cursor_visible: false,
+            cursor_status: CursorToggleStatus::NotCaptured,
+        },
+    };
+    state.eyedropper_overlay = Some((
+        ColorPickerOverlay::new(vec![frame], None),
+        vec![("eDP-1".to_owned(), 1, 200, 100)],
+        false,
+    ));
+    state.open_panel_and_sync(PanelId::Custom("eyedropper".to_owned()));
+    let _ = state.render_surface_specs(200, 100);
+    assert_eq!(
+        state.desired_cursor_shape(Some("kaze-panel")),
+        CursorShape::Crosshair
+    );
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 50.0, y: 40.0 })));
+    assert_eq!(
+        state
+            .eyedropper_overlay
+            .as_ref()
+            .and_then(|(ov, _, _)| ov.sample_pixel()),
+        Some((OutputId(1), 50, 40))
+    );
+
+    state.open_annotation_overlay(Some(img));
+    let _ = state.render_surface_specs(640, 480);
+    assert_eq!(
+        state.desired_cursor_shape(Some("kaze-panel")),
+        CursorShape::Crosshair
+    );
+    let canvas_rect = state
+        .annotation_overlay
+        .as_ref()
+        .expect("annotation overlay")
+        .display_rect();
+    let p0 = Point {
+        x: (canvas_rect.x + canvas_rect.width * 0.25) as f32,
+        y: (canvas_rect.y + canvas_rect.height * 0.25) as f32,
+    };
+    let p1 = Point {
+        x: (canvas_rect.x + canvas_rect.width * 0.75) as f32,
+        y: (canvas_rect.y + canvas_rect.height * 0.75) as f32,
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: p0,
+            button: 0x110,
+        }
+    ));
+    assert!(state
+        .annotation_overlay
+        .as_ref()
+        .is_some_and(|ov| ov.has_active_gesture()));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(p1)));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: p1,
+            button: 0x110,
+        }
+    ));
+    let stroke_points = state
+        .annotation_overlay
+        .as_ref()
+        .and_then(|ov| ov.document.annotations().first())
+        .map(|item| item.points.len())
+        .unwrap_or(0);
+    assert!(stroke_points >= 2);
+}
+
+#[test]
+fn sync_panel_lifecycle_cancels_network_bluetooth_and_polkit_prompts_on_close_or_switch() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.cc_network_prompt = Some(CcNetworkPrompt {
+        id: "secret:42".to_owned(),
+        title: "HomeWifi".to_owned(),
+        subtitle: "802-11-wireless-security".to_owned(),
+        error: String::new(),
+        ap_path: None,
+        is_enterprise: false,
+        username: TextInput::new(""),
+        password: TextInput::new("pass"),
+        revealed: false,
+        focus_identity: false,
+    });
+    state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+        id: "btpair:7".to_owned(),
+        device_name: "Headset".to_owned(),
+        kind: 0,
+        pin: "123456".to_owned(),
+        input: TextInput::new(""),
+    });
+
+    state.open_panel_and_sync(PanelId::Launcher);
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: None,
+            ..
+        } if id == "secret:42"
+    )));
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondBluetoothPairing {
+            id,
+            accepted: false,
+            ..
+        } if id == "btpair:7"
+    )));
+
+    state.pending_media_net.clear();
+    state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+    state.polkit_cookie = Some("cookie-99".to_owned());
+    state.polkit_authenticating = true;
+    state.polkit.set_password("hunter2");
+
+    state.close_panel_and_sync();
+    assert!(state.polkit_cookie.is_none());
+    assert!(!state.polkit_authenticating);
+    assert!(state.polkit.password_mask().is_empty());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-99"
+    )));
+}
+
+#[test]
+fn clipboard_thumbnail_id_hashes_content_and_compositor_kind_maps_all_known_names() {
+    let a = wayland_loop::clipboard_thumbnail_id(&[1, 2, 3, 4]);
+    let b = wayland_loop::clipboard_thumbnail_id(&[1, 2, 3, 5]);
+    let a2 = wayland_loop::clipboard_thumbnail_id(&[1, 2, 3, 4]);
+    assert_eq!(a, a2);
+    assert_ne!(a, b);
+
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("hyprland"),
+        CompositorKind::Hyprland
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("niri"),
+        CompositorKind::Niri
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("sway"),
+        CompositorKind::Sway
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("labwc"),
+        CompositorKind::Labwc
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("mango"),
+        CompositorKind::Mango
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("dwl"),
+        CompositorKind::Dwl
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("kde"),
+        CompositorKind::Kde
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("unknown"),
+        CompositorKind::Unknown
+    );
+}
+
+#[test]
+fn network_password_submit_uses_secure_buffer() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.cc_network_prompt = Some(CcNetworkPrompt {
+        id: "secret:55".to_owned(),
+        title: "Office".to_owned(),
+        subtitle: "802-11-wireless-security".to_owned(),
+        error: String::new(),
+        ap_path: None,
+        is_enterprise: false,
+        username: TextInput::new(""),
+        password: TextInput::new("top-secret"),
+        revealed: false,
+        focus_identity: false,
+    });
+    let _ = state.parity_control_action("network-password-submit");
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: Some(buf),
+            ..
+        } if id == "secret:55" && buf.bytes() == b"top-secret"
+    )));
+}
+
+#[test]
+fn lock_auth_rejects_stale_generation_and_polkit_fails_closed_while_locked() {
+    let mut state = ShellGuiState::new();
+    state.begin_lock(false);
+    assert!(state.locked);
+
+    let (unlocked, restart) = wayland_loop::apply_lock_auth_events(
+        &mut state,
+        2,
+        vec![
+            live_session::LockAuthEvent::PamResult {
+                generation: 1,
+                ok: true,
+                message: String::new(),
+            },
+            live_session::LockAuthEvent::FingerprintAuthenticated { generation: 1 },
+        ],
+    );
+    assert!(!unlocked);
+    assert!(!restart);
+    assert!(state.locked);
+
+    let cancel_dmenu = wayland_loop::apply_polkit_requested(
+        &mut state,
+        "cookie-locked".to_owned(),
+        "Authenticate".to_owned(),
+        "dialog-password".to_owned(),
+        vec![1000],
+    );
+    assert!(!cancel_dmenu);
+    assert!(state.polkit_cookie.is_none());
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-locked"
+    )));
+
+    let (unlocked, restart) = wayland_loop::apply_lock_auth_events(
+        &mut state,
+        2,
+        vec![live_session::LockAuthEvent::PamResult {
+            generation: 2,
+            ok: true,
+            message: String::new(),
+        }],
+    );
+    assert!(unlocked);
+    assert!(!restart);
+    assert!(!state.locked);
+
+    let (unlocked_again, _) = wayland_loop::apply_lock_auth_events(
+        &mut state,
+        2,
+        vec![live_session::LockAuthEvent::FingerprintAuthenticated { generation: 2 }],
+    );
+    assert!(!unlocked_again);
+}
+
+#[test]
+fn network_and_bluetooth_prompts_reject_while_locked_and_replace_cancels_previous() {
+    let mut state = ShellGuiState::new();
+    state.begin_lock(false);
+
+    wayland_loop::apply_network_secret_requested(
+        &mut state,
+        "secret:locked".to_owned(),
+        "Office".to_owned(),
+        "Enter password".to_owned(),
+        false,
+    );
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: None,
+            ..
+        } if id == "secret:locked"
+    )));
+
+    wayland_loop::apply_bluetooth_pairing_requested(
+        &mut state,
+        "pair:locked".to_owned(),
+        "Headset".to_owned(),
+        0,
+        "123456".to_owned(),
+    );
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondBluetoothPairing {
+            id,
+            accepted: false,
+            ..
+        } if id == "pair:locked"
+    )));
+
+    state.locked = false;
+    state.pending_media_net.clear();
+    let _ = wayland_loop::apply_polkit_requested(
+        &mut state,
+        "cookie-1".to_owned(),
+        "First".to_owned(),
+        "dialog-password".to_owned(),
+        vec![1000],
+    );
+    let _ = wayland_loop::apply_polkit_requested(
+        &mut state,
+        "cookie-2".to_owned(),
+        "Second".to_owned(),
+        "dialog-password".to_owned(),
+        vec![1000],
+    );
+    assert_eq!(state.polkit_cookie.as_deref(), Some("cookie-2"));
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-1"
+    )));
+
+    state.pending_media_net.clear();
+    state.close_panel_and_sync();
+    wayland_loop::apply_network_secret_requested(
+        &mut state,
+        "secret:orphan".to_owned(),
+        "Guest".to_owned(),
+        "Enter password".to_owned(),
+        false,
+    );
+    wayland_loop::apply_bluetooth_pairing_requested(
+        &mut state,
+        "pair:orphan".to_owned(),
+        "Speaker".to_owned(),
+        0,
+        "654321".to_owned(),
+    );
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.begin_lock(false));
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: None,
+            ..
+        } if id == "secret:orphan"
+    )));
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondBluetoothPairing {
+            id,
+            accepted: false,
+            ..
+        } if id == "pair:orphan"
+    )));
+}
+
+#[test]
+fn blocking_hook_runner_enforces_timeout_and_kills_process_group() {
+    let mut cfg = kaze_config::config_types::Config::default();
+    cfg.hooks.commands.insert(
+        kaze_config::config_types::HookKind::LoggingOut,
+        vec!["true".to_owned()],
+    );
+    let manager =
+        wayland_loop::build_hook_manager_with_blocking_timeout(&cfg, Duration::from_millis(250));
+    assert!(manager.fire_blocking(kaze_hooks::HookKind::LoggingOut));
+
+    assert!(wayland_loop::run_blocking_hook_command(
+        "test \"$HOOK_TEST_VAL\" = ok",
+        &[kaze_hooks::EnvOverride::new("HOOK_TEST_VAL", "ok")],
+        Duration::from_millis(500),
+    ));
+    assert!(!wayland_loop::run_blocking_hook_command(
+        "exit 1",
+        &[],
+        Duration::from_millis(500),
+    ));
+
+    let tmp = tempfile::tempdir().expect("tempdir for blocking hook test");
+    let pid_file = tmp.path().join("child.pid");
+    let mut hang_cfg = kaze_config::config_types::Config::default();
+    hang_cfg.hooks.commands.insert(
+        kaze_config::config_types::HookKind::ShuttingDown,
+        vec![format!(
+            "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+            pid_file.display()
+        )],
+    );
+    let hang_manager = wayland_loop::build_hook_manager_with_blocking_timeout(
+        &hang_cfg,
+        Duration::from_millis(250),
+    );
+    let start = Instant::now();
+    let ok = hang_manager.fire_blocking(kaze_hooks::HookKind::ShuttingDown);
+    let elapsed = start.elapsed();
+    assert!(!ok);
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "blocking hook did not terminate near timeout: {elapsed:?}"
+    );
+    let raw = std::fs::read_to_string(&pid_file).expect("child pid file written before timeout");
+    let child_pid: libc::pid_t = raw.trim().parse().expect("valid child pid");
+    assert!(child_pid > 0);
+    let mut dead = false;
+    for _ in 0..25 {
+        if unsafe { libc::kill(child_pid, 0) } != 0 {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        dead,
+        "child process {child_pid} survived process-group kill"
+    );
+
+    assert!(wayland_loop::run_blocking_hook_command_fallback(
+        "true",
+        &[],
+        Duration::from_millis(500),
+    ));
+    let fallback_pid_file = tmp.path().join("fallback-child.pid");
+    let fallback_cmd = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+        fallback_pid_file.display()
+    );
+    let fb_start = Instant::now();
+    let fb_ok = wayland_loop::run_blocking_hook_command_fallback(
+        &fallback_cmd,
+        &[],
+        Duration::from_millis(250),
+    );
+    let fb_elapsed = fb_start.elapsed();
+    assert!(!fb_ok);
+    assert!(
+        fb_elapsed >= Duration::from_millis(200) && fb_elapsed < Duration::from_secs(2),
+        "fallback hook did not terminate near timeout: {fb_elapsed:?}"
+    );
+    let fb_raw = std::fs::read_to_string(&fallback_pid_file)
+        .expect("fallback child pid file written before timeout");
+    let fb_child_pid: libc::pid_t = fb_raw.trim().parse().expect("valid fallback child pid");
+    assert!(fb_child_pid > 0);
+    let mut fb_dead = false;
+    for _ in 0..25 {
+        if unsafe { libc::kill(fb_child_pid, 0) } != 0 {
+            fb_dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        fb_dead,
+        "fallback child process {fb_child_pid} survived process-group kill"
+    );
+}
+
+#[test]
+fn switcher_thumbnail_capture_retries_transient_errors_and_respects_budget() {
+    use kaze_capture::{
+        pointer_cursor_capture::CapturedCursor, screenshot_capture::CaptureBackend,
+        screenshot_geometry::LogicalRect, CaptureError, Result as CaptureResult, ScreencopyImage,
+    };
+    use kaze_wayland::core_wl::wayland_connection::OutputId;
+    use std::collections::VecDeque;
+
+    struct MockBackend {
+        responses: VecDeque<CaptureResult<ScreencopyImage>>,
+        calls: usize,
+        deadlines: Vec<Instant>,
+        delay: Duration,
+    }
+
+    impl CaptureBackend for MockBackend {
+        fn available(&self) -> bool {
+            true
+        }
+        fn cursor_available(&self) -> bool {
+            false
+        }
+        fn output_frame(
+            &mut self,
+            _output: OutputId,
+            _region: Option<LogicalRect>,
+            _overlay_cursor: bool,
+            _deadline: Instant,
+        ) -> CaptureResult<ScreencopyImage> {
+            Err(CaptureError::Unavailable)
+        }
+        fn cursor_frame(
+            &mut self,
+            _output: OutputId,
+            _deadline: Instant,
+        ) -> CaptureResult<CapturedCursor> {
+            Err(CaptureError::Unavailable)
+        }
+        fn toplevel_frame(
+            &mut self,
+            _handle: &str,
+            deadline: Instant,
+        ) -> CaptureResult<ScreencopyImage> {
+            self.calls += 1;
+            self.deadlines.push(deadline);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            self.responses
+                .pop_front()
+                .unwrap_or(Err(CaptureError::Timeout))
+        }
+    }
+
+    let ok_frame = || {
+        ScreencopyImage::from_raw(2, 2, [0xee, 0x23, 0x9f, 0xff].repeat(4))
+            .expect("valid screencopy frame")
+    };
+
+    let mut retry_timeout = MockBackend {
+        responses: VecDeque::from([Err(CaptureError::Timeout), Ok(ok_frame())]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let batch_budget = Instant::now() + Duration::from_secs(1);
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut retry_timeout,
+        "win-1",
+        batch_budget,
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_some());
+    assert_eq!(retry_timeout.calls, 2);
+    assert!(retry_timeout.deadlines.iter().all(|&d| d <= batch_budget));
+
+    let mut retry_protocol = MockBackend {
+        responses: VecDeque::from([
+            Err(CaptureError::Protocol("image copy frame failed (2)".into())),
+            Ok(ok_frame()),
+        ]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut retry_protocol,
+        "win-2",
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_some());
+    assert_eq!(retry_protocol.calls, 2);
+
+    let mut unavailable = MockBackend {
+        responses: VecDeque::from([Err(CaptureError::Unavailable), Ok(ok_frame())]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut unavailable,
+        "win-3",
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_none());
+    assert_eq!(unavailable.calls, 1);
+
+    let mut expired = MockBackend {
+        responses: VecDeque::from([Ok(ok_frame())]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut expired,
+        "win-4",
+        Instant::now(),
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_none());
+    assert_eq!(expired.calls, 0);
+
+    let mut slow_batch = MockBackend {
+        responses: VecDeque::new(),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::from_millis(30),
+    };
+    let tight_batch = Instant::now() + Duration::from_millis(75);
+    for idx in 0..8 {
+        let _ = wayland_loop::capture_toplevel_frame_with_retry(
+            &mut slow_batch,
+            &format!("win-slow-{idx}"),
+            tight_batch,
+            Duration::from_millis(250),
+            2,
+        );
+    }
+    assert!(slow_batch.calls <= 4);
+    assert!(slow_batch.deadlines.iter().all(|&d| d <= tight_batch));
+}
+
+#[test]
+fn network_prompt_initializes_password_input_as_secret() {
+    let mut state = ShellGuiState::new();
+    wayland_loop::apply_network_secret_requested(
+        &mut state,
+        "secret:wpa".to_owned(),
+        "HomeWifi".to_owned(),
+        "Enter Wi-Fi password".to_owned(),
+        false,
+    );
+    let prompt = state.cc_network_prompt.as_mut().expect("network prompt");
+    let _ = prompt.password.handle_key(
+        kaze_ui::kit_controls::TextKey::Text("super-secret-wifi"),
+        kaze_ui::kit_controls::TextModifiers::default(),
+        1,
+    );
+    let _ = prompt.password.handle_key(
+        kaze_ui::kit_controls::TextKey::Left,
+        kaze_ui::kit_controls::TextModifiers::default(),
+        2,
+    );
+    let cursor_before = prompt.password.cursor();
+    assert_eq!(cursor_before, "super-secret-wifi".len() - 1);
+    let dbg = format!("{:?}", prompt.password);
+    assert!(!dbg.contains("super-secret-wifi"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let mut revealed_clone = prompt.password.clone();
+    revealed_clone.set_password(false);
+    assert_eq!(revealed_clone.cursor(), cursor_before);
+    let revealed_dbg = format!("{revealed_clone:?}");
+    assert!(!revealed_dbg.contains("super-secret-wifi"));
+    assert!(revealed_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn screen_capture_coordinator_schedules_cancels_and_rejects_stale_results() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::ScreencopyImage;
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 640;
+    state.monitor_h = 360;
+    assert!(state.screen_capture.next_deadline().is_none());
+    assert!(!state.screen_capture.is_active());
+
+    let t0 = Instant::now();
+    state.open_panel_and_sync(PanelId::Custom("color-picker".to_owned()));
+    let gen_a = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Eyedropper {
+                reopen_color_picker: true,
+                monitor_w: 640,
+                monitor_h: 360,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0,
+        )
+        .expect("eyedropper scheduled");
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.motion.closing_panel_surface().is_none());
+    assert_eq!(
+        state.screen_capture.next_deadline(),
+        Some(t0 + SCREEN_CAPTURE_HIDE_DELAY)
+    );
+    assert!(state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(30))
+        .is_none());
+
+    let dispatch_a = state
+        .screen_capture
+        .take_due(t0 + SCREEN_CAPTURE_HIDE_DELAY)
+        .expect("eyedropper ready after hide delay");
+    let cancel_a = match dispatch_a {
+        ScreenCaptureDispatch::SpawnWorker {
+            generation, cancel, ..
+        } => {
+            assert_eq!(generation, gen_a);
+            cancel
+        }
+        _ => panic!("expected SpawnWorker for eyedropper"),
+    };
+    assert!(!cancel_a.load(Ordering::Acquire));
+
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 360,
+    };
+    let gen_b = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(70),
+        )
+        .expect("annotate scheduled");
+    assert_ne!(gen_a, gen_b);
+    assert!(cancel_a.load(Ordering::Acquire));
+
+    let dispatch_b = state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(70))
+        .expect("annotate immediate dispatch");
+    let cancel_b = match dispatch_b {
+        ScreenCaptureDispatch::SpawnWorker {
+            generation, cancel, ..
+        } => {
+            assert_eq!(generation, gen_b);
+            cancel
+        }
+        _ => panic!("expected SpawnWorker for annotate"),
+    };
+
+    let stale_img = ScreencopyImage::from_raw(4, 4, vec![255u8; 4 * 4 * 4]).expect("img");
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_a,
+        payload: ScreenCapturePayload::Annotate {
+            captured: Some(stale_img),
+        },
+    });
+    assert!(state.annotation_overlay.is_none());
+    assert!(state.screen_capture.is_active());
+
+    let fresh_img = ScreencopyImage::from_raw(8, 6, vec![128u8; 8 * 6 * 4]).expect("img");
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_b,
+        payload: ScreenCapturePayload::Annotate {
+            captured: Some(fresh_img),
+        },
+    });
+    assert!(!cancel_b.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert!(state.screen_capture.next_deadline().is_none());
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("annotate".to_owned()))
+    );
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .and_then(|o| o.background())
+            .map(ScreencopyImage::dimensions),
+        Some((8, 6))
+    );
+
+    let (geom_tx, geom_rx) = std::sync::mpsc::channel();
+    state.pending_region_geom_tx = Some(geom_tx);
+    let gen_region = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(90),
+        )
+        .expect("region scheduled");
+    let cancel_region = match state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(90))
+        .expect("region dispatch")
+    {
+        ScreenCaptureDispatch::SpawnWorker {
+            generation, cancel, ..
+        } => {
+            assert_eq!(generation, gen_region);
+            cancel
+        }
+        _ => panic!("expected SpawnWorker for frozen region"),
+    };
+    state.open_panel_and_sync(PanelId::Launcher);
+    assert!(cancel_region.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert!(geom_rx.try_recv().is_err());
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_region,
+        payload: ScreenCapturePayload::Region {
+            frozen: None,
+            desktop,
+            confirm: false,
+            remember: false,
+            last_region: None,
+        },
+    });
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+    assert!(state.region_overlay.is_none());
+
+    let (geom_tx2, geom_rx2) = std::sync::mpsc::channel();
+    state.pending_region_geom_tx = Some(geom_tx2);
+    let gen_lock = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(120),
+        )
+        .expect("region before lock");
+    let cancel_lock = match state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(120))
+        .expect("region dispatch before lock")
+    {
+        ScreenCaptureDispatch::SpawnWorker { cancel, .. } => cancel,
+        _ => panic!("expected SpawnWorker"),
+    };
+    assert!(state.begin_lock(false));
+    assert!(cancel_lock.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert!(matches!(
+        geom_rx2.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_lock,
+        payload: ScreenCapturePayload::Region {
+            frozen: None,
+            desktop,
+            confirm: false,
+            remember: false,
+            last_region: None,
+        },
+    });
+    assert!(state.region_overlay.is_none());
+    assert!(state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(130),
+        )
+        .is_none());
+
+    state.locked = false;
+    let _gen_unfrozen = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: false,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0 + Duration::from_millis(150),
+        )
+        .expect("unfrozen region");
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(150) + SCREEN_CAPTURE_HIDE_DELAY,
+    );
+    assert!(!state.screen_capture.is_active());
+    assert_eq!(state.screen_capture.active_worker_count(), 0);
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("region-capture".to_owned()))
+    );
+    assert!(state.region_overlay.is_some());
+
+    let _gen_timeout = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Eyedropper {
+                reopen_color_picker: true,
+                monitor_w: 640,
+                monitor_h: 360,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(300),
+        )
+        .expect("timeout test capture");
+    let cancel_timeout = match state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(300))
+        .expect("spawn worker")
+    {
+        ScreenCaptureDispatch::SpawnWorker { cancel, .. } => cancel,
+        _ => panic!("expected SpawnWorker"),
+    };
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(300) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert!(cancel_timeout.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("color-picker".to_owned()))
+    );
+
+    let slot1 = state.screen_capture.try_acquire_worker_slot();
+    let slot2 = state.screen_capture.try_acquire_worker_slot();
+    let slot3 = state.screen_capture.try_acquire_worker_slot();
+    assert!(slot1.is_some());
+    assert!(slot2.is_some());
+    assert!(slot3.is_none());
+    assert_eq!(state.screen_capture.active_worker_count(), 2);
+    drop(slot1);
+    drop(slot2);
+    assert_eq!(state.screen_capture.active_worker_count(), 0);
+}
+
+#[test]
+fn bounded_capture_command_enforces_timeout_and_precancel_and_reaper_fallback_kills_group() {
+    use std::os::unix::process::CommandExt;
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    let timed_out = capture_image_via_command_bounded(
+        "sh",
+        &["-c", "sleep 10"],
+        Duration::from_millis(90),
+        &cancel,
+    );
+    assert!(timed_out.is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    cancel.store(true, Ordering::Release);
+    let precancel_start = Instant::now();
+    let precancelled = capture_image_via_command_bounded(
+        "sh",
+        &["-c", "sleep 10"],
+        Duration::from_secs(5),
+        &cancel,
+    );
+    assert!(precancelled.is_none());
+    assert!(precancel_start.elapsed() < Duration::from_millis(50));
+
+    let pid_file =
+        std::env::temp_dir().join(format!("kaze-reaper-fallback-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+        pid_file.display()
+    );
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", &script])
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().expect("spawn test hook child");
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    let mut grandchild_pid: Option<libc::pid_t> = None;
+    while Instant::now() < wait_until {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(parsed) = raw.trim().parse::<libc::pid_t>() {
+                if parsed > 0 {
+                    grandchild_pid = Some(parsed);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let grandchild = grandchild_pid.expect("grandchild pid recorded");
+    let spawned_ok =
+        wayland_loop::reap_hook_child_with_spawner(child, Duration::from_millis(250), |_job| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "eagain",
+            ))
+        });
+    assert!(!spawned_ok);
+    let _ = std::fs::remove_file(&pid_file);
+    let mut gone = false;
+    for _ in 0..40 {
+        let rc = unsafe { libc::kill(grandchild, 0) };
+        if rc != 0 {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(gone, "reaper fallback must kill child process group");
+}
+
+#[test]
+fn capture_hidden_surfaces_midflight_cancel_and_post_select_fallback_are_enforced() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::ConfirmAction;
+
+    assert!(wayland_loop::is_capture_hidden_surface_id("kaze-panel"));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-panel-shield"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-panel-closing"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-panel-shield:DP-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-region-capture:DP-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-eyedropper:HDMI-A-1"
+    ));
+    assert!(!wayland_loop::is_capture_hidden_surface_id("kaze-bar:DP-1"));
+    assert!(!wayland_loop::is_capture_hidden_surface_id(
+        "kaze-wallpaper:DP-1"
+    ));
+    assert!(!wayland_loop::is_capture_hidden_surface_id(
+        "kaze-lockscreen:DP-1"
+    ));
+
+    let pid_file =
+        std::env::temp_dir().join(format!("kaze-capture-midcancel-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+        pid_file.display()
+    );
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let pid_file_watcher = pid_file.clone();
+    let trigger = std::thread::spawn(move || {
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        let mut grandchild: Option<libc::pid_t> = None;
+        while Instant::now() < wait_until {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file_watcher) {
+                if let Ok(parsed) = raw.trim().parse::<libc::pid_t>() {
+                    if parsed > 0 {
+                        grandchild = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel_trigger.store(true, Ordering::Release);
+        grandchild
+    });
+    let started = Instant::now();
+    let result =
+        capture_image_via_command_bounded("sh", &["-c", &script], Duration::from_secs(5), &cancel);
+    let elapsed = started.elapsed();
+    let grandchild = trigger
+        .join()
+        .expect("trigger thread joined")
+        .expect("grandchild pid recorded");
+    let _ = std::fs::remove_file(&pid_file);
+    assert!(result.is_none());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "mid-flight cancel should abort promptly, took {elapsed:?}"
+    );
+    let mut gone = false;
+    for _ in 0..40 {
+        let rc = unsafe { libc::kill(grandchild, 0) };
+        if rc != 0 {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(gone, "mid-flight cancel must kill capture process group");
+
+    let mut state = ShellGuiState::new();
+    let slot1 = state
+        .screen_capture
+        .try_acquire_worker_slot()
+        .expect("slot 1");
+    let slot2 = state
+        .screen_capture
+        .try_acquire_worker_slot()
+        .expect("slot 2");
+    let t0 = Instant::now();
+    let rect = LogicalRect {
+        x: 10,
+        y: 20,
+        width: 120,
+        height: 80,
+    };
+    let _gen = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::RegionPostSelect {
+                rect,
+                confirm: ConfirmAction::Default,
+                focused_output: None,
+                show_cursor: false,
+            },
+            Duration::ZERO,
+            t0,
+        )
+        .expect("scheduled post-select");
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0,
+    );
+    assert!(!state.screen_capture.is_active());
+    assert_eq!(
+        state.pending_screenshot.as_deref(),
+        Some("region 10,20 120x80")
+    );
+    drop(slot1);
+    drop(slot2);
+
+    let host = wayland_loop::SharedGuiHost {
+        gui: Arc::new(Mutex::new(ShellGuiState::new())),
+    };
+    assert!(host.request_region_geom().is_err());
+    {
+        let mut guard = host.gui.lock().expect("lock gui");
+        guard.live_mode = true;
+        guard.locked = true;
+    }
+    let locked_err = host.request_region_geom().expect_err("locked must refuse");
+    assert!(locked_err.contains("locked"));
+    {
+        let guard = host.gui.lock().expect("lock gui");
+        assert!(guard.pending_region_geom_tx.is_none());
+        assert!(!guard.pending_region_capture);
+    }
+}
+
+#[test]
+fn screen_capture_suppresses_closing_panel_and_tray_surfaces_and_recovers_all_timeouts() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::ConfirmAction;
+    use kaze_shell_bar::tray_menu::{TrayMenuItem, TrayMenuView};
+
+    assert!(wayland_loop::is_capture_hidden_surface_id("kaze-tray-menu"));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-menu-closing"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-shield"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-shield:DP-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-submenu-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id("kaze-tooltip"));
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 1280;
+    state.monitor_h = 720;
+    state.motion.enable_live(1.0);
+    state.motion.set_gpu_transitions(true);
+    assert!(state.motion.is_active_mode());
+
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let open_surfaces = state.render_surface_specs(1280, 720);
+    assert!(open_surfaces
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-panel"));
+    let mut anim_now = Instant::now();
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+    assert!(state.last_panel_spec.is_some());
+    assert!(state.last_panel_scene.is_some());
+
+    state.close_panel_and_sync();
+    let normal_closing = state.render_surface_specs(1280, 720);
+    assert!(
+        normal_closing
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-panel"),
+        "normal animated panel close should produce closing panel surface"
+    );
+
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let _ = state.render_surface_specs(1280, 720);
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+
+    let t0 = Instant::now();
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let _gen = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0,
+        )
+        .expect("region capture scheduled");
+    let hidden_surfaces = state.render_surface_specs(1280, 720);
+    assert!(
+        !hidden_surfaces
+            .iter()
+            .any(|(spec, _)| wayland_loop::is_capture_hidden_surface_id(&spec.id)),
+        "closing panel animation must not re-map during 60ms capture hide window"
+    );
+
+    let make_tray_menu = || ActiveTrayMenu {
+        item_id: ":1.42/StatusNotifierItem".to_owned(),
+        menu_path: "/MenuBar".to_owned(),
+        anchor_x: 100,
+        anchor_y: 40,
+        local_anchor_rect: None,
+        serial: None,
+        from_dock: false,
+        output: None,
+        view: TrayMenuView {
+            items: vec![TrayMenuItem::Entry {
+                id: 1,
+                label: "Quit".to_owned(),
+                enabled: true,
+                checked: None,
+                children: Vec::new(),
+            }],
+        },
+    };
+    state.active_tray_menu = Some(make_tray_menu());
+    let tray_open_surfaces = state.render_surface_specs(1280, 720);
+    assert!(tray_open_surfaces
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-tray-menu"));
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+    state.close_tray_menu();
+    let normal_tray_closing = state.render_surface_specs(1280, 720);
+    assert!(
+        normal_tray_closing
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-tray-menu-closing"),
+        "normal animated tray close should produce closing tray surface"
+    );
+
+    state.active_tray_menu = Some(make_tray_menu());
+    let _ = state.render_surface_specs(1280, 720);
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+    let _gen2 = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0 + Duration::from_millis(10),
+        )
+        .expect("annotate capture scheduled");
+    assert!(state.active_tray_menu.is_none());
+    let tray_hidden_surfaces = state.render_surface_specs(1280, 720);
+    assert!(
+        !tray_hidden_surfaces
+            .iter()
+            .any(|(spec, _)| wayland_loop::is_capture_hidden_surface_id(&spec.id)),
+        "closing tray menu animation must not re-map during 60ms capture hide window"
+    );
+
+    let (geom_tx, geom_rx) = std::sync::mpsc::channel();
+    state.pending_region_geom_tx = Some(geom_tx);
+    let _gen_reg = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(20),
+        )
+        .expect("region timeout schedule");
+    assert!(matches!(
+        state
+            .screen_capture
+            .take_due(t0 + Duration::from_millis(20)),
+        Some(ScreenCaptureDispatch::SpawnWorker { .. })
+    ));
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(20) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("region-capture".to_owned()))
+    );
+    assert!(state.region_overlay.is_some());
+    assert!(state.pending_region_geom_tx.is_some());
+    assert!(matches!(
+        geom_rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    let _gen_ann = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(30),
+        )
+        .expect("annotate timeout schedule");
+    assert!(matches!(
+        state
+            .screen_capture
+            .take_due(t0 + Duration::from_millis(30)),
+        Some(ScreenCaptureDispatch::SpawnWorker { .. })
+    ));
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(30) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("annotate".to_owned()))
+    );
+    assert!(state.annotation_overlay.is_some());
+
+    let post_rect = LogicalRect {
+        x: 40,
+        y: 50,
+        width: 320,
+        height: 180,
+    };
+    let _gen_post = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::RegionPostSelect {
+                rect: post_rect,
+                confirm: ConfirmAction::Default,
+                focused_output: None,
+                show_cursor: true,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(40),
+        )
+        .expect("post-select timeout schedule");
+    assert!(matches!(
+        state
+            .screen_capture
+            .take_due(t0 + Duration::from_millis(40)),
+        Some(ScreenCaptureDispatch::SpawnWorker { .. })
+    ));
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(40) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert_eq!(
+        state.pending_screenshot.as_deref(),
+        Some("region 40,50 320x180")
+    );
+
+    assert_eq!(
+        grim_region_args(post_rect, false),
+        vec!["-g", "40,50 320x180", "-t", "png", "-"]
+    );
+    assert_eq!(
+        grim_region_args(
+            LogicalRect {
+                x: -10,
+                y: 5,
+                width: 0,
+                height: -4,
+            },
+            true
+        ),
+        vec!["-c", "-g", "-10,5 1x1", "-t", "png", "-"]
+    );
+}
+
+#[test]
+fn tray_item_disappearance_closes_external_tray_menu_but_preserves_internal_menu() {
+    use kaze_shell_bar::tray_menu::{TrayMenuItem, TrayMenuView};
+
+    let mut state = ShellGuiState::new();
+    let sample_view = || TrayMenuView {
+        items: vec![TrayMenuItem::Entry {
+            id: 1,
+            label: "Open".to_owned(),
+            enabled: true,
+            checked: None,
+            children: Vec::new(),
+        }],
+    };
+    state.tray_items = vec![":1.77/StatusNotifierItem".to_owned()];
+    state.active_tray_menu = Some(ActiveTrayMenu {
+        item_id: ":1.77/StatusNotifierItem".to_owned(),
+        menu_path: "/MenuBar".to_owned(),
+        anchor_x: 100,
+        anchor_y: 40,
+        local_anchor_rect: None,
+        serial: None,
+        from_dock: false,
+        output: None,
+        view: sample_view(),
+    });
+    state.reconcile_tray_menu_with_items();
+    assert!(state.active_tray_menu.is_some());
+
+    state.tray_items.clear();
+    state.reconcile_tray_menu_with_items();
+    assert!(state.active_tray_menu.is_none());
+    assert!(state.pending_tray_commands.iter().any(|cmd| matches!(
+        cmd,
+        LiveTrayCommand::CloseMenu { item_id, menu_path }
+            if item_id == ":1.77/StatusNotifierItem" && menu_path == "/MenuBar"
+    )));
+
+    state.active_tray_menu = Some(ActiveTrayMenu {
+        item_id: "__tray_drawer__".to_owned(),
+        menu_path: String::new(),
+        anchor_x: 100,
+        anchor_y: 40,
+        local_anchor_rect: None,
+        serial: None,
+        from_dock: false,
+        output: None,
+        view: sample_view(),
+    });
+    state.reconcile_tray_menu_with_items();
+    assert!(state.active_tray_menu.is_some());
+}
+
+#[test]
+fn sustained_clipboard_png_and_notification_churn_stays_bounded_after_idle_trim() {
+    use kaze_render::core::async_cache::TextureKey;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = ShellGuiState::new();
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut dbus_to_mgr: HashMap<u32, u32> = HashMap::new();
+
+    for idx in 1u32..=2250 {
+        state.cc_expanded_notifications.insert(idx);
+        let events = vec![LiveBackendEvent::NotificationAdded {
+            id: idx,
+            app_name: "SoakApp".to_owned(),
+            summary: format!("Soak {idx}"),
+            body: format!("Notification churn payload {idx}"),
+            icon: String::new(),
+            icon_is_app_icon: false,
+            image: None,
+            image_bytes: None,
+            actions: Vec::new(),
+            urgency: 1,
+            transient: false,
+            resident: false,
+            category: String::new(),
+            desktop_entry: String::new(),
+            sender: format!(":1.{}", idx % 64),
+            timeout_ms: 1000,
+        }];
+        state.apply_live_events(events, Some(&mut services), &mut dbus_to_mgr);
+        if idx % 20 == 0 {
+            let expired_ids: Vec<u32> = services.notifications.all().iter().map(|n| n.id).collect();
+            for mgr_id in expired_ids {
+                let _ = services.notifications.close(mgr_id, CloseReason::Expired);
+            }
+            let _ = services.notifications.take_events();
+            dbus_to_mgr.clear();
+        }
+    }
+
+    for idx in 0u64..1050 {
+        let key = TextureKey {
+            source: format!("clip:{idx}"),
+            revision: idx,
+            target_w: 128,
+            target_h: 128,
+        };
+        let tex = kaze_render::core::Texture::new(128, 128, vec![0xff; 128 * 128 * 4])
+            .expect("128x128 thumbnail");
+        state.async_tex_cache.insert_prepared(key, tex.clone());
+        state.clipboard_tex_cache.insert(idx, tex);
+        state.clipboard_tex_order.push_back(idx);
+    }
+
+    let remaining_ids: Vec<u32> = services.notifications.all().iter().map(|n| n.id).collect();
+    for mgr_id in remaining_ids {
+        let _ = services.notifications.close(mgr_id, CloseReason::Expired);
+    }
+    state.sync_notifications_from_backend(&services);
+    state.trim_idle_state();
+    services.notifications.trim_idle();
+
+    assert!(state.notification_history.len() <= 100);
+    assert!(state.cc_expanded_notifications.len() <= 100);
+    assert!(state.notifications.items.is_empty());
+    assert!(state.clipboard_tex_cache.is_empty());
+    assert!(state.clipboard_tex_order.is_empty());
+    assert_eq!(state.async_tex_cache.resident_bytes(), 0);
+    assert!(services.notifications.all().is_empty());
+    assert!(services.notifications.take_events().is_empty());
+    assert!(services.notifications.history().entries.len() <= 100);
+}
+
+#[test]
+fn theme_mode_toggle_and_launcher_mode_persist_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.toml"),
+        "[theme]\nmode = \"light\"\n",
+    )
+    .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    assert_eq!(
+        services.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.apply_config(services.config.config().clone(), None);
+    assert!(!state.dark_mode);
+    assert!(state.pending_theme_templates.is_none());
+
+    state
+        .handle_action("theme-mode-toggle")
+        .expect("theme-mode-toggle");
+    assert!(state.dark_mode);
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    assert!(state.has_pending_backend_work());
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        services.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted services");
+    assert_eq!(
+        restarted.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    state.pending_theme_templates = None;
+    state
+        .handle_action("theme-mode light")
+        .expect("theme-mode light");
+    assert!(!state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, false))));
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_light =
+        BackendServices::new_headless(tmp.path()).expect("restarted light services");
+    assert_eq!(
+        restarted_light.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+
+    state.pending_theme_templates = None;
+    state
+        .handle_action("theme-mode auto")
+        .expect("theme-mode auto");
+    assert!(state.pending_theme_templates.is_some());
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_auto =
+        BackendServices::new_headless(tmp.path()).expect("restarted auto services");
+    assert_eq!(
+        restarted_auto.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Auto
+    );
+}
+
+#[test]
+fn theme_mode_toggle_works_with_pinned_shell_mode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.toml"),
+        "[theme]\nmode = \"light\"\nshell_mode = \"dark\"\n",
+    )
+    .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.apply_config(services.config.config().clone(), None);
+    assert!(state.dark_mode);
+    assert!(!state.effective_theme_mode_dark());
+    assert!(!state.build_bar_snapshot().dark_mode);
+    state.populate_theme_hub();
+    let light_swatches = state.theme_hub_palettes[0].3;
+    assert!(!LiveFeatures::resolve_app_theme_dark(
+        &state.settings.config
+    ));
+
+    state.dirty_all = false;
+    state
+        .handle_action("theme-mode-toggle")
+        .expect("toggle light to dark");
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    assert!(state.dark_mode);
+    assert!(state.effective_theme_mode_dark());
+    assert!(state.build_bar_snapshot().dark_mode);
+    assert!(state.dirty_all);
+    assert_ne!(state.theme_hub_palettes[0].3, light_swatches);
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_dark =
+        BackendServices::new_headless(tmp.path()).expect("restarted dark services");
+    assert_eq!(
+        restarted_dark.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    state.pending_theme_templates = None;
+    state.dirty_all = false;
+    state
+        .handle_action("theme-mode-toggle")
+        .expect("toggle dark to light");
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+    assert!(state.dark_mode);
+    assert!(!state.effective_theme_mode_dark());
+    assert!(!state.build_bar_snapshot().dark_mode);
+    assert!(state.dirty_all);
+    assert_eq!(state.theme_hub_palettes[0].3, light_swatches);
+    assert!(matches!(state.pending_theme_templates, Some((_, false))));
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_light =
+        BackendServices::new_headless(tmp.path()).expect("restarted light services");
+    assert_eq!(
+        restarted_light.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+
+    state.dirty_all = false;
+    state
+        .handle_action("theme-mode dark")
+        .expect("ipc theme-mode dark");
+    assert!(state.dirty_all);
+    assert!(state.effective_theme_mode_dark());
+}
+
+#[test]
+fn settings_window_theme_mode_queues_templates_and_drains_without_duplicate_apply() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.toml"),
+        "[theme]\nmode = \"light\"\n",
+    )
+    .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.apply_config(services.config.config().clone(), None);
+    assert!(!state.dark_mode);
+    assert!(state.pending_theme_templates.is_none());
+    assert!(state.pending_hooks.is_empty());
+
+    state
+        .settings
+        .set("theme.mode", serde_json::Value::String("dark".to_owned()));
+    state.persist_settings_patches();
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    assert_eq!(
+        state
+            .pending_hooks
+            .iter()
+            .filter(|(kind, _)| *kind == kaze_hooks::HookKind::ThemeModeChanged)
+            .count(),
+        1
+    );
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted services");
+    assert_eq!(
+        restarted.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    state.pending_theme_templates = None;
+    state.pending_hooks.clear();
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "theme.mode".to_owned(),
+        value: serde_json::Value::String("dark".to_owned()),
+    });
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.pending_theme_templates.is_none());
+    assert!(state.pending_hooks.is_empty());
+
+    state.pending_config_reload = true;
+    assert!(!state.has_pending_backend_work());
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.pending_config_reload);
+
+    state.pending_config_reload = false;
+    state
+        .panel_manager
+        .open(PanelId::Custom("setup-wizard".to_owned()));
+    state.rendered_panel = Some(PanelId::Custom("setup-wizard".to_owned()));
+    state.last_panel_hits = vec![HitRegion {
+        id: "mode:light".to_owned(),
+        rect: Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 80.0,
+            height: 30.0,
+        },
+    }];
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 20.0, y: 20.0 },
+            button: 1,
+        },
+    ));
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+    assert!(matches!(state.pending_theme_templates, Some((_, false))));
+    let restarted_wizard =
+        BackendServices::new_headless(tmp.path()).expect("restarted wizard services");
+    assert_eq!(
+        restarted_wizard.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+}
+
+#[test]
+fn json_to_toml_persists_arrays_and_objects_across_restart() {
+    let nested = serde_json::json!({
+        "tags": ["alpha", "beta"],
+        "meta": { "enabled": true, "count": 3 }
+    });
+    let converted = json_to_toml(&nested).expect("nested json converts to toml");
+    let table = converted.as_table().expect("table");
+    assert_eq!(
+        table
+            .get("tags")
+            .and_then(toml::Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        table
+            .get("meta")
+            .and_then(toml::Value::as_table)
+            .and_then(|m| m.get("count"))
+            .and_then(toml::Value::as_integer),
+        Some(3)
+    );
+    assert!(json_to_toml(&serde_json::Value::Null).is_none());
+    assert!(json_to_toml(&serde_json::json!(["ok", null])).is_none());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.apply_config(services.config.config().clone(), None);
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "dock.pinned".to_owned(),
+        value: serde_json::json!(["foot", "firefox"]),
+    });
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "widget.taskbar.pinned".to_owned(),
+        value: serde_json::json!(["foot"]),
+    });
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "shell.launcher.pinned".to_owned(),
+        value: serde_json::json!(["foot.desktop"]),
+    });
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "plugins.enabled".to_owned(),
+        value: serde_json::json!(["kaze/demo-plugin"]),
+    });
+    state.flush_backend_services(&mut services, None, None);
+
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted services");
+    let cfg = restarted.config.config();
+    assert_eq!(
+        cfg.dock.pinned,
+        vec!["foot".to_owned(), "firefox".to_owned()]
+    );
+    assert_eq!(
+        cfg.widgets
+            .get("taskbar")
+            .and_then(|w| w.find_setting("pinned"))
+            .and_then(|v| v.as_strings()),
+        Some(&["foot".to_owned()][..])
+    );
+    assert_eq!(cfg.shell.launcher.pinned, vec!["foot.desktop".to_owned()]);
+    assert_eq!(cfg.plugins.enabled, vec!["kaze/demo-plugin".to_owned()]);
+}
+
+#[test]
+fn dock_toggle_persists_override_while_runtime_actions_do_not() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("config.toml"), "[dock]\nenabled = false\n")
+        .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.apply_config(services.config.config().clone(), None);
+    assert!(!state.dock_visible);
+
+    state.handle_action("dock-show").expect("dock-show");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(
+        BackendServices::new_headless(tmp.path())
+            .expect("restarted after show")
+            .config
+            .config()
+            .dock
+            .enabled
+    );
+
+    state.handle_action("dock-hide").expect("dock-hide");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(
+        !BackendServices::new_headless(tmp.path())
+            .expect("restarted after hide")
+            .config
+            .config()
+            .dock
+            .enabled
+    );
+
+    state.handle_action("dock-toggle").expect("dock-toggle");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(
+        BackendServices::new_headless(tmp.path())
+            .expect("restarted after toggle")
+            .config
+            .config()
+            .dock
+            .enabled
+    );
+
+    state.pending_settings_patches.clear();
+    state
+        .handle_action("bar-auto-hide-set on")
+        .expect("bar-auto-hide-set");
+    state
+        .handle_action("bar-layer-set overlay")
+        .expect("bar-layer-set");
+    state
+        .handle_action("bar-reserve-toggle")
+        .expect("bar-reserve-toggle");
+    state.handle_action("osd-disable").expect("osd-disable");
+    state
+        .handle_action("desktop-widgets-hide")
+        .expect("desktop-widgets-hide");
+    assert!(state.pending_settings_patches.is_empty());
+}
+
+#[test]
+fn wallpaper_fill_mode_and_favorites_persist_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wp = tmp.path().join("wall.png");
+    fs::write(&wp, b"fake").expect("write wall");
+    let wp_str = wp.to_string_lossy().into_owned();
+
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.apply_config(services.config.config().clone(), Some(wp_str.clone()));
+    assert_eq!(state.wallpaper_panel.fill_mode, "crop");
+
+    for expected in ["fit", "stretch", "center", "repeat", "span", "crop"] {
+        let action = state.parity_wallpaper_action("crop");
+        assert_eq!(
+            action,
+            Some(WallpaperPanelAction::CycleFillMode(expected.to_owned()))
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(services.config.problem().is_none());
+        let restarted = BackendServices::new_headless(tmp.path()).expect("restarted fill_mode");
+        assert_eq!(
+            restarted.config.config().wallpaper.fill_mode.as_str(),
+            expected
+        );
+    }
+
+    let _ = state.parity_wallpaper_action("crop");
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_fit = BackendServices::new_headless(tmp.path()).expect("restarted fit");
+    let mut restored_state = ShellGuiState::new();
+    restored_state.apply_config(restarted_fit.config.config().clone(), None);
+    assert_eq!(restored_state.wallpaper_panel.fill_mode, "fit");
+
+    assert!(state.parity_wallpaper_action("favorite-current").is_none());
+    assert!(state.has_pending_backend_work());
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_fav = BackendServices::new_headless(tmp.path()).expect("restarted fav");
+    assert!(restarted_fav
+        .config
+        .wallpaper()
+        .favorites
+        .iter()
+        .any(|fav| fav.path == wp_str));
+    restored_state.sync_wallpaper_favorites(restarted_fav.config.wallpaper());
+    assert!(restored_state.wallpaper_favorites.contains(&wp_str));
+
+    assert!(state.parity_wallpaper_action("favorite-current").is_none());
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_unfav = BackendServices::new_headless(tmp.path()).expect("restarted unfav");
+    assert!(restarted_unfav.config.wallpaper().favorites.is_empty());
+}
+
+#[test]
+fn apply_config_solar_auto_coordinate_change_and_non_parity_fill_mode_persist() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = kaze_config::config_types::Config::default();
+    cfg.theme.mode = kaze_config::config_types::ThemeMode::Auto;
+    let now = SystemTime::now();
+    let mut day_lon = None;
+    let mut night_lon = None;
+    for step in -18..=18 {
+        let lon = f64::from(step) * 10.0;
+        let is_night = kaze_theme::theme_service::Schedule::solar(Some(0.0), Some(lon), now).night;
+        if is_night && night_lon.is_none() {
+            night_lon = Some(lon);
+        } else if !is_night && day_lon.is_none() {
+            day_lon = Some(lon);
+        }
+    }
+    let day_lon = day_lon.expect("found daytime longitude");
+    let night_lon = night_lon.expect("found nighttime longitude");
+
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    cfg.location.latitude = Some(0.0);
+    cfg.location.longitude = Some(day_lon);
+    state.apply_config(cfg.clone(), None);
+    assert!(!state.dark_mode);
+    state.pending_theme_templates = None;
+    state.pending_hooks.clear();
+
+    cfg.location.longitude = Some(night_lon);
+    state.apply_config(cfg, None);
+    assert!(state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    assert!(state
+        .pending_hooks
+        .iter()
+        .any(|(kind, _)| *kind == kaze_hooks::HookKind::ThemeModeChanged));
+
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut wp_state = ShellGuiState::new();
+    wp_state.apply_config(services.config.config().clone(), None);
+    wp_state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".to_owned()));
+    wp_state.rendered_panel = None;
+    wp_state.last_panel_hits.clear();
+    assert!(wp_state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 40.0, y: 60.0 },
+            button: 1,
+        },
+    ));
+    assert_eq!(wp_state.wallpaper_panel.fill_mode, "fit");
+    wp_state.flush_backend_services(&mut services, None, None);
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted non-parity");
+    assert_eq!(
+        restarted.config.config().wallpaper.fill_mode.as_str(),
+        "fit"
+    );
+}
+
+#[test]
+fn caelestia_screen_frame_emits_surface_strips_exclusive_zones_and_bar_aligned_corners() {
+    let mut state = ShellGuiState::new();
+    let mut cfg = state.settings.config.clone();
+    if cfg.bars.is_empty() {
+        cfg.bars
+            .push(kaze_config::config_types::BarConfig::default());
+    }
+    cfg.bars[0].position = "left".to_owned();
+    cfg.bars[0].thickness = 48;
+    cfg.bars[0].margin_edge = 0;
+    cfg.bars[0].margin_ends = kaze_config::config_types::LengthSpec::from_pixels(0);
+    cfg.shell.screen_corners.enabled = true;
+    cfg.shell.screen_corners.size = 24;
+    cfg.shell.screen_corners.frame_thickness = 10;
+    cfg.shell.screen_corners.surface_color = true;
+    cfg.shell.screen_corners.follow_bar_edge = true;
+    state.apply_config(cfg, None);
+
+    let surfaces = state.render_surfaces(1920, 1080, false, None);
+    let find = |id: &str| {
+        surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == id)
+            .unwrap_or_else(|| panic!("missing surface {id}"))
+    };
+
+    assert!(surfaces
+        .iter()
+        .all(|(spec, _)| spec.id != "kaze-screen-frame-left"));
+    assert!(surfaces
+        .iter()
+        .all(|(spec, _)| spec.id != "kaze-screen-frame-zone-left"));
+
+    let (top, top_scene) = find("kaze-screen-frame-top");
+    assert_eq!(top.width, 1920 - 48);
+    assert_eq!(top.height, 10);
+    assert_eq!(top.margins, (0, 0, 0, 48));
+    assert_eq!(top.exclusive_zone, -1);
+    assert_eq!(top.input_rect, Some((0, 0, 0, 0)));
+    assert_eq!(top.role, LayerRole::Top);
+    assert_eq!(top_scene.commands.len(), 1);
+
+    let (top_zone, _) = find("kaze-screen-frame-zone-top");
+    assert_eq!(top_zone.role, LayerRole::Bottom);
+    assert_eq!(top_zone.exclusive_zone, 10);
+    assert_eq!(top_zone.input_rect, Some((0, 0, 0, 0)));
+
+    let (right, _) = find("kaze-screen-frame-right");
+    assert_eq!(right.width, 10);
+    assert_eq!(right.height, 1080);
+    assert_eq!(right.exclusive_zone, -1);
+
+    let (right_zone, _) = find("kaze-screen-frame-zone-right");
+    assert_eq!(right_zone.role, LayerRole::Bottom);
+    assert_eq!(right_zone.exclusive_zone, 10);
+
+    let (bottom, _) = find("kaze-screen-frame-bottom");
+    assert_eq!(bottom.width, 1920 - 48);
+    assert_eq!(bottom.height, 10);
+    assert_eq!(bottom.margins, (0, 0, 0, 48));
+
+    let (tl, _) = find("kaze-screen-corner-tl");
+    assert_eq!(tl.width, 24);
+    assert_eq!(tl.height, 24);
+    assert_eq!(tl.margins, (10, 0, 0, 48));
+    let (tr, _) = find("kaze-screen-corner-tr");
+    assert_eq!(tr.margins, (10, 10, 0, 0));
+    let (bl, _) = find("kaze-screen-corner-bl");
+    assert_eq!(bl.margins, (0, 0, 10, 48));
+    let (br, _) = find("kaze-screen-corner-br");
+    assert_eq!(br.margins, (0, 10, 10, 0));
+
+    state.bar_visible = false;
+    let hidden_bar_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let left_strip = hidden_bar_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-screen-frame-left")
+        .expect("left frame strip when bar hidden");
+    assert_eq!(left_strip.0.width, 10);
+    let tl_hidden = hidden_bar_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-screen-corner-tl")
+        .expect("tl corner when bar hidden");
+    assert_eq!(tl_hidden.0.margins, (10, 0, 0, 10));
+
+    assert!(THEME_HUB_PRESETS.iter().any(|p| p.0 == "caelestia"));
+    assert_eq!(
+        crate::application_ipc::canonical_layout_preset("caelestia"),
+        Some("zentui")
+    );
+
+    state.bar_visible = true;
+    let secondary = state.render_secondary_output_surfaces("HDMI-A-1", 1920, 1080, false);
+    assert!(secondary
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-screen-frame-top:HDMI-A-1"));
+    assert!(secondary
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-screen-frame-zone-top:HDMI-A-1"));
+    assert!(secondary
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-screen-corner-tl:HDMI-A-1"
+            && spec.margins == (10, 0, 0, 48)));
+
+    let mut osd_cfg = state.settings.config.clone();
+    osd_cfg.osd.orientation = "vertical".to_owned();
+    osd_cfg.osd.position_vertical = "center_right".to_owned();
+    osd_cfg.osd.border = false;
+    osd_cfg.osd.border_width = 0.0;
+    osd_cfg.osd.offset_x = 18;
+    osd_cfg.shell.popup_shadows = true;
+    osd_cfg.shell.panel.shadow = true;
+    osd_cfg.shell.panel.launcher_position = "bottom_center".to_owned();
+    osd_cfg.shell.panel.open_near_click_launcher = false;
+    osd_cfg.shell.launcher.search_position =
+        kaze_config::config_types::LauncherSearchPosition::Bottom;
+    state.apply_config(osd_cfg, None);
+    state.osd = kaze_shell_panels::osd::Osd::new(
+        kaze_shell_panels::osd::OsdKind::Volume,
+        0.65,
+        Duration::from_secs(5),
+    );
+    let osd_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (osd_spec, _) = osd_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-osd")
+        .expect("vertical osd surface");
+    assert_eq!(osd_spec.anchor, Anchor::RIGHT);
+    assert_eq!(osd_spec.margins, (0, 18, 0, 0));
+    assert!(
+        osd_spec.height > osd_spec.width,
+        "expected vertical OSD pill, got {}x{}",
+        osd_spec.width,
+        osd_spec.height
+    );
+
+    assert!(state.handle_action("panel-open launcher").is_ok());
+    let launcher_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (launcher_spec, _) = launcher_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("bottom-center launcher panel");
+    assert_eq!(launcher_spec.anchor, Anchor::BOTTOM);
+    assert!(
+        launcher_spec.margins.2 >= 10,
+        "bottom-center launcher must clear 10px bottom screen frame, got margins {:?}",
+        launcher_spec.margins
+    );
+
+    assert!(state
+        .handle_action("panel-open control-center home")
+        .is_ok());
+    let cc_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (cc_spec, _) = cc_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("control-center panel");
+    assert!(
+        cc_spec.margins.3 >= 48,
+        "control-center must not overlap 48px left bar, got margins {:?}",
+        cc_spec.margins
+    );
+    assert!(
+        cc_spec.margins.0 >= 10,
+        "control-center must clear 10px top frame, got margins {:?}",
+        cc_spec.margins
+    );
+
+    let mut alpha_cfg = state.settings.config.clone();
+    alpha_cfg.bars[0].background_opacity = 0.8;
+    state.apply_config(alpha_cfg, None);
+    let alpha_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (_, alpha_top_scene) = alpha_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-screen-frame-top")
+        .expect("alpha top frame");
+    match alpha_top_scene.commands[0] {
+        kaze_render::RenderCommand::RoundedRect { color, .. } => {
+            assert_eq!(color.a, 204);
+        }
+        _ => panic!("expected rounded rect on top frame"),
+    }
+}
+
+#[test]
+fn caelestia_preset_bar_fits_cleanly_at_1080p_and_768p() {
+    let raw = r#"
+[shell]
+corner_radius_scale = 1.45
+button_borders = false
+card_borders = false
+input_borders = false
+popup_borders = false
+popup_shadows = true
+
+[shell.screen_corners]
+enabled = true
+size = 24
+frame_thickness = 10
+surface_color = true
+follow_bar_edge = true
+
+[bar]
+order = [ "default" ]
+
+[bar.default]
+position = "left"
+thickness = 48
+padding = 8
+widget_spacing = 10
+margin_edge = 0
+margin_ends = 0
+background_opacity = 1.0
+border_width = 0.0
+radius = 0
+hover_highlight = true
+start = [ "caelestia_os", "group:caelestia_ws" ]
+center = [ "active_window" ]
+end = [ "record", "present", "tray", "group:caelestia_clock", "group:caelestia_status", "caelestia_power" ]
+
+[[bar.default.capsule_group]]
+id = "caelestia_ws"
+members = [ "ws" ]
+fill = "surface_container"
+border = ""
+border_width = 0.0
+radius = 18
+padding = 6.0
+widget_spacing = 6
+opacity = 1.0
+
+[[bar.default.capsule_group]]
+id = "caelestia_clock"
+members = [ "caelestia_clock" ]
+fill = "surface_container"
+border = ""
+border_width = 0.0
+radius = 18
+padding = 6.0
+widget_spacing = 4
+opacity = 1.0
+
+[[bar.default.capsule_group]]
+id = "caelestia_status"
+members = [ "net", "bt", "vol", "bat", "notifications" ]
+fill = "surface_container"
+border = ""
+border_width = 0.0
+radius = 18
+padding = 6.0
+widget_spacing = 7
+opacity = 1.0
+
+[widget.ws]
+type = "workspaces"
+style = "focus_hint"
+occupied_bg = true
+show_labels = true
+show_icons = false
+active_pill_size = 2.0
+
+[widget.caelestia_os]
+type = "custom_button"
+glyph = "kaze-shell"
+icon_color = "primary"
+scale = 1.15
+
+[widget.active_window]
+type = "active_window"
+display = "icon_and_text"
+invert_rotation = true
+icon_size = 16
+min_length = 40
+max_length = 240
+title_scroll = "on_hover"
+show_empty_label = true
+empty_label = "Desktop"
+
+[widget.caelestia_clock]
+type = "clock"
+vertical_format = "{:%H\n%M}"
+show_glyph = false
+font_scale = 1.25
+color = "tertiary"
+
+[widget.caelestia_power]
+type = "custom_button"
+glyph = "power"
+icon_color = "error"
+scale = 1.05
+
+[widget.net]
+type = "network"
+show_label = false
+
+[widget.bt]
+type = "bluetooth"
+show_label = false
+
+[widget.vol]
+type = "volume"
+hide_label_when_muted = true
+hide_when_inactive = true
+
+[widget.bat]
+type = "battery"
+show_label = false
+
+[widget.record]
+type = "custom_button"
+enabled = false
+glyph = "video"
+
+[widget.present]
+type = "custom_button"
+enabled = false
+glyph = "presentation"
+"#;
+    let parsed: kaze_config::config_types::Config = toml::from_str(raw).expect("caelestia config");
+    let mut state = ShellGuiState::new();
+    state.apply_config(parsed, None);
+    state.workspaces = (1..=5)
+        .map(|id| Workspace {
+            id,
+            name: id.to_string(),
+            active: id == 1,
+        })
+        .collect();
+    state.running_windows = vec![
+        LiveWindow {
+            id: "w1".into(),
+            title: "Firefox - Caelestia Shell Architecture".into(),
+            app_id: "firefox".into(),
+            workspace: "1".into(),
+            focused: true,
+        },
+        LiveWindow {
+            id: "w2".into(),
+            title: "Foot".into(),
+            app_id: "foot".into(),
+            workspace: "2".into(),
+            focused: false,
+        },
+    ];
+    state.active_window_title = "Firefox - Caelestia Shell Architecture".into();
+    state.clock_text = "14:25".into();
+    state.network_connected = true;
+    state.bluetooth_available = true;
+    state.battery_percent = Some(82);
+
+    for (mw, mh) in [(1920, 1080), (1366, 768)] {
+        let surfaces = state.render_surfaces(mw, mh, false, None);
+        let (bar_spec, bar_scene) = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-bar")
+            .expect("caelestia bar surface");
+        assert_eq!(bar_spec.width, 48);
+        assert_eq!(bar_spec.height, mh);
+        let paint = bar_scene.paint_scene.as_ref().expect("bar paint scene");
+        assert!(paint.ops.len() > 10);
+        let entry = state
+            .bar_caches
+            .get("__primary__")
+            .expect("primary bar cache");
+        assert!(
+            entry.hits.len() >= 10,
+            "expected all caelestia bar widgets rendered"
+        );
+        for hit in &entry.hits {
+            assert!(
+                hit.rect.x >= 0.0 && hit.rect.x + hit.rect.width <= 48.5,
+                "hit overflowed bar width at {mw}x{mh}: {:?}",
+                hit.rect
+            );
+            assert!(
+                hit.rect.y >= 0.0 && hit.rect.y + hit.rect.height <= mh as f32 + 0.5,
+                "hit overflowed bar height at {mw}x{mh}: {:?}",
+                hit.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn caelestia_config_activates_m3_rendering_for_lockscreen_polkit_dialogs_wizard_and_color_picker() {
+    let mut caelestia_cfg = kaze_config::config_types::Config::default();
+    caelestia_cfg.shell.corner_radius_scale = 1.45;
+    caelestia_cfg.shell.button_borders = false;
+    caelestia_cfg.shell.card_borders = false;
+    caelestia_cfg.shell.input_borders = false;
+    caelestia_cfg.shell.popup_borders = false;
+    caelestia_cfg.shell.panel.borders = false;
+
+    let mut sharp_cfg = kaze_config::config_types::Config::default();
+    sharp_cfg.shell.corner_radius_scale = 0.0;
+    sharp_cfg.shell.button_borders = true;
+    sharp_cfg.shell.card_borders = true;
+    sharp_cfg.shell.input_borders = true;
+    sharp_cfg.shell.popup_borders = true;
+    sharp_cfg.shell.panel.borders = true;
+
+    let expected_m3_theme = parity_session::control_theme_from_config(&caelestia_cfg);
+
+    let mut state = ShellGuiState::new();
+    assert_eq!(
+        state.color_picker_state.theme,
+        parity_session::control_theme_from_config(&state.settings.config),
+        "ShellGuiState::new must initialize color_picker_state.theme from loaded config"
+    );
+    state.monitor_w = 1280;
+    state.monitor_h = 720;
+    state.clock_text = "09:42".to_owned();
+    state.date_text = "Wednesday, December 9".to_owned();
+    state.lockscreen.user_name = "khoa".to_owned();
+    state.apply_config(caelestia_cfg.clone(), None);
+
+    assert_eq!(state.color_picker_state.theme, expected_m3_theme);
+
+    state.locked = true;
+    state.lockscreen.reset_for_lock();
+    state.lockscreen.user_name = "khoa".to_owned();
+    let _ = state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::TextInput(TextEvent::Commit("pw".into())),
+    );
+    let lock_scene = state.render_lock_scene_for(1280, 720);
+    let lock_paint = lock_scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 lock paint scene");
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "09")
+        }),
+        "expected M3 split hour text on lockscreen"
+    );
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "42")
+        }),
+        "expected M3 split minute text on lockscreen"
+    );
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Text { payload, .. }
+                    if payload.text == "WEDNESDAY, DECEMBER 9"
+            )
+        }),
+        "expected M3 uppercase date on lockscreen"
+    );
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if (r.height - 48.0).abs() < 0.5
+                        && (style.radii.tl - 24.0).abs() < 0.5
+                        && style.border_width == 0.0
+            )
+        }),
+        "expected M3 borderless 48px pill password input on lockscreen"
+    );
+    let (_, lock_hits) = parity_session::render_lockscreen_parity(
+        &state.lock_parity_state(1280, 720),
+        &Palette::from_theme_style(&state.style),
+    );
+    let mut non_m3_lock_state = state.lock_parity_state(1280, 720);
+    non_m3_lock_state.theme = parity_session::control_theme_from_config(&sharp_cfg);
+    let (_, non_m3_lock_hits) = parity_session::render_lockscreen_parity(
+        &non_m3_lock_state,
+        &Palette::from_theme_style(&state.style),
+    );
+    let reveal_hit = lock_hits
+        .iter()
+        .find(|h| h.id == "reveal")
+        .expect("lockscreen reveal hit");
+    let non_m3_reveal_hit = non_m3_lock_hits
+        .iter()
+        .find(|h| h.id == "reveal")
+        .expect("non-m3 lockscreen reveal hit");
+    assert!(
+        (reveal_hit.rect.x - non_m3_reveal_hit.rect.x).abs() > 100.0,
+        "M3 lockscreen reveal hit should sit on opposite side from non-M3"
+    );
+    assert!(!state.lockscreen.password_revealed);
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::Press {
+            position: Point {
+                x: reveal_hit.rect.x + reveal_hit.rect.width * 0.5,
+                y: reveal_hit.rect.y + reveal_hit.rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(
+        state.lockscreen.password_revealed,
+        "clicking M3 lockscreen reveal hit must match rendered geometry"
+    );
+    state.locked = false;
+
+    state.polkit.action_message = "Authenticate to run privileged tool".to_owned();
+    state.polkit.identities = vec!["khoa".to_owned(), "root".to_owned()];
+    state.polkit.set_password("secret");
+    let polkit_panel = state
+        .render_parity_panel(&PanelId::Custom("polkit".to_owned()), 1920, 1080)
+        .expect("m3 polkit panel");
+    let polkit_paint = polkit_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 polkit paint scene");
+    assert!(
+        polkit_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 470.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 polkit popup frame"
+    );
+    assert!(
+        polkit_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if (r.height - 44.0).abs() < 0.5
+                        && (style.radii.tl - 22.0).abs() < 0.5
+                        && style.border_width == 0.0
+            )
+        }),
+        "expected borderless 44px M3 polkit password pill"
+    );
+    for id in ["password", "authenticate", "cancel", "identity"] {
+        assert!(
+            polkit_panel.hits.iter().any(|h| h.id == id),
+            "missing polkit hit {id}"
+        );
+    }
+    state
+        .panel_manager
+        .open(PanelId::Custom("polkit".to_owned()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let id_hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "identity")
+        .expect("rendered M3 polkit identity hit")
+        .rect;
+    assert_eq!(state.polkit.selected_identity(), Some("khoa"));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: id_hit.x + id_hit.width * 0.5,
+                y: id_hit.y + id_hit.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert_eq!(
+        state.polkit.selected_identity(),
+        Some("root"),
+        "clicking M3 polkit identity button must cycle identity"
+    );
+
+    state.avatar_file_dialog = Some(kaze_shell_session::dialogs::FileDialog {
+        directory: "/home/khoa/Pictures".to_owned(),
+        entries: vec!["avatar.png".to_owned()],
+        selected: Some("avatar.png".to_owned()),
+        open: true,
+    });
+    state.avatar_dialog_selected = Some(0);
+    let dialog_panel = state
+        .render_parity_panel(&PanelId::Custom("avatar-picker".to_owned()), 1920, 1080)
+        .expect("m3 avatar dialog panel");
+    let dialog_paint = dialog_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 dialog paint scene");
+    assert!(
+        dialog_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 700.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 file dialog popup frame"
+    );
+    assert!(
+        dialog_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 600.0
+                        && (r.height - 32.0).abs() < 0.5
+                        && (style.radii.tl - 16.0).abs() < 0.5
+            )
+        }),
+        "expected M3 breadcrumb pill container in file dialog"
+    );
+    for id in ["close", "cancel", "apply", "parent", "file:0"] {
+        assert!(
+            dialog_panel.hits.iter().any(|h| h.id == id),
+            "missing dialog hit {id}"
+        );
+    }
+    state.avatar_dialog_selected = None;
+    state
+        .panel_manager
+        .open(PanelId::Custom("avatar-picker".to_owned()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let file_hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "file:0")
+        .expect("rendered M3 avatar file hit")
+        .rect;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: file_hit.x + file_hit.width * 0.5,
+                y: file_hit.y + file_hit.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert_eq!(state.avatar_dialog_selected, Some(0));
+
+    let wizard_panel = state
+        .render_parity_panel(&PanelId::Custom("setup-wizard".to_owned()), 1920, 1080)
+        .expect("m3 setup wizard panel");
+    let wizard_paint = wizard_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 wizard paint scene");
+    assert!(
+        wizard_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 630.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 setup wizard popup frame"
+    );
+    for id in ["close", "cancel", "apply"] {
+        assert!(
+            wizard_panel.hits.iter().any(|h| h.id == id),
+            "missing setup wizard hit {id}"
+        );
+    }
+    state.setup_file_dialog_open = true;
+    state.setup_file_dialog_dir = "/home/khoa/Pictures".to_owned();
+    state.setup_file_dialog_entries = vec!["wall.png".to_owned()];
+    state.setup_file_dialog_selected = Some(0);
+    state
+        .panel_manager
+        .open(PanelId::Custom("setup-wizard".to_owned()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let wizard_modal_panel = state
+        .render_parity_panel(&PanelId::Custom("setup-wizard".to_owned()), 1920, 1080)
+        .expect("m3 setup wizard modal panel");
+    let wizard_modal_paint = wizard_modal_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 wizard modal paint scene");
+    assert!(
+        wizard_modal_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 550.0
+                        && r.width < 630.0
+                        && style.radii.tl >= 20.0
+                        && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 setup wizard modal file picker"
+    );
+    let modal_cancel = state
+        .last_panel_hits
+        .iter()
+        .rev()
+        .find(|h| h.id == "file-dialog:cancel")
+        .expect("m3 wizard modal cancel hit")
+        .rect;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: modal_cancel.x + modal_cancel.width * 0.5,
+                y: modal_cancel.y + modal_cancel.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(!state.setup_file_dialog_open);
+
+    state
+        .panel_manager
+        .open(PanelId::Custom("color-picker".to_owned()));
+    let cp_panel = state
+        .render_parity_panel(&PanelId::Custom("color-picker".to_owned()), 1920, 1080)
+        .expect("m3 color picker panel");
+    let cp_paint = cp_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 color picker paint scene");
+    assert!(
+        cp_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 350.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 color picker popup frame"
+    );
+    assert!(
+        cp_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if (r.width - 38.0).abs() < 0.5
+                        && (r.height - 38.0).abs() < 0.5
+                        && (style.radii.tl - 19.0).abs() < 0.5
+            )
+        }),
+        "expected M3 circular 38px color preview swatch"
+    );
+    let format_hit = cp_panel
+        .hits
+        .iter()
+        .find(|h| h.id == "format-toggle")
+        .expect("color picker format-toggle hit")
+        .rect;
+    let format_center = Point {
+        x: format_hit.x + format_hit.width * 0.5,
+        y: format_hit.y + format_hit.height * 0.5,
+    };
+    state.color_picker_state.theme = kaze_ui::kit_controls::ControlTheme::default();
+    assert_eq!(
+        state.color_picker_state.format,
+        parity_session::ColorPickerFormat::Hex
+    );
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: format_center,
+            button: 1,
+        },
+    );
+    assert_eq!(
+        state.color_picker_state.theme, expected_m3_theme,
+        "handle_input must keep color_picker_state.theme synced with control_theme_from_config"
+    );
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: format_center,
+            button: 1,
+        },
+    ));
+    assert_eq!(
+        state.color_picker_state.format,
+        parity_session::ColorPickerFormat::Rgb
+    );
+    state.click_on_release = true;
+    let sv_hit = cp_panel
+        .hits
+        .iter()
+        .find(|h| h.id == "saturation-value")
+        .expect("m3 color picker saturation-value hit")
+        .rect;
+    let before_color = state.color_picker_state.current_color();
+    let sv_start = Point {
+        x: sv_hit.x + sv_hit.width * 0.15,
+        y: sv_hit.y + sv_hit.height * 0.15,
+    };
+    let sv_end = Point {
+        x: sv_hit.x + sv_hit.width * 0.85,
+        y: sv_hit.y + sv_hit.height * 0.75,
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: sv_start,
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(sv_end)));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: sv_end,
+            button: 1,
+        },
+    ));
+    let after_color = state.color_picker_state.current_color();
+    assert!(
+        (after_color.r - before_color.r).abs() > 0.05
+            || (after_color.g - before_color.g).abs() > 0.05
+            || (after_color.b - before_color.b).abs() > 0.05,
+        "dragging M3 color picker SV plane with click_on_release must update color"
+    );
+    state.click_on_release = false;
+
+    state.apply_config(sharp_cfg.clone(), None);
+    let expected_sharp_theme = parity_session::control_theme_from_config(&sharp_cfg);
+    assert_eq!(state.color_picker_state.theme, expected_sharp_theme);
+
+    let sharp_lock = state.render_lock_scene_for(1280, 720);
+    let sharp_lock_paint = sharp_lock
+        .paint_scene
+        .as_ref()
+        .expect("sharp lock paint scene");
+    assert!(
+        !sharp_lock_paint.ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "09")
+        }),
+        "sharp preset must not activate M3 split lockscreen clock"
+    );
+    assert!(sharp_lock_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            kaze_render::PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 300.0 && r.width < 1270.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
+        )
+    }));
+
+    for (panel_id, min_w) in [
+        ("polkit", 470.0_f32),
+        ("avatar-picker", 700.0_f32),
+        ("setup-wizard", 630.0_f32),
+        ("color-picker", 350.0_f32),
+    ] {
+        let panel = state
+            .render_parity_panel(&PanelId::Custom(panel_id.to_owned()), 1920, 1080)
+            .unwrap_or_else(|| panic!("sharp {panel_id} panel"));
+        let paint = panel
+            .scene
+            .paint_scene
+            .as_ref()
+            .unwrap_or_else(|| panic!("sharp {panel_id} paint scene"));
+        assert!(
+            paint.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    kaze_render::PaintOp::Rect { rect: r, style, .. }
+                        if r.width >= min_w && style.radii.tl == 0.0 && style.border_width >= 1.0
+                )
+            }),
+            "sharp preset must keep 0px bordered frame on {panel_id}"
+        );
+    }
 }

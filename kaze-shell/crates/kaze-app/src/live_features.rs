@@ -81,19 +81,338 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<String> {
-    let wayland_display = std::env::var_os("WAYLAND_DISPLAY")?;
-    let mut child = Command::new("wl-paste")
-        .env("WAYLAND_DISPLAY", wayland_display)
-        .arg("--no-newline")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    read_pipe_text_bounded(&mut child, max_bytes, timeout_ms)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardTextProbe {
+    Text(String),
+    NoTextSelection,
+    Unavailable,
 }
 
+fn is_utf8_plain_text_mime(mime: &str) -> bool {
+    let compact: String = mime
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && *ch != '"')
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    compact == "text/plain;charset=utf-8" || compact == "text/plain;charset=utf8"
+}
+
+fn select_clipboard_text_mime(list_types: &str) -> Option<String> {
+    let offered: Vec<&str> = list_types
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(&mime) = offered.iter().find(|mime| is_utf8_plain_text_mime(mime)) {
+        return Some(mime.to_owned());
+    }
+    for preferred in ["text/plain", "UTF8_STRING"] {
+        if let Some(&mime) = offered
+            .iter()
+            .find(|mime| mime.eq_ignore_ascii_case(preferred))
+        {
+            return Some(mime.to_owned());
+        }
+    }
+    if let Some(&mime) = offered
+        .iter()
+        .find(|mime| mime.to_ascii_lowercase().starts_with("text/plain;"))
+    {
+        return Some(mime.to_owned());
+    }
+    for legacy in ["TEXT", "STRING"] {
+        if let Some(&mime) = offered.iter().find(|mime| **mime == legacy) {
+            return Some(mime.to_owned());
+        }
+    }
+    None
+}
+
+fn is_empty_clipboard_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("nothing is copied")
+        || lower.contains("no selection")
+        || lower.contains("no suitable type")
+        || lower.contains("not available")
+}
+
+fn decode_clipboard_text_bytes(bytes: &[u8], truncated: bool) -> Option<String> {
+    if bytes.contains(&0) || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_owned()),
+        Err(err) if truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()])
+                .ok()
+                .map(str::to_owned)
+        }
+        Err(_) => None,
+    }
+}
+
+fn read_child_pipes_bounded(
+    child: &mut std::process::Child,
+    max_stdout: usize,
+    max_stderr: usize,
+    deadline: Instant,
+) -> Option<(Vec<u8>, Vec<u8>, bool, bool)> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take();
+    let set_nonblock = |fd: RawFd| {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    };
+    set_nonblock(stdout.as_raw_fd());
+    if let Some(ref err_pipe) = stderr {
+        set_nonblock(err_pipe.as_raw_fd());
+    }
+
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let mut out_open = max_stdout > 0;
+    let mut err_open = stderr.is_some() && max_stderr > 0;
+    let mut truncated = max_stdout == 0;
+    let mut timed_out = false;
+    let mut buf = [0u8; 4096];
+
+    while out_open || err_open {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let mut fds = Vec::with_capacity(2);
+        let out_idx = if out_open {
+            fds.push(libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            });
+            Some(0usize)
+        } else {
+            None
+        };
+        let err_idx = if err_open {
+            if let Some(ref err_pipe) = stderr {
+                let idx = fds.len();
+                fds.push(libc::pollfd {
+                    fd: err_pipe.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let timeout = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            timed_out = true;
+            break;
+        }
+        if ready == 0 {
+            timed_out = true;
+            break;
+        }
+        if let Some(idx) = out_idx {
+            if fds[idx].revents != 0 {
+                let cap = max_stdout.saturating_sub(out_bytes.len()).min(buf.len());
+                if cap == 0 {
+                    truncated = true;
+                    out_open = false;
+                } else {
+                    match stdout.read(&mut buf[..cap]) {
+                        Ok(0) => out_open = false,
+                        Ok(n) => {
+                            out_bytes.extend_from_slice(&buf[..n]);
+                            if out_bytes.len() >= max_stdout {
+                                truncated = true;
+                                out_open = false;
+                            }
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if fds[idx].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                                out_open = false;
+                            }
+                        }
+                        Err(_) => out_open = false,
+                    }
+                }
+            }
+        }
+        if let Some(idx) = err_idx {
+            if fds[idx].revents != 0 {
+                if let Some(ref mut err_pipe) = stderr {
+                    let cap = max_stderr.saturating_sub(err_bytes.len()).min(buf.len());
+                    if cap == 0 {
+                        err_open = false;
+                    } else {
+                        match err_pipe.read(&mut buf[..cap]) {
+                            Ok(0) => err_open = false,
+                            Ok(n) => {
+                                err_bytes.extend_from_slice(&buf[..n]);
+                                if err_bytes.len() >= max_stderr {
+                                    err_open = false;
+                                }
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                if fds[idx].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                                    err_open = false;
+                                }
+                            }
+                            Err(_) => err_open = false,
+                        }
+                    }
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    drop(stdout);
+    drop(stderr);
+
+    if timed_out {
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        return None;
+    }
+    if truncated {
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        return Some((out_bytes, err_bytes, true, true));
+    }
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    Some((out_bytes, err_bytes, false, status.success()))
+}
+
+fn probe_clipboard_text_with_binary(
+    wl_paste: &Path,
+    wayland_display: &std::ffi::OsStr,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> ClipboardTextProbe {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let Ok(mut list_child) = Command::new(wl_paste)
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .arg("--list-types")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return ClipboardTextProbe::Unavailable;
+    };
+    let Some((list_out, list_err, _, list_ok)) =
+        read_child_pipes_bounded(&mut list_child, 64 * 1024, 4 * 1024, deadline)
+    else {
+        return ClipboardTextProbe::Unavailable;
+    };
+    if !list_ok {
+        let err_text = String::from_utf8_lossy(&list_err);
+        return if is_empty_clipboard_stderr(&err_text) {
+            ClipboardTextProbe::NoTextSelection
+        } else {
+            ClipboardTextProbe::Unavailable
+        };
+    }
+    let list_text = String::from_utf8_lossy(&list_out);
+    let Some(mime) = select_clipboard_text_mime(&list_text) else {
+        return ClipboardTextProbe::NoTextSelection;
+    };
+    let Ok(mut paste_child) = Command::new(wl_paste)
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .args(["--no-newline", "--type", &mime])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return ClipboardTextProbe::Unavailable;
+    };
+    let Some((paste_out, paste_err, truncated, paste_ok)) =
+        read_child_pipes_bounded(&mut paste_child, max_bytes, 4 * 1024, deadline)
+    else {
+        return ClipboardTextProbe::Unavailable;
+    };
+    if !paste_ok {
+        let err_text = String::from_utf8_lossy(&paste_err);
+        return if is_empty_clipboard_stderr(&err_text) {
+            ClipboardTextProbe::NoTextSelection
+        } else {
+            ClipboardTextProbe::Unavailable
+        };
+    }
+    match decode_clipboard_text_bytes(&paste_out, truncated) {
+        Some(text) => ClipboardTextProbe::Text(text),
+        None => ClipboardTextProbe::NoTextSelection,
+    }
+}
+
+pub fn probe_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> ClipboardTextProbe {
+    let Some(wayland_display) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())
+    else {
+        return ClipboardTextProbe::Unavailable;
+    };
+    probe_clipboard_text_with_binary(
+        Path::new("wl-paste"),
+        &wayland_display,
+        max_bytes,
+        timeout_ms,
+    )
+}
+
+pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<String> {
+    match probe_clipboard_text_bounded(max_bytes, timeout_ms) {
+        ClipboardTextProbe::Text(text) => Some(text),
+        ClipboardTextProbe::NoTextSelection => Some(String::new()),
+        ClipboardTextProbe::Unavailable => None,
+    }
+}
+
+#[cfg(test)]
 fn read_pipe_text_bounded(
     child: &mut std::process::Child,
     max_bytes: usize,
@@ -134,7 +453,7 @@ fn read_pipe_text_bounded(
                 return None;
             }
             descriptor.revents = 0;
-            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let timeout = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
             let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
@@ -302,20 +621,48 @@ pub(crate) fn capture_wayland_image(
     region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
     show_cursor: bool,
 ) -> Result<kaze_capture::ScreencopyImage, String> {
+    capture_wayland_image_cancellable(target_output, region, show_cursor, None)
+}
+
+pub(crate) fn capture_wayland_image_cancellable(
+    target_output: Option<&str>,
+    region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
+    show_cursor: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<kaze_capture::ScreencopyImage, String> {
     use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
     use kaze_capture::wayland_capture::WaylandCaptureConnection;
     use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
     use kaze_wayland::shell_wl::state::ShellWayland;
     use kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind;
 
+    let is_cancelled =
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
+        return Err("capture cancelled".to_owned());
+    }
     let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
     core.connect().map_err(|err| err.to_string())?;
     let _ = core.roundtrip();
-    let mut shell = ShellWayland::new(&core, CompositorKind::Hyprland)
+    let detected_kind = match kaze_compositors::compositor_detect::detect().id() {
+        "hyprland" => CompositorKind::Hyprland,
+        "niri" => CompositorKind::Niri,
+        "sway" => CompositorKind::Sway,
+        "kde" => CompositorKind::Kde,
+        "umbriel" => CompositorKind::Umbriel,
+        "labwc" => CompositorKind::Labwc,
+        "mango" => CompositorKind::Mango,
+        "dwl" => CompositorKind::Dwl,
+        _ => CompositorKind::Unknown,
+    };
+    let mut shell = ShellWayland::new(&core, detected_kind)
         .ok_or_else(|| "wayland shell globals unavailable".to_owned())?;
     shell.synchronize(&mut core);
     let _ = core.roundtrip();
     let _ = shell.dispatch_pending();
+    if is_cancelled() {
+        return Err("capture cancelled".to_owned());
+    }
     let conn = WaylandCaptureConnection::new(&core, &shell.state).map_err(|err| err.to_string())?;
     let mut backend = ProtocolBackend { connection: conn };
     if !backend.available() {
@@ -372,14 +719,19 @@ pub(crate) fn capture_wayland_image(
         ),
         None => None,
     };
-    let deadline = Instant::now() + Duration::from_secs(3);
-    match backend.output_frame(chosen.id, local_region, show_cursor, deadline) {
+    let total_deadline = Instant::now() + Duration::from_secs(3);
+    match backend.output_frame(chosen.id, local_region, show_cursor, total_deadline) {
         Ok(img) => Ok(img),
         Err(err) => {
+            if is_cancelled() {
+                return Err("capture cancelled".to_owned());
+            }
             if let Some(local) = local_region {
-                let fallback_deadline = Instant::now() + Duration::from_secs(3);
+                if Instant::now() >= total_deadline {
+                    return Err(err.to_string());
+                }
                 let full = backend
-                    .output_frame(chosen.id, None, show_cursor, fallback_deadline)
+                    .output_frame(chosen.id, None, show_cursor, total_deadline)
                     .map_err(|fallback_err| fallback_err.to_string())?;
                 crop_screencopy_image(&full, local, out_w, out_h)
                     .ok_or_else(|| "failed to crop captured output frame".to_owned())
@@ -465,14 +817,42 @@ pub(crate) fn command_output_bounded(
     command: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
+    command_output_bounded_cancellable(command, timeout, None)
+}
+
+pub(crate) fn command_output_bounded_cancellable(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
 
+    let is_cancelled =
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "command cancelled",
+        ));
+    }
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let kill_group = |child: &mut std::process::Child| {
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let set_nonblock = |fd: RawFd| unsafe {
@@ -494,10 +874,20 @@ pub(crate) fn command_output_bounded(
     const MAX_OUT: usize = 32 * 1024 * 1024;
     const MAX_ERR: usize = 1024 * 1024;
     while out_pipe.is_some() || err_pipe.is_some() {
+        if is_cancelled() {
+            drop(out_pipe);
+            drop(err_pipe);
+            kill_group(&mut child);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "command cancelled",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(out_pipe);
+            drop(err_pipe);
+            kill_group(&mut child);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "command timed out",
@@ -515,7 +905,7 @@ pub(crate) fn command_output_bounded(
                 revents: 0,
             },
         ];
-        let wait_ms = remaining.as_millis().min(200) as i32;
+        let wait_ms = remaining.as_millis().clamp(1, 50) as i32;
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -577,7 +967,16 @@ pub(crate) fn command_output_bounded(
             }
         }
     }
+    drop(out_pipe);
+    drop(err_pipe);
     loop {
+        if is_cancelled() {
+            kill_group(&mut child);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "command cancelled",
+            ));
+        }
         if let Some(status) = child.try_wait()? {
             return Ok(std::process::Output {
                 status,
@@ -586,8 +985,7 @@ pub(crate) fn command_output_bounded(
             });
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "command timed out",
@@ -2070,9 +2468,11 @@ impl LiveFeatures {
             let password = if acct.credential_source == CalendarCredentialSource::File
                 && !acct.password_file.is_empty()
             {
-                fs::read_to_string(&acct.password_file)
-                    .ok()
-                    .map(|s| Arc::new(SecureBuffer::from_bytes(s.trim().as_bytes())))
+                kaze_calendar::calendar_credential_store::read_credential_file(Path::new(
+                    &acct.password_file,
+                ))
+                .ok()
+                .map(Arc::new)
             } else {
                 None
             };
@@ -2177,23 +2577,38 @@ impl LiveFeatures {
     }
 
     pub fn request_media_art_download(&mut self, url: &str) {
-        if url.is_empty() || self.http_in_flight.contains_key(url) {
+        if url.is_empty()
+            || url.len() > 2048
+            || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || !(url.starts_with("http://") || url.starts_with("https://"))
+            || self.http_in_flight.contains_key(url)
+            || self.http_in_flight.len() >= 16
+        {
             return;
         }
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let dir = runtime_dir.join("kaze-shell");
-        let _ = fs::create_dir_all(&dir);
+            .map(|base| PathBuf::from(base).join("kaze-shell"))
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/tmp/kaze-shell-{uid}"))
+            });
+        if !ensure_private_art_dir(&dir) {
+            return;
+        }
         let mut hash = 5381u64;
         for b in url.as_bytes() {
             hash = hash.wrapping_mul(33).wrapping_add(u64::from(*b));
         }
         let dest = dir.join(format!("mpris-art-{hash:x}"));
-        if dest.is_file() {
-            self.media_art_downloaded = Some((url.to_owned(), dest));
-            return;
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.file_type().is_file() => {
+                self.media_art_downloaded = Some((url.to_owned(), dest));
+                return;
+            }
+            Ok(_) => return,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return,
+            Err(_) => {}
         }
         let client = self
             .http_client
@@ -2739,6 +3154,21 @@ impl LiveFeatures {
         Self::resolve_theme_style_with_wallpaper(config, None).0
     }
 
+    pub fn resolve_app_theme_dark(config: &PublicConfig) -> bool {
+        match config.theme.mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::Auto => {
+                kaze_theme::theme_service::Schedule::solar(
+                    config.location.latitude,
+                    config.location.longitude,
+                    SystemTime::now(),
+                )
+                .night
+            }
+        }
+    }
+
     pub fn resolve_theme_style_with_wallpaper(
         config: &PublicConfig,
         wallpaper_path: Option<&str>,
@@ -2747,12 +3177,21 @@ impl LiveFeatures {
         Option<kaze_theme::palette::GeneratedPalette>,
         bool,
     ) {
-        let solar_night = kaze_theme::theme_service::Schedule::solar(
-            config.location.latitude,
-            config.location.longitude,
-            SystemTime::now(),
-        )
-        .night;
+        let solar_night = matches!(config.theme.mode, ThemeMode::Auto)
+            || matches!(
+                config.theme.shell_mode,
+                kaze_config::config_types::ShellThemeMode::Auto
+            );
+        let solar_night = if solar_night {
+            kaze_theme::theme_service::Schedule::solar(
+                config.location.latitude,
+                config.location.longitude,
+                SystemTime::now(),
+            )
+            .night
+        } else {
+            false
+        };
         let mode_dark = match config.theme.mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
@@ -2832,7 +3271,7 @@ impl LiveFeatures {
     }
 
     pub fn sync_color_scheme_async(config: &PublicConfig, dark: bool) {
-        if !config.theme.sync_color_scheme {
+        if cfg!(test) || !config.theme.sync_color_scheme {
             return;
         }
         let scheme = if dark { "prefer-dark" } else { "prefer-light" };
@@ -4934,6 +5373,28 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
     None
 }
 
+fn ensure_private_art_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if kaze_core::util::file_utils::create_private_directories(dir).is_err() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == euid
+        && (meta.mode() & 0o077) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::LiveFeatures;
@@ -5449,5 +5910,174 @@ mod tests {
         assert_eq!(parsed.height, 200);
         assert!(super::parse_geometry_rect("10,20 0x200").is_none());
         assert!(super::parse_geometry_rect("invalid").is_none());
+    }
+
+    #[test]
+    fn clipboard_text_probe_returns_empty_for_png_selection_and_reads_utf8_text() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(super::select_clipboard_text_mime("image/png\n"), None);
+        assert_eq!(
+            super::select_clipboard_text_mime("image/png\ntext/plain;charset=utf-8\ntext/plain\n"),
+            Some("text/plain;charset=utf-8".to_owned())
+        );
+        assert_eq!(
+            super::select_clipboard_text_mime(
+                "text/plain; charset=iso-8859-1\ntext/plain; charset=utf-8\n"
+            ),
+            Some("text/plain; charset=utf-8".to_owned())
+        );
+        assert_eq!(
+            super::select_clipboard_text_mime("UTF8_STRING\nSTRING\n"),
+            Some("UTF8_STRING".to_owned())
+        );
+        assert_eq!(
+            super::decode_clipboard_text_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", false),
+            None
+        );
+        assert_eq!(
+            super::decode_clipboard_text_bytes("T\u{1ead}p trung".as_bytes(), false),
+            Some("T\u{1ead}p trung".to_owned())
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod script");
+            path
+        };
+
+        let png_paste = make_script(
+            "wl-paste-png",
+            "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then\n  printf 'image/png\\n'\n  exit 0\nfi\nprintf '\\211PNG\\r\\n\\032\\n'\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &png_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                500
+            ),
+            super::ClipboardTextProbe::NoTextSelection
+        );
+
+        let empty_paste = make_script(
+            "wl-paste-empty",
+            "#!/bin/sh\nprintf 'Nothing is copied\\n' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &empty_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                500
+            ),
+            super::ClipboardTextProbe::NoTextSelection
+        );
+
+        let text_paste = make_script(
+            "wl-paste-text",
+            "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then\n  printf 'text/html\\ntext/plain;charset=utf-8\\n'\n  exit 0\nfi\nif [ \"$2\" = \"--type\" ] && [ \"$3\" = \"text/plain;charset=utf-8\" ]; then\n  printf 'hello clipboard'\n  exit 0\nfi\nexit 1\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &text_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                500
+            ),
+            super::ClipboardTextProbe::Text("hello clipboard".to_owned())
+        );
+
+        let lying_binary_paste = make_script(
+            "wl-paste-lying",
+            "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then\n  printf 'text/plain\\n'\n  exit 0\nfi\nprintf '\\211PNG\\r\\n\\032\\n\\000\\000IHDR'\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &lying_binary_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                500
+            ),
+            super::ClipboardTextProbe::NoTextSelection
+        );
+
+        let broken_paste = make_script(
+            "wl-paste-broken",
+            "#!/bin/sh\nprintf 'Failed to connect to a display\\n' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &broken_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                500
+            ),
+            super::ClipboardTextProbe::Unavailable
+        );
+
+        let stalled_paste = make_script(
+            "wl-paste-stalled",
+            "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then\n  printf 'text/plain;charset=utf-8\\n'\n  exit 0\nfi\nsleep 2\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &stalled_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                120
+            ),
+            super::ClipboardTextProbe::Unavailable
+        );
+
+        let raced_empty_paste = make_script(
+            "wl-paste-raced-empty",
+            "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then\n  printf 'text/plain\\n'\n  exit 0\nfi\nprintf 'Nothing is copied\\n' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            super::probe_clipboard_text_with_binary(
+                &raced_empty_paste,
+                std::ffi::OsStr::new("wayland-test"),
+                64 * 1024,
+                500
+            ),
+            super::ClipboardTextProbe::NoTextSelection
+        );
+    }
+
+    #[test]
+    fn request_media_art_download_rejects_non_http_and_oversized_urls() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let mut features = super::LiveFeatures::new_headless();
+        features.request_media_art_download("");
+        features.request_media_art_download("file:///etc/passwd");
+        features.request_media_art_download("javascript:alert(1)");
+        features.request_media_art_download("https://example.com/a\r\nb");
+        features.request_media_art_download("https://example.com/with space.png");
+        let huge = format!("https://example.com/{}", "a".repeat(2050));
+        features.request_media_art_download(&huge);
+        assert!(features.http_in_flight.is_empty());
+        assert!(features.media_art_downloaded.is_none());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let good = tmp.path().join("owned");
+        assert!(super::ensure_private_art_dir(&good));
+
+        let target = tmp.path().join("real");
+        std::fs::create_dir(&target).expect("create target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        let link = tmp.path().join("link");
+        symlink(&target, &link).expect("symlink");
+        assert!(!super::ensure_private_art_dir(&link));
+
+        let wide = tmp.path().join("wide");
+        std::fs::create_dir(&wide).expect("create wide");
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(!super::ensure_private_art_dir(&wide));
     }
 }

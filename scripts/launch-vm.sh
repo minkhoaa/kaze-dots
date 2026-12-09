@@ -22,7 +22,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --vm-dir)
-            if [ "$#" -lt 2 ]; then
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo "launch-vm.sh: --vm-dir requires a path" >&2
                 exit 2
             fi
@@ -73,7 +73,8 @@ vm_is_running() {
     local pid cmdline
     if [ -f "$VMDIR/vm.pid" ]; then
         pid=$(<"$VMDIR/vm.pid")
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null \
+            && [ -r "/proc/$pid/comm" ] && [[ "$(<"/proc/$pid/comm")" == "qemu-system-x86" ]]; then
             return 0
         fi
     fi
@@ -102,8 +103,6 @@ for req in "$VMDIR/arch-bench.qcow2" "$VMDIR/OVMF_VARS.fd" "/usr/share/edk2/x64/
 done
 
 export __GLX_VENDOR_LIBRARY_NAME=mesa
-# Pin EGL's vendor as well as the render node: otherwise GLVND can open the
-# NVIDIA render node during device enumeration even though VirGL uses Intel.
 export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 export MESA_LOADER_DRIVER_OVERRIDE=iris
 
@@ -114,9 +113,10 @@ else
     DISPLAY_ARGS=(-display "gtk,gl=on,zoom-to-fit=on")
 fi
 
+VMDIR_QEMU="${VMDIR//,/,,}"
 SHARE_ARGS=()
 if [ -d "$VMDIR/share" ]; then
-    SHARE_ARGS=(-virtfs "local,path=$VMDIR/share,mount_tag=hostshare,security_model=mapped-xattr,readonly=on")
+    SHARE_ARGS=(-virtfs "local,path=$VMDIR_QEMU/share,mount_tag=hostshare,security_model=mapped-xattr,readonly=on")
 fi
 
 QEMU_ARGS=(
@@ -126,8 +126,8 @@ QEMU_ARGS=(
     -smp "$SMP_CORES"
     -m "$MEM_MB"
     -drive "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd"
-    -drive "if=pflash,format=raw,file=$VMDIR/OVMF_VARS.fd"
-    -drive "file=$VMDIR/arch-bench.qcow2,if=none,id=hd0,format=qcow2,discard=unmap"
+    -drive "if=pflash,format=raw,file=$VMDIR_QEMU/OVMF_VARS.fd"
+    -drive "file=$VMDIR_QEMU/arch-bench.qcow2,if=none,id=hd0,format=qcow2,discard=unmap"
     -device "virtio-blk-pci,drive=hd0,bootindex=1"
     -vga none
     -device "$VGA_SPEC"
@@ -145,12 +145,11 @@ if [ -n "$SEED_ISO" ]; then
 fi
 
 if [ "$QMP" = true ]; then
-    # Local input injection is only exposed in a private, disposable VM directory.
     if [[ $(stat -c '%u:%a' -- "$VMDIR") != "$(id -u):700" ]]; then
         echo 'launch-vm.sh: --qmp requires a VM directory owned by you with mode 700' >&2
         exit 1
     fi
-    QEMU_ARGS+=(-qmp "unix:$VMDIR/qmp.sock,server=on,wait=off")
+    QEMU_ARGS+=(-qmp "unix:$VMDIR_QEMU/qmp.sock,server=on,wait=off")
 fi
 
 if [ "$HEADLESS" = true ]; then

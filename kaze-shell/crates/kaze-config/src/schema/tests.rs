@@ -209,3 +209,34 @@ fn validates_plugins_storage_nightlight_and_known_paths() -> Result<(), toml::de
     assert!(!super::is_known_config_path(&["nonexistent", "key"]));
     Ok(())
 }
+
+#[test]
+fn validates_caelestia_screen_frame_and_widget_fields() -> Result<(), toml::de::Error> {
+    let valid: Table = r#"
+        [shell.screen_corners]
+        enabled = true
+        size = 24
+        frame_thickness = 10
+        surface_color = true
+        follow_bar_edge = true
+    "#
+    .parse()?;
+    let ok_diag = validate(&valid);
+    assert!(
+        ok_diag.entries.is_empty(),
+        "unexpected diagnostics for valid screen_corners frame: {ok_diag}"
+    );
+    let invalid: Table = r#"
+        [shell.screen_corners]
+        enabled = true
+        size = 24
+        frame_thickness = 99
+    "#
+    .parse()?;
+    let bad_diag = validate(&invalid);
+    assert!(bad_diag
+        .entries
+        .iter()
+        .any(|entry| entry.path == "shell.screen_corners.frame_thickness"));
+    Ok(())
+}

@@ -42,6 +42,9 @@ pub(super) fn hit_index(id: &str, prefix: &str) -> Option<usize> {
 }
 
 pub(super) fn scroll_index(offset: usize, delta: f32, max: usize) -> usize {
+    if !delta.is_finite() || delta == 0.0 {
+        return offset.min(max);
+    }
     offset
         .saturating_add_signed(delta.signum() as isize)
         .min(max)
@@ -251,17 +254,25 @@ pub(super) fn parse_percent_strict(arg: &str) -> Option<u8> {
     }
 }
 
-pub(super) fn parse_percent_arg(arg: &str, default: u8) -> u8 {
+pub(super) fn parse_percent_arg_capped(arg: &str, default: u8, max_percent: u8) -> u8 {
     let cleaned = arg.trim().trim_end_matches('%');
     if let Ok(value) = cleaned.parse::<f32>() {
+        if !value.is_finite() {
+            return default;
+        }
+        let max_f = f32::from(max_percent);
         if value <= 1.0 && cleaned.contains('.') {
-            (value.clamp(0.0, 1.0) * 100.0).round() as u8
+            (value.clamp(0.0, 1.0) * 100.0).min(max_f).round() as u8
         } else {
-            value.clamp(0.0, 100.0).round() as u8
+            value.clamp(0.0, max_f).round() as u8
         }
     } else {
         default
     }
+}
+
+pub(super) fn parse_percent_arg(arg: &str, default: u8) -> u8 {
+    parse_percent_arg_capped(arg, default, 100)
 }
 
 pub(super) fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
@@ -270,12 +281,28 @@ pub(super) fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Some(toml::Value::Integer(i))
+            } else if let Some(u) = n.as_u64().and_then(|v| i64::try_from(v).ok()) {
+                Some(toml::Value::Integer(u))
             } else {
-                n.as_f64().map(toml::Value::Float)
+                n.as_f64().filter(|f| f.is_finite()).map(toml::Value::Float)
             }
         }
         serde_json::Value::String(s) => Some(toml::Value::String(s.clone())),
-        _ => None,
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_toml(item)?);
+            }
+            Some(toml::Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut table = toml::map::Map::new();
+            for (key, item) in map {
+                table.insert(key.clone(), json_to_toml(item)?);
+            }
+            Some(toml::Value::Table(table))
+        }
+        serde_json::Value::Null => None,
     }
 }
 
@@ -430,11 +457,15 @@ pub(super) fn hyprland_snapshot() -> (Vec<Workspace>, String) {
 }
 
 pub(super) fn spawn_desktop_entry(entry: &DesktopEntry, action_id: &str) -> std::io::Result<()> {
-    let exec = entry
-        .actions
-        .iter()
-        .find(|action| action.id == action_id)
-        .map_or(entry.exec.as_str(), |action| action.exec.as_str());
+    let exec = if action_id.is_empty() {
+        entry.exec.as_str()
+    } else {
+        entry
+            .actions
+            .iter()
+            .find(|action| action.id == action_id)
+            .map_or(entry.exec.as_str(), |action| action.exec.as_str())
+    };
     let args = kaze_system::desktop_entry_launch::prepare_command(
         exec,
         entry.terminal,
@@ -596,7 +627,7 @@ pub(super) fn json_hex_rgb(obj: &serde_json::Value, keys: &[&str], fallback: [f3
     for key in keys {
         if let Some(hex) = obj.get(*key).and_then(|v| v.as_str()) {
             let clean = hex.trim().trim_start_matches('#');
-            if clean.len() == 6 {
+            if clean.len() == 6 && clean.is_ascii() {
                 if let (Ok(r), Ok(g), Ok(b)) = (
                     u8::from_str_radix(&clean[0..2], 16),
                     u8::from_str_radix(&clean[2..4], 16),
@@ -825,15 +856,17 @@ pub(super) fn load_layout_state_preset() -> Option<String> {
         }
     }
     let raw = std::fs::read_to_string(path).ok()?;
+    parse_layout_state_preset(&raw)
+}
+
+fn parse_layout_state_preset(raw: &str) -> Option<String> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("preset") {
-            let val = rest
-                .trim_start()
-                .strip_prefix('=')?
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
+            let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let val = after_eq.trim().trim_matches('"').trim_matches('\'');
             if let Some(canonical) = crate::application_ipc::canonical_layout_preset(val) {
                 return Some(canonical.to_owned());
             }
@@ -868,7 +901,11 @@ pub(super) fn render_submap_hud_scene(
     submap: &str,
     ui_scale: f32,
 ) -> (u32, u32, Scene) {
-    let scale = ui_scale.clamp(0.75, 2.0);
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(0.75, 2.0)
+    } else {
+        1.0
+    };
     let label = match submap.to_ascii_lowercase().as_str() {
         "passthrough" => "PASSTHROUGH  [Super+Esc to exit]".to_owned(),
         "resize" => "RESIZE  [HJKL / Arrows, Esc to exit]".to_owned(),
@@ -924,3 +961,121 @@ pub(super) fn render_submap_hud_scene(
 }
 
 pub(super) type ImeCursorRect = (i32, i32, i32, i32);
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+
+    #[test]
+    fn json_hex_rgb_rejects_multibyte_six_byte_strings_without_panicking() {
+        let fallback = [0.25, 0.5, 0.75];
+        let cjk = serde_json::json!({ "color": "\u{65E5}\u{672C}" });
+        assert_eq!(json_hex_rgb(&cjk, &["color"], fallback), fallback);
+
+        let emoji = serde_json::json!({ "color": "#\u{1F980}ab" });
+        assert_eq!(json_hex_rgb(&emoji, &["color"], fallback), fallback);
+
+        let valid = serde_json::json!({ "color": "#112233" });
+        let rgb = json_hex_rgb(&valid, &["color"], fallback);
+        assert!((rgb[0] - 0x11 as f32 / 255.0).abs() < 1e-6);
+        assert!((rgb[1] - 0x22 as f32 / 255.0).abs() < 1e-6);
+        assert!((rgb[2] - 0x33 as f32 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_percent_arg_rejects_non_finite_and_respects_cap() {
+        assert_eq!(parse_percent_arg("NaN", 42), 42);
+        assert_eq!(parse_percent_arg("inf", 42), 42);
+        assert_eq!(parse_percent_arg("-inf", 42), 42);
+        assert_eq!(parse_percent_arg("135", 42), 100);
+        assert_eq!(parse_percent_arg_capped("135", 42, 150), 135);
+        assert_eq!(parse_percent_arg_capped("140%", 42, 150), 140);
+        assert_eq!(parse_percent_arg_capped("180", 42, 150), 150);
+        assert_eq!(parse_percent_arg_capped("140", 42, 100), 100);
+        assert_eq!(parse_percent_arg_capped("0.5", 42, 150), 50);
+        assert_eq!(parse_percent_arg_capped("NaN", 42, 150), 42);
+    }
+
+    #[test]
+    fn scroll_index_handles_zero_negative_zero_and_non_finite() {
+        assert_eq!(scroll_index(3, 0.0, 10), 3);
+        assert_eq!(scroll_index(3, -0.0, 10), 3);
+        assert_eq!(scroll_index(3, f32::NAN, 10), 3);
+        assert_eq!(scroll_index(3, f32::INFINITY, 10), 3);
+        assert_eq!(scroll_index(3, f32::NEG_INFINITY, 10), 3);
+        assert_eq!(scroll_index(12, 0.0, 10), 10);
+        assert_eq!(scroll_index(3, 1.0, 10), 4);
+        assert_eq!(scroll_index(3, -1.0, 10), 2);
+        assert_eq!(scroll_index(0, -1.0, 10), 0);
+        assert_eq!(scroll_index(10, 1.0, 10), 10);
+    }
+
+    #[test]
+    fn layout_state_preset_skips_prefixed_keys_and_submap_hud_handles_nan_scale() {
+        let raw = "preset_version = 1\npreset_extra = 'foo'\npreset = \"zentui\"\n";
+        assert_eq!(parse_layout_state_preset(raw).as_deref(), Some("zentui"));
+
+        let style = default_theme_style();
+        let (w_nan, h_nan, scene_nan) = render_submap_hud_scene(&style, "resize", f32::NAN);
+        let (w_one, h_one, _) = render_submap_hud_scene(&style, "resize", 1.0);
+        assert_eq!((w_nan, h_nan), (w_one, h_one));
+        for cmd in &scene_nan.commands {
+            if let kaze_render::RenderCommand::Text { position, size, .. } = cmd {
+                assert!(position.x.is_finite());
+                assert!(position.y.is_finite());
+                assert!(size.is_finite() && *size > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_desktop_entry_empty_action_id_ignores_empty_id_desktop_action() {
+        use kaze_system::desktop_entry::DesktopAction;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_probe = dir.path().join("main.sh");
+        let main_out = dir.path().join("main.txt");
+        let rogue_out = dir.path().join("rogue.txt");
+        let rogue_probe = dir.path().join("rogue.sh");
+        fs::write(
+            &main_probe,
+            format!("#!/bin/sh\necho main > '{}'\n", main_out.display()),
+        )
+        .expect("write main probe");
+        fs::set_permissions(&main_probe, fs::Permissions::from_mode(0o755)).expect("chmod main");
+        fs::write(
+            &rogue_probe,
+            format!("#!/bin/sh\necho rogue > '{}'\n", rogue_out.display()),
+        )
+        .expect("write rogue probe");
+        fs::set_permissions(&rogue_probe, fs::Permissions::from_mode(0o755)).expect("chmod rogue");
+
+        let entry = DesktopEntry {
+            id: "org.example.main".to_owned(),
+            name: "Main".to_owned(),
+            exec: main_probe.to_string_lossy().into_owned(),
+            path: dir.path().join("main.desktop"),
+            actions: vec![DesktopAction {
+                id: String::new(),
+                name: "EmptyId".to_owned(),
+                exec: rogue_probe.to_string_lossy().into_owned(),
+                icon: String::new(),
+                name_lower: "emptyid".to_owned(),
+                exec_lower: String::new(),
+            }],
+            ..DesktopEntry::default()
+        };
+        assert!(spawn_desktop_entry(&entry, "").is_ok());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !main_out.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(main_out.exists(), "main exec should run");
+        assert!(
+            !rogue_out.exists(),
+            "empty-id action must not hijack main launch"
+        );
+    }
+}

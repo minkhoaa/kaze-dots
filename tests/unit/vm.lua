@@ -563,5 +563,47 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
             },
         }, { kvm = true }, { display = "none" })
         assert_true(dup_plan == nil and type(dup_err) == "string", "conflict with ssh_port rejected")
+
+        local p_neg_inf, err_neg_inf = vm.allocate_ssh_port({}, -math.huge)
+        assert_true(p_neg_inf == nil and type(err_neg_inf) == "string", "negative infinity preferred port rejected")
+        local p_pos_inf, err_pos_inf = vm.allocate_ssh_port({}, math.huge)
+        assert_true(p_pos_inf == nil and type(err_pos_inf) == "string", "positive infinity preferred port rejected")
+        local p_nan, err_nan = vm.allocate_ssh_port({}, 0 / 0)
+        assert_true(p_nan == nil and type(err_nan) == "string", "NaN preferred port rejected")
+
+        local bad_distro_cpu, err_dc = vm.resolve_distro("alpine", { alpine = { default_cpus = math.huge } })
+        assert_true(bad_distro_cpu == nil and type(err_dc) == "string", "infinite default_cpus rejected")
+        local bad_distro_mem, err_dm = vm.resolve_distro("alpine", { alpine = { default_mem_mb = 0 / 0 } })
+        assert_true(bad_distro_mem == nil and type(err_dm) == "string", "NaN default_mem_mb rejected")
+
+        local inf_cpu_plan, err_ic = vm.plan_qemu({
+            name = "inf1",
+            cpus = math.huge,
+            mem_mb = 1024,
+            machine = "q35",
+            firmware = "bios-fast",
+            ssh_port = 22300,
+            disk = "/tmp/inf1.qcow2",
+        }, { kvm = true }, { display = "none" })
+        assert_true(inf_cpu_plan == nil and type(err_ic) == "string", "infinite cpus rejected")
+
+        local inf_mem_plan, err_im = vm.plan_qemu({
+            name = "inf2",
+            cpus = 2,
+            mem_mb = math.huge,
+            machine = "q35",
+            firmware = "bios-fast",
+            ssh_port = 22300,
+            disk = "/tmp/inf2.qcow2",
+        }, { kvm = true }, { display = "none" })
+        assert_true(inf_mem_plan == nil and type(err_im) == "string", "infinite mem_mb rejected")
+
+        local bad_seed, err_bs = vm.render_seed({
+            name = "seed-inf",
+            user = "kaze",
+            ssh_pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey kaze@host",
+            created_at = math.huge,
+        })
+        assert_true(bad_seed == nil and type(err_bs) == "string", "infinite created_at rejected")
     end)
 end

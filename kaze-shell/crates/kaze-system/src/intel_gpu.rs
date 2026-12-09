@@ -13,6 +13,7 @@ const DRM_COMMAND_BASE: u32 = 0x40;
 const DRM_XE_DEVICE_QUERY: u32 = 0x00;
 const DRM_XE_QUERY_MEM_REGIONS: u32 = 1;
 const DRM_XE_MEM_REGION_CLASS_VRAM: u16 = 1;
+const MAX_XE_QUERY_BYTES: usize = 1024 * 1024;
 const ENGINE_CLASS_COUNT: usize = 2;
 
 #[repr(C)]
@@ -340,11 +341,12 @@ pub fn read_vram(device: &Device) -> Option<VramReading> {
         ..DrmXeDeviceQuery::default()
     };
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request, &mut query) };
-    if rc != 0 || (query.size as usize) < size_of::<DrmXeQueryMemRegions>() {
+    let query_len = query.size as usize;
+    if rc != 0 || query_len < size_of::<DrmXeQueryMemRegions>() || query_len > MAX_XE_QUERY_BYTES {
         return None;
     }
 
-    let words = (query.size as usize).div_ceil(size_of::<u64>());
+    let words = query_len.div_ceil(size_of::<u64>());
     let mut buffer = vec![0u64; words];
     query.data = buffer.as_mut_ptr() as usize as u64;
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request, &mut query) };
@@ -358,6 +360,14 @@ pub fn read_vram(device: &Device) -> Option<VramReading> {
             buffer.len() * size_of::<u64>(),
         )
     };
+    parse_xe_mem_regions(bytes, query.size as usize, &device.pci_slot)
+}
+
+fn parse_xe_mem_regions(bytes: &[u8], reported_size: usize, pci_slot: &str) -> Option<VramReading> {
+    let effective_len = reported_size.min(bytes.len());
+    if effective_len < size_of::<DrmXeQueryMemRegions>() {
+        return None;
+    }
     let header = unsafe {
         bytes
             .as_ptr()
@@ -366,8 +376,16 @@ pub fn read_vram(device: &Device) -> Option<VramReading> {
     };
 
     for i in 0..header.num_mem_regions {
-        let offset = size_of::<DrmXeQueryMemRegions>() + (i as usize) * size_of::<DrmXeMemRegion>();
-        if offset + size_of::<DrmXeMemRegion>() > query.size as usize {
+        let Some(stride) = (i as usize).checked_mul(size_of::<DrmXeMemRegion>()) else {
+            break;
+        };
+        let Some(offset) = size_of::<DrmXeQueryMemRegions>().checked_add(stride) else {
+            break;
+        };
+        let Some(end) = offset.checked_add(size_of::<DrmXeMemRegion>()) else {
+            break;
+        };
+        if end > effective_len {
             break;
         }
         let region = unsafe {
@@ -386,7 +404,7 @@ pub fn read_vram(device: &Device) -> Option<VramReading> {
         return Some(VramReading {
             used_bytes: region.used,
             total_bytes: region.total_size,
-            source: format!("xe drm query:{}", device.pci_slot),
+            source: format!("xe drm query:{pci_slot}"),
         });
     }
 
@@ -528,5 +546,65 @@ mod tests {
             .expect("usage");
         assert!((reading.percent - 50.0).abs() < 1e-6);
         assert_eq!(reading.source, "xe fdinfo:0000:03:00.0");
+    }
+
+    #[test]
+    fn parse_xe_mem_regions_handles_valid_truncated_and_inflated_buffers() {
+        assert!(parse_xe_mem_regions(&[0u8; 4], 4, "0000:03:00.0").is_none());
+
+        let header = DrmXeQueryMemRegions {
+            num_mem_regions: 2,
+            pad: 0,
+        };
+        let sys_region = DrmXeMemRegion {
+            mem_class: 0,
+            total_size: 8192,
+            used: 1024,
+            ..DrmXeMemRegion::default()
+        };
+        let vram_region = DrmXeMemRegion {
+            mem_class: DRM_XE_MEM_REGION_CLASS_VRAM,
+            total_size: 4096,
+            used: 1024,
+            ..DrmXeMemRegion::default()
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&header as *const DrmXeQueryMemRegions).cast::<u8>(),
+                size_of::<DrmXeQueryMemRegions>(),
+            )
+        });
+        buf.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&sys_region as *const DrmXeMemRegion).cast::<u8>(),
+                size_of::<DrmXeMemRegion>(),
+            )
+        });
+        buf.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&vram_region as *const DrmXeMemRegion).cast::<u8>(),
+                size_of::<DrmXeMemRegion>(),
+            )
+        });
+
+        let reading =
+            parse_xe_mem_regions(&buf, buf.len(), "0000:03:00.0").expect("valid vram reading");
+        assert_eq!(reading.used_bytes, 1024);
+        assert_eq!(reading.total_bytes, 4096);
+        assert_eq!(reading.source, "xe drm query:0000:03:00.0");
+
+        let overflow_header = DrmXeQueryMemRegions {
+            num_mem_regions: u32::MAX,
+            pad: 0,
+        };
+        let mut short_buf = Vec::new();
+        short_buf.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&overflow_header as *const DrmXeQueryMemRegions).cast::<u8>(),
+                size_of::<DrmXeQueryMemRegions>(),
+            )
+        });
+        assert!(parse_xe_mem_regions(&short_buf, 1024 * 1024, "0000:03:00.0").is_none());
     }
 }

@@ -4,11 +4,11 @@ local ctl = "systemctl --user "
 
 function M.properties(unit, ...)
     local args = {}
-    for _, property in ipairs({...}) do args[#args + 1] = " -p " .. property end
-    local out = fs.capture(ctl .. "show" .. table.concat(args) .. " " .. unit)
+    for _, property in ipairs({...}) do args[#args + 1] = " -p " .. fs.shell_quote(property) end
+    local out = fs.capture(ctl .. "show" .. table.concat(args) .. " " .. fs.shell_quote(unit))
     if not out then return nil end
     local state = {}
-    for key, value in out:gmatch("([%w]+)=([^\n]*)\n") do state[key] = value end
+    for key, value in (out .. "\n"):gmatch("([%w]+)=([^\n]*)\n") do state[key] = value end
     return state
 end
 
@@ -17,7 +17,7 @@ function M.active(state)
 end
 
 function M.change(unit, action)
-    return os.execute(ctl .. action .. " " .. unit)
+    return os.execute(ctl .. fs.shell_quote(action) .. " " .. fs.shell_quote(unit))
 end
 
 function M.fail(name, msg)

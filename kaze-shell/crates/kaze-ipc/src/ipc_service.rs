@@ -16,6 +16,7 @@ use crate::{
 };
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const MAX_DRAIN_BYTES: usize = 512 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const DEADLINE: Duration = Duration::from_millis(500);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -261,8 +262,24 @@ impl Connection {
                     Err(_) => break,
                 }
             }
+            let _ = self.socket.shutdown(std::net::Shutdown::Write);
+            drain_unread_nonblocking(&mut self.socket);
         }
         false
+    }
+}
+
+fn drain_unread_nonblocking(socket: &mut UnixStream) {
+    let mut scratch = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BYTES {
+        let to_read = scratch.len().min(MAX_DRAIN_BYTES - drained);
+        match socket.read(&mut scratch[..to_read]) {
+            Ok(0) => break,
+            Ok(count) => drained += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -320,15 +337,43 @@ impl IpcService {
             }
             result => result?,
         };
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let metadata = fs::symlink_metadata(&path)?;
-        let listener = Listener {
-            socket,
-            path,
-            identity: (metadata.dev(), metadata.ino()),
+        let mut bound_identity = None;
+        let listener_result: io::Result<Listener> = (|| {
+            let before = fs::symlink_metadata(&path)?;
+            if !before.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bound path is not a socket",
+                ));
+            }
+            bound_identity = Some((before.dev(), before.ino()));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_socket()
+                || (metadata.dev(), metadata.ino()) != (before.dev(), before.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bound socket replaced during setup",
+                ));
+            }
+            socket.set_nonblocking(true)?;
+            Ok(Listener {
+                socket,
+                path: path.clone(),
+                identity: (metadata.dev(), metadata.ino()),
+            })
+        })();
+        let listener = match listener_result {
+            Ok(listener) => listener,
+            Err(error) => {
+                if let Some(identity) = bound_identity {
+                    remove_bound_socket_if_matches(&path, identity);
+                }
+                return Err(error);
+            }
         };
         drop(_lock);
-        listener.socket.set_nonblocking(true)?;
         self.listener = Some(listener);
         Ok(())
     }
@@ -453,21 +498,28 @@ impl IpcService {
             let (hook_depth, line) = line
                 .iter()
                 .position(|byte| *byte == HOOK_DEPTH_SEPARATOR as u8)
-                .map_or((0u32, line), |index| {
-                    let parsed = std::str::from_utf8(&line[..index])
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                        .unwrap_or(0);
-                    (parsed, &line[index + 1..])
-                });
+                .and_then(|index| {
+                    let prefix = &line[..index];
+                    if prefix.is_empty() || !prefix.iter().all(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    let parsed = std::str::from_utf8(prefix).ok()?.parse::<u32>().ok()?;
+                    Some((parsed, &line[index + 1..]))
+                })
+                .unwrap_or((0u32, line));
             let (cwd, line) = line
                 .iter()
                 .position(|byte| *byte == CALLER_CWD_SEPARATOR as u8)
-                .map_or((None, line), |index| {
-                    let path = Path::new(std::ffi::OsStr::from_bytes(&line[..index]));
-                    let cwd = (path.is_absolute() && path.is_dir()).then(|| path.to_owned());
-                    (cwd, &line[index + 1..])
-                });
+                .and_then(|index| {
+                    let prefix = &line[..index];
+                    if !prefix.starts_with(b"/") || prefix.contains(&0) {
+                        return None;
+                    }
+                    let path = Path::new(std::ffi::OsStr::from_bytes(prefix));
+                    let cwd = path.is_dir().then(|| path.to_owned());
+                    Some((cwd, &line[index + 1..]))
+                })
+                .unwrap_or((None, line));
             self.last_caller_cwd.replace(cwd.clone());
             self.caller_cwd.replace(cwd);
             let Ok(line) = std::str::from_utf8(line) else {
@@ -535,7 +587,7 @@ impl IpcService {
             .min()
             .map_or(-1, |deadline| {
                 let nanos = deadline.saturating_duration_since(now).as_nanos();
-                nanos.div_ceil(1_000_000) as i32
+                nanos.div_ceil(1_000_000).min(i32::MAX as u128) as i32
             })
     }
 
@@ -627,7 +679,9 @@ impl IpcService {
                 }
                 Err(_) => break,
             };
-            if socket.set_nonblocking(true).is_err() {
+            if !crate::ipc_client::peer_matches_euid(socket.as_raw_fd())
+                || socket.set_nonblocking(true).is_err()
+            {
                 continue;
             }
             let fd = socket.as_raw_fd();
@@ -638,6 +692,14 @@ impl IpcService {
             };
             self.advance_connection(fd, connection, 0);
         }
+    }
+}
+
+fn remove_bound_socket_if_matches(path: &Path, expected: (u64, u64)) {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected)
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -959,6 +1021,149 @@ mod tests {
         reply.clear();
         oversized.read_to_string(&mut reply)?;
         assert_eq!(reply, "error: IPC command too large\n");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_ipc_client_requests_receive_clean_error_without_reset() -> io::Result<()> {
+        use crate::ipc_client::{response_indicates_error, IpcClient, DEFAULT_IPC_TIMEOUT};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let done = Arc::new(AtomicBool::new(false));
+        let done_server = Arc::clone(&done);
+        let server_path = path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+        let server = std::thread::spawn(move || -> io::Result<usize> {
+            let mut service = IpcService::new();
+            service.start_at(&server_path)?;
+            service.bind(
+                find_msg_command("clipboard-copy").expect("schema"),
+                |args| format!("copied:{}\n", args.len()),
+                IpcHandlerOptions::default(),
+            );
+            let _ = ready_tx.send(());
+            let mut source = IpcPollSource::new(&service);
+            let mut fds = Vec::new();
+            while !done_server.load(Ordering::Acquire) {
+                fds.clear();
+                source.append_poll_fds(&mut fds);
+                let timeout = source.poll_timeout_ms();
+                let wait = if timeout < 0 { 20 } else { timeout.min(20) };
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait) };
+                if ready > 0 || timeout == 0 {
+                    source.dispatch(&fds, 0);
+                }
+            }
+            let remaining = service.connections.borrow().len();
+            Ok(remaining)
+        });
+        ready_rx.recv().expect("server ready");
+
+        let clip_64k = format!("clipboard-copy {}", "x".repeat(64 * 1024));
+        let reply_64k =
+            IpcClient::send_to(&path, &clip_64k, DEFAULT_IPC_TIMEOUT).expect("64k clean reply");
+        assert_eq!(reply_64k, "error: IPC command too large\n");
+        assert!(response_indicates_error(&reply_64k));
+
+        let payload_512k = vec![b'z'; 512 * 1024];
+        let reply_512k = IpcClient::send_raw(&path, &payload_512k, DEFAULT_IPC_TIMEOUT)
+            .expect("512k clean reply");
+        assert_eq!(reply_512k, "error: IPC command too large\n");
+        assert!(response_indicates_error(&reply_512k));
+
+        let payload_2m = vec![b'y'; 2 * 1024 * 1024];
+        let reply_2m =
+            IpcClient::send_raw(&path, &payload_2m, DEFAULT_IPC_TIMEOUT).expect("2m clean reply");
+        assert_eq!(reply_2m, "error: IPC command too large\n");
+        assert!(response_indicates_error(&reply_2m));
+
+        let mut raw_128k = UnixStream::connect(&path)?;
+        raw_128k.set_read_timeout(Some(Duration::from_secs(2)))?;
+        raw_128k.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let raw_payload = vec![b'q'; 128 * 1024];
+        raw_128k.write_all(&raw_payload)?;
+        raw_128k.shutdown(Shutdown::Write)?;
+        let mut raw_reply = String::new();
+        raw_128k.read_to_string(&mut raw_reply)?;
+        assert_eq!(raw_reply, "error: IPC command too large\n");
+
+        let ok_reply = IpcClient::send_to(&path, "clipboard-copy small", DEFAULT_IPC_TIMEOUT)
+            .expect("followup ok");
+        assert_eq!(ok_reply, "copied:5\n");
+
+        done.store(true, Ordering::Release);
+        let remaining_conns = server.join().expect("server thread")?;
+        assert_eq!(remaining_conns, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn framing_separators_inside_command_args_cannot_inject_commands() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut service = IpcService::new();
+        service.bind(
+            find_msg_command("clipboard-copy").expect("schema"),
+            |args| format!("copied:{args}\n"),
+            IpcHandlerOptions::default(),
+        );
+        service.bind(
+            find_msg_command("status").expect("schema"),
+            |_| panic!("injected status command must not run"),
+            IpcHandlerOptions::default(),
+        );
+
+        let reply_us =
+            service.execute(&format!("clipboard-copy hello{HOOK_DEPTH_SEPARATOR}status"));
+        assert_eq!(
+            reply_us,
+            format!("copied:hello{HOOK_DEPTH_SEPARATOR}status\n")
+        );
+
+        let reply_rs =
+            service.execute(&format!("clipboard-copy hello{CALLER_CWD_SEPARATOR}status"));
+        assert_eq!(
+            reply_rs,
+            format!("copied:hello{CALLER_CWD_SEPARATOR}status\n")
+        );
+
+        let framed = format!(
+            "3{HOOK_DEPTH_SEPARATOR}{}{CALLER_CWD_SEPARATOR}clipboard-copy safe{HOOK_DEPTH_SEPARATOR}status",
+            dir.path().display()
+        );
+        assert_eq!(
+            service.execute(&framed),
+            format!("copied:safe{HOOK_DEPTH_SEPARATOR}status\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_error_cleanup_preserves_replacement_socket_identity() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let first = UnixListener::bind(&path)?;
+        let first_meta = fs::symlink_metadata(&path)?;
+        let first_id = (first_meta.dev(), first_meta.ino());
+        fs::remove_file(&path)?;
+        drop(first);
+
+        let replacement = UnixListener::bind(&path)?;
+        let replacement_meta = fs::symlink_metadata(&path)?;
+        let replacement_id = (replacement_meta.dev(), replacement_meta.ino());
+        assert_ne!(first_id, replacement_id);
+
+        remove_bound_socket_if_matches(&path, first_id);
+        assert!(path.exists());
+
+        remove_bound_socket_if_matches(&path, replacement_id);
+        assert!(!path.exists());
+        drop(replacement);
         Ok(())
     }
 }

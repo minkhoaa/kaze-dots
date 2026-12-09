@@ -439,7 +439,11 @@ pub fn render_vm_hub_parity(
                                         color_frame(
                                             canvas,
                                             card,
-                                            Style::RADIUS_LG,
+                                            if draw.expressive() {
+                                                Style::RADIUS_XL
+                                            } else {
+                                                Style::RADIUS_LG
+                                            },
                                             if running {
                                                 ColorRole::SurfaceContainerHigh
                                             } else {
@@ -699,13 +703,18 @@ pub fn render_vm_hub_parity(
                                             color_frame(
                                                 canvas,
                                                 drect,
-                                                Style::RADIUS_MD,
+                                                if draw.expressive() {
+                                                    Style::RADIUS_LG
+                                                } else {
+                                                    Style::RADIUS_MD
+                                                },
                                                 ColorRole::SurfaceContainerHigh,
                                                 style.card_opacity,
-                                                Some((
-                                                    canvas.color(ColorRole::OutlineVariant),
+                                                tonal_card_border(
+                                                    canvas,
+                                                    ColorRole::OutlineVariant,
                                                     px(1.0),
-                                                )),
+                                                ),
                                             );
                                             let di = inset(drect, px(12.0), px(10.0));
                                             let hdr_h = px(32.0);
@@ -966,7 +975,11 @@ pub fn render_vm_hub_parity(
                                 color_frame(
                                     canvas,
                                     card,
-                                    Style::RADIUS_LG,
+                                    if draw.expressive() {
+                                        Style::RADIUS_XL
+                                    } else {
+                                        Style::RADIUS_LG
+                                    },
                                     ColorRole::SurfaceContainer,
                                     style.card_opacity,
                                     border,

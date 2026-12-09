@@ -1,8 +1,9 @@
+use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,12 +56,45 @@ pub fn sanitize_wayland_display(display: &str) -> String {
 
 fn ensure_safe_runtime_dir(dir: &Path, uid: u32) -> Option<PathBuf> {
     let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
-    let meta = std::fs::symlink_metadata(dir).ok()?;
-    if !meta.file_type().is_dir() || meta.uid() != uid {
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
         return None;
     }
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return None;
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR || stat.st_uid != uid {
+        return None;
+    }
+    if (stat.st_mode & 0o7777) != 0o700 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        return None;
+    }
     Some(dir.to_path_buf())
+}
+
+pub(crate) fn peer_matches_euid(fd: RawFd) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    rc == 0
+        && len as usize == std::mem::size_of::<libc::ucred>()
+        && cred.uid == unsafe { libc::geteuid() }
 }
 
 pub fn safe_runtime_dir() -> Option<PathBuf> {
@@ -91,8 +125,18 @@ pub fn runtime_dir_or_uid_fallback() -> PathBuf {
             return dir;
         }
     }
-    let pid_fallback = PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{}", std::process::id()));
-    ensure_safe_runtime_dir(&pid_fallback, uid).unwrap_or(pid_fallback)
+    let pid = std::process::id();
+    for attempt in 0u32..16 {
+        let candidate = if attempt == 0 {
+            PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{pid}"))
+        } else {
+            PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{pid}-{attempt}"))
+        };
+        if let Some(dir) = ensure_safe_runtime_dir(&candidate, uid) {
+            return dir;
+        }
+    }
+    PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{pid}-fallback"))
 }
 
 pub fn resolve_socket_path() -> Option<PathBuf> {
@@ -129,17 +173,22 @@ fn socket(nonblocking: bool) -> io::Result<OwnedFd> {
 }
 
 fn connect(fd: RawFd, addr: &libc::sockaddr_un) -> io::Result<()> {
-    let rc = unsafe {
-        libc::connect(
-            fd,
-            (addr as *const libc::sockaddr_un).cast(),
-            std::mem::size_of_val(addr) as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (addr as *const libc::sockaddr_un).cast(),
+                std::mem::size_of_val(addr) as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
     }
 }
 
@@ -252,22 +301,52 @@ impl IpcClient {
             .set_write_timeout(Some(left))
             .map_err(IpcClientError::ConnectFailed)?;
         connect(stream.as_raw_fd(), &addr).map_err(IpcClientError::ConnectFailed)?;
+        if !peer_matches_euid(stream.as_raw_fd()) {
+            return Err(IpcClientError::ConnectFailed(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC peer UID mismatch",
+            )));
+        }
 
+        let mut write_error: Option<io::Error> = None;
         while !payload.is_empty() {
             let left = remaining(start, timeout).map_err(IpcClientError::WriteFailed)?;
             stream
                 .set_write_timeout(Some(left))
                 .map_err(IpcClientError::WriteFailed)?;
             match stream.write(payload) {
-                Ok(0) => return Err(IpcClientError::WriteFailed(io::ErrorKind::WriteZero.into())),
+                Ok(0) => {
+                    write_error = Some(io::ErrorKind::WriteZero.into());
+                    break;
+                }
                 Ok(count) => payload = &payload[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    write_error = Some(error);
+                    break;
+                }
                 Err(error) => return Err(IpcClientError::WriteFailed(error)),
             }
         }
-        stream
-            .shutdown(Shutdown::Write)
-            .map_err(IpcClientError::ShutdownFailed)?;
+        if write_error.is_none() {
+            if let Err(error) = stream.shutdown(Shutdown::Write) {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) {
+                    write_error = Some(error);
+                } else {
+                    return Err(IpcClientError::ShutdownFailed(error));
+                }
+            }
+        }
 
         let mut response = Vec::new();
         let mut buf = [0; 4096];
@@ -288,7 +367,22 @@ impl IpcClient {
                     response.extend_from_slice(&buf[..count]);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(IpcClientError::ReadFailed(error)),
+                Err(error)
+                    if error.kind() == io::ErrorKind::ConnectionReset && !response.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    if let Some(write_err) = write_error {
+                        return Err(IpcClientError::WriteFailed(write_err));
+                    }
+                    return Err(IpcClientError::ReadFailed(error));
+                }
+            }
+        }
+        if response.is_empty() {
+            if let Some(write_err) = write_error {
+                return Err(IpcClientError::WriteFailed(write_err));
             }
         }
         String::from_utf8(response).map_err(|_| IpcClientError::InvalidUtf8)
@@ -439,6 +533,24 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&valid, &link)?;
         assert_eq!(ensure_safe_runtime_dir(&link, uid), None);
+
+        use std::os::unix::fs::PermissionsExt;
+        let wide = dir.path().join("wide");
+        std::fs::create_dir(&wide)?;
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755))?;
+        assert_eq!(ensure_safe_runtime_dir(&wide, uid), Some(wide.clone()));
+        assert_eq!(
+            std::fs::symlink_metadata(&wide)?.permissions().mode() & 0o7777,
+            0o700
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn peer_matches_euid_accepts_same_user_and_rejects_invalid_fd() -> io::Result<()> {
+        let (a, _b) = UnixStream::pair()?;
+        assert!(peer_matches_euid(a.as_raw_fd()));
+        assert!(!peer_matches_euid(-1));
         Ok(())
     }
 }

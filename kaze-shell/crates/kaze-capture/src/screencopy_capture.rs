@@ -55,11 +55,17 @@ impl PixelFormat {
     }
     pub fn preference(self) -> u8 {
         match self {
-            Self::Argb => 4,
-            Self::Abgr => 3,
-            Self::Xrgb => 2,
-            Self::Xbgr => 1,
-            _ => 0,
+            Self::Argb => 6,
+            Self::Abgr => 5,
+            Self::Xrgb => 4,
+            Self::Xbgr => 3,
+            Self::Argb2101010 | Self::Abgr2101010 | Self::Rgba1010102 | Self::Bgra1010102 => 2,
+            Self::Xrgb2101010
+            | Self::Xbgr2101010
+            | Self::Rgbx1010102
+            | Self::Bgrx1010102
+            | Self::Rgb
+            | Self::Bgr => 1,
         }
     }
     fn rgba(self, p: &[u8]) -> [u8; 4] {
@@ -235,6 +241,8 @@ pub struct ScreencopyCapture {
     version: u32,
     deadline: Instant,
     spec: Option<BufferSpec>,
+    best_rank: u8,
+    fallback_spec: Option<BufferSpec>,
     buffer: Option<ShmBuffer>,
     y_invert: bool,
     finished: bool,
@@ -246,6 +254,8 @@ impl ScreencopyCapture {
             version,
             deadline,
             spec: None,
+            best_rank: 0,
+            fallback_spec: None,
             buffer: None,
             y_invert: false,
             finished: false,
@@ -288,7 +298,15 @@ impl ScreencopyCapture {
     ) -> Result<Option<ScreencopyImage>> {
         match event {
             FrameEvent::Buffer(spec) => {
-                self.spec = Some(spec);
+                if let Ok((format, _)) = spec.checked() {
+                    let rank = format.preference();
+                    if self.spec.is_none() || rank > self.best_rank {
+                        self.spec = Some(spec);
+                        self.best_rank = rank;
+                    }
+                } else {
+                    self.fallback_spec = Some(spec);
+                }
                 if self.version < 3 {
                     self.copy(transport)?;
                 }
@@ -311,7 +329,11 @@ impl ScreencopyCapture {
     }
     fn copy(&mut self, transport: &mut impl FrameTransport) -> Result<()> {
         if self.buffer.is_none() {
-            let buffer = ShmBuffer::allocate(self.spec.ok_or(CaptureError::Unavailable)?)?;
+            let chosen = self
+                .spec
+                .or(self.fallback_spec)
+                .ok_or(CaptureError::Unavailable)?;
+            let buffer = ShmBuffer::allocate(chosen)?;
             transport.copy(&buffer)?;
             self.buffer = Some(buffer);
         }

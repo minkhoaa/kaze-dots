@@ -96,8 +96,13 @@ impl Listener {
             let high = ((i + 1) * analysis.len()).div_ceil(count);
             let mut value = analysis[low..high].iter().copied().fold(0., f32::max);
             if value < state.previous && noise > 0.1 {
-                value = (state.peak * (1. - state.fall * state.fall * gravity)).max(0.);
-                state.fall += 0.04;
+                let decayed = state.peak * (1. - state.fall * state.fall * gravity);
+                value = if decayed.is_finite() {
+                    decayed.max(0.)
+                } else {
+                    0.
+                };
+                state.fall = (state.fall + 0.04).min(1000.);
             } else {
                 state.fall = 0.;
                 state.peak = value;
@@ -387,5 +392,32 @@ mod tests {
             spectrum.frame();
         }
         assert!(!spectrum.wants_frame());
+    }
+
+    #[test]
+    fn long_band_silence_never_produces_nan() {
+        let mut spectrum = PipeWireSpectrum::default();
+        spectrum.configure(SpectrumConfig {
+            noise_reduction: 0.77,
+            smoothing: false,
+            frame_rate: 1,
+            ..SpectrumConfig::default()
+        });
+        spectrum.listen(1, 8);
+        let mut tone = vec![0.0_f32; FFT_SIZE];
+        for (i, slot) in tone.iter_mut().enumerate() {
+            *slot = 0.5 * (TAU * 100. * i as f32 / 48_000.).sin();
+        }
+        spectrum.feed_interleaved(&tone, 1, 48_000);
+        spectrum.frame();
+        if let Some(listener) = spectrum.listeners.get_mut(&1) {
+            listener.bands[7].previous = 0.5;
+            listener.bands[7].peak = 0.0;
+            listener.bands[7].fall = 1.0e20;
+        }
+        spectrum.feed_interleaved(&tone, 1, 48_000);
+        spectrum.frame();
+        let values = spectrum.values(1).expect("listener");
+        assert!(values.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
 }

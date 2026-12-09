@@ -39,19 +39,121 @@ impl ShellGuiState {
         self.annotation_overlay = None;
         self.annotation_preview = None;
         self.annotation_preview_dirty = false;
+        self.region_overlay = None;
+        self.pending_region_geom_tx = None;
+        self.eyedropper_overlay = None;
+        self.cancel_pending_screen_capture();
         self.switcher_suppress_ctrl_release = false;
         self.setup_file_dialog_open = false;
         self.avatar_file_dialog = None;
+        self.active_dmenu_source_command = None;
+        self.launcher_context_menu_index = None;
+        self.launcher_drag_source = None;
+        self.launcher_reorder_target = None;
+        self.clipboard_confirm_delete = None;
+        self.clipboard_confirm_clear = false;
+        self.settings_scrollbar_drag.release(true);
+        self.settings_sidebar_drag.release(true);
+        self.settings_menu_open = false;
+        self.settings_text_input = None;
+        self.wallpaper_monitor_menu_open = false;
+        self.wallpaper_palette_menu_open = false;
+        self.wallpaper_color_picker_open = false;
+        self.confirm_dialog = None;
+        self.plugin_layer_tree = None;
+    }
+
+    pub(super) fn cleanup_departing_panel_state(&mut self, prev: Option<&PanelId>) {
+        if prev == self.panel_manager.active() {
+            return;
+        }
+        match prev {
+            Some(PanelId::Launcher) => {
+                if self.dmenu_active {
+                    self.dmenu_finished = Some(None);
+                }
+                self.active_dmenu_source_command = None;
+                self.launcher_context_menu_index = None;
+                self.launcher_drag_source = None;
+                self.launcher_reorder_target = None;
+            }
+            Some(PanelId::ControlCenter) => {
+                self.cancel_pending_network_and_bluetooth_prompts();
+                self.cc_reply_state = None;
+                self.cc_audio_menu = None;
+                self.cc_keyboard_focused_hit = None;
+            }
+            Some(PanelId::Clipboard) => {
+                self.clipboard_confirm_delete = None;
+                self.clipboard_confirm_clear = false;
+            }
+            Some(PanelId::Switcher) => {
+                self.switcher_suppress_ctrl_release = false;
+            }
+            Some(PanelId::Custom(name)) if name == "session" => {
+                self.session_countdown = None;
+                self.session_pending_entry = None;
+                self.session_menu.cancel_confirmation();
+                self.session_keyboard_selected = false;
+            }
+            Some(PanelId::Custom(name)) if name == "settings" => {
+                self.settings_scrollbar_drag.release(true);
+                self.settings_sidebar_drag.release(true);
+                self.settings_menu_open = false;
+                self.settings_text_input = None;
+                self.avatar_file_dialog = None;
+            }
+            Some(PanelId::Custom(name)) if name == "setup-wizard" => {
+                self.setup_file_dialog_open = false;
+            }
+            Some(PanelId::Custom(name)) if name == "wallpaper" => {
+                self.wallpaper_monitor_menu_open = false;
+                self.wallpaper_palette_menu_open = false;
+                self.wallpaper_color_picker_open = false;
+            }
+            Some(PanelId::Custom(name)) if name == "confirm" => {
+                self.confirm_dialog = None;
+            }
+            Some(PanelId::Custom(name)) if name == "plugin-layer" => {
+                self.plugin_layer_tree = None;
+            }
+            Some(PanelId::Custom(name)) if name == "annotate" => {
+                self.annotation_overlay = None;
+                self.annotation_preview = None;
+                self.annotation_preview_dirty = false;
+            }
+            Some(PanelId::Custom(name)) if name == "region-capture" => {
+                self.region_overlay = None;
+                self.pending_region_geom_tx = None;
+            }
+            Some(PanelId::Custom(name)) if name == "eyedropper" => {
+                self.eyedropper_overlay = None;
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn close_active_panel_with_cleanup(&mut self) {
         self.cleanup_closed_panel_state();
-        self.panel_manager.close();
+        self.close_panel_and_sync();
         self.dirty = true;
         self.mark_panel_dirty();
     }
 
     pub(super) fn try_handle_panel_escape(&mut self) -> bool {
+        if matches!(self.panel_manager.active(), Some(PanelId::Launcher)) {
+            if self.launcher_drag_source.take().is_some() {
+                self.launcher_reorder_target = None;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.launcher_context_menu_index.take().is_some() {
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
         if matches!(
             self.panel_manager.active(),
             Some(PanelId::Custom(name)) if name == "settings"
@@ -361,5 +463,132 @@ impl ShellGuiState {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+    use kaze_ui::input::Modifiers;
+
+    #[test]
+    fn launcher_escape_cancels_drag_and_context_menu_before_closing_panel() {
+        let esc = || InputEvent::KeyPress {
+            key: "Escape".to_owned(),
+            modifiers: Modifiers::default(),
+        };
+
+        let mut state = ShellGuiState::new();
+        assert!(state.handle_action("panel-open launcher").is_ok());
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+
+        state.launcher_drag_source = Some(0);
+        state.launcher_reorder_target = Some(2);
+        assert!(state.handle_input("kaze-panel", esc()));
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+        assert!(state.launcher_drag_source.is_none());
+        assert!(state.launcher_reorder_target.is_none());
+
+        assert!(state.handle_input("kaze-panel", esc()));
+        assert!(state.panel_manager.active().is_none());
+
+        assert!(state.handle_action("panel-open launcher").is_ok());
+        state.launcher_context_menu_index = Some(1);
+        assert!(state.handle_input("kaze-panel", esc()));
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+        assert!(state.launcher_context_menu_index.is_none());
+
+        assert!(state.handle_input("kaze-panel", esc()));
+        assert!(state.panel_manager.active().is_none());
+    }
+
+    #[test]
+    fn cleanup_closed_panel_state_clears_settings_wallpaper_dialog_and_plugin_state() {
+        let mut state = ShellGuiState::new();
+        state.active_dmenu_source_command = Some("kaze-display --menu".to_owned());
+        state.settings_scrollbar_drag.active_id = Some("settings-scrollbar".to_owned());
+        state.settings_sidebar_drag.active_id = Some("sidebar-scroll".to_owned());
+        state.settings_menu_open = true;
+        state.settings_text_input = Some(("theme.mode".to_owned(), TextInput::new("dark")));
+        state.wallpaper_monitor_menu_open = true;
+        state.wallpaper_palette_menu_open = true;
+        state.wallpaper_color_picker_open = true;
+        state.confirm_dialog = Some((ConfirmDialog::new("T", "M"), "act".to_owned()));
+        state.plugin_layer_tree = Some(UiTreeNode {
+            kind: "column".to_owned(),
+            key: "root".to_owned(),
+            props: std::collections::BTreeMap::new(),
+            children: Vec::new(),
+        });
+
+        state.cleanup_closed_panel_state();
+
+        assert!(state.active_dmenu_source_command.is_none());
+        assert!(state.settings_scrollbar_drag.active_id.is_none());
+        assert!(state.settings_sidebar_drag.active_id.is_none());
+        assert!(!state.settings_menu_open);
+        assert!(state.settings_text_input.is_none());
+        assert!(!state.wallpaper_monitor_menu_open);
+        assert!(!state.wallpaper_palette_menu_open);
+        assert!(!state.wallpaper_color_picker_open);
+        assert!(state.confirm_dialog.is_none());
+        assert!(state.plugin_layer_tree.is_none());
+    }
+
+    #[test]
+    fn cleanup_departing_panel_state_only_cleans_left_panel() {
+        let mut state = ShellGuiState::new();
+        state.panel_manager.open(PanelId::Custom("confirm".into()));
+        state.confirm_dialog = Some((ConfirmDialog::new("T", "M"), "act".to_owned()));
+        let same_prev = Some(PanelId::Custom("confirm".into()));
+        state.cleanup_departing_panel_state(same_prev.as_ref());
+        assert!(state.confirm_dialog.is_some());
+
+        state
+            .panel_manager
+            .open(PanelId::Custom("wallpaper".into()));
+        state.wallpaper_monitor_menu_open = true;
+        state.cleanup_departing_panel_state(same_prev.as_ref());
+        assert!(state.confirm_dialog.is_none());
+        assert!(state.wallpaper_monitor_menu_open);
+
+        let wp_prev = Some(PanelId::Custom("wallpaper".into()));
+        state.panel_manager.open(PanelId::Launcher);
+        state.cleanup_departing_panel_state(wp_prev.as_ref());
+        assert!(!state.wallpaper_monitor_menu_open);
+
+        state.launcher_context_menu_index = Some(2);
+        state.launcher_drag_source = Some(0);
+        state.launcher_reorder_target = Some(1);
+        state.active_dmenu_source_command = Some("kaze-keys --menu".to_owned());
+        let launcher_prev = Some(PanelId::Launcher);
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.cleanup_departing_panel_state(launcher_prev.as_ref());
+        assert!(state.launcher_context_menu_index.is_none());
+        assert!(state.launcher_drag_source.is_none());
+        assert!(state.launcher_reorder_target.is_none());
+        assert!(state.active_dmenu_source_command.is_none());
+
+        state.cc_reply_state = Some((1, TextInput::new("hi"), "reply".to_owned()));
+        let cc_prev = Some(PanelId::ControlCenter);
+        state.panel_manager.open(PanelId::Clipboard);
+        state.cleanup_departing_panel_state(cc_prev.as_ref());
+        assert!(state.cc_reply_state.is_none());
+
+        state.clipboard_confirm_delete = Some(0);
+        state.clipboard_confirm_clear = true;
+        let clip_prev = Some(PanelId::Clipboard);
+        state.panel_manager.open(PanelId::Custom("session".into()));
+        state.cleanup_departing_panel_state(clip_prev.as_ref());
+        assert!(state.clipboard_confirm_delete.is_none());
+        assert!(!state.clipboard_confirm_clear);
+
+        state.session_countdown = Some((0, Instant::now() + Duration::from_secs(5), 5.0));
+        state.session_pending_entry = Some(0);
+        let sess_prev = Some(PanelId::Custom("session".into()));
+        state.panel_manager.open(PanelId::Calendar);
+        state.cleanup_departing_panel_state(sess_prev.as_ref());
+        assert!(state.session_countdown.is_none());
+        assert!(state.session_pending_entry.is_none());
     }
 }

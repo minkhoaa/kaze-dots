@@ -114,7 +114,7 @@ impl ImageCopySession {
             SessionEvent::ShmFormat(raw) => {
                 if let Ok(format) = PixelFormat::from_shm(raw) {
                     let rank = format.preference();
-                    if rank > self.format.map_or(0, |(_, rank)| rank) {
+                    if self.format.is_none_or(|(_, best)| rank > best) {
                         self.format = Some((raw, rank));
                     }
                 }
@@ -126,10 +126,12 @@ impl ImageCopySession {
                 }
                 let (width, height) = self.dimensions.ok_or(CaptureError::Unavailable)?;
                 let (format, _) = self.format.ok_or(CaptureError::Unavailable)?;
+                let bpp = u32::try_from(PixelFormat::from_shm(format)?.bytes())
+                    .map_err(|_| CaptureError::Geometry)?;
                 let buffer = ShmBuffer::allocate(BufferSpec {
                     width,
                     height,
-                    stride: width.checked_mul(4).ok_or(CaptureError::Geometry)?,
+                    stride: width.checked_mul(bpp).ok_or(CaptureError::Geometry)?,
                     format,
                 })?;
                 transport.capture_frame(&buffer)?;

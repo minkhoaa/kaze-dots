@@ -6,6 +6,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
 use kaze_core::core::inotify::{Inotify, WatchDescriptor};
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use serde_json::{json, Value};
 
 use super::native_messaging::{write_message, StdinReader};
@@ -145,7 +146,7 @@ fn watch_path(watcher: &mut Inotify, path: &Path) -> io::Result<WatchDescriptor>
 }
 
 fn read_command(path: &Path) -> Option<Command> {
-    let raw = fs::read(path).ok()?;
+    let raw = read_regular_file_bounded(path, 64 * 1024, false).ok()?;
     let line = raw.split(|&byte| byte == b'\n').next()?;
     Command::from_wire(line.strip_suffix(b"\r").map_or(line, |line| line))
 }

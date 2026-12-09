@@ -39,9 +39,10 @@ impl Watcher {
                 "Not the Plasma notification daemon".into(),
             ));
         }
-        let item = Notification::ingest(
+        let item = Notification::ingest_async(
             peer, app_name, app_icon, summary, body, &actions, &hints, timeout,
-        );
+        )
+        .await;
         self.store
             .put(item, if replaces_id == 0 { id } else { replaces_id }, true)
             .await?;
@@ -157,7 +158,10 @@ async fn expire(store: NotificationStore, connection: Connection, owner: OwnedUn
                 None => std::future::pending().await,
             } } => {
                 if let Ok(target) = proxy(&connection, owner.as_str(), PATH, NAME).await {
-                    for item in store.take_expired(tokio::time::Instant::now()).await {
+                    let now = deadline.map_or_else(tokio::time::Instant::now, |due| {
+                        tokio::time::Instant::now().max(due)
+                    });
+                    for item in store.take_expired(now).await {
                         let _result = call::<_, ()>(&target, "CloseNotification", &(item.id,)).await;
                     }
                 } else { break }

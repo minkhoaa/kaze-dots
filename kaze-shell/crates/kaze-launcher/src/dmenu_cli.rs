@@ -1,8 +1,8 @@
-use crate::dmenu_ipc::MAX_FRAME;
+use crate::dmenu_ipc::{peer_matches_euid, MAX_FRAME};
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
     time::Duration,
 };
@@ -145,6 +145,12 @@ pub fn run_with_timeout(
         ));
     }
     let mut stream = UnixStream::connect(path)?;
+    if !peer_matches_euid(stream.as_raw_fd()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "dmenu peer UID mismatch",
+        ));
+    }
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.set_read_timeout(timeout)?;
     stream.write_all(&frame)?;

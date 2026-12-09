@@ -370,6 +370,60 @@ return {
         rm_rf(tmp_k)
         if not ok_k then error(err_k, 0) end
     end)
+
+    test("hypr/rules.lua & hypr/execs.lua: handles float/NaN drawer_x and non-numeric cursor_size", function()
+        for _, val in ipairs({ 58.5, 0 / 0, math.huge }) do
+            local cfg = hypr_user.defaults()
+            cfg.tui_drawer_x = val
+            cfg.persistent_workspaces = math.huge
+            local seen_rules = {}
+            local ws_count = 0
+            with_mock_hl({ cfg = cfg }, function()
+                rawset(_G, "hl", {
+                    window_rule = function(spec)
+                        if spec.name then
+                            seen_rules[spec.name] = spec
+                        end
+                    end,
+                    layer_rule = function() end,
+                    workspace_rule = function(spec)
+                        if spec and spec.persistent then
+                            ws_count = ws_count + 1
+                        end
+                    end,
+                })
+                dofile(repo_dir .. "/hypr/rules.lua")
+            end)
+            assert_eq(seen_rules["kaze-tui-drawer"].move, "58 12")
+            assert_eq(ws_count, 5, "infinite persistent_workspaces must fall back to default 5")
+        end
+
+        local cfg_e = hypr_user.defaults()
+        cfg_e.cursor_theme = "Bibata; touch /tmp/x"
+        cfg_e.cursor_size = "not-a-number"
+        local handlers, execs = {}, {}
+        with_mock_hl({ cfg = cfg_e }, function()
+            rawset(_G, "hl", {
+                on = function(ev, fn) handlers[ev] = fn end,
+                exec_cmd = function(cmd) execs[#execs + 1] = cmd end,
+            })
+            dofile(repo_dir .. "/hypr/execs.lua")
+            handlers["hyprland.start"]()
+        end)
+        assert_contains(execs[1], "hyprctl setcursor 'Bibata; touch /tmp/x' 24")
+
+        local cfg_env = { cursor_theme = nil, cursor_size = "bad", terminal = nil }
+        local seen_env = {}
+        with_mock_hl({ cfg = cfg_env }, function()
+            rawset(_G, "hl", {
+                env = function(k, v) seen_env[k] = v end,
+            })
+            dofile(repo_dir .. "/hypr/env.lua")
+        end)
+        assert_eq(seen_env["XCURSOR_THEME"], "Adwaita")
+        assert_eq(seen_env["XCURSOR_SIZE"], "24")
+        assert_eq(seen_env["TERMINAL"], "kaze-footclient")
+    end)
 end
 
 return register_tests

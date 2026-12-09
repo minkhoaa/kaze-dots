@@ -1,12 +1,12 @@
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kaze_core::util::file_utils::expand_xdg_base_dir;
+use kaze_core::util::file_utils::{expand_xdg_base_dir, read_regular_file_bounded};
 
 #[derive(Debug, Default, Eq, PartialEq)]
 #[must_use]
@@ -61,23 +61,15 @@ fn is_comment_or_blank(trimmed: &[u8]) -> bool {
 }
 
 fn read_config(path: &Path, required: bool) -> Result<Vec<u8>, String> {
-    match path.try_exists() {
-        Ok(false) if !required => return Ok(Vec::new()),
-        Ok(false) => {
-            return Err(format!(
-                "failed to load {}: file does not exist",
-                path.display()
-            ))
-        }
-        Ok(true) => {}
-        Err(error) => return Err(format!("failed to inspect {}: {error}", path.display())),
+    match read_regular_file_bounded(path, 4 * 1024 * 1024, false) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !required => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(format!(
+            "failed to load {}: file does not exist",
+            path.display()
+        )),
+        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
     }
-    let mut input = File::open(path).map_err(|_| format!("failed to load {}", path.display()))?;
-    let mut content = Vec::new();
-    input
-        .read_to_end(&mut content)
-        .map_err(|_| format!("failed to read {}", path.display()))?;
-    Ok(content)
 }
 
 fn parse_config<'a>(text: &'a [u8], path: &Path) -> Result<Document<'a>, String> {
@@ -205,19 +197,9 @@ fn serialize_config(document: &Document<'_>) -> Vec<u8> {
     text
 }
 
-pub(crate) fn write_target(path: &Path) -> io::Result<PathBuf> {
-    match fs::symlink_metadata(path) {
-        Ok(status) if status.is_symlink() => {}
-        Ok(_) => return Ok(path.to_owned()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path.to_owned()),
-        Err(error) => return Err(error),
-    }
-    if let Ok(target) = fs::canonicalize(path) {
-        return Ok(target);
-    }
-    let target = path.with_file_name(fs::read_link(path)?);
+fn normalize_lexical(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
-    for component in target.components() {
+    for component in path.components() {
         match component {
             Component::ParentDir if normalized.file_name().is_some_and(|name| name != "..") => {
                 normalized.pop();
@@ -227,7 +209,34 @@ pub(crate) fn write_target(path: &Path) -> io::Result<PathBuf> {
             _ => normalized.push(component.as_os_str()),
         }
     }
-    Ok(normalized)
+    normalized
+}
+
+pub(crate) fn write_target(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_owned();
+    for hops in 0..=40 {
+        match fs::symlink_metadata(&current) {
+            Ok(status) if status.is_symlink() => {}
+            Ok(_) => return Ok(current),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(error) => return Err(error),
+        }
+        if hops == 0 {
+            match fs::canonicalize(&current) {
+                Ok(target) => return Ok(target),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let link = fs::read_link(&current)?;
+        let next = if link.is_absolute() {
+            link
+        } else {
+            current.with_file_name(link)
+        };
+        current = normalize_lexical(&next);
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
 }
 
 pub(crate) fn write_atomic(
@@ -248,7 +257,10 @@ pub(crate) fn write_atomic(
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".kaze-{pid}-{id}.tmp"));
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_CLOEXEC);
         if let Some(permissions) = &permissions {
             options.mode(permissions.mode());
         }
@@ -404,6 +416,40 @@ mod tests {
             b"[General]\nTheme=new\n"
         );
         assert!(!folder.path().join("absent").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn write_target_follows_multi_hop_dangling_symlinks_and_rejects_cycles(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let links = folder.path().join("links");
+        fs::create_dir(&links)?;
+        let first = folder.path().join("kdeglobals");
+        let second = links.join("inner");
+        symlink("links/inner", &first)?;
+        symlink("../final/kdeglobals", &second)?;
+
+        let scheme = folder.path().join("scheme.colors");
+        fs::write(&scheme, "[General]\nTheme = multi\n")?;
+        merge_kde_color_scheme(&scheme, &first)?;
+        assert!(fs::symlink_metadata(&first)?.is_symlink());
+        assert!(fs::symlink_metadata(&second)?.is_symlink());
+        assert_eq!(
+            fs::read(folder.path().join("final/kdeglobals"))?,
+            b"[General]\nTheme=multi\n"
+        );
+
+        let cycle_a = links.join("cycle_a");
+        let cycle_b = links.join("cycle_b");
+        symlink("cycle_b", &cycle_a)?;
+        symlink("cycle_a", &cycle_b)?;
+        assert_eq!(
+            write_target(&cycle_a)
+                .err()
+                .and_then(|err| err.raw_os_error()),
+            Some(libc::ELOOP)
+        );
         Ok(())
     }
 }

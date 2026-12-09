@@ -576,6 +576,7 @@ const BAR_FIELDS: &[(&str, &[Setting])] = &[
             choice("display", &["icon_and_text", "icon_only", "text_only"]),
             simple("show_empty_label", Bool),
             simple("empty_label", Text),
+            simple("invert_rotation", Bool),
         ],
     ),
     (
@@ -827,6 +828,8 @@ const BAR_FIELDS: &[(&str, &[Setting])] = &[
             simple("focused_color", Color),
             simple("colorize_icons", Bool),
             simple("occupied_color", Color),
+            simple("occupied_bg", Bool),
+            simple("occupied_bg_color", Color),
             simple("empty_color", Color),
             simple("urgent_color", Color),
             simple("separator_color", Color),

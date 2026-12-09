@@ -16,7 +16,7 @@ M.MULTI_CAP_BYTES = 24 * 1024 * 1024
 M.STALE_WINDOW_SEC = 12 * 3600
 M.SIZE_TOLERANCE = 0.05
 M.IMPROVEMENT_MARGIN = 0.10
-M.CANONICAL_WORKLOAD_MBIT = 201.3 -- 24 MiB in Mbit
+M.CANONICAL_WORKLOAD_MBIT = 201.3
 M.MAX_BACKUPS = 5
 
 local ARCH_REPOS = {
@@ -686,10 +686,16 @@ function M.merge_candidates(...)
     return out
 end
 
+local function is_finite(n)
+    return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
 function M.expand_base_url(template, repo, base_arch)
     local url = tostring(template or "")
-    url = url:gsub("%$repo", repo)
-    url = url:gsub("%$arch", base_arch)
+    local r = tostring(repo or "")
+    local a = tostring(base_arch or "")
+    url = url:gsub("%$repo", function() return r end)
+    url = url:gsub("%$arch", function() return a end)
     return (url:gsub("/+$", ""))
 end
 
@@ -1002,7 +1008,8 @@ function M.select_bench_batch(pkgs_by_repo, target_bytes, now_ts)
 end
 
 local function curl_quote(s)
-    return '"' .. tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
+    local clean = tostring(s):gsub("[%c]", "")
+    return '"' .. clean:gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
 end
 
 M.EXTENDED_WRITE_OUT_TEMPLATE =
@@ -1050,7 +1057,8 @@ function M.build_parallel_curl_config(items, opts)
         lines[#lines + 1] = "user-agent = " .. curl_quote(ua)
         lines[#lines + 1] = "url = " .. curl_quote(item.url)
         lines[#lines + 1] = "output = " .. curl_quote(item.output or "/dev/null")
-        lines[#lines + 1] = 'write-out = "' .. tostring(item.id) .. "\\t" .. M.EXTENDED_WRITE_OUT_TEMPLATE .. '"'
+        local safe_id = tostring(item.id):gsub('[%c"\\]', "")
+        lines[#lines + 1] = 'write-out = "' .. safe_id .. "\\t" .. M.EXTENDED_WRITE_OUT_TEMPLATE .. '"'
     end
     return table.concat(lines, "\n") .. "\n"
 end
@@ -1083,8 +1091,14 @@ function M.parse_probe_line(line)
         local ttfb = tonumber(fields[9])
         local elapsed = tonumber(fields[10])
         local size_dl = tonumber(fields[11])
-        if not (id and exitcode and code and ssl_verify and time_queue and time_dns and ttfb and elapsed and size_dl) then
+        if not (is_finite(id) and is_finite(exitcode) and is_finite(code) and is_finite(ssl_verify)
+            and is_finite(time_queue) and is_finite(time_dns) and is_finite(ttfb)
+            and is_finite(elapsed) and is_finite(size_dl)) then
             return nil
+        end
+        local content_len = tonumber(trim(fields[15]))
+        if content_len ~= nil and not is_finite(content_len) then
+            content_len = nil
         end
         return {
             id = id,
@@ -1093,15 +1107,15 @@ function M.parse_probe_line(line)
             ssl_verify = ssl_verify,
             time_queue = time_queue,
             time_namelookup = time_dns,
-            time_connect = time_conn or 0,
-            time_appconnect = time_tls or 0,
+            time_connect = is_finite(time_conn) and time_conn or 0,
+            time_appconnect = is_finite(time_tls) and time_tls or 0,
             ttfb = ttfb,
             elapsed = elapsed,
             size_download = size_dl,
             http_version = trim(fields[12]),
             remote_ip = trim(fields[13]),
             url_effective = trim(fields[14]),
-            content_length = tonumber(trim(fields[15])),
+            content_length = content_len,
             content_range = trim(fields[16]),
             content_encoding = trim(fields[17]):lower(),
             last_modified = trim(fields[18]),
@@ -1114,7 +1128,7 @@ function M.parse_probe_line(line)
         local elapsed = tonumber(fields[3])
         local ttfb = tonumber(fields[4])
         local size_dl = tonumber(fields[5])
-        if not (id and code and elapsed and ttfb and size_dl) then
+        if not (is_finite(id) and is_finite(code) and is_finite(elapsed) and is_finite(ttfb) and is_finite(size_dl)) then
             return nil
         end
         return {
@@ -1746,9 +1760,14 @@ function M.build_temp_pacman_conf(base_conf_text, parallel_downloads, mirrorlist
     mirrorlist_overrides = mirrorlist_overrides or {}
     local out = {}
     local set_pd = false
+    local in_options = false
     for raw_line in (strip_bom(base_conf_text) .. "\n"):gmatch("(.-)\r?\n") do
         local s = trim(raw_line)
-        if s:match("^#?%s*ParallelDownloads%s*=") then
+        local sec = s:match("^%[([^%]]+)%]$")
+        if sec then
+            in_options = (trim(sec) == "options")
+            out[#out + 1] = raw_line
+        elseif in_options and s:match("^#?%s*ParallelDownloads%s*=") then
             if not set_pd then
                 out[#out + 1] = "ParallelDownloads = " .. tostring(parallel_downloads)
                 set_pd = true
@@ -1775,7 +1794,7 @@ function M.build_temp_pacman_conf(base_conf_text, parallel_downloads, mirrorlist
         local done = false
         for _, line in ipairs(out) do
             inserted[#inserted + 1] = line
-            if not done and trim(line) == "[options]" then
+            if not done and trim(line):match("^%[%s*options%s*%]$") then
                 inserted[#inserted + 1] = "ParallelDownloads = " .. tostring(parallel_downloads)
                 done = true
             end
@@ -1831,7 +1850,7 @@ function M.update_pacman_conf_parallel_downloads(base_conf_text, new_pd)
         local done = false
         for _, line in ipairs(out) do
             inserted[#inserted + 1] = line
-            if not done and trim(line) == "[options]" then
+            if not done and trim(line):match("^%[%s*options%s*%]$") then
                 inserted[#inserted + 1] = "ParallelDownloads = " .. tostring(pd)
                 done = true
             end
@@ -1883,7 +1902,7 @@ function M.select_prunable_backups(base_name, filenames, keep_n)
             matched[#matched + 1] = name
         end
     end
-    table.sort(matched, function(a, b) return a > b end) -- newest first
+    table.sort(matched, function(a, b) return a > b end)
     local prune = {}
     for i = keep_n + 1, #matched do
         prune[#prune + 1] = matched[i]

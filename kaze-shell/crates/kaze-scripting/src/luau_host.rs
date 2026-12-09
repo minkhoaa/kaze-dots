@@ -268,6 +268,11 @@ impl LuauHost {
         let patch = std::mem::take(&mut invocation.patch);
         let side_effects = std::mem::take(&mut invocation.effects);
         let context_menu = invocation.context_menu.take();
+        let added_callbacks = std::mem::take(&mut invocation.added_callbacks);
+        let added_process_streams = std::mem::take(&mut invocation.added_process_streams);
+        let added_state_watchers = std::mem::take(&mut invocation.added_state_watchers);
+        let stopped_http_lines = std::mem::take(&mut invocation.stopped_http_lines);
+        drop(invocation);
         let mut output = ScriptResult {
             host_id: self.host_id(),
             callback_name: name.into(),
@@ -279,6 +284,10 @@ impl LuauHost {
             ..ScriptResult::default()
         };
         if output.is_ok() {
+            let mut callbacks = self.state.callbacks.borrow_mut();
+            for line in stopped_http_lines {
+                callbacks.remove(&line);
+            }
             output.patch = patch;
             output.side_effects = side_effects;
             output.context_menu = context_menu;
@@ -286,6 +295,22 @@ impl LuauHost {
             *self.state.ui_handlers.borrow_mut() = previous_handlers;
             use crate::script_runtime_types::ScriptSideEffect;
             let mut callbacks = self.state.callbacks.borrow_mut();
+            for key in added_callbacks {
+                callbacks.remove(&key);
+            }
+            let mut process_streams = self.state.process_streams.borrow_mut();
+            for key in added_process_streams {
+                if let Some(cancel) = process_streams.remove(&key) {
+                    cancel.cancel();
+                }
+            }
+            for watcher_id in added_state_watchers {
+                self.state
+                    .context
+                    .api
+                    .state
+                    .remove_watcher(self.host_id(), watcher_id);
+            }
             for effect in side_effects {
                 match effect {
                     ScriptSideEffect::HostRequest {

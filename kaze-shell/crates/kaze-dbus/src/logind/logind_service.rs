@@ -1,4 +1,4 @@
-use crate::{call, proxy, SystemBus};
+use crate::{call, polkit::polkit_session_support, property, proxy, SystemBus};
 use futures_util::{Stream, StreamExt};
 use zbus::{
     zvariant::{OwnedFd, OwnedObjectPath},
@@ -9,6 +9,7 @@ const NAME: &str = "org.freedesktop.login1";
 const PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
+const USER: &str = "org.freedesktop.login1.User";
 
 #[derive(Clone, Copy, Debug)]
 pub enum PowerAction {
@@ -54,7 +55,49 @@ impl LogindService {
                 return Ok(path);
             }
         }
-        call(&manager, "GetSessionByPID", &(std::process::id(),)).await
+        self.session_path_for_pid_or_user(std::process::id(), unsafe { libc::getuid() })
+            .await
+    }
+
+    pub async fn session_path_for_pid(&self, pid: u32) -> zbus::Result<OwnedObjectPath> {
+        let manager = self.manager().await?;
+        call(&manager, "GetSessionByPID", &(pid,)).await
+    }
+
+    pub async fn display_session(
+        &self,
+        uid: u32,
+    ) -> zbus::Result<Option<(String, OwnedObjectPath)>> {
+        let manager = self.manager().await?;
+        let user_path: OwnedObjectPath = call(&manager, "GetUser", &(uid,)).await?;
+        let user = proxy(self.0.connection(), NAME, user_path.as_str(), USER).await?;
+        let (id, path): (String, OwnedObjectPath) = property(&user, "Display").await?;
+        if id.is_empty() || path.as_str() == "/" {
+            return Ok(None);
+        }
+        Ok(Some((id, path)))
+    }
+
+    pub async fn session_path_for_pid_or_user(
+        &self,
+        pid: u32,
+        uid: u32,
+    ) -> zbus::Result<OwnedObjectPath> {
+        match self.session_path_for_pid(pid).await {
+            Ok(path) => Ok(path),
+            Err(error) if polkit_session_support::is_no_session_for_pid_dbus_error(&error) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(750),
+                    self.display_session(uid),
+                )
+                .await
+                {
+                    Ok(Ok(Some((_, path)))) => Ok(path),
+                    _ => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn session<'a>(&self, path: &'a str) -> zbus::Result<Proxy<'a>> {

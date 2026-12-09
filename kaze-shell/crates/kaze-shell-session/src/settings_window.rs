@@ -168,15 +168,28 @@ impl SettingsWindow {
         self.active = tab;
         self.scroll = 0;
         self.pressed_target = None;
+        self.cancel_scrollbar_drag();
     }
     pub fn open_widget(&mut self, widget_name: &str) {
         self.focused_widget = Some(widget_name.to_owned());
         self.active = SettingsTab::Widgets;
         self.scroll = 0;
+        self.pressed_target = None;
+        self.cancel_scrollbar_drag();
     }
     pub fn set_query(&mut self, query: impl Into<String>) {
         let next = query.into();
         self.query_buffer = TextFieldBuffer::new(next);
+        self.scroll = 0;
+        self.pressed_target = None;
+        self.cancel_scrollbar_drag();
+    }
+    fn cancel_scrollbar_drag(&mut self) {
+        if self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            self.scrollbar
+                .release_thumb(!self.config.shell.animation.enabled);
+        }
     }
     pub fn query(&self) -> &str {
         &self.query_buffer.text
@@ -189,6 +202,8 @@ impl SettingsWindow {
         let (handled, changed) = self.query_buffer.handle_input(event, now_ms);
         if changed {
             self.scroll = 0;
+            self.pressed_target = None;
+            self.cancel_scrollbar_drag();
         }
         handled
     }
@@ -247,13 +262,25 @@ impl SettingsWindow {
             let (handled, changed) = self.query_buffer.handle_input(&event, self.now_ms);
             if changed {
                 self.scroll = 0;
+                self.pressed_target = None;
+                self.cancel_scrollbar_drag();
             }
             if handled {
                 return None;
             }
         }
+        let finite_bounds = bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && bounds.width > 0.0
+            && bounds.height > 0.0;
         let entries_len = self.visible_entries().len();
-        let side = 180.0_f32.min(bounds.width);
+        let side = if finite_bounds {
+            180.0_f32.min(bounds.width)
+        } else {
+            0.0
+        };
         let list_viewport = Rect {
             x: bounds.x + side + 16.0,
             y: bounds.y + 56.0,
@@ -266,20 +293,25 @@ impl SettingsWindow {
         let (position, press_event, release_event) = match event {
             InputEvent::Move(point) => {
                 if self.scrollbar_dragging {
-                    if let Some(geom) = self.scrollbar.track_and_thumb_rects(
-                        list_viewport,
-                        content_extent,
-                        self.scroll as f32 * 60.0,
-                        Axis::Vertical,
-                        false,
-                        1.0,
-                    ) {
-                        if let Some(next_px) = self.scrollbar.drag_thumb_to(
-                            point.y,
-                            (content_extent - list_viewport.height).max(0.0),
-                            geom,
+                    if point.y.is_finite() && finite_bounds {
+                        if let Some(geom) = self.scrollbar.track_and_thumb_rects(
+                            list_viewport,
+                            content_extent,
+                            self.scroll as f32 * 60.0,
+                            Axis::Vertical,
+                            false,
+                            1.0,
                         ) {
-                            self.scroll = ((next_px / 60.0).round() as usize).min(max_scroll);
+                            if let Some(next_px) = self.scrollbar.drag_thumb_to(
+                                point.y,
+                                (content_extent - list_viewport.height).max(0.0),
+                                geom,
+                            ) {
+                                if next_px.is_finite() {
+                                    self.scroll =
+                                        ((next_px / 60.0).round() as usize).min(max_scroll);
+                                }
+                            }
                         }
                     }
                     return None;
@@ -288,7 +320,7 @@ impl SettingsWindow {
             }
             InputEvent::Press { position, button } => {
                 let left = button == 1 || button == 0x110;
-                if left {
+                if left && finite_bounds {
                     if let Some(geom) = self.scrollbar.track_and_thumb_rects(
                         list_viewport,
                         content_extent,
@@ -327,6 +359,8 @@ impl SettingsWindow {
                         height: 30.0,
                     };
                     self.search_focused = search_rect.contains(position);
+                } else if left {
+                    self.search_focused = false;
                 }
                 (position, left, false)
             }
@@ -340,6 +374,9 @@ impl SettingsWindow {
                 (position, false, true)
             }
             InputEvent::Scroll { dy, .. } => {
+                if !dy.is_finite() {
+                    return None;
+                }
                 if dy < 0.0 {
                     self.scroll = self.scroll.saturating_add(1).min(max_scroll);
                 } else if dy > 0.0 {
@@ -349,8 +386,8 @@ impl SettingsWindow {
             }
             InputEvent::KeyPress { key, .. } => {
                 match key.as_str() {
-                    "Up" => self.active = previous_tab(self.active),
-                    "Down" => self.active = next_tab(self.active),
+                    "Up" | "ArrowUp" => self.select_tab(previous_tab(self.active)),
+                    "Down" | "ArrowDown" => self.select_tab(next_tab(self.active)),
                     "Enter" | "Return" | "KP_Enter" => {
                         if let Some(entry) = self.visible_entries().get(self.scroll) {
                             if let Some(value) = value_at(&self.config, &entry.config_key) {
@@ -366,6 +403,7 @@ impl SettingsWindow {
                         self.search_focused = false;
                         self.menu_open = false;
                         self.pressed_target = None;
+                        self.cancel_scrollbar_drag();
                     }
                     _ => {}
                 }
@@ -387,6 +425,13 @@ impl SettingsWindow {
         } else {
             None
         };
+        if !bounds.contains(position) {
+            if press_event {
+                self.pressed_target = None;
+            }
+            self.hovered = None;
+            return None;
+        }
         for (index, tab) in SettingsTab::ALL.iter().enumerate() {
             let rect = Rect {
                 x: bounds.x + 10.0,
@@ -394,6 +439,9 @@ impl SettingsWindow {
                 width: side - 20.0,
                 height: 32.0,
             };
+            if rect.y + rect.height > bounds.y + bounds.height {
+                break;
+            }
             if rect.contains(position) {
                 self.hovered = Some(format!("tab-{index}"));
                 if press_event {
@@ -407,7 +455,7 @@ impl SettingsWindow {
         if self.active == SettingsTab::Widgets {
             if let Some(name) = self.focused_widget.as_deref() {
                 let rect = setting_rect(bounds, side, 0);
-                if rect.contains(position) {
+                if rect.y + rect.height <= bounds.y + bounds.height && rect.contains(position) {
                     if press_event {
                         self.pressed_target = Some(SettingsWindowPress::FocusedWidgetEnabled);
                         return None;
@@ -432,6 +480,9 @@ impl SettingsWindow {
             usize::from(self.active == SettingsTab::Widgets && self.focused_widget.is_some());
         for (index, entry) in entries.iter().enumerate().skip(self.scroll) {
             let rect = setting_rect(bounds, side, index - self.scroll + offset);
+            if rect.y + rect.height > bounds.y + bounds.height {
+                break;
+            }
             if rect.contains(position) {
                 self.hovered = Some(format!("setting-{index}"));
                 let step_for_pos = |value: &Value| {
@@ -484,7 +535,11 @@ impl SettingsWindow {
                             } else {
                                 1.0
                             };
-                            Value::from(number + amount)
+                            let stepped = number + amount;
+                            if !stepped.is_finite() {
+                                return None;
+                            }
+                            Value::from(stepped)
                         } else {
                             toggle_value_for(&entry.config_key, value)?
                         };
@@ -868,7 +923,10 @@ fn setting_rect(bounds: Rect, side: f32, row: usize) -> Rect {
 fn toggle_value_for(path: &str, value: Value) -> Option<Value> {
     match value {
         Value::Bool(value) => Some(Value::Bool(!value)),
-        Value::Number(value) => Some(Value::from(value.as_f64()? + 1.0)),
+        Value::Number(value) => {
+            let next = value.as_f64()? + 1.0;
+            next.is_finite().then(|| Value::from(next))
+        }
         Value::String(value) => {
             let options: &[&str] = if path.ends_with(".position") {
                 &["top", "bottom", "left", "right"]
@@ -948,23 +1006,29 @@ fn registry_walk(value: &Value, path: String, out: &mut Vec<SettingEntry>) {
             }
         }
         leaf => {
-            let section = match path.split('.').next().unwrap_or("") {
-                "appearance" | "theme" | "color_scheme" | "colors" | "shell" => {
-                    SettingsTab::Appearance
+            let section = if path.starts_with("shell.launcher.") {
+                SettingsTab::Launcher
+            } else {
+                match path.split('.').next().unwrap_or("") {
+                    "appearance" | "theme" | "color_scheme" | "colors" | "shell" => {
+                        SettingsTab::Appearance
+                    }
+                    "bar" => SettingsTab::Bar,
+                    "widgets" | "widget" => SettingsTab::Widgets,
+                    "dock" => SettingsTab::Dock,
+                    "launcher" => SettingsTab::Launcher,
+                    "control_center" | "controlcenter" | "audio" | "network" => {
+                        SettingsTab::ControlCenter
+                    }
+                    "lockscreen" | "lock_screen" | "lockscreen_widgets" | "idle" | "lock" => {
+                        SettingsTab::LockScreen
+                    }
+                    "wallpaper" => SettingsTab::Wallpaper,
+                    "notification" | "notifications" => SettingsTab::Notifications,
+                    "shortcuts" | "keybinds" => SettingsTab::General,
+                    "plugins" | "plugin_settings" => SettingsTab::Plugins,
+                    _ => SettingsTab::General,
                 }
-                "bar" => SettingsTab::Bar,
-                "widgets" | "widget" => SettingsTab::Widgets,
-                "dock" => SettingsTab::Dock,
-                "launcher" => SettingsTab::Launcher,
-                "control_center" | "controlcenter" => SettingsTab::ControlCenter,
-                "lockscreen" | "lock_screen" | "idle" | "lock" => SettingsTab::LockScreen,
-                "wallpaper" => SettingsTab::Wallpaper,
-                "audio" => SettingsTab::Audio,
-                "network" => SettingsTab::Network,
-                "notifications" => SettingsTab::Notifications,
-                "shortcuts" | "keybinds" => SettingsTab::General,
-                "plugins" => SettingsTab::Plugins,
-                _ => SettingsTab::General,
             };
             let value_type = match leaf {
                 Value::Bool(_) => SettingValueType::Boolean,
@@ -1100,5 +1164,195 @@ mod tests {
         let patches = settings.drain_patches();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].path, "widget.clock.enabled");
+    }
+
+    #[test]
+    fn tab_keys_query_bounds_scrollbar_nan_and_registry_routing_are_consistent() {
+        let mut settings = SettingsWindow::new(Config::default());
+        let b = bounds();
+        let all_entries = settings.registry();
+        assert!(all_entries
+            .iter()
+            .any(|e| e.section == SettingsTab::Notifications));
+        assert!(all_entries
+            .iter()
+            .any(|e| e.section == SettingsTab::Launcher));
+        assert!(all_entries
+            .iter()
+            .all(|e| SettingsTab::ALL.contains(&e.section)));
+
+        settings.handle_pointer(
+            InputEvent::Scroll {
+                dx: 0.0,
+                dy: -1.0,
+                position: Point { x: 400.0, y: 200.0 },
+            },
+            b,
+        );
+        assert!(settings.scroll > 0);
+        settings.handle_pointer(
+            InputEvent::KeyPress {
+                key: "ArrowDown".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            b,
+        );
+        assert_eq!(settings.active_tab(), SettingsTab::Bar);
+        assert_eq!(settings.scroll, 0);
+
+        settings.handle_pointer(
+            InputEvent::Scroll {
+                dx: 0.0,
+                dy: -1.0,
+                position: Point { x: 400.0, y: 200.0 },
+            },
+            b,
+        );
+        assert!(settings.scroll > 0);
+        settings.set_query("bar");
+        assert_eq!(settings.scroll, 0);
+        settings.set_query("");
+
+        let small_bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 900.0,
+            height: 150.0,
+        };
+        let offscreen_pt = Point {
+            x: 300.0,
+            y: 56.0 + 3.0 * 60.0 + 20.0,
+        };
+        assert_eq!(
+            settings.handle_pointer(
+                InputEvent::Press {
+                    position: offscreen_pt,
+                    button: 1,
+                },
+                small_bounds,
+            ),
+            None
+        );
+        assert_eq!(
+            settings.handle_pointer(
+                InputEvent::Release {
+                    position: offscreen_pt,
+                    button: 1,
+                },
+                small_bounds,
+            ),
+            None
+        );
+
+        settings.scroll = 2;
+        settings.scrollbar_dragging = true;
+        settings.handle_pointer(
+            InputEvent::Move(Point {
+                x: 880.0,
+                y: f32::NAN,
+            }),
+            b,
+        );
+        assert_eq!(settings.scroll, 2);
+
+        let offscreen_tab = Point {
+            x: 60.0,
+            y: 78.0 + 11.0 * 36.0 + 10.0,
+        };
+        let active_before = settings.active_tab();
+        settings.scrollbar_dragging = false;
+        settings.handle_pointer(
+            InputEvent::Press {
+                position: offscreen_tab,
+                button: 1,
+            },
+            small_bounds,
+        );
+        settings.handle_pointer(
+            InputEvent::Release {
+                position: offscreen_tab,
+                button: 1,
+            },
+            small_bounds,
+        );
+        assert_eq!(settings.active_tab(), active_before);
+
+        settings.scrollbar_dragging = true;
+        settings.select_tab(SettingsTab::General);
+        assert!(!settings.scrollbar_dragging);
+        settings.scrollbar_dragging = true;
+        settings.handle_pointer(
+            InputEvent::KeyPress {
+                key: "Escape".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            b,
+        );
+        assert!(!settings.scrollbar_dragging);
+
+        settings.search_focused = true;
+        settings.scrollbar_dragging = true;
+        settings.handle_pointer(
+            InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("bar".to_owned())),
+            b,
+        );
+        assert!(!settings.scrollbar_dragging);
+        assert_eq!(settings.query(), "bar");
+
+        settings.set_query("");
+        settings.scroll = 1;
+        settings.handle_pointer(
+            InputEvent::Scroll {
+                dx: 0.0,
+                dy: f32::INFINITY,
+                position: Point { x: 400.0, y: 200.0 },
+            },
+            b,
+        );
+        settings.handle_pointer(
+            InputEvent::Scroll {
+                dx: 0.0,
+                dy: f32::NEG_INFINITY,
+                position: Point { x: 400.0, y: 200.0 },
+            },
+            b,
+        );
+        assert_eq!(settings.scroll, 1);
+
+        settings.scrollbar_dragging = false;
+        settings.handle_pointer(
+            InputEvent::Press {
+                position: Point { x: 200.0, y: 70.0 },
+                button: 1,
+            },
+            Rect {
+                width: f32::NAN,
+                height: f32::NAN,
+                ..b
+            },
+        );
+        assert!(!settings.scrollbar_dragging);
+
+        let mut populated_cfg = Config::default();
+        populated_cfg.plugins.plugin_settings.insert(
+            "demo".to_owned(),
+            [(
+                "enabled".to_owned(),
+                kaze_config::widget_setting_value::WidgetSettingValue::Bool(true),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let populated = SettingsWindow::new(populated_cfg);
+        let populated_entries = populated.registry();
+        assert!(populated_entries.iter().any(|e| {
+            e.config_key.starts_with("lockscreen_widgets.") && e.section == SettingsTab::LockScreen
+        }));
+        assert!(populated_entries.iter().any(|e| {
+            e.config_key.starts_with("plugin_settings.") && e.section == SettingsTab::Plugins
+        }));
+        assert!(populated_entries.iter().any(|e| {
+            e.config_key.starts_with("audio.") && e.section == SettingsTab::ControlCenter
+        }));
     }
 }

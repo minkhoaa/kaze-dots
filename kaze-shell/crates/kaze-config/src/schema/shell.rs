@@ -237,6 +237,9 @@ pub(super) const SHELL: Field = Field::table(
             &[
                 Field::bool("enabled"),
                 Field::int("size").ranged(SCREEN_CORNERS_SIZE),
+                Field::int("frame_thickness").ranged(SCREEN_FRAME_THICKNESS),
+                Field::bool("surface_color"),
+                Field::bool("follow_bar_edge"),
             ],
         ),
         Field::table("mpris", &[Field::strings("blacklist")]),

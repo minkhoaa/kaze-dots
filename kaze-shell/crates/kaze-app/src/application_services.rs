@@ -78,7 +78,15 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
         if result.status == EncryptedReadStatus::NotFound {
             return Ok(Vec::new());
         }
-        if result.status == EncryptedReadStatus::AuthenticationFailed {
+        if matches!(
+            result.status,
+            EncryptedReadStatus::InvalidHeader
+                | EncryptedReadStatus::UnsupportedVersion
+                | EncryptedReadStatus::UnsupportedAlgorithm
+                | EncryptedReadStatus::Oversized
+                | EncryptedReadStatus::Truncated
+                | EncryptedReadStatus::AuthenticationFailed
+        ) {
             return Err(ClipboardPersistenceState::RecoveryRequired);
         }
         if !result.succeeded() {
@@ -481,5 +489,33 @@ mod tests {
         assert!(!services.is_live());
         assert_eq!(services.initialized_service_names().len(), 18);
         assert_eq!(services.config.paths().config_dir, directory.path());
+    }
+
+    #[test]
+    fn corrupt_clipboard_envelope_maps_to_recovery_required() -> std::io::Result<()> {
+        use super::{
+            ClipboardPersistence, ClipboardPersistenceState, ConfigStorageKeySource,
+            EncryptedClipboardPersistence,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(kaze_security::initialize_security_primitives());
+        let dir = tempfile::tempdir()?;
+        let key_path = dir.path().join("storage.key");
+        std::fs::write(&key_path, "07".repeat(32))?;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        let history_path = dir.path().join("clipboard.enc");
+        std::fs::write(&history_path, b"corrupt-header")?;
+        let (_store, provider) = crate::live_services::create_storage_key_provider(
+            ConfigStorageKeySource::File,
+            key_path.to_string_lossy().into_owned(),
+            true,
+        );
+        let mut persistence = EncryptedClipboardPersistence::new(&history_path, provider);
+        assert_eq!(
+            persistence.load().err(),
+            Some(ClipboardPersistenceState::RecoveryRequired)
+        );
+        Ok(())
     }
 }

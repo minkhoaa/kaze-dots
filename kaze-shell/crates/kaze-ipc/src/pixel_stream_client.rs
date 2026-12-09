@@ -236,10 +236,12 @@ impl PixelStreamClient {
                 if (*header).cmsg_level == libc::SOL_SOCKET
                     && (*header).cmsg_type == libc::SCM_RIGHTS
                 {
-                    let bytes = (*header).cmsg_len - libc::CMSG_LEN(0) as usize;
+                    let bytes = (*header)
+                        .cmsg_len
+                        .saturating_sub(libc::CMSG_LEN(0) as usize);
                     let data = libc::CMSG_DATA(header).cast::<RawFd>();
                     for i in 0..bytes / size_of::<RawFd>() {
-                        let received = OwnedFd::from_raw_fd(data.add(i).read());
+                        let received = OwnedFd::from_raw_fd(data.add(i).read_unaligned());
                         fd_count += 1;
                         if fd_count == 1 {
                             fd = Some(received);
@@ -345,12 +347,17 @@ fn connect(path: &Path) -> Option<OwnedFd> {
         return None;
     }
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    let connected = unsafe {
-        libc::connect(
-            socket.as_raw_fd(),
-            (&raw const address).cast(),
-            size_of_val(&address) as libc::socklen_t,
-        )
+    let connected = loop {
+        let rc = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                (&raw const address).cast(),
+                size_of_val(&address) as libc::socklen_t,
+            )
+        };
+        if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break rc;
+        }
     };
     if connected != 0 {
         return None;
@@ -376,15 +383,20 @@ fn send_message(socket: &OwnedFd, kind: u32, argument: u32) -> bool {
     let mut bytes = [0u8; 8];
     bytes[..4].copy_from_slice(&kind.to_le_bytes());
     bytes[4..].copy_from_slice(&argument.to_le_bytes());
-    let sent = unsafe {
-        libc::send(
-            socket.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-        )
-    };
-    sent == bytes.len() as isize
+    loop {
+        let sent = unsafe {
+            libc::send(
+                socket.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return sent == bytes.len() as isize;
+    }
 }
 
 #[cfg(test)]

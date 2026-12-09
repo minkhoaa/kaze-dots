@@ -922,10 +922,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(not lexists(sb.home .. "/.zshrc"), "~/.zshrc must not exist after abort")
       assert_true(not lexists(sb.home .. "/.zprofile"), "~/.zprofile must not exist after abort")
 
-      -- POSIX sh execution with --yes succeeds
       local r_ok = run_apply(sb, { "--yes" })
       assert_eq(r_ok.rc, 0, "POSIX sh apply.sh --yes must exit 0: " .. r_ok.combined)
-      assert_true(is_symlink(sb.config .. "/hypr/hyprland.lua"), "hyprland.lua symlink must exist after POSIX sh apply")
+      assert_true(is_regular_non_symlink(sb.config .. "/hypr/hyprland.lua"), "hyprland.lua regular file must exist after POSIX sh apply")
     end)
   end)
 
@@ -948,8 +947,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(type(last_backup) == "string", "kaze/last-backup must exist")
       assert_eq((last_backup:gsub("%s+$", "")), backup_dir, "kaze/last-backup must match created backup dir")
 
-      -- All managed config symlinks
-      local expected_symlinks = {
+      local expected_files = {
         sb.config .. "/hypr/hyprland.lua",
         sb.config .. "/hypr/env.lua",
         sb.config .. "/hypr/core.lua",
@@ -974,30 +972,35 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         sb.config .. "/kaze-shell/palettes/Kaze-Retro90s.json",
         sb.home .. "/.zshrc",
         sb.home .. "/.zprofile",
-        sb.config .. "/zsh/conf.d",
         sb.data .. "/applications/yazi.desktop",
+        sb.data .. "/fonts/kaze-dots/GoogleSansFlex-VariableFont_GRAD,ROND,opsz,slnt,wdth,wght.ttf",
+        sb.data .. "/kaze-dots/config/kaze-shell/config.toml",
+      }
+      for _, p in ipairs(expected_files) do
+        assert_true(is_regular_non_symlink(p), "expected direct regular file (non-symlink): " .. p)
+      end
+
+      local expected_dirs = {
+        sb.config .. "/zsh/conf.d",
         sb.data .. "/kaze-dots/lua/kaze",
       }
-      for _, p in ipairs(expected_symlinks) do
-        assert_true(is_symlink(p), "expected symlink: " .. p)
-        assert_true(path_exists(p), "symlink target must exist: " .. p)
+      for _, p in ipairs(expected_dirs) do
+        assert_true(is_dir(p) and not is_symlink(p), "expected direct regular dir (non-symlink): " .. p)
       end
 
-      -- systemd/user/kaze-* symlinks
       local sd_entries = list_entries(sb.config .. "/systemd/user", "kaze-")
-      assert_true(#sd_entries > 0, "expected at least one systemd/user/kaze-* symlink")
+      assert_true(#sd_entries > 0, "expected at least one systemd/user/kaze-* unit file")
       for _, name in ipairs(sd_entries) do
         local p = sb.config .. "/systemd/user/" .. name
-        assert_true(is_symlink(p) and path_exists(p), "invalid systemd symlink: " .. p)
+        assert_true(is_regular_non_symlink(p), "expected direct regular systemd unit file: " .. p)
       end
 
-      -- ~/.local/bin/kaze-* symlinks
       local bin_entries = list_entries(sb.home .. "/.local/bin", "kaze-")
-      assert_true(#bin_entries > 0, "expected ~/.local/bin/kaze-* symlinks")
-      assert_true(is_symlink(sb.home .. "/.local/bin/kaze-doctor"), "expected ~/.local/bin/kaze-doctor symlink")
+      assert_true(#bin_entries > 0, "expected ~/.local/bin/kaze-* installed binaries")
+      assert_true(is_regular_non_symlink(sb.home .. "/.local/bin/kaze-doctor"), "expected ~/.local/bin/kaze-doctor regular file")
       for _, name in ipairs(bin_entries) do
         local p = sb.home .. "/.local/bin/" .. name
-        assert_true(is_symlink(p) and path_exists(p), "invalid bin symlink: " .. p)
+        assert_true(is_regular_non_symlink(p) and is_executable(p), "expected direct executable binary: " .. p)
       end
 
       -- Seeded editable files (regular files, NOT symlinks!)
@@ -1124,9 +1127,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local backup_dir = (read_file(sb.config .. "/kaze/last-backup") or ""):gsub("%s+$", "")
       assert_true(is_dir(backup_dir), "backup dir with spaces must exist: " .. backup_dir)
       assert_true(is_executable(backup_dir .. "/rollback.sh"), "rollback.sh in spaced path must be executable")
-      assert_true(is_symlink(sb.config .. "/hypr/hyprland.lua"), "hyprland.lua symlink must exist")
-      assert_true(is_symlink(sb.data .. "/applications/yazi.desktop"), "yazi.desktop symlink must exist in spaced XDG_DATA_HOME")
-      assert_true(is_symlink(sb.data .. "/kaze-dots/lua/kaze"), "lua/kaze symlink must exist in spaced XDG_DATA_HOME")
+      assert_true(is_regular_non_symlink(sb.config .. "/hypr/hyprland.lua"), "hyprland.lua regular file must exist")
+      assert_true(is_regular_non_symlink(sb.data .. "/applications/yazi.desktop"), "yazi.desktop regular file must exist in spaced XDG_DATA_HOME")
+      assert_true(is_dir(sb.data .. "/kaze-dots/lua/kaze") and not is_symlink(sb.data .. "/kaze-dots/lua/kaze"), "lua/kaze regular dir must exist in spaced XDG_DATA_HOME")
 
       local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
       assert_contains(kshell_cfg, 'builtin = "Kanagawa"\n', "spaced XDG_CONFIG_HOME must seed kaze-shell/config.toml")
@@ -1188,18 +1191,16 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local b2 = (read_file(sb.config .. "/kaze/last-backup") or ""):gsub("%s+$", "")
       assert_true(b1 ~= b2, "reapply must produce a new backup dir")
 
-      -- Guard 1: Stale rollback (b1/rollback.sh after reapply) MUST be refused (exit 1)
       local r_stale = run_cmd(sb, { "/usr/bin/sh", b1 .. "/rollback.sh", "--yes" })
       assert_eq(r_stale.rc, 1, "stale rollback must be refused with exit 1: " .. r_stale.combined)
-      assert_true(is_symlink(sb.config .. "/hypr/hyprland.lua"), "stale rollback must not remove configs")
+      assert_true(is_regular_non_symlink(sb.config .. "/hypr/hyprland.lua"), "stale rollback must not remove configs")
       assert_eq((read_file(sb.config .. "/kaze/last-backup") or ""):gsub("%s+$", ""), b2, "stale rollback must not touch last-backup")
 
-      -- Guard 2: Active kaze-session.target (UNIX socket at $XDG_RUNTIME_DIR/bus + systemctl is-active rc=0) -> refused!
       create_unix_socket(sb.runtime .. "/bus")
       write_file(sb.state_dir .. "/systemctl_active_units", "kaze-session.target\n")
       local r_active = run_cmd(sb, { "/usr/bin/sh", b2 .. "/rollback.sh", "--yes" })
       assert_true(r_active.rc ~= 0, "rollback while kaze-session.target active must be refused: " .. r_active.combined)
-      assert_true(is_symlink(sb.config .. "/hypr/hyprland.lua"), "blocked rollback must not remove configs")
+      assert_true(is_regular_non_symlink(sb.config .. "/hypr/hyprland.lua"), "blocked rollback must not remove configs")
 
       -- Now kaze-session.target is inactive (keep bus socket present to prove systemctl is checked)
       write_file(sb.state_dir .. "/systemctl_active_units", "")
@@ -1255,13 +1256,229 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(read_file(sb.config .. "/zsh/user.zsh"), keep_user_zsh, "rollback must preserve zsh/user.zsh")
       assert_eq(read_file(sb.config .. "/zsh/zprofile.local"), keep_zprof_local, "rollback must preserve zsh/zprofile.local")
 
-      -- Guard 3: Double-rollback MUST be refused (exit 1) and never delete restored files
       local r_double = run_cmd(sb, { "/usr/bin/sh", b2 .. "/rollback.sh", "--yes" })
       assert_eq(r_double.rc, 1, "double-rollback must be refused with exit 1: " .. r_double.combined)
       assert_eq(read_file(sb.home .. "/.zshrc"), orig_zshrc, "double-rollback must not delete restored ~/.zshrc")
       assert_eq(read_file(sb.config .. "/foot/foot.ini"), orig_foot, "double-rollback must not delete restored foot.ini")
       assert_eq(readlink_raw(sb.config .. "/starship.toml"), broken_starship_target, "double-rollback must not delete restored broken symlink")
       assert_eq(read_file(sb.config .. "/hypr/user.lua"), keep_user_lua, "double-rollback must not delete hypr/user.lua")
+    end)
+  end)
+
+  test("bb.apply.direct_binaries_and_legacy_symlink_migration", function()
+    with_sandbox({}, function(sb)
+      local fake_repo = sb.root .. "/fake-repo"
+      local copy_dirs = { "scripts", "bin", "lua", "hypr", "config", "templates" }
+      exec_code("/usr/bin/mkdir -p -- " .. sh_quote(fake_repo))
+      for _, d in ipairs(copy_dirs) do
+        assert_eq(exec_code("/usr/bin/cp -a -- " .. sh_quote(abs_repo .. "/" .. d) .. " " .. sh_quote(fake_repo .. "/" .. d)), 0)
+      end
+      local rel_dir = fake_repo .. "/kaze-shell/target/release"
+      exec_code("/usr/bin/mkdir -p -- " .. sh_quote(rel_dir))
+      for _, bname in ipairs({ "kaze-shell", "kaze-dmenu", "kaze-pam-helper" }) do
+        local p = rel_dir .. "/" .. bname
+        write_file(p, "#!/usr/bin/sh\necho " .. bname .. "-v1\n")
+        assert_eq(exec_code("/usr/bin/chmod 0755 -- " .. sh_quote(p)), 0)
+      end
+
+      local orig_zshrc = "orig-zshrc\n"
+      local orig_mime = "[Default Applications]\ntext/plain=orig.desktop\n"
+      write_file(sb.home .. "/.zshrc", orig_zshrc)
+      write_file(sb.config .. "/mimeapps.list", orig_mime)
+
+      local r1 = run_cmd(sb, { "/usr/bin/bash", fake_repo .. "/scripts/apply.sh", "--yes" })
+      assert_eq(r1.rc, 0, "direct binary apply #1 failed: " .. r1.combined)
+
+      for _, bname in ipairs({ "kaze-shell", "kaze-dmenu", "kaze-pam-helper", "kaze-doctor", "kaze-session" }) do
+        local dst = sb.home .. "/.local/bin/" .. bname
+        assert_true(is_regular_non_symlink(dst), "binary must be installed directly, not symlink: " .. dst)
+        assert_true(is_executable(dst), "binary must be executable: " .. dst)
+      end
+      assert_contains(read_file(sb.home .. "/.local/bin/kaze-shell") or "", "kaze-shell-v1", "kaze-shell v1 installed")
+
+      local repo_mime_before = read_file(fake_repo .. "/config/mimeapps.list")
+      local repo_zsh_before = read_file(fake_repo .. "/config/zsh/zshrc")
+      local mime_with_slack = (read_file(sb.config .. "/mimeapps.list") or "") .. "x-scheme-handler/slack=slack.desktop\n"
+      write_file(sb.config .. "/mimeapps.list", mime_with_slack)
+      write_file(sb.home .. "/.zshrc", (read_file(sb.home .. "/.zshrc") or "") .. "\nexport LOCAL_EDIT=1\n")
+      assert_eq(read_file(fake_repo .. "/config/mimeapps.list"), repo_mime_before, "runtime mimeapps write must not mutate repo")
+      assert_eq(read_file(fake_repo .. "/config/zsh/zshrc"), repo_zsh_before, "zshrc edit must not mutate repo")
+
+      write_file(rel_dir .. "/kaze-shell", "#!/usr/bin/sh\necho kaze-shell-v2\n")
+      assert_eq(exec_code("/usr/bin/chmod 0755 -- " .. sh_quote(rel_dir .. "/kaze-shell")), 0)
+
+      local legacy_dir = sb.root .. "/legacy-checkout"
+      exec_code("/usr/bin/mkdir -p -- " .. sh_quote(legacy_dir .. "/config/zsh/conf.d") .. " " .. sh_quote(legacy_dir .. "/bin"))
+      write_file(legacy_dir .. "/config/zsh/zshrc", "legacy-zshrc\n")
+      write_file(legacy_dir .. "/config/zsh/conf.d/00-legacy.zsh", "export LEGACY=1\n")
+      write_file(legacy_dir .. "/config/mimeapps.list", "legacy-mime\n")
+      exec_code("/usr/bin/rm -rf -- " .. sh_quote(sb.home .. "/.zshrc") .. " " .. sh_quote(sb.config .. "/mimeapps.list") .. " " .. sh_quote(sb.config .. "/zsh/conf.d"))
+      assert_eq(exec_code("/usr/bin/ln -s -- " .. sh_quote(legacy_dir .. "/config/zsh/zshrc") .. " " .. sh_quote(sb.home .. "/.zshrc")), 0)
+      assert_eq(exec_code("/usr/bin/ln -s -- " .. sh_quote(legacy_dir .. "/config/mimeapps.list") .. " " .. sh_quote(sb.config .. "/mimeapps.list")), 0)
+      assert_eq(exec_code("/usr/bin/ln -s -- " .. sh_quote(legacy_dir .. "/config/zsh/conf.d") .. " " .. sh_quote(sb.config .. "/zsh/conf.d")), 0)
+
+      local r2 = run_cmd(sb, { "/usr/bin/bash", fake_repo .. "/scripts/apply.sh", "--yes" })
+      assert_eq(r2.rc, 0, "reapply after legacy symlinks failed: " .. r2.combined)
+      assert_true(is_regular_non_symlink(sb.home .. "/.zshrc"), "reapply must replace legacy zshrc symlink with regular file")
+      assert_true(is_regular_non_symlink(sb.config .. "/mimeapps.list"), "reapply must replace legacy mimeapps symlink with regular file")
+      assert_true(is_dir(sb.config .. "/zsh/conf.d") and not is_symlink(sb.config .. "/zsh/conf.d"), "reapply must replace legacy conf.d symlink with regular dir")
+      assert_contains(read_file(sb.home .. "/.local/bin/kaze-shell") or "", "kaze-shell-v2", "reapply must update compiled binary directly")
+      assert_eq(read_file(legacy_dir .. "/config/mimeapps.list"), "legacy-mime\n", "legacy checkout must stay untouched")
+
+      local mime_after_slack = (read_file(sb.config .. "/mimeapps.list") or "") .. "x-scheme-handler/slack=slack.desktop\n"
+      write_file(sb.config .. "/mimeapps.list", mime_after_slack)
+      local r3 = run_cmd(sb, { "/usr/bin/bash", fake_repo .. "/scripts/apply.sh", "--yes" })
+      assert_eq(r3.rc, 0, "reapply #3 failed: " .. r3.combined)
+      assert_eq(read_file(sb.config .. "/mimeapps.list"), mime_after_slack, "reapply must preserve app edits to regular mimeapps.list")
+
+      local b_last = (read_file(sb.config .. "/kaze/last-backup") or ""):gsub("%s+$", "")
+      local rb = run_cmd(sb, { "/usr/bin/sh", b_last .. "/rollback.sh", "--yes" })
+      assert_eq(rb.rc, 0, "rollback after direct install failed: " .. rb.combined)
+      assert_eq(read_file(sb.home .. "/.zshrc"), orig_zshrc, "rollback restores original pre-install zshrc")
+      assert_eq(read_file(sb.config .. "/mimeapps.list"), orig_mime, "rollback restores original pre-install mimeapps.list")
+      for _, bname in ipairs({ "kaze-shell", "kaze-dmenu", "kaze-pam-helper" }) do
+        assert_true(not lexists(sb.home .. "/.local/bin/" .. bname), "rollback removes compiled binary: " .. bname)
+      end
+      assert_true(not lexists(sb.data .. "/kaze-dots/lua/kaze"), "rollback removes regular lua/kaze dir")
+      assert_true(not lexists(sb.config .. "/zsh/conf.d"), "rollback removes regular zsh/conf.d dir")
+    end)
+  end)
+
+  test("bb.zsh.switch_helpers_clean_dirty_mirror_and_materialize", function()
+    local real_zsh = "/usr/bin/zsh"
+    local real_git = "/usr/bin/git"
+    if not is_executable(real_zsh) or not is_executable(real_git) then
+      return
+    end
+    local zshrc_src = abs_repo .. "/config/zsh/zshrc"
+    assert_eq(exec_code(sh_quote(real_zsh) .. " -n -- " .. sh_quote(zshrc_src)), 0, "config/zsh/zshrc must pass zsh -n")
+
+    with_sandbox({}, function(sb)
+      exec_code("/usr/bin/ln -sf -- " .. sh_quote(real_git) .. " " .. sh_quote(sb.corebin .. "/git"))
+      local legacy_repo = sb.home .. "/kaze-dots-legacy"
+      local reskin_repo = sb.home .. "/kaze-dots-reskin"
+      local custom_repo = sb.root .. "/custom-checkout"
+      local git_env = "GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@e.com GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@e.com "
+
+      local function init_repo(dir, ignore_target)
+        exec_code("/usr/bin/mkdir -p -- " .. sh_quote(dir .. "/config/zsh"))
+        write_file(dir .. "/config/mimeapps.list", "[Default Applications]\n")
+        write_file(dir .. "/config/zsh/zshrc", "export LEGACY_SHELL=1\n")
+        if ignore_target then
+          write_file(dir .. "/.gitignore", "kaze-shell/target/\n")
+        end
+        assert_eq(exec_code(
+          "cd -- " .. sh_quote(dir) .. " && "
+          .. sh_quote(real_git) .. " init -q -b main && "
+          .. sh_quote(real_git) .. " add . && "
+          .. git_env .. sh_quote(real_git) .. " commit -q -m init"
+        ), 0, "init_repo failed for " .. dir)
+      end
+
+      init_repo(legacy_repo, false)
+      init_repo(reskin_repo, true)
+      init_repo(custom_repo, false)
+
+      write_file(legacy_repo .. "/config/mimeapps.list", "dirty-slack-write\n")
+      write_file(legacy_repo .. "/config/zsh/zshrc", "dirty-zshrc-write\n")
+      write_file(legacy_repo .. "/stray.tmp", "untracked\n")
+
+      write_file(reskin_repo .. "/config/mimeapps.list", "dirty-reskin\n")
+      write_file(reskin_repo .. "/stray-reskin.tmp", "untracked\n")
+      write_file(reskin_repo .. "/kaze-shell/target/keep.bin", "cached-build\n")
+
+      write_file(custom_repo .. "/config/mimeapps.list", "custom-dirty\n")
+
+      local fake_bootstrap = sb.root .. "/fake-bootstrap.sh"
+      write_file(fake_bootstrap, [=[#!/usr/bin/env bash
+set -euo pipefail
+dir=""
+dry=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) dir="$2"; shift 2 ;;
+    --dir=*) dir="${1#--dir=}"; shift ;;
+    --dry-run|--check) dry=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$(git -C "$dir" status --porcelain)" ]; then
+  echo "bootstrap.sh: target '$dir' has uncommitted local changes; commit/stash or pick another --dir." >&2
+  exit 1
+fi
+if [ "$dry" -eq 1 ]; then
+  echo "DRY_OK:$dir"
+  exit 0
+fi
+mkdir -p -- "${XDG_CONFIG_HOME:-$HOME/.config}"
+ln -sf -- "$dir/config/zsh/zshrc" "$HOME/.zshrc"
+ln -sf -- "$dir/config/mimeapps.list" "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list"
+]=])
+      assert_eq(exec_code("/usr/bin/chmod 0755 -- " .. sh_quote(fake_bootstrap)), 0)
+
+      write_file(sb.bin .. "/curl", string.format("#!/usr/bin/sh\ncat -- %s\n", sh_quote(fake_bootstrap)))
+      assert_eq(exec_code("/usr/bin/chmod 0755 -- " .. sh_quote(sb.bin .. "/curl")), 0)
+
+      local r_leg = run_cmd(sb, {
+        real_zsh, "-f", "-i", "-c",
+        "source " .. sh_quote(zshrc_src) .. " && kaze-switch-legacy",
+      })
+      assert_eq(r_leg.rc, 0, "kaze-switch-legacy must clean dirty mirror and succeed: " .. r_leg.combined)
+      assert_true(is_regular_non_symlink(sb.home .. "/.zshrc"), "kaze-switch-legacy must materialize ~/.zshrc")
+      assert_true(is_regular_non_symlink(sb.config .. "/mimeapps.list"), "kaze-switch-legacy must materialize mimeapps.list")
+      assert_eq(exec_code(sh_quote(real_zsh) .. " -n -- " .. sh_quote(sb.home .. "/.zshrc")), 0, "preserved ~/.zshrc must pass zsh -n")
+      assert_contains(read_file(sb.home .. "/.zshrc") or "", "kaze-switch-reskin", "legacy ~/.zshrc retains kaze-switch-reskin")
+      assert_contains(read_file(sb.home .. "/.zshrc") or "", "kaze-fast-install", "legacy ~/.zshrc retains kaze-fast-install")
+
+      write_file(sb.config .. "/mimeapps.list", "slack-edit-after-switch\n")
+      local leg_status, leg_rc = popen_read(sh_quote(real_git) .. " -C " .. sh_quote(legacy_repo) .. " status --porcelain")
+      assert_eq(leg_rc, 0)
+      assert_eq(leg_status, "", "legacy checkout must remain clean after switch and mimeapps edit: " .. leg_status)
+
+      local r_leg2 = run_cmd(sb, {
+        real_zsh, "-f", "-i", "-c",
+        "source " .. sh_quote(sb.home .. "/.zshrc") .. " && kaze-switch-legacy",
+      })
+      assert_eq(r_leg2.rc, 0, "second kaze-switch-legacy from materialized ~/.zshrc must succeed: " .. r_leg2.combined)
+      assert_eq(count_occurrences(read_file(sb.home .. "/.zshrc") or "", "kaze-switch-reskin ()"), 1, "preserved helper must not duplicate")
+
+      write_file(sb.log, "")
+      local r_dry = run_cmd(sb, {
+        real_zsh, "-f", "-i", "-c",
+        "source " .. sh_quote(zshrc_src) .. " && kaze-switch-reskin --dry-run",
+      })
+      assert_true(r_dry.rc ~= 0, "kaze-switch-reskin --dry-run must NOT auto-clean dirty mirror")
+      assert_eq(read_file(reskin_repo .. "/config/mimeapps.list"), "dirty-reskin\n", "--dry-run must leave dirty mirror untouched")
+      local dry_log = read_file(sb.log) or ""
+      assert_true(not dry_log:find("STUB:systemctl", 1, true), "--dry-run must not call systemctl")
+      assert_true(not dry_log:find("STUB:hyprctl", 1, true), "--dry-run must not call hyprctl")
+
+      local r_custom = run_cmd(sb, {
+        real_zsh, "-f", "-i", "-c",
+        "source " .. sh_quote(zshrc_src) .. " && kaze-switch-reskin --dir " .. sh_quote(custom_repo),
+      })
+      assert_true(r_custom.rc ~= 0, "explicit --dir must NOT be auto-cleaned")
+      assert_eq(read_file(custom_repo .. "/config/mimeapps.list"), "custom-dirty\n", "explicit --dir changes must be preserved")
+
+      local r_res = run_cmd(sb, {
+        real_zsh, "-f", "-i", "-c",
+        "source " .. sh_quote(zshrc_src) .. " && kaze-switch-reskin",
+      })
+      assert_eq(r_res.rc, 0, "kaze-switch-reskin must clean dirty default mirror and succeed: " .. r_res.combined)
+      assert_eq(read_file(reskin_repo .. "/kaze-shell/target/keep.bin"), "cached-build\n", "cleaning default mirror must preserve gitignored kaze-shell/target/")
+      local res_status, res_rc = popen_read(sh_quote(real_git) .. " -C " .. sh_quote(reskin_repo) .. " status --porcelain")
+      assert_eq(res_rc, 0)
+      assert_eq(res_status, "", "reskin mirror must be clean after switch: " .. res_status)
+
+      write_file(sb.log, "")
+      local r_dry_clean = run_cmd(sb, {
+        real_zsh, "-f", "-i", "-c",
+        "source " .. sh_quote(zshrc_src) .. " && kaze-switch-reskin --dry-run",
+      })
+      assert_eq(r_dry_clean.rc, 0, "kaze-switch-reskin --dry-run on clean mirror exits 0: " .. r_dry_clean.combined)
+      local dry_clean_log = read_file(sb.log) or ""
+      assert_true(not dry_clean_log:find("STUB:systemctl", 1, true), "clean --dry-run must not call systemctl")
+      assert_true(not dry_clean_log:find("STUB:hyprctl", 1, true), "clean --dry-run must not call hyprctl")
     end)
   end)
 

@@ -11,6 +11,17 @@ const ROOT: &str = "org.mpris.MediaPlayer2";
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PATH: &str = "/org/mpris/MediaPlayer2";
+const MAX_TRACK_TEXT_BYTES: usize = 2048;
+const MAX_TRACK_ARTISTS: usize = 32;
+const MAX_ARTIST_BYTES: usize = 256;
+
+fn cap_str(value: &str, max: usize) -> String {
+    if value.len() > max {
+        value[..value.floor_char_boundary(max)].to_owned()
+    } else {
+        value.to_owned()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PlaybackStatus {
@@ -35,12 +46,24 @@ impl Track {
     fn decode(mut metadata: Properties) -> Self {
         let artists = metadata
             .remove("xesam:artist")
-            .and_then(|value| Vec::try_from(value).ok())
-            .unwrap_or_default();
+            .and_then(|value| Vec::<String>::try_from(value).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .take(MAX_TRACK_ARTISTS)
+            .map(|artist| cap_str(&artist, MAX_ARTIST_BYTES))
+            .collect();
         let id = metadata
             .remove("mpris:trackid")
             .and_then(|value| OwnedObjectPath::try_from(value).ok());
-        let text = |name| get::<&str>(&metadata, name).unwrap_or_default().to_owned();
+        let text = |name| {
+            cap_str(
+                get::<&str>(&metadata, name).unwrap_or_default(),
+                MAX_TRACK_TEXT_BYTES,
+            )
+        };
+        let length_us = get::<i64>(&metadata, "mpris:length")
+            .or_else(|| get::<u64>(&metadata, "mpris:length").and_then(|v| i64::try_from(v).ok()))
+            .filter(|length| *length > 0);
         Self {
             id,
             title: text("xesam:title"),
@@ -48,7 +71,7 @@ impl Track {
             artists,
             art_url: text("mpris:artUrl"),
             source_url: text("xesam:url"),
-            length_us: get::<i64>(&metadata, "mpris:length").filter(|length| *length > 0),
+            length_us,
         }
     }
 }
@@ -83,7 +106,8 @@ impl PlayerState {
                 .as_secs_f64();
             position = position.saturating_add((elapsed * 1_000_000.0 * self.rate) as i64);
         }
-        Some(position.clamp(0, self.track.length_us.unwrap_or(i64::MAX)))
+        let max_len = self.track.length_us.map_or(i64::MAX, |len| len.max(0));
+        Some(position.clamp(0, max_len))
     }
 }
 
@@ -187,10 +211,14 @@ impl Player<'_> {
         let flag = |name| get(&properties, name).unwrap_or(false);
         Ok(PlayerState {
             name: self.name.into(),
-            identity: get::<&str>(&root, "Identity").unwrap_or(self.name).into(),
-            desktop_entry: get::<&str>(&root, "DesktopEntry")
-                .unwrap_or_default()
-                .into(),
+            identity: cap_str(
+                get::<&str>(&root, "Identity").unwrap_or(self.name),
+                MAX_ARTIST_BYTES,
+            ),
+            desktop_entry: cap_str(
+                get::<&str>(&root, "DesktopEntry").unwrap_or_default(),
+                MAX_ARTIST_BYTES,
+            ),
             status: match get::<&str>(&properties, "PlaybackStatus") {
                 Some("Playing") => PlaybackStatus::Playing,
                 Some("Paused") => PlaybackStatus::Paused,
@@ -208,7 +236,8 @@ impl Player<'_> {
                 .filter(|n| n.is_finite() && *n != 0.0)
                 .unwrap_or(1.0),
             shuffle: get(&properties, "Shuffle"),
-            loop_status: get::<&str>(&properties, "LoopStatus").map(str::to_owned),
+            loop_status: get::<&str>(&properties, "LoopStatus")
+                .map(|v| cap_str(v, MAX_ARTIST_BYTES)),
             position_us: get::<i64>(&properties, "Position").filter(|position| *position >= 0),
             sampled_at,
         })
@@ -272,5 +301,44 @@ impl Player<'_> {
             PATH,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::zvariant::OwnedValue;
+
+    #[test]
+    fn track_decode_accepts_u64_length_and_position_at_handles_negative_length() {
+        let mut meta = Properties::new();
+        meta.insert("mpris:length".into(), OwnedValue::from(120_000_000u64));
+        let track = Track::decode(meta);
+        assert_eq!(track.length_us, Some(120_000_000));
+
+        let now = Instant::now();
+        let state = PlayerState {
+            name: "org.mpris.MediaPlayer2.test".into(),
+            identity: "Test".into(),
+            desktop_entry: String::new(),
+            status: PlaybackStatus::Playing,
+            track: Track {
+                length_us: Some(-500),
+                ..Track::default()
+            },
+            can_control: true,
+            can_play: true,
+            can_pause: true,
+            can_seek: true,
+            can_go_next: false,
+            can_go_previous: false,
+            volume: Some(1.0),
+            rate: 1.0,
+            shuffle: None,
+            loop_status: None,
+            position_us: Some(500),
+            sampled_at: now,
+        };
+        assert_eq!(state.position_at(now), Some(0));
     }
 }

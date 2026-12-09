@@ -40,6 +40,8 @@ function M.decode(src)
     assert(type(src) == "string", "json.decode expects a string")
     local pos = 1
     local len = #src
+    local depth = 0
+    local MAX_DEPTH = 512
     local parse_val
 
     local function skip_ws()
@@ -57,27 +59,33 @@ function M.decode(src)
         pos = pos + 1
         local out = {}
         while pos <= len do
-            local c = src:sub(pos, pos)
-            if c == '"' then
+            local b = src:byte(pos)
+            if b == 34 then
                 pos = pos + 1
                 return table.concat(out)
-            elseif c == "\\" then
+            elseif b == 92 then
                 pos = pos + 1
                 local e = src:sub(pos, pos)
                 if e == "u" then
                     local hex4 = src:sub(pos + 1, pos + 4)
-                    local cp = (#hex4 == 4) and tonumber(hex4, 16) or nil
+                    local cp = hex4:match("^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$") and tonumber(hex4, 16) or nil
                     if not cp then
                         error("invalid unicode escape in JSON at " .. pos, 0)
                     end
                     pos = pos + 5
-                    if cp >= 0xD800 and cp <= 0xDBFF and src:sub(pos, pos + 1) == "\\u" then
-                        local low_hex = src:sub(pos + 2, pos + 5)
-                        local low_cp = (#low_hex == 4) and tonumber(low_hex, 16) or nil
-                        if low_cp and low_cp >= 0xDC00 and low_cp <= 0xDFFF then
-                            cp = 0x10000 + (cp - 0xD800) * 0x400 + (low_cp - 0xDC00)
-                            pos = pos + 6
+                    if cp >= 0xD800 and cp <= 0xDBFF then
+                        if src:sub(pos, pos + 1) ~= "\\u" then
+                            error("unpaired high surrogate in JSON string at " .. pos, 0)
                         end
+                        local low_hex = src:sub(pos + 2, pos + 5)
+                        local low_cp = low_hex:match("^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$") and tonumber(low_hex, 16) or nil
+                        if not low_cp or low_cp < 0xDC00 or low_cp > 0xDFFF then
+                            error("invalid low surrogate in JSON string at " .. pos, 0)
+                        end
+                        cp = 0x10000 + (cp - 0xD800) * 0x400 + (low_cp - 0xDC00)
+                        pos = pos + 6
+                    elseif cp >= 0xDC00 and cp <= 0xDFFF then
+                        error("unpaired low surrogate in JSON string at " .. pos, 0)
                     end
                     out[#out + 1] = utf8_from_codepoint(cp)
                 elseif ESCAPES[e] then
@@ -86,8 +94,10 @@ function M.decode(src)
                 else
                     error("invalid escape in JSON string at " .. pos, 0)
                 end
+            elseif b < 32 then
+                error("unescaped control character in JSON string at " .. pos, 0)
             else
-                out[#out + 1] = c
+                out[#out + 1] = src:sub(pos, pos)
                 pos = pos + 1
             end
         end
@@ -95,21 +105,88 @@ function M.decode(src)
     end
 
     local function parse_num()
-        local s = src:sub(pos):match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*")
-        local n = s and tonumber(s) or nil
-        if not n then
+        local p = pos
+        if src:byte(p) == 45 then
+            p = p + 1
+        end
+        local d = src:byte(p)
+        if not d or d < 48 or d > 57 then
             error("invalid JSON number at " .. pos, 0)
         end
-        pos = pos + #s
+        if d == 48 then
+            p = p + 1
+            local nxt = src:byte(p)
+            if nxt and nxt >= 48 and nxt <= 57 then
+                error("invalid JSON number at " .. pos, 0)
+            end
+        else
+            p = p + 1
+            while p <= len do
+                local b = src:byte(p)
+                if b >= 48 and b <= 57 then
+                    p = p + 1
+                else
+                    break
+                end
+            end
+        end
+        if src:byte(p) == 46 then
+            p = p + 1
+            local fd = src:byte(p)
+            if not fd or fd < 48 or fd > 57 then
+                error("invalid JSON number at " .. pos, 0)
+            end
+            p = p + 1
+            while p <= len do
+                local b = src:byte(p)
+                if b >= 48 and b <= 57 then
+                    p = p + 1
+                else
+                    break
+                end
+            end
+        end
+        local eb = src:byte(p)
+        if eb == 101 or eb == 69 then
+            p = p + 1
+            local sb = src:byte(p)
+            if sb == 43 or sb == 45 then
+                p = p + 1
+            end
+            local ed = src:byte(p)
+            if not ed or ed < 48 or ed > 57 then
+                error("invalid JSON number at " .. pos, 0)
+            end
+            p = p + 1
+            while p <= len do
+                local b = src:byte(p)
+                if b >= 48 and b <= 57 then
+                    p = p + 1
+                else
+                    break
+                end
+            end
+        end
+        local s = src:sub(pos, p - 1)
+        local n = tonumber(s)
+        if not n or n ~= n or n == math.huge or n == -math.huge then
+            error("invalid JSON number at " .. pos, 0)
+        end
+        pos = p
         return n
     end
 
     local function parse_arr()
+        depth = depth + 1
+        if depth > MAX_DEPTH then
+            error("JSON nesting depth exceeded", 0)
+        end
         pos = pos + 1
         local arr = {}
         skip_ws()
         if src:sub(pos, pos) == "]" then
             pos = pos + 1
+            depth = depth - 1
             return arr
         end
         while true do
@@ -120,6 +197,7 @@ function M.decode(src)
                 pos = pos + 1
             elseif c == "]" then
                 pos = pos + 1
+                depth = depth - 1
                 return arr
             else
                 error("expected ',' or ']' in JSON array at " .. pos, 0)
@@ -128,11 +206,16 @@ function M.decode(src)
     end
 
     local function parse_obj()
+        depth = depth + 1
+        if depth > MAX_DEPTH then
+            error("JSON nesting depth exceeded", 0)
+        end
         pos = pos + 1
         local obj = {}
         skip_ws()
         if src:sub(pos, pos) == "}" then
             pos = pos + 1
+            depth = depth - 1
             return obj
         end
         while true do
@@ -153,6 +236,7 @@ function M.decode(src)
                 pos = pos + 1
             elseif c == "}" then
                 pos = pos + 1
+                depth = depth - 1
                 return obj
             else
                 error("expected ',' or '}' in JSON object at " .. pos, 0)
@@ -193,7 +277,7 @@ function M.decode(src)
 end
 
 local function escape_str(s)
-    local out = s:gsub('[\\"\b\f\n\r\t%z\1-\31]', function(c)
+    local out = s:gsub('[\\"\b\f\n\r\t\0-\31]', function(c)
         local b = c:byte(1)
         if c == '"' then return '\\"'
         elseif c == "\\" then return "\\\\"
@@ -221,7 +305,7 @@ local function is_array(tbl)
     return count > 0 and count == max_i, count
 end
 
-local function encode_val(v, indent, level)
+local function encode_val(v, indent, level, seen)
     local t = type(v)
     if v == nil then
         return "null"
@@ -235,23 +319,30 @@ local function encode_val(v, indent, level)
     elseif t == "string" then
         return escape_str(v)
     elseif t == "table" then
+        if seen[v] then
+            error("json.encode cannot serialize cyclic table", 0)
+        end
+        seen[v] = true
         local arr, n = is_array(v)
         if arr then
             local parts = {}
             for i = 1, n do
-                parts[i] = encode_val(v[i], indent, level + 1)
+                parts[i] = encode_val(v[i], indent, level + 1, seen)
             end
+            seen[v] = nil
             return "[" .. table.concat(parts, ",") .. "]"
         end
         local keys = {}
         for k in pairs(v) do
             if type(k) ~= "string" then
+                seen[v] = nil
                 error("json.encode object keys must be strings", 0)
             end
             keys[#keys + 1] = k
         end
         table.sort(keys)
         if #keys == 0 then
+            seen[v] = nil
             return "{}"
         end
         local pad = indent and string.rep(" ", indent * (level + 1)) or ""
@@ -261,8 +352,9 @@ local function encode_val(v, indent, level)
         local parts = {}
         for i = 1, #keys do
             local k = keys[i]
-            parts[i] = pad .. escape_str(k) .. colon .. encode_val(v[k], indent, level + 1)
+            parts[i] = pad .. escape_str(k) .. colon .. encode_val(v[k], indent, level + 1, seen)
         end
+        seen[v] = nil
         if indent then
             return "{\n" .. table.concat(parts, sep) .. "\n" .. close_pad .. "}"
         end
@@ -272,8 +364,19 @@ local function encode_val(v, indent, level)
 end
 
 function M.encode(v, opts)
-    local indent = type(opts) == "table" and opts.indent or 2
-    return encode_val(v, indent, 0)
+    local indent = 2
+    if type(opts) == "table" and opts.indent ~= nil then
+        if opts.indent == false then
+            indent = false
+        elseif opts.indent == true then
+            indent = 2
+        elseif type(opts.indent) == "number" and opts.indent == opts.indent and opts.indent >= 0 and opts.indent < math.huge then
+            indent = math.floor(opts.indent)
+        else
+            error("json.encode invalid indent option", 0)
+        end
+    end
+    return encode_val(v, indent, 0, {})
 end
 
 return M

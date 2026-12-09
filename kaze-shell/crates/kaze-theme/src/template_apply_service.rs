@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kaze_core::core::{deferred_call::DeferredCall, log::Logger};
-use kaze_core::util::file_utils::config_dir;
+use kaze_core::util::file_utils::{config_dir, read_regular_file_bounded};
 use toml::{Table, Value};
 
 use crate::community_templates::{
@@ -954,7 +954,10 @@ fn run_undo(
 }
 
 fn load_table(path: &Path) -> io::Result<Table> {
-    fs::read_to_string(path)?.parse().map_err(io::Error::other)
+    let bytes = read_regular_file_bounded(path, 4 * 1024 * 1024, false)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    text.parse().map_err(io::Error::other)
 }
 
 fn optional_strings(table: &mut Table, fields: &[(&str, &str)]) {

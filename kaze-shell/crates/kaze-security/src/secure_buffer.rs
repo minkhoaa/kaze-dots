@@ -82,6 +82,27 @@ impl SecureBuffer {
         buffer
     }
 
+    pub fn zeroize_vec(secret: &mut Vec<u8>) {
+        secret.clear();
+        for slot in secret.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn zeroize_string(secret: &mut String) {
+        let vec = unsafe { secret.as_mut_vec() };
+        Self::zeroize_vec(vec);
+    }
+
+    pub fn from_string(mut secret: String) -> Self {
+        let buffer = Self::from_bytes(secret.as_bytes());
+        Self::zeroize_string(&mut secret);
+        buffer
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }
@@ -228,5 +249,17 @@ mod tests {
         let copy = SecureKey::from_bytes(key_a.bytes()).expect("copy key");
         assert!(key_a.constant_time_eq(&copy));
         assert_eq!(format!("{key_a:?}"), "SecureKey([REDACTED; 32 bytes])");
+    }
+
+    #[test]
+    fn secure_buffer_from_string_copies_and_redacts() {
+        let mut raw = String::with_capacity(32);
+        raw.push_str("s3cr3t!-trailing-bytes");
+        raw.truncate(7);
+        let buf = SecureBuffer::from_string(raw);
+        assert_eq!(buf.bytes(), b"s3cr3t!");
+        let debug = format!("{buf:?}");
+        assert!(debug.contains("REDACTED"));
+        assert!(!debug.contains("s3cr3t"));
     }
 }

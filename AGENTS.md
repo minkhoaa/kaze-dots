@@ -13,6 +13,7 @@ The [session target](config/systemd/user/kaze-session.target) starts [kaze-shell
 - Never modify, reload, restart or kill the live host compositor or shell. Never use `pkill -f`.
 - No host `sudo`, package changes or writes to `/etc` or `/usr`. Never apply to host dotfiles without an explicit request.
 - Preserve user overrides on apply, reapply and rollback. Keep generated theme and display state separate from repository files.
+- Install compiled binaries (`kaze-shell`, `kaze-dmenu`, `kaze-pam-helper`), CLI tools (`bin/kaze-*`), and managed configs directly as regular files/directories in `$HOME` and XDG directories; avoid unnecessary symlinks pointing back into git checkouts so runtime writes (such as `mimeapps.list`), shell edits (`~/.zshrc`), rebuilds, or branch switches never dirty a checkout or break `bootstrap.sh`.
 - Do not write comments in code (inline, block or doc comments); only keep required interpreter shebangs.
 - Do not use icons, emojis or decorative/non-ASCII symbols (Nerd Font glyphs, arrows, bullets or box-drawing characters) when writing code; use plain ASCII.
 
@@ -56,6 +57,19 @@ For Rust changes, run the workspace gates locally; VM tests do not run in CI:
 For runtime, UI or resource changes, run `tests/vm/verify-kaze-shell.sh` from the repository root.
 Use only the disposable Arch KVM overlay described in the [verification guide](tests/AGENTS.md).
 Report the checks run, any failures and any unmeasured budgets separately.
+
+### Fast config switching for testing
+
+Support fast switching between `reskin`, `legacy-noctalia`, and local checkouts via the Zsh helpers in [zshrc](config/zsh/zshrc):
+
+- `kaze-switch-reskin`: switches to branch `reskin` in mirror dir `$HOME/kaze-dots-reskin` (`--profile full --style omarchy-rail --fast --no-reload`), stops `kaze-noctalia.service`, restarts `kaze-shell.service`, and reloads Hyprland.
+- `kaze-switch-legacy`: switches to branch `legacy-noctalia` in mirror dir `$HOME/kaze-dots-legacy` (`--profile full --style omarchy-rail --yes`), stops `kaze-shell.service`, restarts `kaze-noctalia.service`, and reloads Hyprland.
+- `kaze-fast-install [repo]`: runs `scripts/install.sh --fast` from the given checkout (defaulting to `$PWD`, `$HOME/Projects/kaze-dots`, or `$HOME/kaze-dots-reskin`).
+
+Rules when testing or editing deployment/shell switch flows:
+- Install the binary suite (`kaze-shell`, `kaze-dmenu`, `kaze-pam-helper`, `bin/kaze-*`) and managed dotfiles directly as regular files via atomic copy in [apply.sh](scripts/apply.sh), not symlinks back into git checkouts (only keep the internal `~/.config/foot/themes/kaze-shell` symlink when `XDG_CONFIG_HOME != ~/.config`).
+- Prevent `bootstrap.sh: target '...' has uncommitted local changes; commit/stash or pick another --dir.` by avoiding repo-pointing symlinks, auto-cleaning only the dedicated default mirror dirs (`$HOME/kaze-dots-reskin`, `$HOME/kaze-dots-legacy`; never `$HOME/Projects/kaze-dots` or an explicit `--dir`), materializing write-through symlinks after legacy switches, and keeping the switch helpers available in `~/.zshrc`.
+- Verify `zsh -n config/zsh/zshrc` and sandboxed apply/reapply/rollback/switch tests whenever changing installer, apply, or Zsh switch logic; never execute host switch/reload helpers unless the user explicitly asks to apply or switch on the live host.
 
 ## Maintaining the guides
 

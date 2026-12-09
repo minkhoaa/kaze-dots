@@ -44,8 +44,11 @@ impl Overview {
     }
 
     pub fn select_next(&mut self) {
-        if !self.windows.is_empty() {
-            self.selected = (self.selected + 1) % self.windows.len();
+        if self.windows.is_empty() {
+            self.selected = 0;
+        } else {
+            let cur = self.selected.min(self.windows.len() - 1);
+            self.selected = (cur + 1) % self.windows.len();
         }
     }
 
@@ -219,12 +222,18 @@ impl Overview {
             return None;
         }
         let columns = self.columns.max(1);
+        self.selected = self.selected.min(filtered.len() - 1);
         match key {
             "Left" | "ArrowLeft" => self.selected = self.selected.saturating_sub(1),
-            "Right" | "ArrowRight" => self.selected = (self.selected + 1).min(filtered.len() - 1),
+            "Right" | "ArrowRight" => {
+                self.selected = self.selected.saturating_add(1).min(filtered.len() - 1)
+            }
             "Up" | "ArrowUp" => self.selected = self.selected.saturating_sub(columns),
             "Down" | "ArrowDown" => {
-                self.selected = (self.selected + columns).min(filtered.len() - 1)
+                self.selected = self
+                    .selected
+                    .saturating_add(columns)
+                    .min(filtered.len() - 1)
             }
             "Enter" | "Return" | "KP_Enter" => {
                 self.selected = self.selected.min(filtered.len() - 1);
@@ -258,7 +267,8 @@ impl Overview {
             "Tab" => {
                 let win_count = filtered[self.selected].windows.len();
                 if win_count > 0 {
-                    *focused_window = Some(focused_window.map_or(0, |i| (i + 1) % win_count));
+                    *focused_window =
+                        Some(focused_window.map_or(0, |i| (i.min(win_count - 1) + 1) % win_count));
                 } else {
                     *focused_window = None;
                 }
@@ -267,10 +277,13 @@ impl Overview {
             "ISO_Left_Tab" => {
                 let win_count = filtered[self.selected].windows.len();
                 if win_count > 0 {
-                    *focused_window = Some(
-                        focused_window
-                            .map_or(win_count - 1, |i| i.checked_sub(1).unwrap_or(win_count - 1)),
-                    );
+                    *focused_window = Some(focused_window.map_or(win_count - 1, |i| {
+                        if i == 0 || i >= win_count {
+                            win_count - 1
+                        } else {
+                            i - 1
+                        }
+                    }));
                 } else {
                     *focused_window = None;
                 }
@@ -386,6 +399,7 @@ impl Default for OverviewLauncherCapture {
 impl OverviewLauncherCapture {
     pub fn reset(&mut self) {
         self.search_input.set_value("");
+        self.search_input.set_preedit("");
         self.preedit.clear();
         self.focused_window = None;
     }
@@ -408,6 +422,7 @@ impl OverviewLauncherCapture {
             }
             InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
                 self.preedit.clear();
+                self.search_input.set_preedit("");
                 if self.enabled {
                     let mut combined = self.search_input.value().to_owned();
                     combined.push_str(text);
@@ -415,9 +430,14 @@ impl OverviewLauncherCapture {
                 }
                 self.search_input.enabled = true;
                 self.search_input.focus(true, 0);
-                let res =
-                    self.search_input
-                        .handle_key(TextKey::Text(text), TextModifiers::default(), 0);
+                let text_key = if matches!(event, InputEvent::TextInput(TextEvent::Paste(_))) {
+                    TextKey::Paste(text)
+                } else {
+                    TextKey::Text(text)
+                };
+                let res = self
+                    .search_input
+                    .handle_key(text_key, TextModifiers::default(), 0);
                 if res.changed {
                     overview.selected = 0;
                     self.focused_window = None;
@@ -433,6 +453,9 @@ impl OverviewLauncherCapture {
                 };
                 match key.as_str() {
                     "BackSpace" | "Backspace" => {
+                        self.preedit.clear();
+                        self.search_input.set_preedit("");
+                        self.search_input.enabled = true;
                         self.search_input.focus(true, 0);
                         let res = self.search_input.handle_key(TextKey::Backspace, mods, 0);
                         if res.changed {
@@ -442,6 +465,9 @@ impl OverviewLauncherCapture {
                         OverviewCaptureOutcome::Filtered
                     }
                     "Delete" => {
+                        self.preedit.clear();
+                        self.search_input.set_preedit("");
+                        self.search_input.enabled = true;
                         self.search_input.focus(true, 0);
                         let res = self.search_input.handle_key(TextKey::Delete, mods, 0);
                         if res.changed {
@@ -451,13 +477,17 @@ impl OverviewLauncherCapture {
                         OverviewCaptureOutcome::Filtered
                     }
                     "u" | "U" if modifiers.control => {
+                        self.preedit.clear();
+                        self.search_input.set_preedit("");
                         self.search_input.set_value("");
                         overview.selected = 0;
                         self.focused_window = None;
                         OverviewCaptureOutcome::Filtered
                     }
                     "Escape" => {
-                        if !self.search_input.value().is_empty() {
+                        if !self.search_input.value().is_empty() || !self.preedit.is_empty() {
+                            self.preedit.clear();
+                            self.search_input.set_preedit("");
                             self.search_input.set_value("");
                             overview.selected = 0;
                             self.focused_window = None;
@@ -467,8 +497,13 @@ impl OverviewLauncherCapture {
                         }
                     }
                     _ => {
+                        let effective_key = if key == "Tab" && modifiers.shift {
+                            "ISO_Left_Tab"
+                        } else {
+                            key.as_str()
+                        };
                         if let Some(action) = overview.handle_key_with_window_focus(
-                            key,
+                            effective_key,
                             workspaces,
                             self.search_input.value(),
                             &mut self.focused_window,
@@ -487,17 +522,24 @@ impl OverviewLauncherCapture {
 
 fn workspace_at(point: Point, bounds: Rect, columns: usize, count: usize) -> Option<usize> {
     if count == 0
-        || point.x < bounds.x
-        || point.y < bounds.y
-        || point.x >= bounds.x + bounds.width
-        || point.y >= bounds.y + bounds.height
+        || !(bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && bounds.width > 0.0
+            && bounds.height > 0.0
+            && point.x >= bounds.x
+            && point.y >= bounds.y
+            && point.x < bounds.x + bounds.width
+            && point.y < bounds.y + bounds.height)
     {
         return None;
     }
     let columns = columns.max(1);
     let rows = count.div_ceil(columns).max(1);
-    let column = ((point.x - bounds.x) / (bounds.width / columns as f32)) as usize;
-    let row = ((point.y - bounds.y) / (bounds.height / rows as f32)) as usize;
+    let column =
+        (((point.x - bounds.x) / (bounds.width / columns as f32)) as usize).min(columns - 1);
+    let row = (((point.y - bounds.y) / (bounds.height / rows as f32)) as usize).min(rows - 1);
     let index = row.saturating_mul(columns).saturating_add(column);
     (index < count).then_some(index)
 }
@@ -640,5 +682,178 @@ mod tests {
             &workspaces,
         );
         assert_eq!(out2, OverviewCaptureOutcome::LaunchQuery("terms".into()));
+    }
+
+    #[test]
+    fn workspace_at_clamps_right_edge_and_rejects_nan_and_capture_clears_preedit() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        assert_eq!(
+            super::workspace_at(
+                Point {
+                    x: 99.99999,
+                    y: 10.0
+                },
+                bounds,
+                3,
+                6
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            super::workspace_at(
+                Point {
+                    x: f32::NAN,
+                    y: 10.0
+                },
+                bounds,
+                3,
+                6
+            ),
+            None
+        );
+
+        let workspaces = vec![OverviewWorkspace {
+            id: 1,
+            name: "One".into(),
+            active: true,
+            urgent: false,
+            windows: vec![
+                OverviewWindow {
+                    id: "w1".into(),
+                    title: "A".into(),
+                    workspace: 1,
+                },
+                OverviewWindow {
+                    id: "w2".into(),
+                    title: "B".into(),
+                    workspace: 1,
+                },
+            ],
+        }];
+        let mut overview = Overview {
+            columns: 2,
+            ..Overview::default()
+        };
+        let mut focused = Some(4);
+        let _ =
+            overview.handle_key_with_window_focus("ISO_Left_Tab", &workspaces, "", &mut focused);
+        assert_eq!(focused, Some(1));
+
+        let mut capture = OverviewLauncherCapture::default();
+        let _ = capture.handle_input(
+            &mut overview,
+            &InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit("ja".into())),
+            &workspaces,
+        );
+        assert_eq!(capture.preedit, "ja");
+        assert_eq!(
+            capture.handle_input(
+                &mut overview,
+                &InputEvent::KeyPress {
+                    key: "Escape".into(),
+                    modifiers: kaze_ui::input::Modifiers::default(),
+                },
+                &workspaces,
+            ),
+            OverviewCaptureOutcome::Filtered
+        );
+        assert!(capture.preedit.is_empty());
+
+        let _ = capture.handle_input(
+            &mut overview,
+            &InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit("ka".into())),
+            &workspaces,
+        );
+        let _ = capture.handle_input(
+            &mut overview,
+            &InputEvent::KeyPress {
+                key: "u".into(),
+                modifiers: kaze_ui::input::Modifiers {
+                    control: true,
+                    ..kaze_ui::input::Modifiers::default()
+                },
+            },
+            &workspaces,
+        );
+        assert!(capture.preedit.is_empty());
+
+        let _ = capture.handle_input(
+            &mut overview,
+            &InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit("za".into())),
+            &workspaces,
+        );
+        let _ = capture.handle_input(
+            &mut overview,
+            &InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("z".into())),
+            &workspaces,
+        );
+        assert!(capture.preedit.is_empty());
+        assert_eq!(capture.query(), "z");
+
+        assert_eq!(
+            super::workspace_at(
+                Point { x: 10.0, y: 10.0 },
+                Rect {
+                    width: f32::INFINITY,
+                    ..bounds
+                },
+                3,
+                6,
+            ),
+            None
+        );
+
+        let mut win_overview = Overview {
+            windows: vec![
+                OverviewWindow {
+                    id: "w1".into(),
+                    title: "A".into(),
+                    workspace: 1,
+                },
+                OverviewWindow {
+                    id: "w2".into(),
+                    title: "B".into(),
+                    workspace: 1,
+                },
+            ],
+            selected: usize::MAX,
+            columns: 2,
+        };
+        win_overview.select_next();
+        assert_eq!(win_overview.selected, 0);
+
+        let two_ws = vec![
+            workspaces[0].clone(),
+            OverviewWorkspace {
+                id: 2,
+                name: "Two".into(),
+                active: false,
+                urgent: false,
+                windows: Vec::new(),
+            },
+        ];
+        overview.selected = 10;
+        let _ = overview.handle_key("ArrowLeft", &two_ws, "");
+        assert_eq!(overview.selected, 0);
+
+        capture.reset();
+        capture.focused_window = Some(0);
+        let _ = capture.handle_input(
+            &mut overview,
+            &InputEvent::KeyPress {
+                key: "Tab".into(),
+                modifiers: kaze_ui::input::Modifiers {
+                    shift: true,
+                    ..kaze_ui::input::Modifiers::default()
+                },
+            },
+            &two_ws,
+        );
+        assert_eq!(capture.focused_window, Some(1));
     }
 }

@@ -1031,3 +1031,79 @@ fn ical_rrule_exdate_and_rescheduled_recurrence_id_edge_cases() -> TestResult {
     assert_eq!(events[2].start, 1710151200);
     Ok(())
 }
+
+#[test]
+fn custom_vtimezone_and_pathological_rrules_and_vdir_fifo_safety() -> TestResult {
+    let custom_tz_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Custom/Plus0530\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:tz-custom\r\nSUMMARY:Custom Zone\r\nDTSTART;TZID=Custom/Plus0530:20240308T100000\r\nDTEND;TZID=Custom/Plus0530:20240308T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let tz_events = parse_ical_events(custom_tz_ics, WINDOW, &mut ParseControl::default())?;
+    assert_eq!(tz_events.len(), 1);
+    assert_eq!(tz_events[0].start, 1709872200);
+    assert_eq!(tz_events[0].end, 1709875800);
+
+    let secondly_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:sec\r\nSUMMARY:Too Fast\r\nDTSTART:19700101T000000Z\r\nRRULE:FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let t0 = Instant::now();
+    let sec_events = parse_ical_events(secondly_ics, WINDOW, &mut ParseControl::default())?;
+    assert!(sec_events.is_empty());
+    assert!(t0.elapsed() < Duration::from_millis(250));
+
+    let zero_interval_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:zero\r\nDTSTART:20240308T100000Z\r\nRRULE:FREQ=DAILY;INTERVAL=0\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let zero_res = parse_ical_events(zero_interval_ics, WINDOW, &mut ParseControl::default());
+    assert!(matches!(zero_res, Ok(_) | Err(ParseError::InvalidCalendar)));
+
+    let impossible_minutely_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:imp\r\nDTSTART:19700101T000000Z\r\nRRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=30;COUNT=100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let t1 = Instant::now();
+    let imp_res = parse_ical_events(
+        impossible_minutely_ics,
+        WINDOW,
+        &mut ParseControl::default(),
+    );
+    assert_eq!(imp_res, Err(ParseError::WorkBudgetExceeded));
+    assert!(t1.elapsed() < Duration::from_secs(2));
+
+    let dir = tempfile::tempdir()?;
+    let col = dir.path().join("fifo_cal");
+    fs::create_dir(&col)?;
+    let fifo_display = col.join("displayname");
+    let c_display = std::ffi::CString::new(fifo_display.to_string_lossy().as_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(c_display.as_ptr(), 0o600) }, 0);
+    let fifo_ics = col.join("trap.ics");
+    let c_ics = std::ffi::CString::new(fifo_ics.to_string_lossy().as_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(c_ics.as_ptr(), 0o600) }, 0);
+    fs::write(
+        col.join("real.ics"),
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ok\r\nDTSTART:20240308T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    )?;
+    let collections = kaze_calendar::vdir_reader::discover(dir.path(), 2)?;
+    assert_eq!(collections.len(), 1);
+    let mut rem = 100;
+    let loaded = kaze_calendar::vdir_reader::load_events(&collections[0], WINDOW, &mut rem, None)?;
+    assert_eq!(loaded.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn ical_custom_vtimezone_exdate_and_cumulative_rrule_init_dos_budget() -> TestResult {
+    let tz_exdate_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Custom/Plus0530\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:tz-exdate\r\nSUMMARY:Custom Recurring\r\nDTSTART;TZID=Custom/Plus0530:20240308T100000\r\nDTEND;TZID=Custom/Plus0530:20240308T110000\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEXDATE;TZID=Custom/Plus0530:20240309T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let mut events = parse_ical_events(tz_exdate_ics, WINDOW, &mut ParseControl::default())?;
+    events.sort_by_key(|e| e.start);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].start, 1709872200);
+    assert_eq!(events[1].start, 1710045000);
+
+    let negative_rdate_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:neg-rdate\r\nSUMMARY:Period\r\nDTSTART:20240308T100000Z\r\nRDATE;VALUE=PERIOD:20240309T100000Z/-PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let rdate_events = parse_ical_events(negative_rdate_ics, WINDOW, &mut ParseControl::default())?;
+    assert!(rdate_events.iter().all(|e| e.end >= e.start));
+
+    let mut flood = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+    for idx in 0..2000 {
+        flood.push_str(&format!(
+            "BEGIN:VEVENT\r\nUID:f{idx}\r\nSUMMARY:Flood\r\nDTSTART:20200101T000000Z\r\nRRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=30;UNTIL=20240310T000000Z\r\nEND:VEVENT\r\n"
+        ));
+    }
+    flood.push_str("END:VCALENDAR\r\n");
+    let start = Instant::now();
+    let res = parse_ical_events(&flood, WINDOW, &mut ParseControl::default());
+    assert_eq!(res, Err(ParseError::WorkBudgetExceeded));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    Ok(())
+}

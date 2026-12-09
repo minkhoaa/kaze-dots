@@ -144,6 +144,7 @@ pub struct RgbaTexEntry {
     pub offset_y: i32,
     pub bytes: usize,
     pub last_used: u64,
+    pub linear: bool,
 }
 
 pub fn texture_fingerprint(texture: &Texture) -> u64 {
@@ -237,25 +238,27 @@ impl GpuResourceCache {
         let mut tex: GLuint = 0;
         unsafe {
             (gl.gen_textures)(1, &mut tex);
-            (gl.bind_texture)(GL_TEXTURE_2D, tex);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
-            let zeros = vec![0u8; (ALPHA_ATLAS_SIZE as usize) * (ALPHA_ATLAS_SIZE as usize)];
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_ALPHA as GLint,
-                ALPHA_ATLAS_SIZE as GLsizei,
-                ALPHA_ATLAS_SIZE as GLsizei,
-                0,
-                GL_ALPHA,
-                GL_UNSIGNED_BYTE,
-                zeros.as_ptr().cast::<c_void>(),
-            );
-            (gl.bind_texture)(GL_TEXTURE_2D, 0);
+            if tex != 0 {
+                (gl.bind_texture)(GL_TEXTURE_2D, tex);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+                let zeros = vec![0u8; (ALPHA_ATLAS_SIZE as usize) * (ALPHA_ATLAS_SIZE as usize)];
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_ALPHA as GLint,
+                    ALPHA_ATLAS_SIZE as GLsizei,
+                    ALPHA_ATLAS_SIZE as GLsizei,
+                    0,
+                    GL_ALPHA,
+                    GL_UNSIGNED_BYTE,
+                    zeros.as_ptr().cast::<c_void>(),
+                );
+                (gl.bind_texture)(GL_TEXTURE_2D, 0);
+            }
         }
         Self {
             alpha_tex: tex,
@@ -304,7 +307,8 @@ impl GpuResourceCache {
         offset_y: i32,
         pixels: &[u8],
     ) -> Option<AlphaEntry> {
-        if w == 0
+        if self.alpha_tex == 0
+            || w == 0
             || h == 0
             || w.saturating_add(2) > ALPHA_ATLAS_SIZE
             || h.saturating_add(2) > ALPHA_ATLAS_SIZE
@@ -375,7 +379,7 @@ impl GpuResourceCache {
         linear: bool,
     ) -> Option<GLuint> {
         let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        if w == 0 || h == 0 || pixels.len() < need {
+        if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 || pixels.len() < need {
             return None;
         }
         self.tick = self.tick.wrapping_add(1);
@@ -383,6 +387,16 @@ impl GpuResourceCache {
         if let Some(entry) = self.rgba_entries.get_mut(&fingerprint) {
             if entry.width == w && entry.height == h {
                 entry.last_used = now;
+                if entry.linear != linear {
+                    let filter = if linear { GL_LINEAR } else { GL_NEAREST };
+                    unsafe {
+                        (gl.bind_texture)(GL_TEXTURE_2D, entry.tex);
+                        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                        (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                    }
+                    entry.linear = linear;
+                }
                 return Some(entry.tex);
             }
         }
@@ -409,6 +423,9 @@ impl GpuResourceCache {
         let filter = if linear { GL_LINEAR } else { GL_NEAREST };
         unsafe {
             (gl.gen_textures)(1, &mut tex);
+            if tex == 0 {
+                return None;
+            }
             (gl.bind_texture)(GL_TEXTURE_2D, tex);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
@@ -428,9 +445,6 @@ impl GpuResourceCache {
             );
             (gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
-        if tex == 0 {
-            return None;
-        }
         if let Some(prev) = self.rgba_entries.insert(
             fingerprint,
             RgbaTexEntry {
@@ -441,6 +455,7 @@ impl GpuResourceCache {
                 offset_y,
                 bytes: need,
                 last_used: now,
+                linear,
             },
         ) {
             self.rgba_bytes = self.rgba_bytes.saturating_sub(prev.bytes);
@@ -452,10 +467,18 @@ impl GpuResourceCache {
         Some(tex)
     }
 
-    pub fn get_rgba_entry(&self, fingerprint: u64) -> Option<(GLuint, u32, u32, i32, i32)> {
-        self.rgba_entries
-            .get(&fingerprint)
-            .map(|e| (e.tex, e.width, e.height, e.offset_x, e.offset_y))
+    pub fn get_rgba_entry(&mut self, fingerprint: u64) -> Option<(GLuint, u32, u32, i32, i32)> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let entry = self.rgba_entries.get_mut(&fingerprint)?;
+        entry.last_used = now;
+        Some((
+            entry.tex,
+            entry.width,
+            entry.height,
+            entry.offset_x,
+            entry.offset_y,
+        ))
     }
 
     pub fn stats(&self) -> AtlasStats {
@@ -582,5 +605,72 @@ mod tests {
             texture_fingerprint(&green128),
             texture_fingerprint(&blue128)
         );
+    }
+
+    #[test]
+    fn context_loss_gen_textures_zero_never_uploads_to_texture_zero() {
+        let _guard = super::super::loader::mock::TEST_GL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::super::loader::mock::reset(true);
+        let gl = super::super::loader::mock::api();
+        let mut cache = GpuResourceCache::new(&gl);
+        assert_eq!(cache.alpha_texture(), 0);
+        assert_eq!(super::super::loader::mock::tex0_uploads(), 0);
+
+        let key = AlphaEntryKey::Icon(IconAtlasKey {
+            name: "close".to_owned(),
+            size_q: 1024,
+            scale_q: 64,
+            rect_w_q: 1024,
+            rect_h_q: 1024,
+        });
+        assert!(cache
+            .insert_alpha(&gl, key, 4, 4, 0, 0, &[255; 16])
+            .is_none());
+        assert!(cache
+            .get_or_upload_rgba(&gl, 77, 4, 4, 0, 0, &[255; 64], true)
+            .is_none());
+        assert_eq!(super::super::loader::mock::tex0_uploads(), 0);
+        cache.destroy(&gl);
+    }
+
+    #[test]
+    fn get_rgba_entry_promotes_lru_recency_so_hot_entry_survives_eviction() {
+        let _guard = super::super::loader::mock::TEST_GL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::super::loader::mock::reset(false);
+        let gl = super::super::loader::mock::api();
+        let mut cache = GpuResourceCache::new(&gl);
+        let tile = vec![255u8; 1024 * 1024 * 4];
+        let t1 = cache
+            .get_or_upload_rgba(&gl, 1, 1024, 1024, 0, 0, &tile, false)
+            .expect("t1");
+        let t2 = cache
+            .get_or_upload_rgba(&gl, 2, 1024, 1024, 0, 0, &tile, false)
+            .expect("t2");
+        assert!(cache.get_rgba_entry(1).is_some());
+        let t3 = cache
+            .get_or_upload_rgba(&gl, 3, 1024, 1024, 0, 0, &tile, false)
+            .expect("t3");
+        assert_eq!(cache.get_rgba_entry(1).map(|e| e.0), Some(t1));
+        assert!(cache.get_rgba_entry(2).is_none());
+        assert_eq!(cache.get_rgba_entry(3).map(|e| e.0), Some(t3));
+        assert!(super::super::loader::mock::deleted_textures() >= 1);
+        assert_eq!(
+            super::super::loader::mock::last_filters(),
+            (GL_NEAREST, GL_NEAREST)
+        );
+        let t1_linear = cache
+            .get_or_upload_rgba(&gl, 1, 1024, 1024, 0, 0, &tile, true)
+            .expect("t1 linear hit");
+        assert_eq!(t1_linear, t1);
+        assert_eq!(
+            super::super::loader::mock::last_filters(),
+            (GL_LINEAR, GL_LINEAR)
+        );
+        let _ = t2;
+        cache.destroy(&gl);
     }
 }

@@ -14,7 +14,11 @@ local last_added_at = nil
 hl.on("hyprland.start", function()
     local cfg = ctx.cfg
     _G._kaze_boot_at = os.time()
-    hl.exec_cmd(cli .. " start && hyprctl setcursor " .. fs.shell_quote(cfg.cursor_theme) .. " " .. tostring(cfg.cursor_size))
+    local cursor_size = tonumber(cfg.cursor_size)
+    if not cursor_size or not (cursor_size > 0 and cursor_size < math.huge) then
+        cursor_size = 24
+    end
+    hl.exec_cmd(cli .. " start && hyprctl setcursor " .. fs.shell_quote(cfg.cursor_theme or "Adwaita") .. " " .. tostring(math.floor(cursor_size)))
 end)
 
 hl.on("monitor.added", function(mon)

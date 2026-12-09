@@ -95,6 +95,11 @@ impl Color {
     }
 
     pub fn from_hsl(h: f64, s: f64, l: f64) -> Self {
+        if !h.is_finite() || !s.is_finite() || !l.is_finite() {
+            return Self::new(0, 0, 0);
+        }
+        let s = s.clamp(0.0, 1.0);
+        let l = l.clamp(0.0, 1.0);
         if s == 0.0 {
             let v = round_clamp_255(l);
             return Self::new(v, v, v);
@@ -105,7 +110,7 @@ impl Color {
             l + s - l * s
         };
         let p = 2.0 * l - q;
-        let hn = h / 360.0;
+        let hn = h.rem_euclid(360.0) / 360.0;
 
         let hue_to_rgb = |mut t: f64| -> f64 {
             if t < 0.0 {
@@ -632,8 +637,11 @@ pub fn try_parse_css_color_with_named_colors(text: &str) -> Option<RgbaColor> {
                 is_alpha = true;
                 continue;
             }
-            if is_alpha {
-                alpha = parse_css_number(part, 1.0)?;
+            if is_alpha || (lower.starts_with("hsla(") && values.len() == 3) {
+                let percent = part.ends_with('%');
+                let value = parse_css_number(part, 1.0)?;
+                alpha = value / if percent { 100.0 } else { 1.0 };
+                is_alpha = true;
             } else {
                 values.push(part);
             }
@@ -659,15 +667,15 @@ pub fn try_parse_css_color_with_named_colors(text: &str) -> Option<RgbaColor> {
                 .parse::<f32>()
                 .ok()?
         };
-        let s = values[1].trim_end_matches('%').parse::<f32>().ok()? / 100.0;
-        let l = values[2].trim_end_matches('%').parse::<f32>().ok()? / 100.0;
+        if !hue.is_finite() {
+            return None;
+        }
+        let s = values[1].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+        let l = values[2].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
         if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&l) {
             return None;
         }
-        let mut h = hue % 360.0;
-        if h < 0.0 {
-            h += 360.0;
-        }
+        let h = hue.rem_euclid(360.0);
         let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
         let x = chroma * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
         let m = l - chroma / 2.0;
@@ -2208,5 +2216,23 @@ impl TemperatureCache {
             answers.push(all_colors[idx]);
         }
         answers
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn css_hsl_rejects_non_finite_hue_and_double_percent() {
+        assert!(try_parse_css_color_with_named_colors("hsl(NaN, 50%, 50%)").is_none());
+        assert!(try_parse_css_color_with_named_colors("hsl(inf, 50%, 50%)").is_none());
+        assert!(try_parse_css_color_with_named_colors("hsl(120, 50%%, 50%)").is_none());
+        let parsed = try_parse_css_color_with_named_colors("hsl(-720, 100%, 50% / 50%)")
+            .expect("wrapped negative hue with percent alpha");
+        assert!(parsed.r > 0.99 && parsed.g < 0.01 && parsed.b < 0.01);
+        assert!((parsed.a - 0.5).abs() < 0.01);
+        assert_eq!(Color::from_hsl(-720.0, 1.0, 0.5), Color::new(255, 0, 0));
+        assert_eq!(Color::from_hsl(f64::NAN, 1.0, 0.5), Color::new(0, 0, 0));
     }
 }

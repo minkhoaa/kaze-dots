@@ -818,7 +818,7 @@ pub fn validate_override_diagnostics<'a>(
 
 pub fn write_overrides_to_file(path: &Path, table: &Table) -> Result<String, String> {
     let text = toml::to_string(table).map_err(|error| error.to_string())?;
-    write_text_file_atomic(path, &text, None, AtomicWriteFallback::None)
+    write_text_file_atomic(path, &text, Some(0o600), AtomicWriteFallback::None)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(text)
 }

@@ -16,7 +16,22 @@ impl ShellGuiState {
         self.tray_submenu_path.clear();
         self.tray_submenu_hovered.clear();
         self.tray_submenu_scroll.clear();
+        if self.pressed_target.as_ref().is_some_and(|t| {
+            t.surface_id == "kaze-tray-menu" || t.surface_id.starts_with("kaze-tray-submenu-")
+        }) {
+            self.pressed_target = None;
+        }
         self.mark_tray_dirty();
+    }
+
+    pub(super) fn reconcile_tray_menu_with_items(&mut self) {
+        let should_close = self.active_tray_menu.as_ref().is_some_and(|active| {
+            !active.item_id.starts_with("__")
+                && !self.tray_items.iter().any(|id| id == &active.item_id)
+        });
+        if should_close {
+            self.close_tray_menu();
+        }
     }
 
     fn tray_items_at_depth<'a>(
@@ -38,6 +53,12 @@ impl ShellGuiState {
         event: InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> bool {
+        if self.locked {
+            if self.active_tray_menu.is_some() {
+                self.close_tray_menu();
+            }
+            return false;
+        }
         let Some(active_menu) = self.active_tray_menu.clone() else {
             return false;
         };
@@ -272,8 +293,8 @@ impl ShellGuiState {
                             self.mark_tray_dirty();
                             return true;
                         }
-                        self.close_tray_menu();
                         self.dispatch_tray_menu_item(&active_menu, menu_item_id);
+                        self.close_tray_menu();
                         return true;
                     }
                     false
@@ -306,8 +327,8 @@ impl ShellGuiState {
                         });
                         return true;
                     }
-                    self.close_tray_menu();
                     self.dispatch_tray_menu_item(&active_menu, menu_item_id);
+                    self.close_tray_menu();
                     return true;
                 }
                 false
@@ -325,8 +346,8 @@ impl ShellGuiState {
                         return true;
                     }
                     if target.hit_id == format!("{menu_item_id}") && !menu.entry_has_children(idx) {
-                        self.close_tray_menu();
                         self.dispatch_tray_menu_item(&active_menu, menu_item_id);
+                        self.close_tray_menu();
                         return true;
                     }
                 }
@@ -334,5 +355,209 @@ impl ShellGuiState {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+    use kaze_shell_bar::dock::{DockContextMenuEntry, DockMenuEntryId};
+    use kaze_ui::input::Modifiers;
+
+    fn dock_menu_state(entry_id: DockMenuEntryId) -> ShellGuiState {
+        let mut state = ShellGuiState::new();
+        state.pinned_apps.clear();
+        state.desktop_entries = vec![DesktopEntry {
+            id: "org.example.app".to_owned(),
+            name: "Example".to_owned(),
+            exec: "true".to_owned(),
+            icon: "example".to_owned(),
+            path: PathBuf::from("/usr/share/applications/example.desktop"),
+            ..DesktopEntry::default()
+        }];
+        state.running_windows = vec![LiveWindow {
+            id: "win-1".to_owned(),
+            title: "Example".to_owned(),
+            app_id: "org.example.app".to_owned(),
+            workspace: "1".to_owned(),
+            focused: true,
+        }];
+        state.dock_context_menu = Some((
+            "org.example.app".to_owned(),
+            vec![DockContextMenuEntry {
+                id: entry_id,
+                label: "Action".to_owned(),
+                icon: None,
+                enabled: true,
+            }],
+        ));
+        state.active_tray_menu = Some(ActiveTrayMenu {
+            item_id: "__dock_menu__:org.example.app".to_owned(),
+            menu_path: String::new(),
+            anchor_x: 100,
+            anchor_y: 100,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: true,
+            view: TrayMenuView {
+                items: vec![TrayMenuItem::Entry {
+                    id: 1,
+                    label: "Action".to_owned(),
+                    enabled: true,
+                    checked: None,
+                    children: Vec::new(),
+                }],
+            },
+        });
+        state
+    }
+
+    #[test]
+    fn dock_context_menu_return_executes_action_and_closes() {
+        let mut state = dock_menu_state(DockMenuEntryId::CloseAllWindows);
+        let handled = state.handle_tray_menu_input(
+            "kaze-tray-menu",
+            0,
+            InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+            None,
+        );
+        assert!(handled);
+        assert_eq!(state.pending_close_windows, vec!["win-1"]);
+        assert!(state.active_tray_menu.is_none());
+        assert!(state.dock_context_menu.is_none());
+    }
+
+    #[test]
+    fn dock_context_menu_pointer_press_and_release_execute_and_clear_pressed_target() {
+        let mut state = dock_menu_state(DockMenuEntryId::TogglePin);
+        state.click_on_release = true;
+        let items = state
+            .active_tray_menu
+            .as_ref()
+            .expect("active menu")
+            .view
+            .items
+            .clone();
+        let menu = TrayMenu::level_with_interaction(&items, 220, &state.style, None, 0.0);
+        let (y, h) = menu.entry_visual_band(0).expect("first entry band");
+        let pt = Point {
+            x: 40.0,
+            y: y + h * 0.5,
+        };
+        assert!(state.handle_tray_menu_input(
+            "kaze-tray-menu",
+            0,
+            InputEvent::Press {
+                position: pt,
+                button: 0x110,
+            },
+            None,
+        ));
+        assert!(state.pressed_target.is_some());
+        assert!(state.handle_tray_menu_input(
+            "kaze-tray-menu",
+            0,
+            InputEvent::Release {
+                position: pt,
+                button: 0x110,
+            },
+            None,
+        ));
+        assert_eq!(state.pinned_apps, vec!["org.example.app"]);
+        assert!(state.active_tray_menu.is_none());
+        assert!(state.pressed_target.is_none());
+
+        let mut press_state = dock_menu_state(DockMenuEntryId::TogglePin);
+        press_state.click_on_release = false;
+        press_state.pressed_target = Some(PressedTarget {
+            surface_id: "kaze-tray-submenu-1".to_owned(),
+            button: 0x110,
+            hit_id: "1".to_owned(),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 220.0,
+                height: 40.0,
+            },
+        });
+        assert!(press_state.handle_tray_menu_input(
+            "kaze-tray-menu",
+            0,
+            InputEvent::Press {
+                position: pt,
+                button: 1,
+            },
+            None,
+        ));
+        assert_eq!(press_state.pinned_apps, vec!["org.example.app"]);
+        assert!(press_state.active_tray_menu.is_none());
+        assert!(press_state.pressed_target.is_none());
+    }
+
+    #[test]
+    fn dbus_menu_emits_click_before_close_menu() {
+        let mut state = ShellGuiState::new();
+        state.active_tray_menu = Some(ActiveTrayMenu {
+            item_id: ":1.42/StatusNotifierItem".to_owned(),
+            menu_path: "/MenuBar".to_owned(),
+            anchor_x: 10,
+            anchor_y: 20,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView {
+                items: vec![TrayMenuItem::Entry {
+                    id: 7,
+                    label: "Open".to_owned(),
+                    enabled: true,
+                    checked: None,
+                    children: Vec::new(),
+                }],
+            },
+        });
+        assert!(state.handle_tray_menu_input(
+            "kaze-tray-menu",
+            0,
+            InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+            None,
+        ));
+        assert_eq!(state.pending_tray_commands.len(), 2);
+        assert!(matches!(
+            &state.pending_tray_commands[0],
+            LiveTrayCommand::ClickMenuItem {
+                menu_item_id: 7,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &state.pending_tray_commands[1],
+            LiveTrayCommand::CloseMenu { .. }
+        ));
+    }
+
+    #[test]
+    fn locked_tray_menu_input_closes_active_menu_and_blocks_dispatch() {
+        let mut state = dock_menu_state(DockMenuEntryId::CloseAllWindows);
+        state.locked = true;
+        let handled = state.handle_tray_menu_input(
+            "kaze-tray-menu",
+            0,
+            InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+            None,
+        );
+        assert!(!handled);
+        assert!(state.active_tray_menu.is_none());
+        assert!(state.pending_close_windows.is_empty());
     }
 }

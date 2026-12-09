@@ -216,9 +216,10 @@ impl ApplicationIpc {
                 let clipboard_text = Arc::clone(&clipboard_text);
                 service.bind(command, move |args| {
                     let is_locked = || {
-                        ui.as_deref()
-                            .and_then(|host| host.status_snapshot().ok())
-                            .is_some_and(|snapshot| snapshot.locked)
+                        ui.as_deref().is_some_and(|host| {
+                            host.status_snapshot()
+                                .map_or(true, |snapshot| snapshot.locked)
+                        })
                     };
                     let result = match name {
                         "status" => match ui.as_deref() {
@@ -262,53 +263,68 @@ impl ApplicationIpc {
                                             "overview_events": is_hypr || is_niri,
                                             "window_preview": is_hypr || is_niri || is_sway || is_labwc || is_mango,
                                         });
-                                        let workspaces_json: Vec<serde_json::Value> = snapshot
-                                            .workspaces
-                                            .iter()
-                                            .map(|(id, name, urgent, windows)| {
-                                                json!({
-                                                    "id": id,
-                                                    "name": name,
-                                                    "urgent": urgent,
-                                                    "windows": windows,
-                                                })
-                                            })
-                                            .collect();
-                                        let windows_json: Vec<serde_json::Value> = snapshot
-                                            .windows
-                                            .iter()
-                                            .map(|(address, app_id, title, workspace, focused)| {
-                                                json!({
-                                                    "address": address,
-                                                    "app_id": app_id,
-                                                    "title": title,
-                                                    "workspace": workspace,
-                                                    "focused": focused,
-                                                })
-                                            })
-                                            .collect();
-                                        let plugins_val = list_plugins_json(&services);
-                                        let plugins_list: Vec<serde_json::Value> = plugins_val
-                                            .get("plugins")
-                                            .and_then(serde_json::Value::as_array)
-                                            .map(|items| {
-                                                items
-                                                    .iter()
-                                                    .map(|p| {
-                                                        let enabled = p
-                                                            .get("enabled")
-                                                            .and_then(serde_json::Value::as_bool)
-                                                            .unwrap_or(false);
-                                                        json!({
-                                                            "id": p.get("id").and_then(serde_json::Value::as_str).unwrap_or(""),
-                                                            "state": if enabled { "running" } else { "disabled" },
-                                                            "reason": "",
-                                                        })
+                                        let locked = snapshot.locked;
+                                        let workspaces_json: Vec<serde_json::Value> = if locked {
+                                            Vec::new()
+                                        } else {
+                                            snapshot
+                                                .workspaces
+                                                .iter()
+                                                .map(|(id, name, urgent, windows)| {
+                                                    json!({
+                                                        "id": id,
+                                                        "name": name,
+                                                        "urgent": urgent,
+                                                        "windows": windows,
                                                     })
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
-                                        let wallpaper_path = if snapshot.wallpaper_path.is_empty() {
+                                                })
+                                                .collect()
+                                        };
+                                        let windows_json: Vec<serde_json::Value> = if locked {
+                                            Vec::new()
+                                        } else {
+                                            snapshot
+                                                .windows
+                                                .iter()
+                                                .map(|(address, app_id, title, workspace, focused)| {
+                                                    json!({
+                                                        "address": address,
+                                                        "app_id": app_id,
+                                                        "title": title,
+                                                        "workspace": workspace,
+                                                        "focused": focused,
+                                                    })
+                                                })
+                                                .collect()
+                                        };
+                                        let plugins_list: Vec<serde_json::Value> = if locked {
+                                            Vec::new()
+                                        } else {
+                                            let plugins_val = list_plugins_json(&services);
+                                            plugins_val
+                                                .get("plugins")
+                                                .and_then(serde_json::Value::as_array)
+                                                .map(|items| {
+                                                    items
+                                                        .iter()
+                                                        .map(|p| {
+                                                            let enabled = p
+                                                                .get("enabled")
+                                                                .and_then(serde_json::Value::as_bool)
+                                                                .unwrap_or(false);
+                                                            json!({
+                                                                "id": p.get("id").and_then(serde_json::Value::as_str).unwrap_or(""),
+                                                                "state": if enabled { "running" } else { "disabled" },
+                                                                "reason": "",
+                                                            })
+                                                        })
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default()
+                                        };
+                                        let wallpaper_path = if locked {
+                                            String::new()
+                                        } else if snapshot.wallpaper_path.is_empty() {
                                             services
                                                 .config
                                                 .wallpaper()
@@ -317,37 +333,20 @@ impl ApplicationIpc {
                                         } else {
                                             snapshot.wallpaper_path.clone()
                                         };
-                                        Ok(json!({
-                                            "pid": std::process::id(),
-                                            "version": crate::build_info::display_version(),
-                                            "barVisible": snapshot.bar_visible,
-                                            "panelOpen": snapshot.panel_open,
-                                            "activePanelId": snapshot.active_panel_id,
-                                            "locked": snapshot.locked,
-                                            "dnd": services.notifications.dnd(),
-                                            "animating_surfaces": snapshot.animating_surfaces,
-                                            "wallpaper_count": wallpaper_count,
-                                            "wallpaper_path": wallpaper_path,
-                                            "namespaces": namespaces,
-                                            "outputs": snapshot.outputs,
-                                            "active_workspace_id": snapshot.active_workspace_id,
-                                            "workspaces": workspaces_json,
-                                            "windows": windows_json,
-                                            "active_window_address": snapshot.active_window_address,
-                                            "compositor": {
-                                                "detected": detected,
-                                                "socket_connected": snapshot.compositor_socket_connected,
-                                                "capabilities": caps,
-                                            },
-                                            "hypr_connected": is_hypr && snapshot.compositor_socket_connected,
-                                            "effective_font_scale": f64::from(snapshot.effective_font_scale_milli) / 1000.0,
-                                            "last_settings_target": snapshot.last_settings_target,
-                                            "layout_preset": snapshot.layout_preset,
-                                            "display_status": match snapshot.display_status.as_ref() {
-                                                Some((mode, detail)) => json!({ "mode": mode, "detail": detail }),
+                                        let display_status = if locked {
+                                            json!({ "mode": "idle", "detail": "" })
+                                        } else {
+                                            match snapshot.display_status.as_ref() {
+                                                Some((mode, detail)) => {
+                                                    json!({ "mode": mode, "detail": detail })
+                                                }
                                                 None => json!({ "mode": "idle", "detail": "" }),
-                                            },
-                                            "island_activities": snapshot
+                                            }
+                                        };
+                                        let island_activities = if locked {
+                                            serde_json::Map::new()
+                                        } else {
+                                            snapshot
                                                 .island_activities
                                                 .iter()
                                                 .map(|(k, raw)| {
@@ -355,8 +354,18 @@ impl ApplicationIpc {
                                                         .unwrap_or_else(|_| json!(raw));
                                                     (k.clone(), parsed)
                                                 })
-                                                .collect::<serde_json::Map<String, serde_json::Value>>(),
-                                            "timer": {
+                                                .collect::<serde_json::Map<String, serde_json::Value>>()
+                                        };
+                                        let timer_json = if locked {
+                                            json!({
+                                                "state": "idle",
+                                                "remaining_secs": 0,
+                                                "total_secs": 0,
+                                                "label": "",
+                                                "dnd_managed": false,
+                                            })
+                                        } else {
+                                            json!({
                                                 "state": if snapshot.timer_status.state.is_empty() {
                                                     "idle"
                                                 } else {
@@ -366,8 +375,38 @@ impl ApplicationIpc {
                                                 "total_secs": snapshot.timer_status.total_secs,
                                                 "label": snapshot.timer_status.label,
                                                 "dnd_managed": snapshot.timer_status.dnd_managed,
+                                            })
+                                        };
+                                        Ok(json!({
+                                            "pid": std::process::id(),
+                                            "version": crate::build_info::display_version(),
+                                            "barVisible": snapshot.bar_visible,
+                                            "panelOpen": !locked && snapshot.panel_open,
+                                            "activePanelId": if locked { None } else { snapshot.active_panel_id.as_deref() },
+                                            "locked": locked,
+                                            "dnd": services.notifications.dnd(),
+                                            "animating_surfaces": snapshot.animating_surfaces,
+                                            "wallpaper_count": wallpaper_count,
+                                            "wallpaper_path": wallpaper_path,
+                                            "namespaces": namespaces,
+                                            "outputs": snapshot.outputs,
+                                            "active_workspace_id": if locked { 0 } else { snapshot.active_workspace_id },
+                                            "workspaces": workspaces_json,
+                                            "windows": windows_json,
+                                            "active_window_address": if locked { "" } else { snapshot.active_window_address.as_str() },
+                                            "compositor": {
+                                                "detected": detected,
+                                                "socket_connected": snapshot.compositor_socket_connected,
+                                                "capabilities": caps,
                                             },
-                                            "clipboard_paused": snapshot.clipboard_paused,
+                                            "hypr_connected": is_hypr && snapshot.compositor_socket_connected,
+                                            "effective_font_scale": f64::from(snapshot.effective_font_scale_milli) / 1000.0,
+                                            "last_settings_target": if locked { None } else { snapshot.last_settings_target.as_deref() },
+                                            "layout_preset": snapshot.layout_preset,
+                                            "display_status": display_status,
+                                            "island_activities": island_activities,
+                                            "timer": timer_json,
+                                            "clipboard_paused": !locked && snapshot.clipboard_paused,
                                             "overview_backdrop": false,
                                             "template_status": [],
                                             "plugins": plugins_list,
@@ -407,11 +446,7 @@ impl ApplicationIpc {
                                     "lock-and-suspend" => "lock_and_suspend",
                                     other => other,
                                 };
-                                if ui
-                                    .as_deref()
-                                    .and_then(|host| host.status_snapshot().ok())
-                                    .is_some_and(|snapshot| snapshot.locked)
-                                {
+                                if is_locked() {
                                     Err("cannot perform session action while session is locked".to_owned())
                                 } else if let Some(host) = ui.as_deref() {
                                     host.dispatch_action(&format!("session {normalized}"))
@@ -445,8 +480,8 @@ impl ApplicationIpc {
                             other => Err(format!("invalid session action: {other}")),
                         },
                         "config-get" | "config-set" | "config-reload" => {
-                            if name == "config-set" && is_locked() {
-                                Err("config-set refused while session is locked".to_owned())
+                            if matches!(name, "config-get" | "config-set") && is_locked() {
+                                Err(format!("{name} refused while session is locked"))
                             } else {
                                 match backends.try_borrow_mut() {
                                     Ok(mut services) => match services.config.handle_ipc(name, args) {
@@ -595,15 +630,28 @@ impl ApplicationIpc {
                                 }
                             }
                         }
-                        "wallpaper-get" => match backends.try_borrow() {
-                            Ok(services) => {
-                                let state = services.config.wallpaper();
-                                let connector = args.trim();
-                                let path = if connector.is_empty() { &state.default_path } else { state.monitor_paths.get(connector).unwrap_or(&state.default_path) };
-                                Ok(json!({"path": path}))
+                        "wallpaper-get" => {
+                            if is_locked() {
+                                Err("wallpaper-get refused while session is locked".to_owned())
+                            } else {
+                                match backends.try_borrow() {
+                                    Ok(services) => {
+                                        let state = services.config.wallpaper();
+                                        let connector = args.trim();
+                                        let path = if connector.is_empty() {
+                                            &state.default_path
+                                        } else {
+                                            state
+                                                .monitor_paths
+                                                .get(connector)
+                                                .unwrap_or(&state.default_path)
+                                        };
+                                        Ok(json!({"path": path}))
+                                    }
+                                    Err(_) => Err("backend services busy".to_owned()),
+                                }
                             }
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
+                        }
                         "wallpaper-set" => {
                             if is_locked() {
                                 Err("wallpaper-set refused while session is locked".to_owned())
@@ -643,7 +691,9 @@ impl ApplicationIpc {
                             Err(_) => Err("backend services busy".to_owned()),
                         },
                         "caffeine-enable" | "caffeine-disable" | "caffeine-toggle" => {
-                            if !args.trim().is_empty() {
+                            if is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else if !args.trim().is_empty() {
                                 Err(format!("{name} takes no arguments"))
                             } else {
                                 let desired = match name {
@@ -683,7 +733,9 @@ impl ApplicationIpc {
                             }
                         }
                         "log-level-set" | "log-level-status" => {
-                            if name == "log-level-set" {
+                            if name == "log-level-set" && is_locked() {
+                                Err("log-level-set refused while session is locked".to_owned())
+                            } else if name == "log-level-set" {
                                 if let Some(level) = kaze_core::core::log::parse_log_level(args.trim()) {
                                     kaze_core::core::log::set_log_level(level);
                                     let current = kaze_core::core::log::log_level_name(
@@ -700,23 +752,33 @@ impl ApplicationIpc {
                                 Ok(json!({"level": current}))
                             }
                         },
-                        "theme-mode-get" | "theme-mode-set" | "theme-mode-toggle" => match backends.try_borrow_mut() {
+                        "theme-mode-get" | "theme-mode-set" | "theme-mode-toggle" => if name != "theme-mode-get" && is_locked() {
+                            Err(format!("{name} refused while session is locked"))
+                        } else {
+                            match backends.try_borrow_mut() {
                             Ok(mut services) => {
                                 let current = format!("{:?}", services.config.config().theme.mode).to_ascii_lowercase();
+                                let resolved_current = if current == "auto" {
+                                    ui.as_deref()
+                                        .and_then(|host| host.status_snapshot().ok())
+                                        .map(|s| s.resolved_theme_mode)
+                                        .filter(|m| matches!(m.as_str(), "dark" | "light"))
+                                        .unwrap_or_else(|| {
+                                            if crate::live_features::LiveFeatures::resolve_app_theme_dark(
+                                                services.config.config(),
+                                            ) {
+                                                "dark".to_owned()
+                                            } else {
+                                                "light".to_owned()
+                                            }
+                                        })
+                                } else {
+                                    current
+                                };
                                 let next = match name {
-                                    "theme-mode-get" => {
-                                        if current == "auto" {
-                                            ui.as_deref()
-                                                .and_then(|host| host.status_snapshot().ok())
-                                                .map(|s| s.resolved_theme_mode)
-                                                .filter(|m| !m.is_empty())
-                                                .unwrap_or_else(|| "dark".to_owned())
-                                        } else {
-                                            current
-                                        }
-                                    }
+                                    "theme-mode-get" => resolved_current,
                                     "theme-mode-set" => args.trim().to_owned(),
-                                    _ if current == "light" => "dark".to_owned(),
+                                    _ if resolved_current == "light" => "dark".to_owned(),
                                     _ => "light".to_owned(),
                                 };
                                 if !matches!(next.as_str(), "dark" | "light" | "auto") {
@@ -733,8 +795,12 @@ impl ApplicationIpc {
                                 }
                             }
                             Err(_) => Err("backend services busy".to_owned()),
+                        }
                         },
                         "bluetooth-status" | "bluetooth-toggle" | "bluetooth-set" | "bluetooth-enable" | "bluetooth-disable" => {
+                            if name != "bluetooth-status" && is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else {
                             if name == "bluetooth-enable" && !args.trim().is_empty() {
                                 return "error: bluetooth-enable takes no arguments\n".to_owned();
                             }
@@ -773,6 +839,7 @@ impl ApplicationIpc {
                             } else {
                                 Err("bluetooth state unavailable".to_owned())
                             }
+                            }
                         }
                         "nightlight-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
                             Some(snap) => Ok(json!({
@@ -785,40 +852,56 @@ impl ApplicationIpc {
                                 Err(_) => Err("backend services busy".to_owned()),
                             },
                         },
-                        "nightlight-temperature-set" => match args.trim().parse::<u32>() {
-                            Ok(value) if (1000..=10000).contains(&value) => {
-                                if let Some(host) = ui.as_deref() {
-                                    host.dispatch_action(&format!("nightlight-temperature-set {value}")).map(|_| json!({"temperature": value}))
-                                } else {
-                                    Ok(json!({"temperature": value}))
+                        "nightlight-temperature-set" => {
+                            if is_locked() {
+                                Err("nightlight-temperature-set refused while session is locked".to_owned())
+                            } else {
+                                match args.trim().parse::<u32>() {
+                                    Ok(value) if (1000..=10000).contains(&value) => {
+                                        if let Some(host) = ui.as_deref() {
+                                            host.dispatch_action(&format!("nightlight-temperature-set {value}")).map(|_| json!({"temperature": value}))
+                                        } else {
+                                            Ok(json!({"temperature": value}))
+                                        }
+                                    }
+                                    _ => Err("nightlight-temperature-set requires <kelvin> between 1000 and 10000".to_owned()),
                                 }
-                            }
-                            _ => Err("nightlight-temperature-set requires <kelvin> between 1000 and 10000".to_owned()),
-                        },
-                        "nightlight-set" | "nightlight-enable" | "nightlight-disable" => {
-                            let enabled = match name {
-                                "nightlight-enable" => Some(true),
-                                "nightlight-disable" => Some(false),
-                                _ => match args.trim() {
-                                    "on" | "true" | "1" => Some(true),
-                                    "off" | "false" | "0" => Some(false),
-                                    _ => return "error: nightlight-set requires <on|off>\n".to_owned(),
-                                },
-                            };
-                            match ui.as_deref() {
-                                Some(host) => {
-                                    let target_val = enabled.unwrap_or(false);
-                                    let arg = if target_val { "on" } else { "off" };
-                                    host.dispatch_action(&format!("nightlight-set {arg}"))
-                                        .map(|_| json!({"enabled": target_val}))
-                                }
-                                None => Err("UI action requested without a UI delegate".to_owned()),
                             }
                         }
-                        "nightlight-temperature-clear" => match ui.as_deref() {
-                            Some(host) => host.dispatch_action("nightlight-temperature-clear").map(|_| json!({})),
-                            None => Err("UI action requested without a UI delegate".to_owned()),
-                        },
+                        "nightlight-set" | "nightlight-enable" | "nightlight-disable" => {
+                            if is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else {
+                                let enabled = match name {
+                                    "nightlight-enable" => Some(true),
+                                    "nightlight-disable" => Some(false),
+                                    _ => match args.trim() {
+                                        "on" | "true" | "1" => Some(true),
+                                        "off" | "false" | "0" => Some(false),
+                                        _ => return "error: nightlight-set requires <on|off>\n".to_owned(),
+                                    },
+                                };
+                                match ui.as_deref() {
+                                    Some(host) => {
+                                        let target_val = enabled.unwrap_or(false);
+                                        let arg = if target_val { "on" } else { "off" };
+                                        host.dispatch_action(&format!("nightlight-set {arg}"))
+                                            .map(|_| json!({"enabled": target_val}))
+                                    }
+                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                }
+                            }
+                        }
+                        "nightlight-temperature-clear" => {
+                            if is_locked() {
+                                Err("nightlight-temperature-clear refused while session is locked".to_owned())
+                            } else {
+                                match ui.as_deref() {
+                                    Some(host) => host.dispatch_action("nightlight-temperature-clear").map(|_| json!({})),
+                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                }
+                            }
+                        }
                         "get-color-scheme" | "color-scheme-get" => match backends.try_borrow() {
                             Ok(services) => {
                                 let theme = &services.config.config().theme;
@@ -928,93 +1011,112 @@ impl ApplicationIpc {
                             }
                         }
                         "timer" => {
-                            let words = kaze_ipc::split_words(args);
-                            let sub = words.first().map(String::as_str).unwrap_or("status");
-                            match sub {
-                                "status" => match ui.as_deref() {
-                                    Some(host) => host.status_snapshot().map(|snapshot| {
-                                        let st = if snapshot.timer_status.state.is_empty() {
-                                            "idle"
-                                        } else {
-                                            snapshot.timer_status.state.as_str()
-                                        };
-                                        json!({
-                                            "state": st,
-                                            "remaining_secs": snapshot.timer_status.remaining_secs,
-                                            "total_secs": snapshot.timer_status.total_secs,
-                                            "label": snapshot.timer_status.label,
-                                            "dnd_managed": snapshot.timer_status.dnd_managed,
-                                        })
-                                    }),
-                                    None => Err("UI status unavailable".to_owned()),
-                                },
-                                "start" => {
-                                    if is_locked() {
-                                        Err("timer start refused while session is locked"
-                                            .to_owned())
-                                    } else {
-                                        match parse_timer_start_args(&words[1..]) {
-                                            Ok((secs, dnd, label)) => {
-                                                let payload = json!({
-                                                    "secs": secs,
-                                                    "dnd": dnd,
-                                                    "label": label,
-                                                });
-                                                match ui.as_deref() {
-                                                    Some(host) => host
-                                                        .dispatch_action(&format!(
-                                                            "timer-start {payload}"
-                                                        ))
-                                                        .map(|_| json!({"message": "timer started"})),
-                                                    None => Err(
-                                                        "UI action requested without a UI delegate"
-                                                            .to_owned(),
-                                                    ),
+                            if is_locked() {
+                                Err("timer refused while session is locked".to_owned())
+                            } else {
+                                match kaze_core::util::string_utils::split_shell_words(args) {
+                                    Err(err) => Err(err.to_string()),
+                                    Ok(words) => {
+                                        let sub = words.first().map(String::as_str).unwrap_or("status");
+                                        match sub {
+                                            "status" => match ui.as_deref() {
+                                                Some(host) => host.status_snapshot().map(|snapshot| {
+                                                    let st = if snapshot.timer_status.state.is_empty() {
+                                                        "idle"
+                                                    } else {
+                                                        snapshot.timer_status.state.as_str()
+                                                    };
+                                                    json!({
+                                                        "state": st,
+                                                        "remaining_secs": snapshot.timer_status.remaining_secs,
+                                                        "total_secs": snapshot.timer_status.total_secs,
+                                                        "label": snapshot.timer_status.label,
+                                                        "dnd_managed": snapshot.timer_status.dnd_managed,
+                                                    })
+                                                }),
+                                                None => Err("UI status unavailable".to_owned()),
+                                            },
+                                            "start" => match parse_timer_start_args(&words[1..]) {
+                                                Ok((secs, dnd, label)) => {
+                                                    let payload = json!({
+                                                        "secs": secs,
+                                                        "dnd": dnd,
+                                                        "label": label,
+                                                    });
+                                                    match ui.as_deref() {
+                                                        Some(host) => host
+                                                            .dispatch_action(&format!(
+                                                                "timer-start {payload}"
+                                                            ))
+                                                            .map(|_| {
+                                                                json!({"message": "timer started"})
+                                                            }),
+                                                        None => Err(
+                                                            "UI action requested without a UI delegate"
+                                                                .to_owned(),
+                                                        ),
+                                                    }
                                                 }
-                                            }
-                                            Err(err) => Err(err),
+                                                Err(err) => Err(err),
+                                            },
+                                            "pause" | "resume" | "stop" => match ui.as_deref() {
+                                                Some(host) => host
+                                                    .dispatch_action(&format!("timer-{sub}"))
+                                                    .map(|_| json!({"message": "ok"})),
+                                                None => Err(
+                                                    "UI action requested without a UI delegate"
+                                                        .to_owned(),
+                                                ),
+                                            },
+                                            _ => Err(format!(
+                                                "unknown timer subcommand '{sub}' (expected: start, pause, resume, stop, status)"
+                                            )),
                                         }
                                     }
                                 }
-                                "pause" | "resume" | "stop" => {
-                                    if is_locked() {
-                                        Err(format!("timer {sub} refused while session is locked"))
-                                    } else {
-                                        match ui.as_deref() {
-                                            Some(host) => host
-                                                .dispatch_action(&format!("timer-{sub}"))
-                                                .map(|_| json!({"message": "ok"})),
-                                            None => Err(
-                                                "UI action requested without a UI delegate"
-                                                    .to_owned(),
-                                            ),
-                                        }
-                                    }
-                                }
-                                _ => Err(format!(
-                                    "unknown timer subcommand '{sub}' (expected: start, pause, resume, stop, status)"
-                                )),
                             }
                         }
                         "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "bar-peek" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "vm-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
-                            let blocked_when_locked = matches!(
-                                name,
-                                "panel-open"
-                                    | "panel-toggle"
-                                    | "settings-open"
-                                    | "settings-toggle"
-                                    | "settings-open-widget"
-                                    | "window-switcher"
-                                    | "workspace-switch"
-                                    | "desktop-widgets-edit"
-                                    | "desktop-widgets-toggle-edit"
-                                    | "lockscreen-widgets-edit"
-                                    | "lockscreen-widgets-toggle-edit"
-                                    | "color-pick"
-                                    | "taskbar-cycle"
-                                    | "layout-next"
-                                    | "network-toggle"
-                            );
+                            let blocked_when_locked = (name == "window-switcher"
+                                && !matches!(args.trim(), "close" | "hide"))
+                                || matches!(
+                                    name,
+                                    "panel-open"
+                                        | "panel-toggle"
+                                        | "bar-show"
+                                        | "bar-hide"
+                                        | "bar-toggle"
+                                        | "bar-peek"
+                                        | "bar-auto-hide-set"
+                                        | "bar-layer-set"
+                                        | "bar-reserve-toggle"
+                                        | "dock-show"
+                                        | "dock-hide"
+                                        | "dock-toggle"
+                                        | "dock-reload"
+                                        | "desktop-widgets-show"
+                                        | "desktop-widgets-hide"
+                                        | "desktop-widgets-toggle"
+                                        | "desktop-widgets-edit"
+                                        | "desktop-widgets-toggle-edit"
+                                        | "lockscreen-widgets-edit"
+                                        | "lockscreen-widgets-toggle-edit"
+                                        | "osd-enable"
+                                        | "osd-disable"
+                                        | "osd-toggle"
+                                        | "settings-open"
+                                        | "settings-toggle"
+                                        | "settings-open-widget"
+                                        | "workspace-switch"
+                                        | "power-cycle"
+                                        | "network-toggle"
+                                        | "taskbar-cycle"
+                                        | "color-pick"
+                                        | "nightlight-toggle"
+                                        | "nightlight-force-toggle"
+                                        | "island-toggle"
+                                        | "layout-next"
+                                );
                             if blocked_when_locked && is_locked() {
                                 Err(format!("{name} refused while session is locked"))
                             } else {
@@ -1167,29 +1269,39 @@ impl ApplicationIpc {
                                 }
                             }
                         }
-                        "workspace-alert-status" => match args.trim().is_empty() {
-                            false => Err("workspace-alert-status takes no arguments".to_owned()),
-                            true => match ui.as_deref() {
-                                Some(host) => host.status_snapshot().map(|snapshot| json!({"alerts": snapshot.workspace_alerts})),
-                                None => Err("UI action requested without a UI delegate".to_owned()),
-                            },
-                        },
-                        "workspace-alert-add" | "workspace-alert-add-window" | "workspace-alert-clear" | "workspace-alert-clear-all" => {
-                            let parts: Vec<_> = args.split_whitespace().collect();
-                            let validation = match name {
-                                "workspace-alert-add" if args.trim().is_empty() => Some("workspace-alert-add requires <workspace>"),
-                                "workspace-alert-add-window" if parts.len() != 1 => Some("workspace-alert-add-window requires <window-id>"),
-                                "workspace-alert-clear" if args.trim().is_empty() => Some("workspace-alert-clear requires <workspace>"),
-                                "workspace-alert-clear-all" if !parts.is_empty() => Some("workspace-alert-clear-all takes no arguments"),
-                                _ => None,
-                            };
-                            if let Some(message) = validation {
-                                Err(message.to_owned())
+                        "workspace-alert-status" => {
+                            if is_locked() {
+                                Err("workspace-alert-status refused while session is locked".to_owned())
                             } else {
-                                let action = if args.is_empty() { name.to_owned() } else { format!("{name} {args}") };
-                                match ui.as_deref() {
-                                    Some(host) => host.dispatch_action(&action).map(|_| json!({})),
-                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                match args.trim().is_empty() {
+                                    false => Err("workspace-alert-status takes no arguments".to_owned()),
+                                    true => match ui.as_deref() {
+                                        Some(host) => host.status_snapshot().map(|snapshot| json!({"alerts": snapshot.workspace_alerts})),
+                                        None => Err("UI action requested without a UI delegate".to_owned()),
+                                    },
+                                }
+                            }
+                        }
+                        "workspace-alert-add" | "workspace-alert-add-window" | "workspace-alert-clear" | "workspace-alert-clear-all" => {
+                            if is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else {
+                                let parts: Vec<_> = args.split_whitespace().collect();
+                                let validation = match name {
+                                    "workspace-alert-add" if args.trim().is_empty() => Some("workspace-alert-add requires <workspace>"),
+                                    "workspace-alert-add-window" if parts.len() != 1 => Some("workspace-alert-add-window requires <window-id>"),
+                                    "workspace-alert-clear" if args.trim().is_empty() => Some("workspace-alert-clear requires <workspace>"),
+                                    "workspace-alert-clear-all" if !parts.is_empty() => Some("workspace-alert-clear-all takes no arguments"),
+                                    _ => None,
+                                };
+                                if let Some(message) = validation {
+                                    Err(message.to_owned())
+                                } else {
+                                    let action = if args.is_empty() { name.to_owned() } else { format!("{name} {args}") };
+                                    match ui.as_deref() {
+                                        Some(host) => host.dispatch_action(&action).map(|_| json!({})),
+                                        None => Err("UI action requested without a UI delegate".to_owned()),
+                                    }
                                 }
                             }
                         }
@@ -1253,14 +1365,18 @@ impl ApplicationIpc {
                             }
                         }
                         "power-set" => {
-                            let profile = args.trim();
-                            if profile.is_empty() {
-                                Err("power-set requires a profile name".to_owned())
-                            } else if let Some(host) = ui.as_deref() {
-                                host.dispatch_action(&format!("power-set {profile}"))
-                                    .map(|_| json!({"profile": profile}))
+                            if is_locked() {
+                                Err("power-set refused while session is locked".to_owned())
                             } else {
-                                Err("power profile service unavailable".to_owned())
+                                let profile = args.trim();
+                                if profile.is_empty() {
+                                    Err("power-set requires a profile name".to_owned())
+                                } else if let Some(host) = ui.as_deref() {
+                                    host.dispatch_action(&format!("power-set {profile}"))
+                                        .map(|_| json!({"profile": profile}))
+                                } else {
+                                    Err("power profile service unavailable".to_owned())
+                                }
                             }
                         }
                         "volume-get" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
@@ -1285,23 +1401,35 @@ impl ApplicationIpc {
                             Some(host) => host.dispatch_action("mic-unmute").map(|_| json!({})),
                             None => Err("UI action requested without a UI delegate".to_owned()),
                         },
-                        "network-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
-                            Some(snap) => Ok(json!({
-                                "connected": snap.network_connected,
-                                "kind": snap.network_kind,
-                                "ssid": snap.network_ssid,
-                                "wifiEnabled": snap.wifi_enabled,
-                            })),
-                            None => Err("UI status unavailable".to_owned()),
-                        },
-                        "wifi-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
-                            Some(snap) => Ok(json!({
-                                "enabled": snap.wifi_enabled,
-                                "connected": snap.network_connected,
-                                "ssid": snap.network_ssid,
-                            })),
-                            None => Err("UI status unavailable".to_owned()),
-                        },
+                        "network-status" => {
+                            if is_locked() {
+                                Err("network-status refused while session is locked".to_owned())
+                            } else {
+                                match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                                    Some(snap) => Ok(json!({
+                                        "connected": snap.network_connected,
+                                        "kind": snap.network_kind,
+                                        "ssid": snap.network_ssid,
+                                        "wifiEnabled": snap.wifi_enabled,
+                                    })),
+                                    None => Err("UI status unavailable".to_owned()),
+                                }
+                            }
+                        }
+                        "wifi-status" => {
+                            if is_locked() {
+                                Err("wifi-status refused while session is locked".to_owned())
+                            } else {
+                                match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                                    Some(snap) => Ok(json!({
+                                        "enabled": snap.wifi_enabled,
+                                        "connected": snap.network_connected,
+                                        "ssid": snap.network_ssid,
+                                    })),
+                                    None => Err("UI status unavailable".to_owned()),
+                                }
+                            }
+                        }
                         "wifi-enable" | "wifi-disable" | "wifi-toggle" | "wifi-scan"
                         | "wifi-disconnect" | "wifi-connect" | "wallpaper-next"
                         | "wallpaper-previous" | "wallpaper-random" | "osd-show"
@@ -1371,6 +1499,11 @@ impl ApplicationIpc {
                         "clipboard-text" => {
                             if is_locked() {
                                 Err("clipboard-text refused while session is locked".to_owned())
+                            } else if let Some(owned) = ui
+                                .as_deref()
+                                .and_then(crate::application_ui::UiSurfaceHost::owned_clipboard_selection)
+                            {
+                                Ok(json!({"text": owned.unwrap_or_default()}))
                             } else {
                                 let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
                                     .or_else(|| clipboard_text.lock().ok().map(|text| text.clone()))
@@ -1434,7 +1567,9 @@ impl ApplicationIpc {
                             }
                         }
                         "plugins-list" => {
-                            if !args.trim().is_empty() {
+                            if is_locked() {
+                                Err("plugins-list refused while session is locked".to_owned())
+                            } else if !args.trim().is_empty() {
                                 Err("plugins-list takes no arguments".to_owned())
                             } else {
                                 match backends.try_borrow() {
@@ -2119,7 +2254,9 @@ pub(crate) fn canonical_layout_preset(raw: &str) -> Option<&'static str> {
         "island" | "dynamic-island" | "hardware-notch" | "glass-studio" | "concave-notch"
         | "glass" | "macos" => Some("island"),
         "zentui" | "omarchy" | "omarchy-rail" | "rail" | "brutalist" | "tui-hacker"
-        | "floating-rail" => Some("zentui"),
+        | "floating-rail" | "caelestia" | "caelestia-shell" | "m3-rail" | "material" => {
+            Some("zentui")
+        }
         "swiss" | "swiss-grid" | "notion" | "corner-hud" | "floating-islands" | "retro-90s"
         | "cinema-frame" => Some("swiss"),
         "ghost" | "ghost-zero" | "zero-bar" => Some("ghost"),
@@ -2203,43 +2340,81 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64, String> {
     Ok(total)
 }
 
+fn sanitize_timer_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn parse_timer_start_args(args: &[String]) -> Result<(u64, bool, String), String> {
     let mut duration: Option<u64> = None;
     let mut dnd = false;
-    let mut label = String::new();
+    let mut explicit_label: Option<String> = None;
+    let mut positional_label: Vec<&str> = Vec::new();
+    let mut end_of_flags = false;
     let mut idx = 0;
     while idx < args.len() {
-        match args[idx].as_str() {
-            "--dnd" => {
-                dnd = true;
-                idx += 1;
-            }
-            "--label" => {
-                let value = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "timer start --label requires a value".to_owned())?;
-                label = value
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(32)
-                    .collect::<String>()
-                    .trim()
-                    .to_owned();
-                idx += 2;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag '{other}' for timer start"));
-            }
-            other => {
-                if duration.is_some() {
-                    return Err(format!("unexpected extra argument '{other}'"));
+        let token = args[idx].as_str();
+        if !end_of_flags {
+            match token {
+                "--" => {
+                    end_of_flags = true;
+                    idx += 1;
+                    continue;
                 }
-                duration = Some(parse_duration_secs(other)?);
-                idx += 1;
+                "--dnd" => {
+                    dnd = true;
+                    idx += 1;
+                    continue;
+                }
+                "--no-dnd" => {
+                    dnd = false;
+                    idx += 1;
+                    continue;
+                }
+                "--label" => {
+                    if let Some(extra) = positional_label.first() {
+                        return Err(format!("unexpected extra argument '{extra}'"));
+                    }
+                    let value = args
+                        .get(idx + 1)
+                        .ok_or_else(|| "timer start --label requires a value".to_owned())?;
+                    explicit_label = Some(sanitize_timer_label(value));
+                    idx += 2;
+                    continue;
+                }
+                other if other.starts_with("--label=") => {
+                    if let Some(extra) = positional_label.first() {
+                        return Err(format!("unexpected extra argument '{extra}'"));
+                    }
+                    let value = other.trim_start_matches("--label=");
+                    explicit_label = Some(sanitize_timer_label(value));
+                    idx += 1;
+                    continue;
+                }
+                other if other.len() > 1 && other.starts_with('-') => {
+                    return Err(format!("unknown flag '{other}' for timer start"));
+                }
+                _ => {}
             }
         }
+        if duration.is_none() {
+            duration = Some(parse_duration_secs(token)?);
+        } else if explicit_label.is_some() {
+            return Err(format!("unexpected extra argument '{token}'"));
+        } else {
+            positional_label.push(token);
+        }
+        idx += 1;
     }
     let secs = duration.ok_or_else(|| "timer start requires <duration>".to_owned())?;
+    let label = explicit_label.unwrap_or_else(|| sanitize_timer_label(&positional_label.join(" ")));
     Ok((secs, dnd, label))
 }
 
@@ -2270,5 +2445,54 @@ mod wave2_ipc_tests {
         assert_eq!(canonical_layout_preset("swiss-grid"), Some("swiss"));
         assert_eq!(canonical_layout_preset("zero-bar"), Some("ghost"));
         assert_eq!(canonical_layout_preset("bogus"), None);
+    }
+
+    #[test]
+    fn parses_timer_start_multiword_utf8_labels_and_dnd_flags() {
+        let words = |raw: &str| {
+            kaze_core::util::string_utils::split_shell_words(raw).expect("valid shell words")
+        };
+
+        assert_eq!(
+            parse_timer_start_args(&words("5m 'T\u{1ead}p trung'")),
+            Ok((300, false, "T\u{1ead}p trung".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m T\u{1ead}p trung")),
+            Ok((300, false, "T\u{1ead}p trung".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("25m --dnd --label 'Deep Work Session'")),
+            Ok((1500, true, "Deep Work Session".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("--dnd 10m --no-dnd 'Short Break'")),
+            Ok((600, false, "Short Break".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m --label=Focus")),
+            Ok((300, false, "Focus".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m -- -dash- label")),
+            Ok((300, false, "-dash- label".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m Work - Part 2")),
+            Ok((300, false, "Work - Part 2".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m \"It's Focus Time\"")),
+            Ok((300, false, "It's Focus Time".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m")),
+            Ok((300, false, String::new()))
+        );
+        assert!(parse_timer_start_args(&words("5m --unknown")).is_err());
+        assert!(parse_timer_start_args(&words("5m --label A extra")).is_err());
+        assert!(parse_timer_start_args(&words("5m extra --label A")).is_err());
+        assert!(parse_timer_start_args(&words("5m extra --label=A")).is_err());
+        assert!(parse_timer_start_args(&words("")).is_err());
     }
 }

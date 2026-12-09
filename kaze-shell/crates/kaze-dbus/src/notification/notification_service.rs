@@ -1,10 +1,9 @@
 use super::notification_dbus_host::NotificationDbusHost;
 use crate::{get, Properties};
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use serde::Serialize;
 use std::{
     collections::{btree_map::Entry, BTreeMap},
-    fs,
-    io::Read,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -150,21 +149,9 @@ fn decode_file_uri(raw: &str) -> Option<String> {
 
 fn snapshot_image_path(raw: &str) -> Option<Vec<u8>> {
     let path_str = decode_file_uri(raw)?;
-    let path = Path::new(&path_str);
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_PATH_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_IMAGE_PATH_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_PATH_BYTES {
-        return None;
-    }
-    Some(bytes)
+    let bytes =
+        read_regular_file_bounded(Path::new(&path_str), MAX_IMAGE_PATH_BYTES, false).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 fn truncate(value: &str) -> &str {
@@ -212,6 +199,7 @@ fn sanitize_body(mut text: &str) -> String {
 }
 
 impl Notification {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ingest(
         sender: &str,
@@ -248,7 +236,7 @@ impl Notification {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn ingest_async(
+    pub(crate) async fn ingest_async(
         sender: &str,
         app_name: &str,
         app_icon: &str,
@@ -419,18 +407,17 @@ impl NotificationStore {
             .entries
             .values()
             .filter(|item| !replacing || item.id != requested)
-            .map(|item| {
-                item.image.as_ref().map_or(0, |img| img.bytes.len())
-                    + item.image_bytes.as_ref().map_or(0, |b| b.len())
-            })
-            .sum();
+            .fold(0usize, |acc, item| {
+                acc.saturating_add(item.image.as_ref().map_or(0, |img| img.bytes.len()))
+                    .saturating_add(item.image_bytes.as_ref().map_or(0, |b| b.len()))
+            });
         if let Some(image) = notification.image.as_ref() {
-            if bytes + image.bytes.len() > 128 * 1024 * 1024 {
+            if bytes.saturating_add(image.bytes.len()) > 128 * 1024 * 1024 {
                 notification.image = None;
             }
         }
         if let Some(file_bytes) = notification.image_bytes.as_ref() {
-            if bytes + file_bytes.len() > 128 * 1024 * 1024 {
+            if bytes.saturating_add(file_bytes.len()) > 128 * 1024 * 1024 {
                 notification.image_bytes = None;
             }
         }
@@ -672,32 +659,56 @@ async fn invoke(
     reply: Option<&str>,
     sender: Option<&str>,
 ) -> Result<(), Error> {
-    let state = store.state.lock().await;
-    let item = state
-        .entries
-        .get(&id)
-        .ok_or_else(|| Error::NotFound("Unknown notification".into()))?;
-    if sender.is_some_and(|name| name != item.sender) {
-        return Err(Error::AccessDenied(
-            "Notification belongs to another peer".into(),
-        ));
-    }
-    if !item.actions.iter().any(|(key, _)| key == action)
-        || (action == "inline-reply" && reply.is_none_or(str::is_empty))
-    {
-        return Err(Error::InvalidAction("Action is unavailable".into()));
-    }
+    let dest = {
+        let state = store.state.lock().await;
+        let item = state
+            .entries
+            .get(&id)
+            .ok_or_else(|| Error::NotFound("Unknown notification".into()))?;
+        if sender.is_some_and(|name| name != item.sender) {
+            return Err(Error::AccessDenied(
+                "Notification belongs to another peer".into(),
+            ));
+        }
+        if !item.actions.iter().any(|(key, _)| key == action)
+            || (action == "inline-reply" && reply.is_none_or(str::is_empty))
+        {
+            return Err(Error::InvalidAction("Action is unavailable".into()));
+        }
+        item.sender.clone()
+    };
     if !token.is_empty() {
-        item.emit(connection, "ActivationToken", &(id, token))
+        connection
+            .emit_signal(
+                Some(dest.as_str()),
+                PATH,
+                NAME,
+                "ActivationToken",
+                &(id, token),
+            )
             .await?;
     }
     match reply {
         Some(text) => {
-            item.emit(connection, "NotificationReplied", &(id, text))
+            connection
+                .emit_signal(
+                    Some(dest.as_str()),
+                    PATH,
+                    NAME,
+                    "NotificationReplied",
+                    &(id, text),
+                )
                 .await?
         }
         None => {
-            item.emit(connection, "ActionInvoked", &(id, action))
+            connection
+                .emit_signal(
+                    Some(dest.as_str()),
+                    PATH,
+                    NAME,
+                    "ActionInvoked",
+                    &(id, action),
+                )
                 .await?
         }
     }
@@ -868,7 +879,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("snap.png");
         let payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
-        fs::write(&img, &payload)?;
+        std::fs::write(&img, &payload)?;
         let url = format!("file://{}", img.display());
         let hints = Properties::from([(
             "image-path".into(),
@@ -884,9 +895,16 @@ mod tests {
             &hints,
             5000,
         );
-        fs::remove_file(&img)?;
+        std::fs::remove_file(&img)?;
         assert_eq!(note.image_bytes.as_deref(), Some(&payload));
         assert!(!note.icon_is_app_icon);
+
+        let fifo = dir.path().join("trap.png");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes())
+            .map_err(std::io::Error::other)?;
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_url = format!("file://{}", fifo.display());
+        assert!(snapshot_image_path(&fifo_url).is_none());
         Ok(())
     }
 }

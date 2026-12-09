@@ -80,11 +80,17 @@ fn c_string(text: &str) -> CString {
     CString::new(text.split('\0').next().unwrap_or_default()).expect("prefix before the first NUL")
 }
 
+const MAX_STRFTIME_BYTES: usize = 64 * 1024;
+
 fn strftime_bytes(spec: &str, tm: &libc::tm, locale: Option<libc::locale_t>) -> Vec<u8> {
     if spec.is_empty() {
         return Vec::new();
     }
-    let mut size = spec.len().saturating_mul(4).saturating_add(16).max(64);
+    let mut size = spec
+        .len()
+        .saturating_mul(4)
+        .saturating_add(16)
+        .clamp(64, MAX_STRFTIME_BYTES);
     let spec = c_string(spec);
     for _ in 0..6 {
         let mut buffer = vec![0; size];
@@ -104,7 +110,10 @@ fn strftime_bytes(spec: &str, tm: &libc::tm, locale: Option<libc::locale_t>) -> 
             buffer.truncate(n);
             return buffer;
         }
-        size = size.saturating_mul(2);
+        if size >= MAX_STRFTIME_BYTES {
+            break;
+        }
+        size = size.saturating_mul(2).min(MAX_STRFTIME_BYTES);
     }
     Vec::new()
 }
@@ -316,7 +325,11 @@ fn chrono_field(spec: &str, tm: &libc::tm, locale: libc::locale_t) -> Option<Str
         if spec.starts_with('0') {
             return None;
         }
-        spec[..width_len].parse().ok()?
+        let parsed: usize = spec[..width_len].parse().ok()?;
+        if parsed > MAX_STRFTIME_BYTES {
+            return None;
+        }
+        parsed
     };
     spec = &spec[width_len..];
     spec = spec.strip_prefix('L').unwrap_or(spec);
@@ -379,9 +392,16 @@ fn chrono_format(mut format: &str, tm: &libc::tm) -> Option<String> {
                 (None | Some(false), "0") => mode = Some(false),
                 _ => return None,
             }
-            out.push_str(&chrono_field(spec, tm, locale.0)?);
+            let field_out = chrono_field(spec, tm, locale.0)?;
+            if out.len().saturating_add(field_out.len()) > MAX_STRFTIME_BYTES {
+                return None;
+            }
+            out.push_str(&field_out);
             format = rest;
         }
+    }
+    if out.len().saturating_add(format.len()) > MAX_STRFTIME_BYTES {
+        return None;
     }
     out.push_str(format);
     Some(out)
@@ -557,7 +577,7 @@ pub fn format_elapsed_since(since: Instant) -> String {
 }
 
 pub fn format_duration(seconds: i64) -> String {
-    let total = seconds as u64;
+    let total = seconds.max(0) as u64;
     let units = [
         ("time.units.day", total / 86_400),
         ("time.units.hour", total / 3600 % 24),
@@ -650,6 +670,15 @@ mod tests {
             "bad {name}"
         );
         assert_eq!(
+            format_timezone_unix_time(stamp, "{:1000000000}", "UTC"),
+            "{:1000000000}"
+        );
+        let huge_repeat = "{0:*^40000}".repeat(4);
+        assert_eq!(
+            format_timezone_unix_time(stamp, &huge_repeat, "UTC"),
+            huge_repeat
+        );
+        assert_eq!(
             format_timezone_unix_time(stamp, "%~a|%%~a", "UTC"),
             "Tue|%~a"
         );
@@ -707,6 +736,8 @@ mod tests {
         let mut catalog = Service::with_asset_root(temp.path());
         catalog.init("en");
         *Service::instance().write().expect("translations") = catalog;
+        assert_eq!(format_duration(-1), "<1m");
+        assert_eq!(format_duration(i64::MIN), "<1m");
         assert_eq!(format_duration(59), "<1m");
         assert_eq!(format_duration(60), "1 minute");
         assert_eq!(format_duration(7260), "2 hours 1 minute");
