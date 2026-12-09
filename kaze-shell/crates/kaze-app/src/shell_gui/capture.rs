@@ -383,27 +383,266 @@ impl ShellGuiState {
         monitor_w: u32,
         monitor_h: u32,
     ) -> Scene {
-        let mut scene = Scene::new(monitor_w, monitor_h);
+        use kaze_capture::{ConfirmAction, RegionOverlayAction};
+        use kaze_render::core::styles::{
+            FillStyle, ImageFitMode, ImageStyle, Mat3, Radii, RectStyle,
+        };
+        use kaze_render::scene::graph::{
+            PaintScene, TextAlign, TextBaselineMode, TextPayload, TextWrap,
+        };
+
+        let Some(ref region) = self.region_overlay else {
+            return Scene::new(monitor_w, monitor_h);
+        };
         let (ox, oy, ow, oh) = self.output_rect_for_name(output_name, monitor_w, monitor_h);
-        if let Some((ref overlay, ref frozen, _)) = self.region_overlay {
-            let out_rect = kaze_capture::screenshot_geometry::LogicalRect {
-                x: ox,
-                y: oy,
-                width: ow as i32,
-                height: oh as i32,
-            };
-            if let Ok((img, _)) = overlay.paint_output(out_rect, 1.0, frozen.as_ref(), true, None) {
-                if let Some(tex) =
-                    kaze_render::core::Texture::new(img.width(), img.height(), img.into_raw())
-                {
-                    scene.push(kaze_render::RenderCommand::Image {
-                        rect: kaze_render::Rect::new(0.0, 0.0, monitor_w as f32, monitor_h as f32),
-                        texture: tex,
+        let out_rect = kaze_capture::screenshot_geometry::LogicalRect {
+            x: ox,
+            y: oy,
+            width: ow as i32,
+            height: oh as i32,
+        };
+        let layout = region.overlay.layout_for_output(out_rect);
+        let mw = monitor_w.max(1) as f32;
+        let mh = monitor_h.max(1) as f32;
+        let sx = mw / ow.max(1) as f32;
+        let sy = mh / oh.max(1) as f32;
+        let mut ops = Vec::with_capacity(32);
+
+        if let Some(ref backdrop) = region.backdrop {
+            ops.push(kaze_render::PaintOp::Image {
+                rect: kaze_render::Rect::new(0.0, 0.0, mw, mh),
+                texture: backdrop.clone(),
+                style: ImageStyle {
+                    fit_mode: ImageFitMode::Stretch,
+                    opacity: 1.0,
+                    ..ImageStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+        }
+
+        let scrim = ColorF::rgba(0.0, 0.0, 0.0, 120.0 / 255.0);
+        let push_scrim = |ops: &mut Vec<kaze_render::PaintOp>, x: f32, y: f32, w: f32, h: f32| {
+            if w > 0.0 && h > 0.0 {
+                ops.push(kaze_render::PaintOp::Rect {
+                    rect: kaze_render::Rect::new(x, y, w, h),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(scrim),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+        };
+
+        if let Some(sel) = layout.local_selection {
+            let sel_x = (sel.x as f32 * sx).clamp(0.0, mw);
+            let sel_y = (sel.y as f32 * sy).clamp(0.0, mh);
+            let sel_r = ((sel.x + sel.width) as f32 * sx).clamp(sel_x, mw);
+            let sel_b = ((sel.y + sel.height) as f32 * sy).clamp(sel_y, mh);
+            let sel_w = (sel_r - sel_x).max(0.0);
+            let sel_h = (sel_b - sel_y).max(0.0);
+
+            push_scrim(&mut ops, 0.0, 0.0, mw, sel_y);
+            push_scrim(&mut ops, 0.0, sel_b, mw, (mh - sel_b).max(0.0));
+            push_scrim(&mut ops, 0.0, sel_y, sel_x, sel_h);
+            push_scrim(&mut ops, sel_r, sel_y, (mw - sel_r).max(0.0), sel_h);
+
+            if sel_w > 0.0 && sel_h > 0.0 {
+                ops.push(kaze_render::PaintOp::Rect {
+                    rect: kaze_render::Rect::new(sel_x, sel_y, sel_w, sel_h),
+                    style: RectStyle {
+                        fill: FillStyle::None,
+                        border_color: ColorF::rgba(1.0, 1.0, 1.0, 240.0 / 255.0),
+                        border_width: 2.0,
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+
+            if region.overlay.confirming() {
+                let handle = 8.0_f32;
+                let half = handle * 0.5;
+                let points = [
+                    (sel_x, sel_y),
+                    (sel_x + sel_w * 0.5, sel_y),
+                    (sel_r, sel_y),
+                    (sel_x, sel_y + sel_h * 0.5),
+                    (sel_r, sel_y + sel_h * 0.5),
+                    (sel_x, sel_b),
+                    (sel_x + sel_w * 0.5, sel_b),
+                    (sel_r, sel_b),
+                ];
+                for (hx, hy) in points {
+                    ops.push(kaze_render::PaintOp::Rect {
+                        rect: kaze_render::Rect::new(hx - half, hy - half, handle, handle),
+                        style: RectStyle {
+                            fill: FillStyle::Solid(ColorF::white()),
+                            border_color: ColorF::rgba(0.0, 0.0, 0.0, 0.35),
+                            border_width: 1.0,
+                            radii: Radii::uniform(2.0),
+                            ..RectStyle::default()
+                        },
+                        transform: Mat3::identity(),
                     });
                 }
             }
+        } else {
+            push_scrim(&mut ops, 0.0, 0.0, mw, mh);
         }
-        scene
+
+        if let Some((badge, label)) = &layout.dimension_badge {
+            let bx = badge.x as f32 * sx;
+            let by = badge.y as f32 * sy;
+            let bw = (badge.width as f32 * sx).max(68.0);
+            let bh = (badge.height as f32 * sy).max(24.0);
+            let badge_rect = kaze_render::Rect::new(bx.min((mw - bw).max(0.0)), by, bw, bh);
+            let display = label.replace('X', " x ");
+            ops.push(kaze_render::PaintOp::Rect {
+                rect: badge_rect,
+                style: RectStyle {
+                    fill: FillStyle::Solid(ColorF::rgba(
+                        20.0 / 255.0,
+                        22.0 / 255.0,
+                        28.0 / 255.0,
+                        228.0 / 255.0,
+                    )),
+                    border_color: ColorF::rgba(1.0, 1.0, 1.0, 0.16),
+                    border_width: 1.0,
+                    radii: Radii::uniform(6.0),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+            ops.push(kaze_render::PaintOp::Text {
+                rect: badge_rect,
+                payload: TextPayload {
+                    text: display,
+                    font_family: String::new(),
+                    font_size: 13.0,
+                    font_weight: 700,
+                    italic: false,
+                    color: ColorF::rgba(245.0 / 255.0, 247.0 / 255.0, 250.0 / 255.0, 1.0),
+                    align: TextAlign::Center,
+                    wrap: TextWrap::None,
+                    max_lines: 1,
+                    ellipsis: false,
+                    baseline_mode: TextBaselineMode::CapCentered,
+                    single_pua_ink_center: false,
+                },
+                transform: Mat3::identity(),
+            });
+        }
+
+        if !layout.action_hits.is_empty() {
+            let first = layout.action_hits[0].rect;
+            let last = layout.action_hits[layout.action_hits.len() - 1].rect;
+            let bar_rect = kaze_render::Rect::new(
+                (first.x as f32 - 8.0) * sx,
+                (first.y as f32 - 6.0) * sy,
+                (last.right() - first.x + 16.0) as f32 * sx,
+                (first.height + 12.0) as f32 * sy,
+            );
+            ops.push(kaze_render::PaintOp::Rect {
+                rect: bar_rect,
+                style: RectStyle {
+                    fill: FillStyle::Solid(ColorF::rgba(
+                        24.0 / 255.0,
+                        26.0 / 255.0,
+                        32.0 / 255.0,
+                        238.0 / 255.0,
+                    )),
+                    border_color: ColorF::rgba(1.0, 1.0, 1.0, 0.14),
+                    border_width: 1.0,
+                    radii: Radii::uniform(10.0),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+            for hit in &layout.action_hits {
+                let text = match hit.action {
+                    RegionOverlayAction::Confirm(ConfirmAction::ForceClipboard) => "Copy",
+                    RegionOverlayAction::Confirm(ConfirmAction::ForceSave) => "Save",
+                    RegionOverlayAction::Confirm(ConfirmAction::Annotate) => "Annotate",
+                    RegionOverlayAction::Confirm(ConfirmAction::Pin) => "Pin",
+                    RegionOverlayAction::Confirm(ConfirmAction::Ocr) => "OCR",
+                    RegionOverlayAction::Confirm(ConfirmAction::Qr) => "QR",
+                    RegionOverlayAction::Confirm(ConfirmAction::Default) => "Confirm",
+                    RegionOverlayAction::Cancel => "Cancel",
+                };
+                let is_hovered = region.hovered_action == Some(hit.action);
+                let fill = match (hit.action, is_hovered) {
+                    (RegionOverlayAction::Confirm(ConfirmAction::Default), false) => ColorF::rgba(
+                        self.style.primary.r,
+                        self.style.primary.g,
+                        self.style.primary.b,
+                        1.0,
+                    ),
+                    (RegionOverlayAction::Confirm(ConfirmAction::Default), true) => ColorF::rgba(
+                        (self.style.primary.r + 0.1).min(1.0),
+                        (self.style.primary.g + 0.1).min(1.0),
+                        (self.style.primary.b + 0.1).min(1.0),
+                        1.0,
+                    ),
+                    (_, true) => ColorF::rgba(72.0 / 255.0, 78.0 / 255.0, 92.0 / 255.0, 1.0),
+                    (_, false) => ColorF::rgba(46.0 / 255.0, 50.0 / 255.0, 60.0 / 255.0, 1.0),
+                };
+                let fg = if matches!(
+                    hit.action,
+                    RegionOverlayAction::Confirm(ConfirmAction::Default)
+                ) {
+                    ColorF::rgba(
+                        self.style.on_primary.r,
+                        self.style.on_primary.g,
+                        self.style.on_primary.b,
+                        1.0,
+                    )
+                } else {
+                    ColorF::rgba(242.0 / 255.0, 244.0 / 255.0, 248.0 / 255.0, 1.0)
+                };
+                let pill_rect = kaze_render::Rect::new(
+                    hit.rect.x as f32 * sx,
+                    hit.rect.y as f32 * sy,
+                    hit.rect.width as f32 * sx,
+                    hit.rect.height as f32 * sy,
+                );
+                ops.push(kaze_render::PaintOp::Rect {
+                    rect: pill_rect,
+                    style: RectStyle {
+                        fill: FillStyle::Solid(fill),
+                        radii: Radii::uniform(6.0),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+                ops.push(kaze_render::PaintOp::Text {
+                    rect: pill_rect,
+                    payload: TextPayload {
+                        text: text.to_owned(),
+                        font_family: String::new(),
+                        font_size: 12.0,
+                        font_weight: 700,
+                        italic: false,
+                        color: fg,
+                        align: TextAlign::Center,
+                        wrap: TextWrap::None,
+                        max_lines: 1,
+                        ellipsis: false,
+                        baseline_mode: TextBaselineMode::CapCentered,
+                        single_pua_ink_center: false,
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+        }
+
+        Scene::from_paint_scene(PaintScene {
+            width: monitor_w,
+            height: monitor_h,
+            scale: 1.0,
+            ops,
+        })
     }
 
     pub(super) fn open_pin_overlay(
@@ -1110,62 +1349,76 @@ impl ShellGuiState {
 
         let (ox, oy, ow, oh) =
             self.output_rect_for_name(output_name, self.monitor_w, self.monitor_h);
-        let (handled_outcome, key_changed) =
-            if let Some((ref mut overlay, _, _)) = self.region_overlay {
-                let out_rect = CapRect {
-                    x: ox,
-                    y: oy,
-                    width: ow as i32,
-                    height: oh as i32,
-                };
-                let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
-                match event {
-                    InputEvent::Press { position, button } => {
-                        let right = *button == 3 || *button == 0x111;
-                        let outcome = if right
-                            && !overlay.confirming()
-                            && overlay.drag_mode() == DragMode::None
-                        {
-                            overlay.cancel()
-                        } else {
-                            overlay.press_in_output(
-                                oid,
-                                out_rect,
-                                CapPoint::new(f64::from(position.x), f64::from(position.y)),
-                                right,
-                                false,
-                                false,
-                            )
-                        };
-                        (outcome, false)
-                    }
-                    InputEvent::Move(position) => {
-                        let dragging = overlay.drag_mode() != DragMode::None;
-                        overlay.motion_in_output(
+        let (handled_outcome, key_changed) = if let Some(ref mut region) = self.region_overlay {
+            let overlay = &mut region.overlay;
+            let out_rect = CapRect {
+                x: ox,
+                y: oy,
+                width: ow as i32,
+                height: oh as i32,
+            };
+            let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
+            match event {
+                InputEvent::Press { position, button } => {
+                    let right = *button == 3 || *button == 0x111;
+                    region.hovered_action = None;
+                    let outcome = if right
+                        && !overlay.confirming()
+                        && overlay.drag_mode() == DragMode::None
+                    {
+                        overlay.cancel()
+                    } else {
+                        overlay.press_in_output(
+                            oid,
                             out_rect,
                             CapPoint::new(f64::from(position.x), f64::from(position.y)),
-                        );
-                        if dragging {
+                            right,
+                            false,
+                            false,
+                        )
+                    };
+                    (outcome, false)
+                }
+                InputEvent::Move(position) => {
+                    let pt = CapPoint::new(f64::from(position.x), f64::from(position.y));
+                    if overlay.drag_mode() != DragMode::None {
+                        let prev = overlay.selection();
+                        overlay.motion_in_output(out_rect, pt);
+                        if overlay.selection() != prev {
                             self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
                         }
                         return false;
                     }
-                    InputEvent::Release { .. } => (overlay.release(), false),
-                    InputEvent::KeyPress { key, modifiers } => overlay.handle_key_with_modifiers(
-                        key,
-                        modifiers.control,
-                        modifiers.shift,
-                        false,
-                    ),
-                    _ => (None, false),
+                    if overlay.confirming() {
+                        let next_hover = overlay.hit_test_action(out_rect, pt);
+                        if next_hover != region.hovered_action {
+                            region.hovered_action = next_hover;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                    }
+                    return false;
                 }
-            } else {
-                (None, false)
-            };
+                InputEvent::Release { .. } => (overlay.release(), false),
+                InputEvent::KeyPress { key, modifiers } => overlay.handle_key_with_modifiers(
+                    key,
+                    modifiers.control,
+                    modifiers.shift,
+                    false,
+                ),
+                _ => (None, false),
+            }
+        } else {
+            (None, false)
+        };
         if let Some(outcome) = handled_outcome {
-            let frozen = self.region_overlay.take().and_then(|(_, img, _)| img);
+            let frozen = self
+                .region_overlay
+                .take()
+                .and_then(|region| region.backdrop);
             let geom_tx = self.pending_region_geom_tx.take();
             self.close_panel_and_sync();
             self.pending_region_geom_tx = geom_tx;
@@ -1545,16 +1798,15 @@ impl ShellGuiState {
                     confirm,
                     false,
                 );
-                self.region_overlay = Some((
+                let backdrop = frozen.and_then(|img| {
+                    let (w, h) = img.dimensions();
+                    kaze_render::core::Texture::new(w, h, img.into_raw())
+                });
+                self.region_overlay = Some(RegionOverlayState {
                     overlay,
-                    frozen,
-                    (
-                        desktop.x,
-                        desktop.y,
-                        desktop.width.max(1) as u32,
-                        desktop.height.max(1) as u32,
-                    ),
-                ));
+                    backdrop,
+                    hovered_action: None,
+                });
                 self.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
                 self.dirty = true;
                 self.mark_panel_dirty();

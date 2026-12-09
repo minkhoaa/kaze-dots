@@ -4,7 +4,7 @@ impl ShellGuiState {
     pub(super) fn finish_region_outcome(
         &mut self,
         outcome: kaze_capture::RegionOutcome,
-        frozen: Option<kaze_capture::ScreencopyImage>,
+        frozen: Option<kaze_render::core::Texture>,
     ) {
         use kaze_capture::RegionOutcome;
 
@@ -35,30 +35,38 @@ impl ShellGuiState {
             let _ = tx.send(reply);
             return;
         }
-        let cropped = if let Some(img) = frozen {
+        let cropped = if let Some(tex) = frozen {
             let (ox, oy, ow, oh) = self.output_rect_for_name(
                 self.focused_output.as_deref(),
                 self.monitor_w,
                 self.monitor_h,
             );
-            let sx = f64::from(img.width()) / f64::from(ow.max(1));
-            let sy = f64::from(img.height()) / f64::from(oh.max(1));
+            let sx = f64::from(tex.width) / f64::from(ow.max(1));
+            let sy = f64::from(tex.height) / f64::from(oh.max(1));
             let rel_x = f64::from(rect.x - ox).max(0.0);
             let rel_y = f64::from(rect.y - oy).max(0.0);
-            let x = ((rel_x * sx).floor() as u32).min(img.width().saturating_sub(1));
-            let y = ((rel_y * sy).floor() as u32).min(img.height().saturating_sub(1));
+            let x = ((rel_x * sx).floor() as u32).min(tex.width.saturating_sub(1));
+            let y = ((rel_y * sy).floor() as u32).min(tex.height.saturating_sub(1));
             let w = ((f64::from(rect.width.max(1)) * sx).round().max(1.0) as u32)
-                .min(img.width().saturating_sub(x));
+                .min(tex.width.saturating_sub(x));
             let h = ((f64::from(rect.height.max(1)) * sy).round().max(1.0) as u32)
-                .min(img.height().saturating_sub(y));
+                .min(tex.height.saturating_sub(y));
             if w == 0 || h == 0 {
                 return;
             }
-            let mut cropped_buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            let stride = (tex.width as usize).saturating_mul(4);
+            let row_bytes = (w as usize).saturating_mul(4);
+            let mut cropped_buf = Vec::with_capacity(row_bytes.saturating_mul(h as usize));
+            let pixels = tex.pixels.as_slice();
             for row in y..y + h {
-                for col in x..x + w {
-                    cropped_buf.extend_from_slice(&img.get_pixel(col, row).0);
-                }
+                let start = (row as usize)
+                    .saturating_mul(stride)
+                    .saturating_add((x as usize).saturating_mul(4));
+                let end = start.saturating_add(row_bytes);
+                let Some(slice) = pixels.get(start..end) else {
+                    return;
+                };
+                cropped_buf.extend_from_slice(slice);
             }
             let Some(cropped) = kaze_capture::ScreencopyImage::from_raw(w, h, cropped_buf) else {
                 return;
@@ -959,7 +967,7 @@ impl ShellGuiState {
                     text: (*label).to_owned(),
                     font_family: String::new(),
                     font_size: 11.5,
-                    font_weight: if selected { 800 } else { 600 },
+                    font_weight: if selected { 800 } else { 700 },
                     italic: false,
                     color: if selected {
                         ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
@@ -998,7 +1006,7 @@ impl ShellGuiState {
                 text: format!("{active_width:.0}px"),
                 font_family: String::new(),
                 font_size: 11.0,
-                font_weight: 600,
+                font_weight: 700,
                 italic: false,
                 color: ColorF::rgba(fg.r, fg.g, fg.b, 0.78),
                 align: TextAlign::Center,
@@ -1040,7 +1048,7 @@ impl ShellGuiState {
                 text: fill_label.to_owned(),
                 font_family: String::new(),
                 font_size: 11.5,
-                font_weight: if fill_active { 700 } else { 600 },
+                font_weight: if fill_active { 800 } else { 700 },
                 italic: false,
                 color: if fill_active {
                     ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
@@ -1085,7 +1093,7 @@ impl ShellGuiState {
                 text: "Clear".to_owned(),
                 font_family: String::new(),
                 font_size: 11.5,
-                font_weight: 600,
+                font_weight: 700,
                 italic: false,
                 color: ColorF::rgba(fg.r, fg.g, fg.b, if has_items { 1.0 } else { 0.42 }),
                 align: TextAlign::Center,
@@ -1139,7 +1147,7 @@ impl ShellGuiState {
                     text: (*label).to_owned(),
                     font_family: String::new(),
                     font_size: 11.5,
-                    font_weight: if selected { 700 } else { 600 },
+                    font_weight: if selected { 800 } else { 700 },
                     italic: false,
                     color,
                     align: TextAlign::Center,

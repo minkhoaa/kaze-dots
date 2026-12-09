@@ -14,6 +14,8 @@ image/jxl=imv.desktop;
 image/heif=imv.desktop;
 image/x-icon=imv.desktop;
 video/mp4=com.google.Chrome.desktop
+x-scheme-handler/slack=slack.desktop
 
 [Added Associations]
 video/mp4=com.google.Chrome.desktop;
+x-scheme-handler/slack=slack.desktop;

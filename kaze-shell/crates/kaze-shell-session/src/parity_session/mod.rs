@@ -5,11 +5,14 @@ mod settings;
 pub use self::lockscreen_polkit_dialogs::{
     color_picker_opacity_for_x, format_color_for_mode, format_hex_color, hsl_to_rgb, hsv_to_rgba,
     lockscreen_can_cycle_layout, parse_hex_color, render_color_picker_parity,
-    render_color_picker_state, render_dialog_parity, render_greeter_parity,
-    render_lockscreen_parity, render_polkit_parity, render_setup_wizard_parity, rgb_to_hsl,
-    rgba_to_hsv, ColorPickerDrag, ColorPickerField, ColorPickerFormat, ColorPickerOutcome,
-    ColorPickerState, DialogParity, FileEntry, FilePickerMode, GreeterParity, LockscreenParity,
-    PolkitParity, SetupWizardParity,
+    render_color_picker_parity_with_theme, render_color_picker_state,
+    render_color_picker_state_with_theme, render_dialog_parity, render_dialog_parity_with_theme,
+    render_greeter_parity, render_greeter_parity_with_theme, render_lockscreen_parity,
+    render_lockscreen_parity_with_theme, render_polkit_parity, render_polkit_parity_with_theme,
+    render_setup_wizard_parity, render_setup_wizard_parity_with_theme, rgb_to_hsl, rgba_to_hsv,
+    ColorPickerDrag, ColorPickerField, ColorPickerFormat, ColorPickerOutcome, ColorPickerState,
+    DialogParity, FileEntry, FilePickerMode, GreeterParity, LockscreenParity, PolkitParity,
+    SetupWizardParity,
 };
 pub use self::session::{render_session_parity, Countdown, SessionEntry, SessionParity};
 pub use self::settings::{
@@ -22,6 +25,7 @@ pub use self::settings::{
     SETTINGS_BAR_TAB, SETTINGS_HOOKS_TAB, SETTINGS_PLUGINS_TAB, SETTINGS_RAIL_WIDTH, SETTINGS_TABS,
 };
 
+use kaze_config::Config;
 use kaze_render::core::styles::{ColorF, Radii, RectCutout, ShadowStyle};
 use kaze_render::scene::graph::TextAlign;
 use kaze_render::{with_exact_text, PaintOp, PaintScene, Scene};
@@ -32,21 +36,75 @@ use kaze_ui::{ColorRole, HitRegion, Palette, Rect};
 type Surface = (Scene, Vec<HitRegion>);
 const ORACLE_FONT: &str = "";
 
-fn surface(
+pub fn control_theme_from_config(config: &Config) -> ControlTheme {
+    let scale = if config.shell.corner_radius_scale.is_finite() {
+        config.shell.corner_radius_scale.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    ControlTheme {
+        button_borders: config.shell.button_borders,
+        card_borders: config.shell.card_borders,
+        input_borders: config.shell.input_borders,
+        popup_borders: config.shell.popup_borders && config.shell.panel.borders,
+        corner_radius_scale: scale,
+        content_scale: 1.0,
+    }
+}
+
+fn safe_radius_scale(theme: ControlTheme) -> f32 {
+    if theme.corner_radius_scale.is_finite() {
+        theme.corner_radius_scale.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn is_m3_expressive(theme: ControlTheme) -> bool {
+    safe_radius_scale(theme) > 1.0
+        && !theme.card_borders
+        && !theme.button_borders
+        && !theme.popup_borders
+}
+
+fn scaled_radius(theme: ControlTheme, base: f32) -> f32 {
+    (base * safe_radius_scale(theme)).max(0.0)
+}
+
+fn pill_radius(theme: ControlTheme, height: f32, fallback_base: f32) -> f32 {
+    if is_m3_expressive(theme) {
+        (height * 0.5).max(0.0)
+    } else {
+        scaled_radius(theme, fallback_base)
+    }
+}
+
+fn runtime_style_from_theme(theme: ControlTheme) -> RuntimeStyle {
+    let mut runtime = RuntimeStyle::default();
+    runtime.button_borders = theme.button_borders;
+    runtime.card_borders = theme.card_borders;
+    runtime.input_borders = theme.input_borders;
+    runtime.popup_borders = theme.popup_borders;
+    runtime.set_corner_radius_scale(safe_radius_scale(theme));
+    runtime
+}
+
+fn surface_with_theme(
     (width, height): (u32, u32),
     palette: &Palette,
+    theme: ControlTheme,
     ops: Vec<PaintOp>,
     draw: impl FnOnce(&mut ControlCanvas<'_>),
 ) -> Surface {
     let mut ops = ops;
     let mut hits = Vec::new();
+    let normalized = ControlTheme {
+        corner_radius_scale: safe_radius_scale(theme),
+        ..theme
+    };
     with_exact_text(|engine| {
         draw(&mut ControlCanvas::new(
-            &mut ops,
-            &mut hits,
-            palette,
-            ControlTheme::default(),
-            engine,
+            &mut ops, &mut hits, palette, normalized, engine,
         ));
     });
     let scene = PaintScene {
@@ -96,13 +154,66 @@ fn label(text: &str, size: f32, color: ColorF, weight: u16, align: TextAlign) ->
     }
 }
 
-fn frame(canvas: &mut ControlCanvas<'_>, bounds: Rect, radius: f32, role: ColorRole) {
+fn popup_frame(canvas: &mut ControlCanvas<'_>, bounds: Rect, radius: f32, role: ColorRole) {
     canvas.frame(
         bounds,
-        Radii::uniform(radius),
+        Radii::uniform(radius.max(0.0)),
         canvas.color(role),
-        Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
+        canvas
+            .theme
+            .popup_borders
+            .then(|| (canvas.color(ColorRole::OutlineVariant), 1.0)),
     );
+}
+
+fn card_frame(canvas: &mut ControlCanvas<'_>, bounds: Rect, radius: f32, role: ColorRole) {
+    canvas.frame(
+        bounds,
+        Radii::uniform(radius.max(0.0)),
+        canvas.color(role),
+        canvas
+            .theme
+            .card_borders
+            .then(|| (canvas.color(ColorRole::OutlineVariant), 1.0)),
+    );
+}
+
+fn m3_input_frame(canvas: &mut ControlCanvas<'_>, bounds: Rect, focused: bool, invalid: bool) {
+    let fill = canvas.color(if focused {
+        ColorRole::SurfaceContainerHighest
+    } else {
+        ColorRole::SurfaceContainerHigh
+    });
+    let border = if invalid {
+        Some((canvas.color(ColorRole::Error), 1.5))
+    } else if focused && canvas.theme.input_borders {
+        Some((canvas.color(ColorRole::Primary).multiply_alpha(0.75), 1.5))
+    } else {
+        None
+    };
+    canvas.frame(
+        bounds,
+        Radii::uniform((bounds.height * 0.5).max(0.0)),
+        fill,
+        border,
+    );
+}
+
+fn m3_disabled_colors(canvas: &ControlCanvas<'_>) -> (ColorF, ColorF) {
+    let on_surface = canvas.color(ColorRole::OnSurface);
+    (
+        on_surface.multiply_alpha(0.12),
+        on_surface.multiply_alpha(0.54),
+    )
+}
+
+fn m3_shadow_opacity(palette: &Palette) -> f32 {
+    let lum = 0.2126 * palette.surface.r + 0.7152 * palette.surface.g + 0.0722 * palette.surface.b;
+    if lum > 0.5 {
+        0.22
+    } else {
+        0.72
+    }
 }
 
 fn shadow(
@@ -117,7 +228,7 @@ fn shadow(
     builder.surface_shadow(
         RectCutout {
             rect: render_rect(bounds),
-            radii: Radii::uniform(radius),
+            radii: Radii::uniform(radius.max(0.0)).clamped_for(bounds.width, bounds.height),
             ..RectCutout::default()
         },
         style,

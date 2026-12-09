@@ -2692,7 +2692,7 @@ fn region_capture_copy_queues_clipboard_png_without_host_spawn() {
     state.monitor_w = 100;
     state.monitor_h = 100;
     let pixels = vec![0x44u8; 100 * 100 * 4];
-    let frozen = kaze_capture::ScreencopyImage::from_raw(100, 100, pixels);
+    let frozen = kaze_render::core::Texture::new(100, 100, pixels);
     assert!(frozen.is_some());
     state.finish_region_outcome(
         kaze_capture::RegionOutcome::Selected(
@@ -4181,8 +4181,8 @@ fn region_capture_annotate_action_opens_annotation_studio_with_cropped_image() {
     let mut state = ShellGuiState::new();
     state.monitor_w = 200;
     state.monitor_h = 100;
-    let frozen =
-        ScreencopyImage::from_raw(200, 100, vec![80u8; 200 * 100 * 4]).expect("valid frozen image");
+    let frozen = kaze_render::core::Texture::new(200, 100, vec![80u8; 200 * 100 * 4])
+        .expect("valid frozen image");
     let rect = LogicalRect {
         x: 20,
         y: 10,
@@ -4616,11 +4616,13 @@ fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
     };
     let frozen =
         ScreencopyImage::from_raw(200, 100, vec![90u8; 200 * 100 * 4]).expect("frozen image");
-    state.region_overlay = Some((
-        ScreenshotRegionOverlay::new(desktop, None, false, false),
-        Some(frozen),
-        (0, 0, 200, 100),
-    ));
+    let backdrop =
+        kaze_render::core::Texture::new(frozen.width(), frozen.height(), frozen.into_raw());
+    state.region_overlay = Some(RegionOverlayState {
+        overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+        backdrop,
+        hovered_action: None,
+    });
     state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
     let surfaces = state.render_surface_specs(200, 100);
     assert_eq!(
@@ -4648,7 +4650,7 @@ fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
     let drag_sel = state
         .region_overlay
         .as_ref()
-        .and_then(|(ov, _, _)| ov.valid_selection())
+        .and_then(|region| region.overlay.valid_selection())
         .expect("selection updated during drag");
     assert_eq!(drag_sel.width, 100);
     assert_eq!(drag_sel.height, 60);
@@ -4668,11 +4670,11 @@ fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
         .iter()
         .any(|op| matches!(op, PendingClipboardOp::CopyImagePng(bytes) if !bytes.is_empty())));
 
-    state.region_overlay = Some((
-        ScreenshotRegionOverlay::new(desktop, None, false, false),
-        None,
-        (0, 0, 200, 100),
-    ));
+    state.region_overlay = Some(RegionOverlayState {
+        overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+        backdrop: None,
+        hovered_action: None,
+    });
     state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
     let _ = state.render_surface_specs(200, 100);
     assert!(state.handle_input(
@@ -4684,6 +4686,138 @@ fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
     ));
     assert!(state.panel_manager.active().is_none());
     assert!(state.region_overlay.is_none());
+}
+
+#[test]
+fn region_capture_gpu_scene_reuses_backdrop_arc_and_crops_exact_pixels() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::{ScreencopyImage, ScreenshotRegionOverlay};
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 160;
+    state.monitor_h = 100;
+    let mut raw = vec![0u8; 160 * 100 * 4];
+    for y in 0..100usize {
+        for x in 0..160usize {
+            let off = (y * 160 + x) * 4;
+            raw[off] = (x & 0xff) as u8;
+            raw[off + 1] = (y & 0xff) as u8;
+            raw[off + 2] = 42;
+            raw[off + 3] = 255;
+        }
+    }
+    let frozen = ScreencopyImage::from_raw(160, 100, raw).expect("frozen image");
+    let backdrop =
+        kaze_render::core::Texture::new(frozen.width(), frozen.height(), frozen.into_raw())
+            .expect("backdrop texture");
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 100,
+    };
+    state.region_overlay = Some(RegionOverlayState {
+        overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+        backdrop: Some(backdrop.clone()),
+        hovered_action: None,
+    });
+    state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 20.0, y: 10.0 },
+            button: 0x110,
+        }
+    ));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 80.0, y: 50.0 })));
+    let scene_a = state.render_region_capture_scene(None, 160, 100);
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 100.0, y: 60.0 })));
+    let scene_b = state.render_region_capture_scene(None, 160, 100);
+
+    let tex_ptr = |scene: &kaze_render::Scene| {
+        scene
+            .paint_scene
+            .as_ref()
+            .and_then(|paint| {
+                paint.ops.iter().find_map(|op| match op {
+                    kaze_render::PaintOp::Image { texture, .. } => Some(texture.pixels.clone()),
+                    _ => None,
+                })
+            })
+            .expect("paint scene backdrop image op")
+    };
+    let ptr_a = tex_ptr(&scene_a);
+    let ptr_b = tex_ptr(&scene_b);
+    assert!(Arc::ptr_eq(&backdrop.pixels, &ptr_a));
+    assert!(Arc::ptr_eq(&ptr_a, &ptr_b));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: Point { x: 100.0, y: 60.0 },
+            button: 0x110,
+        }
+    ));
+    let png = state
+        .pending_clipboard_ops
+        .iter()
+        .find_map(|op| match op {
+            PendingClipboardOp::CopyImagePng(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .expect("cropped png in clipboard");
+    let decoded = kaze_render::codecs::image_codec::decode_image(png).expect("decode cropped png");
+    assert_eq!(decoded.width, 80);
+    assert_eq!(decoded.height, 50);
+    assert_eq!(&decoded.pixels[0..4], &[20, 10, 42, 255]);
+    let last_off = (49 * 80 + 79) * 4;
+    assert_eq!(&decoded.pixels[last_off..last_off + 4], &[99, 59, 42, 255]);
+}
+
+#[test]
+fn coalesce_pointer_moves_collapses_motion_bursts_without_dropping_clicks() {
+    let events = vec![
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Press {
+                position: Point { x: 10.0, y: 10.0 },
+                button: 0x110,
+            },
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Move(Point { x: 20.0, y: 20.0 }),
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Move(Point { x: 45.0, y: 35.0 }),
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Move(Point { x: 90.0, y: 70.0 }),
+            (),
+        ),
+        (
+            "kaze-panel".to_owned(),
+            InputEvent::Release {
+                position: Point { x: 90.0, y: 70.0 },
+                button: 0x110,
+            },
+            (),
+        ),
+    ];
+    let coalesced = super::wayland_loop::coalesce_pointer_moves(events);
+    assert_eq!(coalesced.len(), 3);
+    assert!(matches!(coalesced[0].1, InputEvent::Press { .. }));
+    assert!(matches!(
+        coalesced[1].1,
+        InputEvent::Move(Point { x, y }) if (x - 90.0).abs() < 0.01 && (y - 70.0).abs() < 0.01
+    ));
+    assert!(matches!(coalesced[2].1, InputEvent::Release { .. }));
 }
 
 #[test]
@@ -6702,4 +6836,872 @@ fn apply_config_solar_auto_coordinate_change_and_non_parity_fill_mode_persist() 
         restarted.config.config().wallpaper.fill_mode.as_str(),
         "fit"
     );
+}
+
+#[test]
+fn caelestia_screen_frame_emits_surface_strips_exclusive_zones_and_bar_aligned_corners() {
+    let mut state = ShellGuiState::new();
+    let mut cfg = state.settings.config.clone();
+    if cfg.bars.is_empty() {
+        cfg.bars
+            .push(kaze_config::config_types::BarConfig::default());
+    }
+    cfg.bars[0].position = "left".to_owned();
+    cfg.bars[0].thickness = 48;
+    cfg.bars[0].margin_edge = 0;
+    cfg.bars[0].margin_ends = kaze_config::config_types::LengthSpec::from_pixels(0);
+    cfg.shell.screen_corners.enabled = true;
+    cfg.shell.screen_corners.size = 24;
+    cfg.shell.screen_corners.frame_thickness = 10;
+    cfg.shell.screen_corners.surface_color = true;
+    cfg.shell.screen_corners.follow_bar_edge = true;
+    state.apply_config(cfg, None);
+
+    let surfaces = state.render_surfaces(1920, 1080, false, None);
+    let find = |id: &str| {
+        surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == id)
+            .unwrap_or_else(|| panic!("missing surface {id}"))
+    };
+
+    assert!(surfaces
+        .iter()
+        .all(|(spec, _)| spec.id != "kaze-screen-frame-left"));
+    assert!(surfaces
+        .iter()
+        .all(|(spec, _)| spec.id != "kaze-screen-frame-zone-left"));
+
+    let (top, top_scene) = find("kaze-screen-frame-top");
+    assert_eq!(top.width, 1920 - 48);
+    assert_eq!(top.height, 10);
+    assert_eq!(top.margins, (0, 0, 0, 48));
+    assert_eq!(top.exclusive_zone, -1);
+    assert_eq!(top.input_rect, Some((0, 0, 0, 0)));
+    assert_eq!(top.role, LayerRole::Top);
+    assert_eq!(top_scene.commands.len(), 1);
+
+    let (top_zone, _) = find("kaze-screen-frame-zone-top");
+    assert_eq!(top_zone.role, LayerRole::Bottom);
+    assert_eq!(top_zone.exclusive_zone, 10);
+    assert_eq!(top_zone.input_rect, Some((0, 0, 0, 0)));
+
+    let (right, _) = find("kaze-screen-frame-right");
+    assert_eq!(right.width, 10);
+    assert_eq!(right.height, 1080);
+    assert_eq!(right.exclusive_zone, -1);
+
+    let (right_zone, _) = find("kaze-screen-frame-zone-right");
+    assert_eq!(right_zone.role, LayerRole::Bottom);
+    assert_eq!(right_zone.exclusive_zone, 10);
+
+    let (bottom, _) = find("kaze-screen-frame-bottom");
+    assert_eq!(bottom.width, 1920 - 48);
+    assert_eq!(bottom.height, 10);
+    assert_eq!(bottom.margins, (0, 0, 0, 48));
+
+    let (tl, _) = find("kaze-screen-corner-tl");
+    assert_eq!(tl.width, 24);
+    assert_eq!(tl.height, 24);
+    assert_eq!(tl.margins, (10, 0, 0, 48));
+    let (tr, _) = find("kaze-screen-corner-tr");
+    assert_eq!(tr.margins, (10, 10, 0, 0));
+    let (bl, _) = find("kaze-screen-corner-bl");
+    assert_eq!(bl.margins, (0, 0, 10, 48));
+    let (br, _) = find("kaze-screen-corner-br");
+    assert_eq!(br.margins, (0, 10, 10, 0));
+
+    state.bar_visible = false;
+    let hidden_bar_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let left_strip = hidden_bar_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-screen-frame-left")
+        .expect("left frame strip when bar hidden");
+    assert_eq!(left_strip.0.width, 10);
+    let tl_hidden = hidden_bar_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-screen-corner-tl")
+        .expect("tl corner when bar hidden");
+    assert_eq!(tl_hidden.0.margins, (10, 0, 0, 10));
+
+    assert!(THEME_HUB_PRESETS.iter().any(|p| p.0 == "caelestia"));
+    assert_eq!(
+        crate::application_ipc::canonical_layout_preset("caelestia"),
+        Some("zentui")
+    );
+
+    state.bar_visible = true;
+    let secondary = state.render_secondary_output_surfaces("HDMI-A-1", 1920, 1080, false);
+    assert!(secondary
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-screen-frame-top:HDMI-A-1"));
+    assert!(secondary
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-screen-frame-zone-top:HDMI-A-1"));
+    assert!(secondary
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-screen-corner-tl:HDMI-A-1"
+            && spec.margins == (10, 0, 0, 48)));
+
+    let mut osd_cfg = state.settings.config.clone();
+    osd_cfg.osd.orientation = "vertical".to_owned();
+    osd_cfg.osd.position_vertical = "center_right".to_owned();
+    osd_cfg.osd.border = false;
+    osd_cfg.osd.border_width = 0.0;
+    osd_cfg.osd.offset_x = 18;
+    osd_cfg.shell.popup_shadows = true;
+    osd_cfg.shell.panel.shadow = true;
+    osd_cfg.shell.panel.launcher_position = "bottom_center".to_owned();
+    osd_cfg.shell.panel.open_near_click_launcher = false;
+    osd_cfg.shell.launcher.search_position =
+        kaze_config::config_types::LauncherSearchPosition::Bottom;
+    state.apply_config(osd_cfg, None);
+    state.osd = kaze_shell_panels::osd::Osd::new(
+        kaze_shell_panels::osd::OsdKind::Volume,
+        0.65,
+        Duration::from_secs(5),
+    );
+    let osd_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (osd_spec, _) = osd_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-osd")
+        .expect("vertical osd surface");
+    assert_eq!(osd_spec.anchor, Anchor::RIGHT);
+    assert_eq!(osd_spec.margins, (0, 18, 0, 0));
+    assert!(
+        osd_spec.height > osd_spec.width,
+        "expected vertical OSD pill, got {}x{}",
+        osd_spec.width,
+        osd_spec.height
+    );
+
+    assert!(state.handle_action("panel-open launcher").is_ok());
+    let launcher_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (launcher_spec, _) = launcher_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("bottom-center launcher panel");
+    assert_eq!(launcher_spec.anchor, Anchor::BOTTOM);
+    assert!(
+        launcher_spec.margins.2 >= 10,
+        "bottom-center launcher must clear 10px bottom screen frame, got margins {:?}",
+        launcher_spec.margins
+    );
+
+    assert!(state
+        .handle_action("panel-open control-center home")
+        .is_ok());
+    let cc_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (cc_spec, _) = cc_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("control-center panel");
+    assert!(
+        cc_spec.margins.3 >= 48,
+        "control-center must not overlap 48px left bar, got margins {:?}",
+        cc_spec.margins
+    );
+    assert!(
+        cc_spec.margins.0 >= 10,
+        "control-center must clear 10px top frame, got margins {:?}",
+        cc_spec.margins
+    );
+
+    let mut alpha_cfg = state.settings.config.clone();
+    alpha_cfg.bars[0].background_opacity = 0.8;
+    state.apply_config(alpha_cfg, None);
+    let alpha_surfaces = state.render_surfaces(1920, 1080, false, None);
+    let (_, alpha_top_scene) = alpha_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-screen-frame-top")
+        .expect("alpha top frame");
+    match alpha_top_scene.commands[0] {
+        kaze_render::RenderCommand::RoundedRect { color, .. } => {
+            assert_eq!(color.a, 204);
+        }
+        _ => panic!("expected rounded rect on top frame"),
+    }
+}
+
+#[test]
+fn caelestia_preset_bar_fits_cleanly_at_1080p_and_768p() {
+    let raw = r#"
+[shell]
+corner_radius_scale = 1.45
+button_borders = false
+card_borders = false
+input_borders = false
+popup_borders = false
+popup_shadows = true
+
+[shell.screen_corners]
+enabled = true
+size = 24
+frame_thickness = 10
+surface_color = true
+follow_bar_edge = true
+
+[bar]
+order = [ "default" ]
+
+[bar.default]
+position = "left"
+thickness = 48
+padding = 8
+widget_spacing = 10
+margin_edge = 0
+margin_ends = 0
+background_opacity = 1.0
+border_width = 0.0
+radius = 0
+hover_highlight = true
+start = [ "caelestia_os", "group:caelestia_ws" ]
+center = [ "active_window" ]
+end = [ "record", "present", "tray", "group:caelestia_clock", "group:caelestia_status", "caelestia_power" ]
+
+[[bar.default.capsule_group]]
+id = "caelestia_ws"
+members = [ "ws" ]
+fill = "surface_container"
+border = ""
+border_width = 0.0
+radius = 18
+padding = 6.0
+widget_spacing = 6
+opacity = 1.0
+
+[[bar.default.capsule_group]]
+id = "caelestia_clock"
+members = [ "caelestia_clock" ]
+fill = "surface_container"
+border = ""
+border_width = 0.0
+radius = 18
+padding = 6.0
+widget_spacing = 4
+opacity = 1.0
+
+[[bar.default.capsule_group]]
+id = "caelestia_status"
+members = [ "net", "bt", "vol", "bat", "notifications" ]
+fill = "surface_container"
+border = ""
+border_width = 0.0
+radius = 18
+padding = 6.0
+widget_spacing = 7
+opacity = 1.0
+
+[widget.ws]
+type = "workspaces"
+style = "focus_hint"
+occupied_bg = true
+show_labels = true
+show_icons = false
+active_pill_size = 2.0
+
+[widget.caelestia_os]
+type = "custom_button"
+glyph = "kaze-shell"
+icon_color = "primary"
+scale = 1.15
+
+[widget.active_window]
+type = "active_window"
+display = "icon_and_text"
+invert_rotation = true
+icon_size = 16
+min_length = 40
+max_length = 240
+title_scroll = "on_hover"
+show_empty_label = true
+empty_label = "Desktop"
+
+[widget.caelestia_clock]
+type = "clock"
+vertical_format = "{:%H\n%M}"
+show_glyph = false
+font_scale = 1.25
+color = "tertiary"
+
+[widget.caelestia_power]
+type = "custom_button"
+glyph = "power"
+icon_color = "error"
+scale = 1.05
+
+[widget.net]
+type = "network"
+show_label = false
+
+[widget.bt]
+type = "bluetooth"
+show_label = false
+
+[widget.vol]
+type = "volume"
+hide_label_when_muted = true
+hide_when_inactive = true
+
+[widget.bat]
+type = "battery"
+show_label = false
+
+[widget.record]
+type = "custom_button"
+enabled = false
+glyph = "video"
+
+[widget.present]
+type = "custom_button"
+enabled = false
+glyph = "presentation"
+"#;
+    let parsed: kaze_config::config_types::Config = toml::from_str(raw).expect("caelestia config");
+    let mut state = ShellGuiState::new();
+    state.apply_config(parsed, None);
+    state.workspaces = (1..=5)
+        .map(|id| Workspace {
+            id,
+            name: id.to_string(),
+            active: id == 1,
+        })
+        .collect();
+    state.running_windows = vec![
+        LiveWindow {
+            id: "w1".into(),
+            title: "Firefox - Caelestia Shell Architecture".into(),
+            app_id: "firefox".into(),
+            workspace: "1".into(),
+            focused: true,
+        },
+        LiveWindow {
+            id: "w2".into(),
+            title: "Foot".into(),
+            app_id: "foot".into(),
+            workspace: "2".into(),
+            focused: false,
+        },
+    ];
+    state.active_window_title = "Firefox - Caelestia Shell Architecture".into();
+    state.clock_text = "14:25".into();
+    state.network_connected = true;
+    state.bluetooth_available = true;
+    state.battery_percent = Some(82);
+
+    for (mw, mh) in [(1920, 1080), (1366, 768)] {
+        let surfaces = state.render_surfaces(mw, mh, false, None);
+        let (bar_spec, bar_scene) = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-bar")
+            .expect("caelestia bar surface");
+        assert_eq!(bar_spec.width, 48);
+        assert_eq!(bar_spec.height, mh);
+        let paint = bar_scene.paint_scene.as_ref().expect("bar paint scene");
+        assert!(paint.ops.len() > 10);
+        let entry = state
+            .bar_caches
+            .get("__primary__")
+            .expect("primary bar cache");
+        assert!(
+            entry.hits.len() >= 10,
+            "expected all caelestia bar widgets rendered"
+        );
+        for hit in &entry.hits {
+            assert!(
+                hit.rect.x >= 0.0 && hit.rect.x + hit.rect.width <= 48.5,
+                "hit overflowed bar width at {mw}x{mh}: {:?}",
+                hit.rect
+            );
+            assert!(
+                hit.rect.y >= 0.0 && hit.rect.y + hit.rect.height <= mh as f32 + 0.5,
+                "hit overflowed bar height at {mw}x{mh}: {:?}",
+                hit.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn caelestia_config_activates_m3_rendering_for_lockscreen_polkit_dialogs_wizard_and_color_picker() {
+    let mut caelestia_cfg = kaze_config::config_types::Config::default();
+    caelestia_cfg.shell.corner_radius_scale = 1.45;
+    caelestia_cfg.shell.button_borders = false;
+    caelestia_cfg.shell.card_borders = false;
+    caelestia_cfg.shell.input_borders = false;
+    caelestia_cfg.shell.popup_borders = false;
+    caelestia_cfg.shell.panel.borders = false;
+
+    let mut sharp_cfg = kaze_config::config_types::Config::default();
+    sharp_cfg.shell.corner_radius_scale = 0.0;
+    sharp_cfg.shell.button_borders = true;
+    sharp_cfg.shell.card_borders = true;
+    sharp_cfg.shell.input_borders = true;
+    sharp_cfg.shell.popup_borders = true;
+    sharp_cfg.shell.panel.borders = true;
+
+    let expected_m3_theme = parity_session::control_theme_from_config(&caelestia_cfg);
+
+    let mut state = ShellGuiState::new();
+    assert_eq!(
+        state.color_picker_state.theme,
+        parity_session::control_theme_from_config(&state.settings.config),
+        "ShellGuiState::new must initialize color_picker_state.theme from loaded config"
+    );
+    state.monitor_w = 1280;
+    state.monitor_h = 720;
+    state.clock_text = "09:42".to_owned();
+    state.date_text = "Wednesday, December 9".to_owned();
+    state.lockscreen.user_name = "khoa".to_owned();
+    state.apply_config(caelestia_cfg.clone(), None);
+
+    assert_eq!(state.color_picker_state.theme, expected_m3_theme);
+
+    state.locked = true;
+    state.lockscreen.reset_for_lock();
+    state.lockscreen.user_name = "khoa".to_owned();
+    let _ = state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::TextInput(TextEvent::Commit("pw".into())),
+    );
+    let lock_scene = state.render_lock_scene_for(1280, 720);
+    let lock_paint = lock_scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 lock paint scene");
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "09")
+        }),
+        "expected M3 split hour text on lockscreen"
+    );
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "42")
+        }),
+        "expected M3 split minute text on lockscreen"
+    );
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Text { payload, .. }
+                    if payload.text == "WEDNESDAY, DECEMBER 9"
+            )
+        }),
+        "expected M3 uppercase date on lockscreen"
+    );
+    assert!(
+        lock_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if (r.height - 48.0).abs() < 0.5
+                        && (style.radii.tl - 24.0).abs() < 0.5
+                        && style.border_width == 0.0
+            )
+        }),
+        "expected M3 borderless 48px pill password input on lockscreen"
+    );
+    let (_, lock_hits) = parity_session::render_lockscreen_parity(
+        &state.lock_parity_state(1280, 720),
+        &Palette::from_theme_style(&state.style),
+    );
+    let mut non_m3_lock_state = state.lock_parity_state(1280, 720);
+    non_m3_lock_state.theme = parity_session::control_theme_from_config(&sharp_cfg);
+    let (_, non_m3_lock_hits) = parity_session::render_lockscreen_parity(
+        &non_m3_lock_state,
+        &Palette::from_theme_style(&state.style),
+    );
+    let reveal_hit = lock_hits
+        .iter()
+        .find(|h| h.id == "reveal")
+        .expect("lockscreen reveal hit");
+    let non_m3_reveal_hit = non_m3_lock_hits
+        .iter()
+        .find(|h| h.id == "reveal")
+        .expect("non-m3 lockscreen reveal hit");
+    assert!(
+        (reveal_hit.rect.x - non_m3_reveal_hit.rect.x).abs() > 100.0,
+        "M3 lockscreen reveal hit should sit on opposite side from non-M3"
+    );
+    assert!(!state.lockscreen.password_revealed);
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::Press {
+            position: Point {
+                x: reveal_hit.rect.x + reveal_hit.rect.width * 0.5,
+                y: reveal_hit.rect.y + reveal_hit.rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(
+        state.lockscreen.password_revealed,
+        "clicking M3 lockscreen reveal hit must match rendered geometry"
+    );
+    state.locked = false;
+
+    state.polkit.action_message = "Authenticate to run privileged tool".to_owned();
+    state.polkit.identities = vec!["khoa".to_owned(), "root".to_owned()];
+    state.polkit.set_password("secret");
+    let polkit_panel = state
+        .render_parity_panel(&PanelId::Custom("polkit".to_owned()), 1920, 1080)
+        .expect("m3 polkit panel");
+    let polkit_paint = polkit_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 polkit paint scene");
+    assert!(
+        polkit_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 470.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 polkit popup frame"
+    );
+    assert!(
+        polkit_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if (r.height - 44.0).abs() < 0.5
+                        && (style.radii.tl - 22.0).abs() < 0.5
+                        && style.border_width == 0.0
+            )
+        }),
+        "expected borderless 44px M3 polkit password pill"
+    );
+    for id in ["password", "authenticate", "cancel", "identity"] {
+        assert!(
+            polkit_panel.hits.iter().any(|h| h.id == id),
+            "missing polkit hit {id}"
+        );
+    }
+    state
+        .panel_manager
+        .open(PanelId::Custom("polkit".to_owned()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let id_hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "identity")
+        .expect("rendered M3 polkit identity hit")
+        .rect;
+    assert_eq!(state.polkit.selected_identity(), Some("khoa"));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: id_hit.x + id_hit.width * 0.5,
+                y: id_hit.y + id_hit.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert_eq!(
+        state.polkit.selected_identity(),
+        Some("root"),
+        "clicking M3 polkit identity button must cycle identity"
+    );
+
+    state.avatar_file_dialog = Some(kaze_shell_session::dialogs::FileDialog {
+        directory: "/home/khoa/Pictures".to_owned(),
+        entries: vec!["avatar.png".to_owned()],
+        selected: Some("avatar.png".to_owned()),
+        open: true,
+    });
+    state.avatar_dialog_selected = Some(0);
+    let dialog_panel = state
+        .render_parity_panel(&PanelId::Custom("avatar-picker".to_owned()), 1920, 1080)
+        .expect("m3 avatar dialog panel");
+    let dialog_paint = dialog_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 dialog paint scene");
+    assert!(
+        dialog_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 700.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 file dialog popup frame"
+    );
+    assert!(
+        dialog_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 600.0
+                        && (r.height - 32.0).abs() < 0.5
+                        && (style.radii.tl - 16.0).abs() < 0.5
+            )
+        }),
+        "expected M3 breadcrumb pill container in file dialog"
+    );
+    for id in ["close", "cancel", "apply", "parent", "file:0"] {
+        assert!(
+            dialog_panel.hits.iter().any(|h| h.id == id),
+            "missing dialog hit {id}"
+        );
+    }
+    state.avatar_dialog_selected = None;
+    state
+        .panel_manager
+        .open(PanelId::Custom("avatar-picker".to_owned()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let file_hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "file:0")
+        .expect("rendered M3 avatar file hit")
+        .rect;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: file_hit.x + file_hit.width * 0.5,
+                y: file_hit.y + file_hit.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert_eq!(state.avatar_dialog_selected, Some(0));
+
+    let wizard_panel = state
+        .render_parity_panel(&PanelId::Custom("setup-wizard".to_owned()), 1920, 1080)
+        .expect("m3 setup wizard panel");
+    let wizard_paint = wizard_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 wizard paint scene");
+    assert!(
+        wizard_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 630.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 setup wizard popup frame"
+    );
+    for id in ["close", "cancel", "apply"] {
+        assert!(
+            wizard_panel.hits.iter().any(|h| h.id == id),
+            "missing setup wizard hit {id}"
+        );
+    }
+    state.setup_file_dialog_open = true;
+    state.setup_file_dialog_dir = "/home/khoa/Pictures".to_owned();
+    state.setup_file_dialog_entries = vec!["wall.png".to_owned()];
+    state.setup_file_dialog_selected = Some(0);
+    state
+        .panel_manager
+        .open(PanelId::Custom("setup-wizard".to_owned()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let wizard_modal_panel = state
+        .render_parity_panel(&PanelId::Custom("setup-wizard".to_owned()), 1920, 1080)
+        .expect("m3 setup wizard modal panel");
+    let wizard_modal_paint = wizard_modal_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 wizard modal paint scene");
+    assert!(
+        wizard_modal_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 550.0
+                        && r.width < 630.0
+                        && style.radii.tl >= 20.0
+                        && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 setup wizard modal file picker"
+    );
+    let modal_cancel = state
+        .last_panel_hits
+        .iter()
+        .rev()
+        .find(|h| h.id == "file-dialog:cancel")
+        .expect("m3 wizard modal cancel hit")
+        .rect;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: modal_cancel.x + modal_cancel.width * 0.5,
+                y: modal_cancel.y + modal_cancel.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(!state.setup_file_dialog_open);
+
+    state
+        .panel_manager
+        .open(PanelId::Custom("color-picker".to_owned()));
+    let cp_panel = state
+        .render_parity_panel(&PanelId::Custom("color-picker".to_owned()), 1920, 1080)
+        .expect("m3 color picker panel");
+    let cp_paint = cp_panel
+        .scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 color picker paint scene");
+    assert!(
+        cp_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if r.width >= 350.0 && style.radii.tl >= 24.0 && style.border_width == 0.0
+            )
+        }),
+        "expected borderless M3 color picker popup frame"
+    );
+    assert!(
+        cp_paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                kaze_render::PaintOp::Rect { rect: r, style, .. }
+                    if (r.width - 38.0).abs() < 0.5
+                        && (r.height - 38.0).abs() < 0.5
+                        && (style.radii.tl - 19.0).abs() < 0.5
+            )
+        }),
+        "expected M3 circular 38px color preview swatch"
+    );
+    let format_hit = cp_panel
+        .hits
+        .iter()
+        .find(|h| h.id == "format-toggle")
+        .expect("color picker format-toggle hit")
+        .rect;
+    let format_center = Point {
+        x: format_hit.x + format_hit.width * 0.5,
+        y: format_hit.y + format_hit.height * 0.5,
+    };
+    state.color_picker_state.theme = kaze_ui::kit_controls::ControlTheme::default();
+    assert_eq!(
+        state.color_picker_state.format,
+        parity_session::ColorPickerFormat::Hex
+    );
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: format_center,
+            button: 1,
+        },
+    );
+    assert_eq!(
+        state.color_picker_state.theme, expected_m3_theme,
+        "handle_input must keep color_picker_state.theme synced with control_theme_from_config"
+    );
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: format_center,
+            button: 1,
+        },
+    ));
+    assert_eq!(
+        state.color_picker_state.format,
+        parity_session::ColorPickerFormat::Rgb
+    );
+    state.click_on_release = true;
+    let sv_hit = cp_panel
+        .hits
+        .iter()
+        .find(|h| h.id == "saturation-value")
+        .expect("m3 color picker saturation-value hit")
+        .rect;
+    let before_color = state.color_picker_state.current_color();
+    let sv_start = Point {
+        x: sv_hit.x + sv_hit.width * 0.15,
+        y: sv_hit.y + sv_hit.height * 0.15,
+    };
+    let sv_end = Point {
+        x: sv_hit.x + sv_hit.width * 0.85,
+        y: sv_hit.y + sv_hit.height * 0.75,
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: sv_start,
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(sv_end)));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: sv_end,
+            button: 1,
+        },
+    ));
+    let after_color = state.color_picker_state.current_color();
+    assert!(
+        (after_color.r - before_color.r).abs() > 0.05
+            || (after_color.g - before_color.g).abs() > 0.05
+            || (after_color.b - before_color.b).abs() > 0.05,
+        "dragging M3 color picker SV plane with click_on_release must update color"
+    );
+    state.click_on_release = false;
+
+    state.apply_config(sharp_cfg.clone(), None);
+    let expected_sharp_theme = parity_session::control_theme_from_config(&sharp_cfg);
+    assert_eq!(state.color_picker_state.theme, expected_sharp_theme);
+
+    let sharp_lock = state.render_lock_scene_for(1280, 720);
+    let sharp_lock_paint = sharp_lock
+        .paint_scene
+        .as_ref()
+        .expect("sharp lock paint scene");
+    assert!(
+        !sharp_lock_paint.ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "09")
+        }),
+        "sharp preset must not activate M3 split lockscreen clock"
+    );
+    assert!(sharp_lock_paint.ops.iter().any(|op| {
+        matches!(
+            op,
+            kaze_render::PaintOp::Rect { rect: r, style, .. }
+                if r.width >= 300.0 && r.width < 1270.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
+        )
+    }));
+
+    for (panel_id, min_w) in [
+        ("polkit", 470.0_f32),
+        ("avatar-picker", 700.0_f32),
+        ("setup-wizard", 630.0_f32),
+        ("color-picker", 350.0_f32),
+    ] {
+        let panel = state
+            .render_parity_panel(&PanelId::Custom(panel_id.to_owned()), 1920, 1080)
+            .unwrap_or_else(|| panic!("sharp {panel_id} panel"));
+        let paint = panel
+            .scene
+            .paint_scene
+            .as_ref()
+            .unwrap_or_else(|| panic!("sharp {panel_id} paint scene"));
+        assert!(
+            paint.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    kaze_render::PaintOp::Rect { rect: r, style, .. }
+                        if r.width >= min_w && style.radii.tl == 0.0 && style.border_width >= 1.0
+                )
+            }),
+            "sharp preset must keep 0px bordered frame on {panel_id}"
+        );
+    }
 }

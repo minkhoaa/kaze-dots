@@ -815,7 +815,7 @@ impl TextInput {
         let metrics =
             canvas
                 .text_engine
-                .measure_font(style.font_family, font, 400, false, canvas.text_scale);
+                .measure_font(style.font_family, font, 600, false, canvas.text_scale);
         let line_height = if self.multiline {
             metrics.logical_height.max(font)
         } else {
@@ -936,12 +936,14 @@ impl TextInput {
         } else {
             OutlineVariant
         });
-        let border_w = if state.focused {
+        let border_w = if style.invalid {
             FOCUS_RING
-        } else if theme.input_borders {
-            BORDER
-        } else {
+        } else if !theme.input_borders {
             0.0
+        } else if state.focused {
+            FOCUS_RING
+        } else {
+            BORDER
         };
         let embedded = style.embedded_on_primary && !style.frame_visible;
         let color = if style.invalid {
@@ -1016,7 +1018,13 @@ impl TextInput {
             |canvas| {
                 if style.frame_visible {
                     let fill = canvas
-                        .color(if state.focused {
+                        .color(if !theme.input_borders {
+                            if state.focused {
+                                SurfaceContainerHigh
+                            } else {
+                                SurfaceContainer
+                            }
+                        } else if state.focused {
                             Surface
                         } else {
                             style.surface_role
@@ -1026,7 +1034,7 @@ impl TextInput {
                         bounds,
                         Radii::uniform(radius),
                         fill,
-                        Some((border, border_w)),
+                        (border_w > 0.0).then_some((border, border_w)),
                     );
                 }
                 canvas.clipped(viewport, 0.0, |canvas| {
@@ -1288,5 +1296,47 @@ mod password_zeroize_tests {
         multiline_secret.set_password(true);
         assert!(!multiline_secret.multiline);
         assert_eq!(multiline_secret.value(), "line1line2line3");
+    }
+
+    #[test]
+    fn borderless_input_theme_renders_filled_surface_without_focus_ring() {
+        use super::{rect, ColorRole, ControlCanvas, ControlState, ControlTheme, TextInputStyle};
+
+        let palette = crate::Palette::dark_default();
+        let mut engine = kaze_render::text::exact::ExactTextEngine::new();
+        let mut ops = Vec::new();
+        let mut hits = Vec::new();
+        let theme = ControlTheme {
+            input_borders: false,
+            corner_radius_scale: 1.45,
+            ..ControlTheme::default()
+        };
+        let mut canvas = ControlCanvas::new(&mut ops, &mut hits, &palette, theme, &mut engine);
+        let mut input = TextInput::new("");
+        input.placeholder = "Search applications...".to_owned();
+        input.draw(
+            &mut canvas,
+            "search",
+            rect(0.0, 0.0, 320.0, 36.0),
+            TextInputStyle::default(),
+            ControlState {
+                focused: true,
+                ..ControlState::default()
+            },
+            0,
+        );
+        let frame_op = ops.iter().find_map(|op| match op {
+            kaze_render::PaintOp::Rect { style, .. } => Some(style),
+            _ => None,
+        });
+        let style = frame_op.expect("input frame rect");
+        assert_eq!(style.border_width, 0.0);
+        assert_eq!(
+            style.fill,
+            kaze_render::core::styles::FillStyle::Solid(
+                crate::kit_controls::ControlPalette(&palette)
+                    .color(ColorRole::SurfaceContainerHigh),
+            )
+        );
     }
 }

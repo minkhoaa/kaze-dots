@@ -8,16 +8,21 @@ use kaze_render::scene::graph::{TextAlign, TextWrap};
 use kaze_render::PaintOp;
 use kaze_ui::input::InputEvent;
 use kaze_ui::kit_controls::{
-    Button, ButtonVariant, ColorSwatchPreview, ControlCanvas, ControlPalette, ControlState, Image,
-    Label, Slider, SliderMetrics, TextInput, TextInputStyle, Toggle, ToggleSize, ValueRange,
+    Button, ButtonVariant, ColorSwatchPreview, ControlCanvas, ControlPalette, ControlState,
+    ControlTheme, Image, Label, Slider, SliderMetrics, Spinner, TextInput, TextInputStyle, Toggle,
+    ToggleSize, ValueRange,
 };
-use kaze_ui::kit_layout::{OverlayScrollbar, PopupChrome, RuntimeStyle};
+use kaze_ui::kit_layout::{OverlayScrollbar, PopupChrome};
 use kaze_ui::{Axis, ColorRole, Palette, Point, Rect, Size};
 
 use crate::dialogs::TextFieldBuffer;
 use crate::setup_wizard::SetupStep;
 
-use super::{centered, frame, label, rect, render_rect, shadow, surface, Surface, ORACLE_FONT};
+use super::{
+    card_frame, centered, is_m3_expressive, label, m3_disabled_colors, m3_input_frame,
+    m3_shadow_opacity, pill_radius, popup_frame, rect, render_rect, runtime_style_from_theme,
+    safe_radius_scale, scaled_radius, shadow, surface_with_theme, Surface, ORACLE_FONT,
+};
 
 #[derive(Clone, Debug)]
 pub struct GreeterParity<'a> {
@@ -52,29 +57,371 @@ impl Default for GreeterParity<'_> {
     }
 }
 
+fn draw_expressive_clock(canvas: &mut ControlCanvas<'_>, bounds: Rect, clock: &str, size: f32) {
+    let mut parts = clock.split(':');
+    let split = match (parts.next(), parts.next(), parts.next()) {
+        (Some(hour), Some(minute), None) if !hour.is_empty() && !minute.is_empty() => {
+            Some((hour, minute))
+        }
+        _ => None,
+    };
+    if let Some((hour, minute)) = split {
+        let h_lbl = label(
+            hour,
+            size,
+            canvas.color(ColorRole::Primary),
+            800,
+            TextAlign::Center,
+        );
+        let m_lbl = label(
+            minute,
+            size,
+            canvas.color(ColorRole::Secondary),
+            800,
+            TextAlign::Center,
+        );
+        let hw = h_lbl.measure(canvas, None).width.ceil() + 4.0;
+        let dot_d = (size * 0.11).clamp(4.0, 8.0).round();
+        let sw = (size * 0.28).clamp(14.0, 24.0).round();
+        let mw = m_lbl.measure(canvas, None).width.ceil() + 4.0;
+        let total = hw + sw + mw;
+        if total <= bounds.width {
+            let start_x = bounds.x + ((bounds.width - total) * 0.5).floor();
+            h_lbl.draw(canvas, rect(start_x, bounds.y, hw, bounds.height));
+            let dot_x = start_x + hw + ((sw - dot_d) * 0.5).floor();
+            let mid_y = bounds.y + bounds.height * 0.5;
+            let dot_offset = (size * 0.15).clamp(6.0, 12.0).round();
+            let dot_color = canvas
+                .color(ColorRole::OnSurfaceVariant)
+                .multiply_alpha(0.45);
+            canvas.rect(
+                rect(dot_x, mid_y - dot_offset - dot_d * 0.5, dot_d, dot_d),
+                dot_d * 0.5,
+                dot_color,
+            );
+            canvas.rect(
+                rect(dot_x, mid_y + dot_offset - dot_d * 0.5, dot_d, dot_d),
+                dot_d * 0.5,
+                dot_color,
+            );
+            m_lbl.draw(canvas, rect(start_x + hw + sw, bounds.y, mw, bounds.height));
+            return;
+        }
+    }
+    label(
+        clock,
+        size,
+        canvas.color(ColorRole::Primary),
+        800,
+        TextAlign::Center,
+    )
+    .draw(canvas, bounds);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn m3_tonal_pill_button(
+    canvas: &mut ControlCanvas<'_>,
+    bounds: Rect,
+    id: &str,
+    text: &str,
+    icon: Option<&str>,
+    fill_role: ColorRole,
+    ink_role: ColorRole,
+    enabled: bool,
+) {
+    let state = ControlState {
+        disabled: !enabled,
+        ..ControlState::default()
+    };
+    let (fill, ink) = if enabled {
+        (canvas.color(fill_role), canvas.color(ink_role))
+    } else {
+        m3_disabled_colors(canvas)
+    };
+    canvas.rect(bounds, (bounds.height * 0.5).max(0.0), fill);
+    canvas.hit(id, bounds, state);
+    canvas.clipped(bounds, (bounds.height * 0.5).max(0.0), |canvas| {
+        if text.is_empty() {
+            if let Some(glyph) = icon {
+                canvas.glyph(bounds, glyph, 18.0, ink);
+            }
+        } else if let Some(glyph) = icon {
+            let mut lbl = label(text, 13.0, ink, 600, TextAlign::Start);
+            lbl.ellipsis = true;
+            let measured = lbl.measure(canvas, None).width.ceil();
+            let icon_w = 16.0;
+            let gap = 6.0;
+            let max_text_w = (bounds.width - icon_w - gap - 20.0).max(12.0);
+            let draw_text_w = measured.min(max_text_w);
+            let total = icon_w + gap + draw_text_w;
+            let sx = bounds.x + ((bounds.width - total) * 0.5).floor();
+            canvas.glyph(rect(sx, bounds.y, icon_w, bounds.height), glyph, 16.0, ink);
+            lbl.draw(
+                canvas,
+                rect(sx + icon_w + gap, bounds.y, draw_text_w, bounds.height),
+            );
+        } else {
+            let mut lbl = label(text, 13.0, ink, 600, TextAlign::Center);
+            lbl.ellipsis = true;
+            lbl.draw(
+                canvas,
+                rect(
+                    bounds.x + 12.0,
+                    bounds.y,
+                    (bounds.width - 24.0).max(8.0),
+                    bounds.height,
+                ),
+            );
+        }
+    });
+}
+
 pub fn render_greeter_parity(state: &GreeterParity<'_>, palette: &Palette) -> Surface {
+    render_greeter_parity_with_theme(state, palette, ControlTheme::default())
+}
+
+pub fn render_greeter_parity_with_theme(
+    state: &GreeterParity<'_>,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
     use ColorRole::*;
     let (width, height) = (state.width.max(1), state.height.max(1));
     let screen = rect(0.0, 0.0, width as f32, height as f32);
+    let m3 = is_m3_expressive(theme);
     let has_error = state.status_error.is_some_and(|text| !text.is_empty());
-    let card_w = (screen.width - 32.0).clamp(320.0, 480.0);
-    let card_h = 376.0 + if has_error { 44.0 } else { 0.0 };
-    let card = centered(screen, card_w, card_h);
-    surface((width, height), palette, Vec::new(), |canvas| {
-        canvas.rect(screen, 0.0, canvas.color(Surface));
+    let card_w = if m3 {
+        (screen.width - 32.0).clamp(1.0, 500.0)
+    } else {
+        (screen.width - 32.0).clamp(320.0, 480.0)
+    };
+    let card_h: f32 = if m3 {
+        354.0 + if has_error { 44.0 } else { 0.0 }
+    } else {
+        376.0 + if has_error { 44.0 } else { 0.0 }
+    };
+    let card = centered(screen, card_w, card_h.min((screen.height - 16.0).max(1.0)));
+    surface_with_theme((width, height), palette, theme, Vec::new(), |canvas| {
+        canvas.rect(
+            screen,
+            0.0,
+            canvas.color(if m3 { SurfaceContainerLow } else { Surface }),
+        );
         if let Some(wallpaper) = state.wallpaper {
             image(canvas, screen, wallpaper, 0.0, ImageFitMode::Cover);
             canvas.ops.push(PaintOp::BlurRegion {
                 rect: render_rect(screen),
-                radius: 12.0,
+                radius: if m3 { 18.0 } else { 12.0 },
             });
-            canvas.rect(screen, 0.0, canvas.color(Scrim).with_alpha(0.45));
+            canvas.rect(
+                screen,
+                0.0,
+                canvas.color(Scrim).with_alpha(if m3 { 0.38 } else { 0.45 }),
+            );
         }
+        if m3 {
+            let card_r = (26.0 * safe_radius_scale(canvas.theme)).min(36.0);
+            canvas.ops.extend(shadow(
+                palette,
+                card,
+                card_r,
+                ShadowStyle::default(),
+                m3_shadow_opacity(palette),
+            ));
+            let card_fill = if state.wallpaper.is_some() {
+                canvas.color(Surface).multiply_alpha(0.92)
+            } else {
+                canvas.color(Surface)
+            };
+            canvas.rect(card, card_r, card_fill);
+            canvas.clipped(card, card_r, |canvas| {
+                let pad_x = 28.0;
+                let region = |y, h| {
+                    rect(
+                        card.x + pad_x,
+                        card.y + y,
+                        (card.width - 2.0 * pad_x).max(1.0),
+                        h,
+                    )
+                };
+                draw_expressive_clock(canvas, region(22.0, 62.0), state.clock, 56.0);
+                let date_upper = state.date.to_uppercase();
+                label(
+                    &date_upper,
+                    12.5,
+                    canvas.color(OnSurfaceVariant),
+                    600,
+                    TextAlign::Center,
+                )
+                .draw(canvas, region(88.0, 22.0));
+
+                let mut top = 124.0;
+                for (prefix, value, prev_id, next_id) in [
+                    ("User", state.username, "user:prev", "user:next"),
+                    (
+                        "Session",
+                        state.session_name,
+                        "session:prev",
+                        "session:next",
+                    ),
+                ] {
+                    let row = region(top, 38.0);
+                    m3_tonal_pill_button(
+                        canvas,
+                        rect(row.x, row.y, 38.0, row.height),
+                        prev_id,
+                        "",
+                        Some("chevron-left"),
+                        SurfaceContainerHigh,
+                        OnSurface,
+                        !state.authenticating,
+                    );
+                    let mid = rect(row.x + 46.0, row.y, (row.width - 92.0).max(1.0), row.height);
+                    canvas.rect(mid, row.height * 0.5, canvas.color(SurfaceContainer));
+                    let text = format!("{prefix}: {value}");
+                    label(&text, 13.0, canvas.color(OnSurface), 600, TextAlign::Center)
+                        .draw(canvas, mid);
+                    m3_tonal_pill_button(
+                        canvas,
+                        rect(row.x + row.width - 38.0, row.y, 38.0, row.height),
+                        next_id,
+                        "",
+                        Some("chevron-right"),
+                        SurfaceContainerHigh,
+                        OnSurface,
+                        !state.authenticating,
+                    );
+                    top += 48.0;
+                }
+
+                if let Some(message) = state.status_error.filter(|text| !text.is_empty()) {
+                    let banner = region(top, 34.0);
+                    canvas.rect(banner, 17.0, canvas.color(ErrorContainer));
+                    let mut lbl = label(
+                        message,
+                        12.0,
+                        canvas.color(OnErrorContainer),
+                        600,
+                        TextAlign::Center,
+                    );
+                    lbl.ellipsis = true;
+                    lbl.draw(
+                        canvas,
+                        rect(
+                            banner.x + 14.0,
+                            banner.y,
+                            (banner.width - 28.0).max(12.0),
+                            banner.height,
+                        ),
+                    );
+                    top += 44.0;
+                }
+
+                let auth_row = region(top, 44.0);
+                let submit_w = (auth_row.width * 0.32).clamp(84.0, 108.0);
+                let pw_pill = rect(
+                    auth_row.x,
+                    auth_row.y,
+                    (auth_row.width - submit_w - 10.0).max(1.0),
+                    auth_row.height,
+                );
+                m3_input_frame(canvas, pw_pill, !state.authenticating, has_error);
+                password(
+                    canvas,
+                    pw_pill,
+                    state.password_chars,
+                    TextInputStyle {
+                        font_family: ORACLE_FONT,
+                        invalid: has_error,
+                        frame_visible: false,
+                        focus_role: Primary,
+                        ..TextInputStyle::default()
+                    },
+                    ControlState {
+                        focused: true,
+                        disabled: state.authenticating,
+                        ..ControlState::default()
+                    },
+                    state.now_ms,
+                );
+                m3_tonal_pill_button(
+                    canvas,
+                    rect(
+                        auth_row.x + auth_row.width - submit_w,
+                        auth_row.y,
+                        submit_w,
+                        auth_row.height,
+                    ),
+                    "submit",
+                    if state.authenticating {
+                        "..."
+                    } else {
+                        "Sign In"
+                    },
+                    None,
+                    Primary,
+                    OnPrimary,
+                    !state.authenticating,
+                );
+                top += 60.0;
+
+                let power_row = region(top, 38.0);
+                let gap = 8.0;
+                let btn_w = ((power_row.width - 2.0 * gap) / 3.0).floor().max(1.0);
+                for (idx, (id, text, icon, fill_role, ink_role)) in [
+                    (
+                        "power:suspend",
+                        "Suspend",
+                        "moon",
+                        SurfaceContainerHigh,
+                        OnSurface,
+                    ),
+                    (
+                        "power:reboot",
+                        "Reboot",
+                        "refresh",
+                        SurfaceContainerHigh,
+                        OnSurface,
+                    ),
+                    (
+                        "power:poweroff",
+                        "Power Off",
+                        "power",
+                        ErrorContainer,
+                        OnErrorContainer,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    m3_tonal_pill_button(
+                        canvas,
+                        rect(
+                            power_row.x + idx as f32 * (btn_w + gap),
+                            power_row.y,
+                            btn_w,
+                            power_row.height,
+                        ),
+                        id,
+                        text,
+                        Some(icon),
+                        fill_role,
+                        ink_role,
+                        !state.authenticating,
+                    );
+                }
+            });
+            return;
+        }
+        let card_r = scaled_radius(canvas.theme, 12.0);
         canvas.frame(
             card,
-            Radii::uniform(12.0),
+            Radii::uniform(card_r),
             canvas.color(SurfaceContainer).multiply_alpha(0.92),
-            Some((canvas.color(OutlineVariant).multiply_alpha(0.9), 1.0)),
+            canvas
+                .theme
+                .popup_borders
+                .then(|| (canvas.color(OutlineVariant).multiply_alpha(0.9), 1.0)),
         );
         let region = |y, h| rect(card.x + 24.0, card.y + y, (card.width - 48.0).max(1.0), h);
         label(
@@ -95,6 +442,7 @@ pub fn render_greeter_parity(state: &GreeterParity<'_>, palette: &Palette) -> Su
         .draw(canvas, region(74.0, 22.0));
 
         let mut top = 112.0;
+        let ctrl_r = scaled_radius(canvas.theme, 6.0);
         for (prefix, value, prev_id, next_id) in [
             ("User", state.username, "user:prev", "user:next"),
             (
@@ -117,9 +465,12 @@ pub fn render_greeter_parity(state: &GreeterParity<'_>, palette: &Palette) -> Su
             let mid = rect(row.x + 42.0, row.y, (row.width - 84.0).max(1.0), row.height);
             canvas.frame(
                 mid,
-                Radii::uniform(6.0),
+                Radii::uniform(ctrl_r),
                 canvas.color(SurfaceContainerHigh),
-                Some((canvas.color(OutlineVariant), 1.0)),
+                canvas
+                    .theme
+                    .card_borders
+                    .then(|| (canvas.color(OutlineVariant), 1.0)),
             );
             let text = format!("{prefix}: {value}");
             label(&text, 13.0, canvas.color(OnSurface), 600, TextAlign::Center).draw(canvas, mid);
@@ -140,7 +491,7 @@ pub fn render_greeter_parity(state: &GreeterParity<'_>, palette: &Palette) -> Su
             let error = canvas.color(Error);
             canvas.frame(
                 banner,
-                Radii::uniform(6.0),
+                Radii::uniform(ctrl_r),
                 canvas.color(Surface).lerp_srgb(error, 0.28),
                 Some((error, 1.0)),
             );
@@ -258,6 +609,7 @@ pub struct LockscreenParity<'a> {
     pub compact: bool,
     pub show_session_buttons: bool,
     pub now_ms: u64,
+    pub theme: ControlTheme,
 }
 
 impl Default for LockscreenParity<'_> {
@@ -288,6 +640,7 @@ impl Default for LockscreenParity<'_> {
             compact: false,
             show_session_buttons: true,
             now_ms: 0,
+            theme: ControlTheme::default(),
         }
     }
 }
@@ -316,6 +669,36 @@ fn button(
     .draw(canvas, bounds);
 }
 
+fn dialog_button(
+    canvas: &mut ControlCanvas<'_>,
+    bounds: Rect,
+    id: &str,
+    text: &str,
+    icon: Option<&str>,
+    variant: ButtonVariant,
+    enabled: bool,
+) {
+    if is_m3_expressive(canvas.theme) {
+        let m3_variant = match variant {
+            ButtonVariant::Outline => ButtonVariant::Tonal,
+            other => other,
+        };
+        Button {
+            leading: icon,
+            border: Some(false),
+            radii: Some(Radii::uniform((bounds.height * 0.5).max(0.0))),
+            state: ControlState {
+                disabled: !enabled,
+                ..ControlState::default()
+            },
+            ..Button::new(id, text, m3_variant)
+        }
+        .draw(canvas, bounds);
+    } else {
+        button(canvas, bounds, id, text, icon, variant, enabled);
+    }
+}
+
 fn field(
     canvas: &mut ControlCanvas<'_>,
     bounds: Rect,
@@ -326,17 +709,48 @@ fn field(
 ) {
     let mut input = TextInput::new(value);
     input.placeholder = placeholder.to_owned();
-    input.draw(
-        canvas,
-        id,
-        bounds,
-        TextInputStyle {
-            font_family: ORACLE_FONT,
-            ..TextInputStyle::default()
-        },
-        state,
-        0,
-    );
+    if is_m3_expressive(canvas.theme) {
+        m3_input_frame(canvas, bounds, state.focused, false);
+        input.draw(
+            canvas,
+            id,
+            bounds,
+            TextInputStyle {
+                font_family: ORACLE_FONT,
+                frame_visible: false,
+                ..TextInputStyle::default()
+            },
+            state,
+            0,
+        );
+    } else {
+        input.draw(
+            canvas,
+            id,
+            bounds,
+            TextInputStyle {
+                font_family: ORACLE_FONT,
+                ..TextInputStyle::default()
+            },
+            state,
+            0,
+        );
+    }
+}
+
+fn password_with_placeholder(
+    canvas: &mut ControlCanvas<'_>,
+    bounds: Rect,
+    count: usize,
+    placeholder: &str,
+    style: TextInputStyle<'_>,
+    state: ControlState,
+    now: u64,
+) {
+    let mut input = TextInput::new("x".repeat(count.min(4096)));
+    input.placeholder = placeholder.to_owned();
+    input.set_password(true);
+    input.draw(canvas, "password", bounds, style, state, now);
 }
 
 fn password(
@@ -347,10 +761,7 @@ fn password(
     state: ControlState,
     now: u64,
 ) {
-    let mut input = TextInput::new("x".repeat(count.min(4096)));
-    input.placeholder = "Password".to_owned();
-    input.set_password(true);
-    input.draw(canvas, "password", bounds, style, state, now);
+    password_with_placeholder(canvas, bounds, count, "Password", style, state, now);
 }
 
 fn image(
@@ -366,42 +777,481 @@ fn image(
 }
 
 pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette) -> Surface {
+    render_lockscreen_parity_with_theme(state, palette, state.theme)
+}
+
+pub fn render_lockscreen_parity_with_theme(
+    state: &LockscreenParity<'_>,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
     use ColorRole::*;
     let (width, height) = (state.width.max(1), state.height.max(1));
     let screen = rect(0.0, 0.0, width as f32, height as f32);
+    let m3 = is_m3_expressive(theme);
     let show_actions = state.show_session_buttons && screen.width >= 380.0;
     let has_error = state.pam_error.is_some_and(|text| !text.is_empty());
     let has_fingerprint = state
         .fingerprint_status
         .is_some_and(|text| !text.is_empty());
     let has_media = state.media_title.is_some_and(|text| !text.is_empty());
-    let box_height = 306.0
-        + f32::from(u8::from(has_error)) * 44.0
-        + f32::from(u8::from(has_fingerprint)) * 26.0
-        + f32::from(u8::from(has_media)) * 50.0
-        + f32::from(u8::from(show_actions)) * 54.0;
-    let card = centered(
-        screen,
-        (screen.width - 32.0)
-            .max(1.0)
-            .min(if state.compact { 400.0 } else { 760.0 }),
-        box_height,
-    );
-    surface((width, height), palette, Vec::new(), |canvas| {
-        canvas.rect(screen, 0.0, ColorF::black());
+    let has_layout = state.keyboard_layout.is_some_and(|text| !text.is_empty());
+    let m3_card_w = (screen.width - 48.0)
+        .max(1.0)
+        .min(if state.compact { 420.0 } else { 540.0 });
+    let layout_top_offset = if has_layout && m3_card_w < 470.0 {
+        26.0
+    } else {
+        0.0
+    };
+    let card = if m3 {
+        let clock_h = if state.compact { 52.0 } else { 68.0 };
+        let avatar_d = if state.compact { 58.0 } else { 76.0 };
+        let raw_h = 24.0
+            + layout_top_offset
+            + clock_h
+            + 6.0
+            + 22.0
+            + 16.0
+            + avatar_d
+            + 8.0
+            + 24.0
+            + 16.0
+            + f32::from(u8::from(has_error)) * 44.0
+            + 48.0
+            + f32::from(u8::from(
+                state.caps_lock || has_fingerprint || has_media || show_actions,
+            )) * 12.0
+            + f32::from(u8::from(state.caps_lock)) * 32.0
+            + f32::from(u8::from(has_fingerprint)) * 28.0
+            + f32::from(u8::from(has_media)) * 74.0
+            + f32::from(u8::from(show_actions)) * 46.0
+            + 24.0;
+        centered(
+            screen,
+            m3_card_w,
+            raw_h.min((screen.height - 16.0).max(1.0)),
+        )
+    } else {
+        let box_height = 306.0
+            + f32::from(u8::from(has_error)) * 44.0
+            + f32::from(u8::from(has_fingerprint)) * 26.0
+            + f32::from(u8::from(has_media)) * 50.0
+            + f32::from(u8::from(show_actions)) * 54.0;
+        centered(
+            screen,
+            (screen.width - 32.0)
+                .max(1.0)
+                .min(if state.compact { 400.0 } else { 760.0 }),
+            box_height,
+        )
+    };
+    surface_with_theme((width, height), palette, theme, Vec::new(), |canvas| {
+        canvas.rect(
+            screen,
+            0.0,
+            if m3 && state.wallpaper.is_none() {
+                canvas.color(SurfaceContainerLow)
+            } else {
+                ColorF::black()
+            },
+        );
         if let Some(wallpaper) = state.wallpaper {
             image(canvas, screen, wallpaper, 0.0, ImageFitMode::Cover);
             canvas.ops.push(PaintOp::BlurRegion {
                 rect: render_rect(screen),
-                radius: 12.0,
+                radius: if m3 { 18.0 } else { 12.0 },
             });
-            canvas.rect(screen, 0.0, canvas.color(Scrim).with_alpha(0.45));
+            canvas.rect(
+                screen,
+                0.0,
+                canvas.color(Scrim).with_alpha(if m3 { 0.38 } else { 0.45 }),
+            );
         }
+        if m3 {
+            let card_r = (28.0 * safe_radius_scale(canvas.theme)).min(40.0);
+            canvas.ops.extend(shadow(
+                palette,
+                card,
+                card_r,
+                ShadowStyle::default(),
+                m3_shadow_opacity(palette),
+            ));
+            let card_fill = if state.wallpaper.is_some() {
+                canvas.color(Surface).multiply_alpha(0.92)
+            } else {
+                canvas.color(Surface)
+            };
+            canvas.rect(card, card_r, card_fill);
+            canvas.clipped(card, card_r, |canvas| {
+                let pad_x = 28.0;
+                let region = |y, h| {
+                    rect(
+                        card.x + pad_x,
+                        card.y + y,
+                        (card.width - 2.0 * pad_x).max(1.0),
+                        h,
+                    )
+                };
+                let clock_h = if state.compact { 52.0 } else { 68.0 };
+                let clock_size = if state.compact { 50.0 } else { 68.0 };
+                let avatar_d = if state.compact { 58.0 } else { 76.0 };
+                let mut top = 24.0 + layout_top_offset;
+                draw_expressive_clock(canvas, region(top, clock_h), state.clock, clock_size);
+                top += clock_h + 6.0;
+                let date_upper = state.date.to_uppercase();
+                label(
+                    &date_upper,
+                    13.0,
+                    canvas.color(OnSurfaceVariant),
+                    600,
+                    TextAlign::Center,
+                )
+                .draw(canvas, region(top, 22.0));
+                top += 22.0 + 16.0;
+                let halo = centered(region(top, avatar_d), avatar_d, avatar_d);
+                canvas.rect(halo, avatar_d * 0.5, canvas.color(SurfaceContainerHighest));
+                let inner_d = (avatar_d - 8.0).max(24.0);
+                let avatar = centered(halo, inner_d, inner_d);
+                if let Some(texture) = state.avatar {
+                    image(canvas, avatar, texture, inner_d * 0.5, ImageFitMode::Cover);
+                } else {
+                    canvas.rect(avatar, inner_d * 0.5, canvas.color(PrimaryContainer));
+                    canvas.glyph(
+                        avatar,
+                        "user",
+                        inner_d * 0.46,
+                        canvas.color(OnPrimaryContainer),
+                    );
+                }
+                top += avatar_d + 8.0;
+                label(
+                    state.username,
+                    16.0,
+                    canvas.color(OnSurface),
+                    700,
+                    TextAlign::Center,
+                )
+                .draw(canvas, region(top, 24.0));
+                top += 24.0 + 16.0;
+                let shake = if state.error_shake_offset.is_finite() {
+                    state.error_shake_offset
+                } else {
+                    0.0
+                };
+                let auth_width = (card.width - 2.0 * pad_x).clamp(1.0, 404.0);
+                if let Some(message) = state.pam_error.filter(|text| !text.is_empty()) {
+                    let mut banner = centered(region(top, 34.0), auth_width, 34.0);
+                    banner.x += shake;
+                    canvas.rect(banner, 17.0, canvas.color(ErrorContainer));
+                    canvas.glyph(
+                        rect(banner.x + 12.0, banner.y, 18.0, banner.height),
+                        "alert-circle",
+                        16.0,
+                        canvas.color(OnErrorContainer),
+                    );
+                    let mut err_lbl = label(
+                        message,
+                        12.5,
+                        canvas.color(OnErrorContainer),
+                        600,
+                        TextAlign::Start,
+                    );
+                    err_lbl.ellipsis = true;
+                    err_lbl.draw(
+                        canvas,
+                        rect(
+                            banner.x + 36.0,
+                            banner.y,
+                            (banner.width - 48.0).max(16.0),
+                            banner.height,
+                        ),
+                    );
+                    top += 44.0;
+                }
+                let mut pill = centered(region(top, 48.0), auth_width, 48.0);
+                pill.x += shake;
+                m3_input_frame(canvas, pill, state.password_focused, has_error);
+                let btn_d = 36.0;
+                let reveal_d = if pill.width >= 220.0 { btn_d } else { 0.0 };
+                if reveal_d > 0.0 {
+                    let reveal_btn = rect(pill.x + 6.0, pill.y + 6.0, reveal_d, reveal_d);
+                    if state.authenticating {
+                        canvas.rect(reveal_btn, reveal_d * 0.5, canvas.color(SurfaceContainer));
+                        Spinner {
+                            size: 18.0,
+                            thickness: 2.5,
+                            color: Some(canvas.color(Primary)),
+                            track: Some(canvas.color(Primary).multiply_alpha(0.22)),
+                            elapsed_ms: (state.now_ms % 1200) as f32,
+                            spinning: true,
+                        }
+                        .draw(canvas, reveal_btn);
+                    } else {
+                        m3_tonal_pill_button(
+                            canvas,
+                            reveal_btn,
+                            "reveal",
+                            "",
+                            Some(if state.password_revealed {
+                                "eye-off"
+                            } else {
+                                "eye"
+                            }),
+                            SurfaceContainer,
+                            OnSurfaceVariant,
+                            true,
+                        );
+                    }
+                }
+                let unlock_btn = rect(
+                    pill.x + pill.width - btn_d - 6.0,
+                    pill.y + 6.0,
+                    btn_d,
+                    btn_d,
+                );
+                let can_unlock = !state.authenticating && state.password_chars > 0;
+                m3_tonal_pill_button(
+                    canvas,
+                    unlock_btn,
+                    "unlock",
+                    "",
+                    Some(if can_unlock {
+                        "lock-open"
+                    } else {
+                        "chevron-right"
+                    }),
+                    Primary,
+                    OnPrimary,
+                    can_unlock,
+                );
+                let input_left = if reveal_d > 0.0 {
+                    pill.x + reveal_d + 12.0
+                } else {
+                    pill.x + 14.0
+                };
+                let input_rect = rect(
+                    input_left,
+                    pill.y + 4.0,
+                    (unlock_btn.x - input_left - 8.0).max(40.0),
+                    pill.height - 8.0,
+                );
+                let input_style = TextInputStyle {
+                    font_family: ORACLE_FONT,
+                    invalid: has_error,
+                    frame_visible: false,
+                    focus_role: Primary,
+                    align: TextAlign::Center,
+                    ..TextInputStyle::default()
+                };
+                let input_state = ControlState {
+                    focused: state.password_focused,
+                    disabled: state.authenticating,
+                    ..ControlState::default()
+                };
+                let placeholder = if state.authenticating {
+                    "Authenticating..."
+                } else {
+                    "Enter your password"
+                };
+                if state.password_revealed {
+                    let mut input = TextInput::new("");
+                    input.set_password(true);
+                    input.set_password(false);
+                    input.set_value(state.password_plain.unwrap_or_default());
+                    input.placeholder = placeholder.to_owned();
+                    input.draw(
+                        canvas,
+                        "password",
+                        input_rect,
+                        input_style,
+                        input_state,
+                        state.now_ms,
+                    );
+                } else {
+                    password_with_placeholder(
+                        canvas,
+                        input_rect,
+                        state.password_chars,
+                        placeholder,
+                        input_style,
+                        input_state,
+                        state.now_ms,
+                    );
+                }
+                top += 48.0;
+                if state.caps_lock || has_fingerprint || has_media || show_actions {
+                    top += 12.0;
+                }
+                if state.caps_lock {
+                    let caps = centered(region(top, 24.0), 112.0, 24.0);
+                    canvas.rect(caps, 12.0, canvas.color(SecondaryContainer));
+                    label(
+                        "Caps Lock ON",
+                        11.0,
+                        canvas.color(OnSecondaryContainer),
+                        700,
+                        TextAlign::Center,
+                    )
+                    .draw(canvas, caps);
+                    top += 32.0;
+                }
+                if let Some(fp) = state.fingerprint_status.filter(|text| !text.is_empty()) {
+                    label(
+                        fp,
+                        12.0,
+                        canvas.color(if state.fingerprint_error {
+                            Error
+                        } else {
+                            OnSurfaceVariant
+                        }),
+                        if state.fingerprint_error { 600 } else { 500 },
+                        TextAlign::Center,
+                    )
+                    .draw(canvas, region(top, 20.0));
+                    top += 28.0;
+                }
+                if let Some(media) = state.media_title.filter(|text| !text.is_empty()) {
+                    let strip = centered(region(top, 62.0), auth_width, 62.0);
+                    canvas.rect(strip, 22.0, canvas.color(SurfaceContainer));
+                    let mut mlabel =
+                        label(media, 13.0, canvas.color(Primary), 700, TextAlign::Start);
+                    mlabel.ellipsis = true;
+                    mlabel.draw(
+                        canvas,
+                        rect(
+                            strip.x + 18.0,
+                            strip.y,
+                            (strip.width - 156.0).max(24.0),
+                            strip.height,
+                        ),
+                    );
+                    let controls_right = strip.x + strip.width - 12.0;
+                    let next_r = rect(controls_right - 34.0, strip.y + 14.0, 34.0, 34.0);
+                    let toggle_r = rect(next_r.x - 54.0, strip.y + 14.0, 48.0, 34.0);
+                    let prev_r = rect(toggle_r.x - 40.0, strip.y + 14.0, 34.0, 34.0);
+                    m3_tonal_pill_button(
+                        canvas,
+                        prev_r,
+                        "media:prev",
+                        "",
+                        Some("player-skip-back"),
+                        SecondaryContainer,
+                        OnSecondaryContainer,
+                        true,
+                    );
+                    m3_tonal_pill_button(
+                        canvas,
+                        toggle_r,
+                        "media:toggle",
+                        "",
+                        Some(if state.media_playing {
+                            "player-pause"
+                        } else {
+                            "player-play"
+                        }),
+                        if state.media_playing {
+                            Primary
+                        } else {
+                            PrimaryContainer
+                        },
+                        if state.media_playing {
+                            OnPrimary
+                        } else {
+                            OnPrimaryContainer
+                        },
+                        true,
+                    );
+                    m3_tonal_pill_button(
+                        canvas,
+                        next_r,
+                        "media:next",
+                        "",
+                        Some("player-skip-forward"),
+                        SecondaryContainer,
+                        OnSecondaryContainer,
+                        true,
+                    );
+                    top += 74.0;
+                }
+                if show_actions {
+                    let bar_w = auth_width;
+                    let gap = 10.0;
+                    let btn_w = ((bar_w - 2.0 * gap) / 3.0).floor().max(1.0);
+                    let bar = centered(region(top + 6.0, 40.0), btn_w * 3.0 + 2.0 * gap, 40.0);
+                    for (i, (text, icon, fill_role, ink_role)) in [
+                        ("Suspend", "player-pause", SurfaceContainerHigh, OnSurface),
+                        ("Reboot", "refresh", SurfaceContainerHigh, OnSurface),
+                        ("Shut Down", "power", ErrorContainer, OnErrorContainer),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        m3_tonal_pill_button(
+                            canvas,
+                            rect(bar.x + i as f32 * (btn_w + gap), bar.y, btn_w, bar.height),
+                            &format!("session:{i}"),
+                            text,
+                            Some(icon),
+                            fill_role,
+                            ink_role,
+                            !state.authenticating,
+                        );
+                    }
+                }
+                if let Some(layout) = state.keyboard_layout.filter(|text| !text.is_empty()) {
+                    let chip_w = (layout.chars().count() as f32 * 7.5 + 28.0)
+                        .clamp(62.0, (card.width - 36.0).clamp(62.0, 148.0));
+                    let chip = rect(
+                        card.x + card.width - chip_w - 18.0,
+                        card.y + 18.0,
+                        chip_w,
+                        30.0,
+                    );
+                    let chip_state = ControlState {
+                        hovered: state.keyboard_layout_hovered,
+                        disabled: !state.keyboard_layout_switchable && state.authenticating,
+                        ..ControlState::default()
+                    };
+                    let fill = if state.keyboard_layout_switchable && state.keyboard_layout_hovered
+                    {
+                        canvas.color(SecondaryContainer)
+                    } else {
+                        canvas.color(SurfaceContainerHigh)
+                    };
+                    let ink = if state.keyboard_layout_switchable && state.keyboard_layout_hovered {
+                        canvas.color(OnSecondaryContainer)
+                    } else {
+                        canvas.color(OnSurfaceVariant)
+                    };
+                    canvas.rect(chip, 15.0, fill);
+                    let mut chip_lbl = label(layout, 11.0, ink, 600, TextAlign::Center);
+                    chip_lbl.ellipsis = true;
+                    chip_lbl.draw(
+                        canvas,
+                        rect(
+                            chip.x + 10.0,
+                            chip.y,
+                            (chip.width - 20.0).max(16.0),
+                            chip.height,
+                        ),
+                    );
+                    canvas.hit("keyboard-layout", chip, chip_state);
+                }
+            });
+            return;
+        }
+        let card_r = scaled_radius(canvas.theme, 12.0);
+        let ctrl_r = scaled_radius(canvas.theme, 6.0);
+        let media_r = scaled_radius(canvas.theme, 8.0);
         canvas.frame(
             card,
-            Radii::uniform(12.0),
+            Radii::uniform(card_r),
             canvas.color(SurfaceContainer).multiply_alpha(0.88),
-            Some((canvas.color(OutlineVariant).multiply_alpha(0.88), 1.0)),
+            canvas
+                .theme
+                .popup_borders
+                .then(|| (canvas.color(OutlineVariant).multiply_alpha(0.88), 1.0)),
         );
         canvas.clipped(screen, 0.0, |canvas| {
             let region = |y, h| rect(card.x + 20.0, card.y + y, (card.width - 40.0).max(0.0), h);
@@ -449,7 +1299,7 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                 let error = canvas.color(Error);
                 canvas.frame(
                     banner,
-                    Radii::uniform(6.0),
+                    Radii::uniform(ctrl_r),
                     canvas.color(Surface).lerp_srgb(error, 0.28),
                     Some((error, 1.0)),
                 );
@@ -555,7 +1405,7 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                     70.0,
                     22.0,
                 );
-                canvas.rect(caps, 6.0, canvas.color(SecondaryContainer));
+                canvas.rect(caps, ctrl_r, canvas.color(SecondaryContainer));
                 label(
                     "Caps Lock",
                     10.0,
@@ -598,9 +1448,12 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                 let strip = centered(region(next_y, 36.0), auth_width, 36.0);
                 canvas.frame(
                     strip,
-                    Radii::uniform(8.0),
+                    Radii::uniform(media_r),
                     canvas.color(SurfaceContainerHigh).multiply_alpha(0.85),
-                    Some((canvas.color(OutlineVariant), 1.0)),
+                    canvas
+                        .theme
+                        .card_borders
+                        .then(|| (canvas.color(OutlineVariant), 1.0)),
                 );
                 let mut mlabel = label(media, 12.0, canvas.color(OnSurface), 600, TextAlign::Start);
                 mlabel.ellipsis = true;
@@ -691,20 +1544,22 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                     ButtonVariant::Tonal.colors(canvas.palette, canvas.theme, chip_state, None);
                 canvas.frame(
                     chip,
-                    Radii::uniform(6.0),
+                    Radii::uniform(ctrl_r),
                     if state.keyboard_layout_switchable {
                         colors.fill
                     } else {
                         canvas.color(SurfaceContainerHigh)
                     },
-                    Some((
-                        if state.keyboard_layout_switchable && state.keyboard_layout_hovered {
-                            canvas.color(Primary)
-                        } else {
-                            canvas.color(OutlineVariant)
-                        },
-                        1.0,
-                    )),
+                    canvas.theme.button_borders.then(|| {
+                        (
+                            if state.keyboard_layout_switchable && state.keyboard_layout_hovered {
+                                canvas.color(Primary)
+                            } else {
+                                canvas.color(OutlineVariant)
+                            },
+                            1.0,
+                        )
+                    }),
                 );
                 let mut chip_lbl = label(
                     layout,
@@ -749,6 +1604,7 @@ pub struct PolkitParity<'a> {
     pub password_chars: usize,
     pub password_focused: bool,
     pub now_ms: u64,
+    pub theme: ControlTheme,
 }
 
 impl Default for PolkitParity<'_> {
@@ -768,6 +1624,7 @@ impl Default for PolkitParity<'_> {
             password_chars: 0,
             password_focused: true,
             now_ms: 0,
+            theme: ControlTheme::default(),
         }
     }
 }
@@ -797,21 +1654,32 @@ fn block_height(canvas: &mut ControlCanvas<'_>, label: &Label<'_>, width: f32, l
         .min(lines as f32 * (label.size + 6.0))
 }
 
-fn popup(width: f32, height: f32) -> PopupChrome {
+fn popup_with_theme(width: f32, height: f32, theme: ControlTheme) -> PopupChrome {
+    let runtime = runtime_style_from_theme(theme);
     PopupChrome::new(
         Size { width, height },
         ShadowStyle::default(),
         true,
-        &RuntimeStyle::default(),
+        &runtime,
     )
 }
 
 pub fn render_polkit_parity(state: &PolkitParity<'_>, palette: &Palette) -> Surface {
+    render_polkit_parity_with_theme(state, palette, state.theme)
+}
+
+pub fn render_polkit_parity_with_theme(
+    state: &PolkitParity<'_>,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
     use ColorRole::*;
+    let m3 = is_m3_expressive(theme);
+    let pad = if m3 { 24.0 } else { 16.0 };
     let width = state
         .viewport
         .map_or(480.0, |(width, _)| (width as f32 - 28.0).clamp(1.0, 480.0));
-    let text_width = (width - 32.0).max(1.0);
+    let text_width = (width - 2.0 * pad).max(1.0);
     let message_width = (text_width - 60.0).max(1.0);
     let message = wrap_long_runs(state.message);
     let prompt = wrap_long_runs(state.prompt);
@@ -822,8 +1690,7 @@ pub fn render_polkit_parity(state: &PolkitParity<'_>, palette: &Palette) -> Surf
     let (message_height, prompt_height, detail_height) = kaze_render::with_exact_text(|engine| {
         let mut ops = Vec::new();
         let mut hits = Vec::new();
-        let mut canvas =
-            ControlCanvas::new(&mut ops, &mut hits, palette, Default::default(), engine);
+        let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
         let mut measure = |text: &str, width, size, lines| {
             let text = Label {
                 family: ORACLE_FONT,
@@ -837,50 +1704,104 @@ pub fn render_polkit_parity(state: &PolkitParity<'_>, palette: &Palette) -> Surf
                 block_height(&mut canvas, &text, width, lines)
             }
         };
+        let detail_w = if m3 {
+            (text_width - 24.0).max(1.0)
+        } else {
+            text_width
+        };
         (
             measure(&message, message_width, 14.0, 6),
             measure(&prompt, text_width, 14.0, 3),
-            measure(detail.as_deref().unwrap_or_default(), text_width, 13.0, 4),
+            measure(detail.as_deref().unwrap_or_default(), detail_w, 13.0, 4),
         )
     });
     let head_height = (26.0 + message_height).max(48.0);
-    let height = 32.0
+    let field_block = if state.response_required {
+        if m3 {
+            54.0
+        } else {
+            46.0
+        }
+    } else {
+        0.0
+    };
+    let detail_block = if detail_height > 0.0 {
+        if m3 {
+            detail_height + 24.0
+        } else {
+            detail_height + 8.0
+        }
+    } else {
+        0.0
+    };
+    let height = 2.0 * pad
         + head_height
-        + 12.0
+        + if m3 { 16.0 } else { 12.0 }
         + 38.0
         + if prompt_height > 0.0 {
             prompt_height + 8.0
         } else {
             0.0
         }
-        + if state.response_required { 46.0 } else { 0.0 }
-        + if detail_height > 0.0 {
-            detail_height + 8.0
-        } else {
-            0.0
-        };
-    let chrome = popup(width, height);
+        + field_block
+        + detail_block;
+    let chrome = popup_with_theme(width, height, theme);
     let (w, h) = state.viewport.unwrap_or_else(|| chrome.surface_size());
     let panel = state.viewport.map_or_else(
         || chrome.content_rect(),
         |_| centered(rect(0.0, 0.0, w as f32, h as f32), width, height),
     );
-    let ops = shadow(palette, panel, 12.0, ShadowStyle::default(), 1.0);
-    surface((w.max(1), h.max(1)), palette, ops, |canvas| {
-        frame(canvas, panel, 12.0, Surface);
-        canvas.clipped(rect(0.0, 0.0, w as f32, h as f32), 0.0, |canvas| {
-            let x = panel.x + 16.0;
-            let y = panel.y + 16.0;
+    let panel_r = if m3 {
+        (24.0 * safe_radius_scale(theme)).min(32.0)
+    } else {
+        scaled_radius(theme, 12.0)
+    };
+    let shadow_opacity = if m3 { m3_shadow_opacity(palette) } else { 1.0 };
+    let ops = shadow(
+        palette,
+        panel,
+        panel_r,
+        ShadowStyle::default(),
+        shadow_opacity,
+    );
+    surface_with_theme((w.max(1), h.max(1)), palette, theme, ops, |canvas| {
+        popup_frame(canvas, panel, panel_r, Surface);
+        let clip_rect = if m3 {
+            let vp = rect(0.0, 0.0, w as f32, h as f32);
+            let x1 = panel.x.max(vp.x);
+            let y1 = panel.y.max(vp.y);
+            let x2 = (panel.x + panel.width).min(vp.x + vp.width);
+            let y2 = (panel.y + panel.height).min(vp.y + vp.height);
+            rect(x1, y1, (x2 - x1).max(1.0), (y2 - y1).max(1.0))
+        } else {
+            rect(0.0, 0.0, w as f32, h as f32)
+        };
+        canvas.clipped(clip_rect, if m3 { panel_r } else { 0.0 }, |canvas| {
+            let x = panel.x + pad;
+            let y = panel.y + pad;
             let icon = rect(x, y, 48.0, 48.0);
-            if let Some(texture) = state.icon {
+            if m3 {
+                canvas.rect(icon, 24.0, canvas.color(PrimaryContainer));
+                if let Some(texture) = state.icon {
+                    image(
+                        canvas,
+                        centered(icon, 32.0, 32.0),
+                        texture,
+                        8.0,
+                        ImageFitMode::Contain,
+                    );
+                } else {
+                    canvas.glyph(icon, "shield-lock", 26.0, canvas.color(OnPrimaryContainer));
+                }
+            } else if let Some(texture) = state.icon {
                 image(canvas, icon, texture, 0.0, ImageFitMode::Contain);
             } else {
                 canvas.glyph(icon, "shield-lock", 31.0, canvas.color(OnSurfaceVariant));
             }
             label(
                 state.title,
-                16.0,
-                canvas.color(Primary),
+                if m3 { 17.0 } else { 16.0 },
+                canvas.color(if m3 { OnSurface } else { Primary }),
                 700,
                 TextAlign::Start,
             )
@@ -888,7 +1809,7 @@ pub fn render_polkit_parity(state: &PolkitParity<'_>, palette: &Palette) -> Surf
             label(
                 &message,
                 14.0,
-                canvas.color(OnSurface),
+                canvas.color(if m3 { OnSurfaceVariant } else { OnSurface }),
                 400,
                 TextAlign::Start,
             )
@@ -897,13 +1818,13 @@ pub fn render_polkit_parity(state: &PolkitParity<'_>, palette: &Palette) -> Surf
                 canvas,
                 rect(x + 60.0, y + 26.0, message_width, message_height),
             );
-            let mut top = y + head_height + 12.0;
+            let mut top = y + head_height + if m3 { 16.0 } else { 12.0 };
             if prompt_height > 0.0 {
                 label(
                     &prompt,
                     14.0,
                     canvas.color(if state.error { Error } else { OnSurface }),
-                    400,
+                    if m3 { 600 } else { 400 },
                     TextAlign::Start,
                 )
                 .multiline(TextWrap::Word, 3, true)
@@ -911,78 +1832,228 @@ pub fn render_polkit_parity(state: &PolkitParity<'_>, palette: &Palette) -> Surf
                 top += prompt_height + 8.0;
             }
             if state.response_required {
-                password(
-                    canvas,
-                    rect(x, top, text_width, 38.0),
-                    state.password_chars,
-                    TextInputStyle {
-                        font_family: ORACLE_FONT,
-                        invalid: state.error,
-                        ..TextInputStyle::default()
-                    },
-                    ControlState {
-                        focused: state.password_focused,
-                        disabled: state.authenticating,
-                        ..ControlState::default()
-                    },
-                    state.now_ms,
-                );
-                top += 46.0;
+                if m3 {
+                    let pill = rect(x, top, text_width, 44.0);
+                    m3_input_frame(canvas, pill, state.password_focused, state.error);
+                    let lead = rect(pill.x + 12.0, pill.y, 20.0, pill.height);
+                    if state.authenticating {
+                        Spinner {
+                            size: 18.0,
+                            thickness: 2.5,
+                            color: Some(canvas.color(Primary)),
+                            track: Some(canvas.color(Primary).multiply_alpha(0.22)),
+                            elapsed_ms: (state.now_ms % 1200) as f32,
+                            spinning: true,
+                        }
+                        .draw(canvas, lead);
+                    } else {
+                        canvas.glyph(
+                            lead,
+                            "lock",
+                            16.0,
+                            canvas.color(if state.error { Error } else { OnSurfaceVariant }),
+                        );
+                    }
+                    password_with_placeholder(
+                        canvas,
+                        rect(
+                            pill.x + 28.0,
+                            pill.y + 2.0,
+                            (pill.width - 34.0).max(20.0),
+                            pill.height - 4.0,
+                        ),
+                        state.password_chars,
+                        if state.authenticating {
+                            "Authenticating..."
+                        } else {
+                            "Enter your password"
+                        },
+                        TextInputStyle {
+                            font_family: ORACLE_FONT,
+                            invalid: state.error,
+                            frame_visible: false,
+                            focus_role: Primary,
+                            ..TextInputStyle::default()
+                        },
+                        ControlState {
+                            focused: state.password_focused,
+                            disabled: state.authenticating,
+                            ..ControlState::default()
+                        },
+                        state.now_ms,
+                    );
+                    top += 54.0;
+                } else {
+                    password(
+                        canvas,
+                        rect(x, top, text_width, 38.0),
+                        state.password_chars,
+                        TextInputStyle {
+                            font_family: ORACLE_FONT,
+                            invalid: state.error,
+                            ..TextInputStyle::default()
+                        },
+                        ControlState {
+                            focused: state.password_focused,
+                            disabled: state.authenticating,
+                            ..ControlState::default()
+                        },
+                        state.now_ms,
+                    );
+                    top += 46.0;
+                }
             }
             if let Some(detail) = &detail {
-                label(
-                    detail,
-                    13.0,
-                    canvas.color(if state.error { Error } else { OnSurfaceVariant }),
-                    400,
-                    TextAlign::Start,
-                )
-                .multiline(TextWrap::Word, 4, true)
-                .draw(canvas, rect(x, top, text_width, detail_height));
-                top += detail_height + 8.0;
+                if m3 {
+                    let banner = rect(x, top, text_width, detail_height + 14.0);
+                    let (bg, fg) = if state.error {
+                        (ErrorContainer, OnErrorContainer)
+                    } else {
+                        (SurfaceContainer, OnSurfaceVariant)
+                    };
+                    canvas.rect(banner, 14.0, canvas.color(bg));
+                    label(detail, 13.0, canvas.color(fg), 500, TextAlign::Start)
+                        .multiline(TextWrap::Word, 4, true)
+                        .draw(
+                            canvas,
+                            rect(
+                                banner.x + 12.0,
+                                banner.y + 7.0,
+                                (banner.width - 24.0).max(16.0),
+                                detail_height,
+                            ),
+                        );
+                    top += detail_height + 24.0;
+                } else {
+                    label(
+                        detail,
+                        13.0,
+                        canvas.color(if state.error { Error } else { OnSurfaceVariant }),
+                        400,
+                        TextAlign::Start,
+                    )
+                    .multiline(TextWrap::Word, 4, true)
+                    .draw(canvas, rect(x, top, text_width, detail_height));
+                    top += detail_height + 8.0;
+                }
             }
             let right = x + text_width;
-            if let Some(identity) = state.identity.filter(|text| !text.is_empty()) {
-                let id_w = (identity.chars().count() as f32 * 8.0 + 44.0).clamp(96.0, 180.0);
-                button(
-                    canvas,
-                    rect(x, top, id_w, 38.0),
-                    "identity",
-                    identity,
-                    Some("user"),
-                    ButtonVariant::Tonal,
-                    state.identity_switchable && !state.authenticating,
-                );
-            }
-            if state.response_required {
-                button(
-                    canvas,
-                    rect(right - 136.0, top, 136.0, 38.0),
-                    "authenticate",
-                    if state.authenticating {
-                        "Wait..."
-                    } else {
-                        "Authenticate"
-                    },
-                    None,
-                    ButtonVariant::Primary,
-                    !state.authenticating && state.password_chars > 0,
-                );
-            }
             let cancel_right = if state.response_required {
                 right - 144.0
             } else {
                 right
             };
-            button(
-                canvas,
-                rect(cancel_right - 84.0, top, 84.0, 38.0),
-                "cancel",
-                "Cancel",
-                None,
-                ButtonVariant::Outline,
-                true,
-            );
+            let cancel_x = cancel_right - 84.0;
+            if let Some(identity) = state.identity.filter(|text| !text.is_empty()) {
+                let raw_id_w = (identity.chars().count() as f32 * 8.0 + 44.0).clamp(96.0, 180.0);
+                let max_id_w = (cancel_x - x - 8.0).max(0.0);
+                let id_w = if m3 { raw_id_w.min(max_id_w) } else { raw_id_w };
+                if id_w >= 48.0 {
+                    if m3 {
+                        if state.identity_switchable {
+                            m3_tonal_pill_button(
+                                canvas,
+                                rect(x, top, id_w, 38.0),
+                                "identity",
+                                identity,
+                                Some("user"),
+                                SecondaryContainer,
+                                OnSecondaryContainer,
+                                !state.authenticating,
+                            );
+                        } else {
+                            let chip = rect(x, top, id_w, 38.0);
+                            canvas.rect(chip, 19.0, canvas.color(SurfaceContainer));
+                            let ink = canvas.color(OnSurfaceVariant);
+                            canvas.clipped(chip, 19.0, |canvas| {
+                                let mut lbl = label(identity, 13.0, ink, 600, TextAlign::Start);
+                                lbl.ellipsis = true;
+                                let measured = lbl.measure(canvas, None).width.ceil();
+                                let icon_w = 16.0;
+                                let gap = 6.0;
+                                let max_tw = (chip.width - icon_w - gap - 20.0).max(12.0);
+                                let draw_tw = measured.min(max_tw);
+                                let total = icon_w + gap + draw_tw;
+                                let sx = chip.x + ((chip.width - total) * 0.5).floor();
+                                canvas.glyph(
+                                    rect(sx, chip.y, icon_w, chip.height),
+                                    "user",
+                                    16.0,
+                                    ink,
+                                );
+                                lbl.draw(
+                                    canvas,
+                                    rect(sx + icon_w + gap, chip.y, draw_tw, chip.height),
+                                );
+                            });
+                        }
+                    } else {
+                        button(
+                            canvas,
+                            rect(x, top, id_w, 38.0),
+                            "identity",
+                            identity,
+                            Some("user"),
+                            ButtonVariant::Tonal,
+                            state.identity_switchable && !state.authenticating,
+                        );
+                    }
+                }
+            }
+            if state.response_required {
+                if m3 {
+                    m3_tonal_pill_button(
+                        canvas,
+                        rect(right - 136.0, top, 136.0, 38.0),
+                        "authenticate",
+                        if state.authenticating {
+                            "Wait..."
+                        } else {
+                            "Authenticate"
+                        },
+                        None,
+                        Primary,
+                        OnPrimary,
+                        !state.authenticating && state.password_chars > 0,
+                    );
+                } else {
+                    button(
+                        canvas,
+                        rect(right - 136.0, top, 136.0, 38.0),
+                        "authenticate",
+                        if state.authenticating {
+                            "Wait..."
+                        } else {
+                            "Authenticate"
+                        },
+                        None,
+                        ButtonVariant::Primary,
+                        !state.authenticating && state.password_chars > 0,
+                    );
+                }
+            }
+            if m3 {
+                m3_tonal_pill_button(
+                    canvas,
+                    rect(cancel_x, top, 84.0, 38.0),
+                    "cancel",
+                    "Cancel",
+                    None,
+                    SurfaceContainerHigh,
+                    OnSurface,
+                    true,
+                );
+            } else {
+                button(
+                    canvas,
+                    rect(cancel_x, top, 84.0, 38.0),
+                    "cancel",
+                    "Cancel",
+                    None,
+                    ButtonVariant::Outline,
+                    true,
+                );
+            }
         });
     })
 }
@@ -1036,6 +2107,15 @@ pub enum DialogParity<'a> {
 }
 
 pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surface {
+    render_dialog_parity_with_theme(state, palette, ControlTheme::default())
+}
+
+pub fn render_dialog_parity_with_theme(
+    state: &DialogParity<'_>,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
+    let m3 = is_m3_expressive(theme);
     let (width, height, title) = match state {
         DialogParity::File { mode, .. } => (
             720.0,
@@ -1050,16 +2130,38 @@ pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surf
         DialogParity::GlyphPicker { .. } => (540.0, 540.0, "Choose Glyph"),
         DialogParity::SetupWizard { .. } => (640.0, 650.0, "Welcome to Kaze Shell"),
     };
-    let chrome = popup(width, height);
+    let chrome = popup_with_theme(width, height, theme);
     let panel = chrome.content_rect();
-    let ops = shadow(palette, panel, 12.0, ShadowStyle::default(), 1.0);
-    surface(chrome.surface_size(), palette, ops, |canvas| {
-        frame(canvas, panel, 12.0, ColorRole::Surface);
-        let content = rect(panel.x + 12.0, panel.y + 12.0, width - 24.0, height - 24.0);
+    let panel_r = if m3 {
+        (22.0 * safe_radius_scale(theme)).min(30.0)
+    } else {
+        scaled_radius(theme, 12.0)
+    };
+    let shadow_opacity = if m3 { m3_shadow_opacity(palette) } else { 1.0 };
+    let ops = shadow(
+        palette,
+        panel,
+        panel_r,
+        ShadowStyle::default(),
+        shadow_opacity,
+    );
+    surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
+        popup_frame(canvas, panel, panel_r, ColorRole::Surface);
+        let pad = if m3 && !matches!(state, DialogParity::ColorPicker { .. }) {
+            16.0
+        } else {
+            12.0
+        };
+        let content = rect(
+            panel.x + pad,
+            panel.y + pad,
+            width - 2.0 * pad,
+            height - 2.0 * pad,
+        );
         if !matches!(state, DialogParity::SetupWizard { .. }) {
             label(
                 title,
-                16.0,
+                if m3 { 17.0 } else { 16.0 },
                 canvas.color(ColorRole::OnSurface),
                 700,
                 TextAlign::Start,
@@ -1069,15 +2171,28 @@ pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surf
                 rect(content.x, content.y, content.width - 40.0, 32.0),
             );
         }
-        button(
-            canvas,
-            rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
-            "close",
-            "",
-            Some("x"),
-            ButtonVariant::Ghost,
-            true,
-        );
+        if m3 {
+            m3_tonal_pill_button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+            );
+        } else {
+            button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ButtonVariant::Ghost,
+                true,
+            );
+        }
         match state {
             DialogParity::File {
                 directory,
@@ -1144,24 +2259,47 @@ pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surf
 fn footer(canvas: &mut ControlCanvas<'_>, area: Rect, caption: &str, enabled: bool) {
     let right = area.x + area.width;
     let y = area.y + area.height - 38.0;
-    button(
-        canvas,
-        rect(right - 194.0, y, 86.0, 38.0),
-        "cancel",
-        "Cancel",
-        None,
-        ButtonVariant::Outline,
-        true,
-    );
-    button(
-        canvas,
-        rect(right - 100.0, y, 100.0, 38.0),
-        "apply",
-        caption,
-        None,
-        ButtonVariant::Primary,
-        enabled,
-    );
+    if is_m3_expressive(canvas.theme) {
+        m3_tonal_pill_button(
+            canvas,
+            rect(right - 194.0, y, 86.0, 38.0),
+            "cancel",
+            "Cancel",
+            None,
+            ColorRole::SurfaceContainerHigh,
+            ColorRole::OnSurface,
+            true,
+        );
+        m3_tonal_pill_button(
+            canvas,
+            rect(right - 100.0, y, 100.0, 38.0),
+            "apply",
+            caption,
+            None,
+            ColorRole::Primary,
+            ColorRole::OnPrimary,
+            enabled,
+        );
+    } else {
+        button(
+            canvas,
+            rect(right - 194.0, y, 86.0, 38.0),
+            "cancel",
+            "Cancel",
+            None,
+            ButtonVariant::Outline,
+            true,
+        );
+        button(
+            canvas,
+            rect(right - 100.0, y, 100.0, 38.0),
+            "apply",
+            caption,
+            None,
+            ButtonVariant::Primary,
+            enabled,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1178,9 +2316,10 @@ fn file_picker(
     name: &str,
     scroll: f32,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
     let x = area.x;
     let y = area.y;
-    button(
+    dialog_button(
         canvas,
         rect(x, y + 40.0, 32.0, 32.0),
         "parent",
@@ -1190,26 +2329,26 @@ fn file_picker(
         true,
     );
     let crumbs = directory.split('/').filter(|s| !s.is_empty());
-    canvas.clipped(
-        rect(x + 38.0, y + 40.0, area.width - 38.0, 32.0),
-        0.0,
-        |canvas| {
-            let mut left = x + 38.0;
-            for (i, text) in std::iter::once("/").chain(crumbs).enumerate() {
-                let width = (text.chars().count() as f32 * 8.0 + 20.0).clamp(32.0, 232.0);
-                button(
-                    canvas,
-                    rect(left, y + 40.0, width, 32.0),
-                    &format!("breadcrumb:{i}"),
-                    text,
-                    None,
-                    ButtonVariant::Ghost,
-                    true,
-                );
-                left += width + 2.0;
-            }
-        },
-    );
+    let crumb_bar = rect(x + 38.0, y + 40.0, area.width - 38.0, 32.0);
+    if m3 {
+        canvas.rect(crumb_bar, 16.0, canvas.color(ColorRole::SurfaceContainer));
+    }
+    canvas.clipped(crumb_bar, if m3 { 16.0 } else { 0.0 }, |canvas| {
+        let mut left = x + 38.0 + if m3 { 4.0 } else { 0.0 };
+        for (i, text) in std::iter::once("/").chain(crumbs).enumerate() {
+            let width = (text.chars().count() as f32 * 8.0 + 20.0).clamp(32.0, 232.0);
+            dialog_button(
+                canvas,
+                rect(left, y + 40.0, width, 32.0),
+                &format!("breadcrumb:{i}"),
+                text,
+                None,
+                ButtonVariant::Ghost,
+                true,
+            );
+            left += width + 2.0;
+        }
+    });
     field(
         canvas,
         rect(x, y + 80.0, 320.0, 38.0),
@@ -1223,7 +2362,7 @@ fn file_picker(
         ("grid", "grid-dots", grid, area.width - 86.0),
         ("hidden", "eye", hidden, area.width - 42.0),
     ] {
-        button(
+        dialog_button(
             canvas,
             rect(x + left, y + 80.0, 42.0, 38.0),
             id,
@@ -1264,7 +2403,8 @@ fn file_picker(
             }
             let id = format!("file:{index}");
             let icon = if entry.directory { "folder" } else { "file" };
-            let variant = if selected == Some(index) {
+            let is_selected = selected == Some(index);
+            let variant = if is_selected {
                 ButtonVariant::Primary
             } else if grid {
                 ButtonVariant::Tonal
@@ -1272,21 +2412,46 @@ fn file_picker(
                 ButtonVariant::Ghost
             };
             if grid {
-                let colors =
-                    variant.colors(canvas.palette, canvas.theme, ControlState::default(), None);
-                canvas.frame(
-                    tile,
-                    Radii::uniform(9.0),
-                    colors.fill,
-                    Some((colors.border, colors.border_width)),
-                );
+                let (tile_fill, tile_content, tile_border, tile_r) = if m3 {
+                    if is_selected {
+                        (
+                            canvas.color(ColorRole::PrimaryContainer),
+                            canvas.color(ColorRole::OnPrimaryContainer),
+                            None,
+                            18.0,
+                        )
+                    } else {
+                        (
+                            canvas.color(ColorRole::SurfaceContainer),
+                            canvas.color(ColorRole::OnSurface),
+                            None,
+                            16.0,
+                        )
+                    }
+                } else {
+                    let colors =
+                        variant.colors(canvas.palette, canvas.theme, ControlState::default(), None);
+                    (
+                        colors.fill,
+                        colors.content,
+                        (colors.border_width > 0.0 && canvas.theme.card_borders)
+                            .then_some((colors.border, colors.border_width)),
+                        scaled_radius(canvas.theme, 9.0),
+                    )
+                };
+                canvas.frame(tile, Radii::uniform(tile_r), tile_fill, tile_border);
                 let preview = rect(tile.x + 12.0, tile.y + 12.0, tile.width - 24.0, 68.0);
                 if let Some(texture) = entry.thumbnail {
-                    image(canvas, preview, texture, 6.0, ImageFitMode::Contain);
+                    let preview_r = if m3 {
+                        12.0
+                    } else {
+                        scaled_radius(canvas.theme, 6.0)
+                    };
+                    image(canvas, preview, texture, preview_r, ImageFitMode::Contain);
                 } else {
-                    canvas.glyph(preview, icon, 36.0, colors.content);
+                    canvas.glyph(preview, icon, 36.0, tile_content);
                 }
-                let mut text = label(entry.name, 13.0, colors.content, 400, TextAlign::Center);
+                let mut text = label(entry.name, 13.0, tile_content, 400, TextAlign::Center);
                 text.ellipsis = true;
                 text.draw(canvas, rect(preview.x, tile.y + 82.0, preview.width, 26.0));
                 canvas.hit(&id, tile, ControlState::default());
@@ -1294,6 +2459,8 @@ fn file_picker(
                 Button {
                     leading: Some(icon),
                     align: TextAlign::Start,
+                    radii: m3.then_some(Radii::uniform(16.0)),
+                    border: m3.then_some(false),
                     ..Button::new(&id, entry.name, variant)
                 }
                 .draw(canvas, tile);
@@ -1678,6 +2845,7 @@ pub struct ColorPickerState {
     pub hsl_s_input: TextFieldBuffer,
     pub hsl_l_input: TextFieldBuffer,
     pub now_ms: u64,
+    pub theme: ControlTheme,
 }
 
 impl Default for ColorPickerState {
@@ -1706,6 +2874,7 @@ impl ColorPickerState {
             hsl_s_input: TextFieldBuffer::default(),
             hsl_l_input: TextFieldBuffer::default(),
             now_ms: 0,
+            theme: ControlTheme::default(),
         };
         state.sync_text_fields(None);
         state
@@ -1994,17 +3163,38 @@ impl ColorPickerState {
 }
 
 pub fn render_color_picker_state(state: &ColorPickerState, palette: &Palette) -> Surface {
+    render_color_picker_state_with_theme(state, palette, state.theme)
+}
+
+pub fn render_color_picker_state_with_theme(
+    state: &ColorPickerState,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
     let color = state.current_color();
+    let m3 = is_m3_expressive(theme);
     let (width, height) = (360.0, 504.0);
-    let chrome = popup(width, height);
+    let chrome = popup_with_theme(width, height, theme);
     let panel = chrome.content_rect();
-    let ops = shadow(palette, panel, 12.0, ShadowStyle::default(), 1.0);
-    surface(chrome.surface_size(), palette, ops, |canvas| {
-        frame(canvas, panel, 12.0, ColorRole::Surface);
+    let panel_r = if m3 {
+        (22.0 * safe_radius_scale(theme)).min(30.0)
+    } else {
+        scaled_radius(theme, 12.0)
+    };
+    let shadow_opacity = if m3 { m3_shadow_opacity(palette) } else { 1.0 };
+    let ops = shadow(
+        palette,
+        panel,
+        panel_r,
+        ShadowStyle::default(),
+        shadow_opacity,
+    );
+    surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
+        popup_frame(canvas, panel, panel_r, ColorRole::Surface);
         let content = rect(panel.x + 12.0, panel.y + 12.0, width - 24.0, height - 24.0);
         label(
             "Choose Color",
-            16.0,
+            if m3 { 17.0 } else { 16.0 },
             canvas.color(ColorRole::OnSurface),
             700,
             TextAlign::Start,
@@ -2013,15 +3203,28 @@ pub fn render_color_picker_state(state: &ColorPickerState, palette: &Palette) ->
             canvas,
             rect(content.x, content.y, content.width - 40.0, 32.0),
         );
-        button(
-            canvas,
-            rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
-            "close",
-            "",
-            Some("x"),
-            ButtonVariant::Ghost,
-            true,
-        );
+        if m3 {
+            m3_tonal_pill_button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+            );
+        } else {
+            button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ButtonVariant::Ghost,
+                true,
+            );
+        }
         color_picker_with_state(
             canvas,
             content,
@@ -2046,16 +3249,52 @@ pub fn render_color_picker_parity(
     hex_focused: bool,
     palette: &Palette,
 ) -> Surface {
+    render_color_picker_parity_with_theme(
+        color,
+        hue,
+        saturation,
+        value,
+        hex_text,
+        hex_focused,
+        palette,
+        ControlTheme::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_color_picker_parity_with_theme(
+    color: ColorF,
+    hue: f32,
+    saturation: f32,
+    value: f32,
+    hex_text: Option<&str>,
+    hex_focused: bool,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
+    let m3 = is_m3_expressive(theme);
     let (width, height) = (360.0, 504.0);
-    let chrome = popup(width, height);
+    let chrome = popup_with_theme(width, height, theme);
     let panel = chrome.content_rect();
-    let ops = shadow(palette, panel, 12.0, ShadowStyle::default(), 1.0);
-    surface(chrome.surface_size(), palette, ops, |canvas| {
-        frame(canvas, panel, 12.0, ColorRole::Surface);
+    let panel_r = if m3 {
+        (22.0 * safe_radius_scale(theme)).min(30.0)
+    } else {
+        scaled_radius(theme, 12.0)
+    };
+    let shadow_opacity = if m3 { m3_shadow_opacity(palette) } else { 1.0 };
+    let ops = shadow(
+        palette,
+        panel,
+        panel_r,
+        ShadowStyle::default(),
+        shadow_opacity,
+    );
+    surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
+        popup_frame(canvas, panel, panel_r, ColorRole::Surface);
         let content = rect(panel.x + 12.0, panel.y + 12.0, width - 24.0, height - 24.0);
         label(
             "Choose Color",
-            16.0,
+            if m3 { 17.0 } else { 16.0 },
             canvas.color(ColorRole::OnSurface),
             700,
             TextAlign::Start,
@@ -2064,15 +3303,28 @@ pub fn render_color_picker_parity(
             canvas,
             rect(content.x, content.y, content.width - 40.0, 32.0),
         );
-        button(
-            canvas,
-            rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
-            "close",
-            "",
-            Some("x"),
-            ButtonVariant::Ghost,
-            true,
-        );
+        if m3 {
+            m3_tonal_pill_button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+            );
+        } else {
+            button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ButtonVariant::Ghost,
+                true,
+            );
+        }
         color_picker(
             canvas,
             content,
@@ -2127,20 +3379,37 @@ fn color_picker_field(
         let clamped = pos.min(value.len());
         input.set_selection(clamped, clamped);
     }
-    input.draw(
-        canvas,
-        id,
-        bounds,
-        TextInputStyle {
-            font_family: ORACLE_FONT,
-            ..TextInputStyle::default()
-        },
-        ControlState {
-            focused,
-            ..ControlState::default()
-        },
-        now_ms,
-    );
+    let state = ControlState {
+        focused,
+        ..ControlState::default()
+    };
+    if is_m3_expressive(canvas.theme) {
+        m3_input_frame(canvas, bounds, focused, false);
+        input.draw(
+            canvas,
+            id,
+            bounds,
+            TextInputStyle {
+                font_family: ORACLE_FONT,
+                frame_visible: false,
+                ..TextInputStyle::default()
+            },
+            state,
+            now_ms,
+        );
+    } else {
+        input.draw(
+            canvas,
+            id,
+            bounds,
+            TextInputStyle {
+                font_family: ORACLE_FONT,
+                ..TextInputStyle::default()
+            },
+            state,
+            now_ms,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2155,9 +3424,15 @@ fn color_picker_with_state(
     hex_text: Option<&str>,
     hex_focused: bool,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
     let x = area.x;
     let y = area.y;
     let plane = rect(x, y + 40.0, area.width, 180.0);
+    let plane_r = if m3 {
+        16.0
+    } else {
+        scaled_radius(canvas.theme, 6.0)
+    };
     let white = ColorF::rgba(1.0, 1.0, 1.0, 1.0);
     let hue = if hue.is_finite() {
         hue.rem_euclid(1.0)
@@ -2169,14 +3444,14 @@ fn color_picker_with_state(
         plane,
         &[(0.0, white), (1.0, hue_color(hue))],
         0.0,
-        6.0,
+        plane_r,
     );
     gradient(
         canvas,
         plane,
         &[(0.0, ColorF::transparent()), (1.0, ColorF::black())],
         FRAC_PI_2,
-        6.0,
+        plane_r,
     );
     let swatch = rect(
         x + saturation.clamp(0.0, 1.0) * (plane.width - 12.0),
@@ -2187,21 +3462,24 @@ fn color_picker_with_state(
     canvas.frame(swatch, Radii::uniform(6.0), color, Some((white, 2.0)));
     canvas.hit("saturation-value", plane, ControlState::default());
     let bar = rect(x, y + 230.0, area.width, 16.0);
-    for group in 0..2 {
-        let half = rect(
-            bar.x + group as f32 * bar.width / 2.0,
-            bar.y,
-            bar.width / 2.0,
-            bar.height,
-        );
-        let colors = std::array::from_fn::<_, 4, _>(|index| {
-            (
-                index as f32 / 3.0,
-                hue_color((index + 3 * group) as f32 / 6.0),
-            )
-        });
-        gradient(canvas, half, &colors, 0.0, 0.0);
-    }
+    let bar_clip_r = if m3 { 8.0 } else { 0.0 };
+    canvas.clipped(bar, bar_clip_r, |canvas| {
+        for group in 0..2 {
+            let half = rect(
+                bar.x + group as f32 * bar.width / 2.0,
+                bar.y,
+                bar.width / 2.0,
+                bar.height,
+            );
+            let colors = std::array::from_fn::<_, 4, _>(|index| {
+                (
+                    index as f32 / 3.0,
+                    hue_color((index + 3 * group) as f32 / 6.0),
+                )
+            });
+            gradient(canvas, half, &colors, 0.0, 0.0);
+        }
+    });
     canvas.border(
         rect(x + hue * (bar.width - 12.0), bar.y - 2.0, 12.0, 20.0),
         6.0,
@@ -2222,8 +3500,12 @@ fn color_picker_with_state(
     } else {
         (hex_text.unwrap_or(&formatted_hex), hex_focused, None)
     };
-    canvas.rect(rect(x, y + 256.0, 38.0, 38.0), 6.0, color);
-    button(
+    canvas.rect(
+        rect(x, y + 256.0, 38.0, 38.0),
+        pill_radius(canvas.theme, 38.0, 6.0),
+        color,
+    );
+    dialog_button(
         canvas,
         rect(x + 44.0, y + 256.0, 38.0, 38.0),
         "eyedropper",
@@ -2380,7 +3662,7 @@ fn color_picker_with_state(
         ControlState::default(),
     );
     let format = picker_state.map_or(ColorPickerFormat::Hex, |s| s.format);
-    button(
+    dialog_button(
         canvas,
         rect(area.x, area.y + area.height - 38.0, 74.0, 38.0),
         "format-toggle",
@@ -2400,6 +3682,7 @@ fn glyph_picker(
     selected: Option<usize>,
     scroll: f32,
 ) {
+    let m3 = is_m3_expressive(canvas.theme);
     field(
         canvas,
         rect(area.x, area.y + 40.0, area.width, 38.0),
@@ -2426,13 +3709,16 @@ fn glyph_picker(
             if y + pitch <= bounds.y || y >= bounds.y + bounds.height {
                 continue;
             }
+            let is_selected = selected == Some(index);
             Button {
                 leading: Some(glyph),
                 glyph_size: Some(22.0),
+                border: m3.then_some(false),
+                radii: m3.then_some(Radii::uniform(if is_selected { 23.0 } else { 14.0 })),
                 ..Button::new(
                     &format!("glyph:{index}"),
                     "",
-                    if selected == Some(index) {
+                    if is_selected {
                         ButtonVariant::Primary
                     } else {
                         ButtonVariant::Tonal
@@ -2473,6 +3759,7 @@ pub struct SetupWizardParity<'a> {
     pub entries: &'a [FileEntry<'a>],
     pub selected_file: Option<usize>,
     pub file_scroll: f32,
+    pub control_theme: ControlTheme,
 }
 
 impl Default for SetupWizardParity<'_> {
@@ -2488,27 +3775,68 @@ impl Default for SetupWizardParity<'_> {
             entries: &[],
             selected_file: None,
             file_scroll: 0.0,
+            control_theme: ControlTheme::default(),
         }
     }
 }
 
 pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palette) -> Surface {
+    render_setup_wizard_parity_with_theme(state, palette, state.control_theme)
+}
+
+pub fn render_setup_wizard_parity_with_theme(
+    state: &SetupWizardParity<'_>,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> Surface {
+    let m3 = is_m3_expressive(theme);
     let (width, height) = (640.0, 650.0);
-    let chrome = popup(width, height);
+    let chrome = popup_with_theme(width, height, theme);
     let panel = chrome.content_rect();
-    let ops = shadow(palette, panel, 12.0, ShadowStyle::default(), 1.0);
-    surface(chrome.surface_size(), palette, ops, |canvas| {
-        frame(canvas, panel, 12.0, ColorRole::Surface);
-        let content = rect(panel.x + 12.0, panel.y + 12.0, width - 24.0, height - 24.0);
-        button(
-            canvas,
-            rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
-            "close",
-            "",
-            Some("x"),
-            ButtonVariant::Ghost,
-            true,
+    let panel_r = if m3 {
+        (24.0 * safe_radius_scale(theme)).min(32.0)
+    } else {
+        scaled_radius(theme, 12.0)
+    };
+    let shadow_opacity = if m3 { m3_shadow_opacity(palette) } else { 1.0 };
+    let ops = shadow(
+        palette,
+        panel,
+        panel_r,
+        ShadowStyle::default(),
+        shadow_opacity,
+    );
+    surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
+        popup_frame(canvas, panel, panel_r, ColorRole::Surface);
+        let pad = if m3 { 16.0 } else { 12.0 };
+        let content = rect(
+            panel.x + pad,
+            panel.y + pad,
+            width - 2.0 * pad,
+            height - 2.0 * pad,
         );
+        if m3 {
+            m3_tonal_pill_button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ColorRole::SurfaceContainerHigh,
+                ColorRole::OnSurfaceVariant,
+                true,
+            );
+        } else {
+            button(
+                canvas,
+                rect(content.x + content.width - 32.0, content.y, 32.0, 32.0),
+                "close",
+                "",
+                Some("x"),
+                ButtonVariant::Ghost,
+                true,
+            );
+        }
         setup_wizard_with_palette(
             canvas,
             content,
@@ -2526,11 +3854,25 @@ pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palet
                 content.height - 64.0,
             );
             canvas.rect(
-                content,
-                12.0,
+                panel,
+                panel_r,
                 canvas.color(ColorRole::Scrim).multiply_alpha(0.45),
             );
-            frame(canvas, modal, 12.0, ColorRole::Surface);
+            let modal_r = if m3 {
+                (20.0 * safe_radius_scale(canvas.theme)).min(28.0)
+            } else {
+                scaled_radius(canvas.theme, 12.0)
+            };
+            if m3 {
+                canvas.ops.extend(shadow(
+                    palette,
+                    modal,
+                    modal_r,
+                    ShadowStyle::default(),
+                    m3_shadow_opacity(palette),
+                ));
+            }
+            popup_frame(canvas, modal, modal_r, ColorRole::Surface);
             canvas.hit("file-dialog:scrim", panel, ControlState::default());
             let inner = rect(
                 modal.x + 12.0,
@@ -2546,15 +3888,28 @@ pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palet
                 TextAlign::Start,
             )
             .draw(canvas, rect(inner.x, inner.y, inner.width - 40.0, 28.0));
-            button(
-                canvas,
-                rect(inner.x + inner.width - 32.0, inner.y, 28.0, 28.0),
-                "file-dialog:cancel",
-                "",
-                Some("x"),
-                ButtonVariant::Ghost,
-                true,
-            );
+            if m3 {
+                m3_tonal_pill_button(
+                    canvas,
+                    rect(inner.x + inner.width - 32.0, inner.y, 28.0, 28.0),
+                    "file-dialog:cancel",
+                    "",
+                    Some("x"),
+                    ColorRole::SurfaceContainerHigh,
+                    ColorRole::OnSurfaceVariant,
+                    true,
+                );
+            } else {
+                dialog_button(
+                    canvas,
+                    rect(inner.x + inner.width - 32.0, inner.y, 28.0, 28.0),
+                    "file-dialog:cancel",
+                    "",
+                    Some("x"),
+                    ButtonVariant::Ghost,
+                    true,
+                );
+            }
             let list_bounds = rect(inner.x, inner.y + 40.0, inner.width, inner.height - 88.0);
             let row_h = 34.0;
             let extent = state.entries.len() as f32 * row_h;
@@ -2577,6 +3932,8 @@ pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palet
                     Button {
                         leading: Some(if entry.directory { "folder" } else { "photo" }),
                         align: TextAlign::Start,
+                        radii: m3.then_some(Radii::uniform(16.0)),
+                        border: m3.then_some(false),
                         ..Button::new(
                             &format!("file:{index}"),
                             entry.name,
@@ -2592,24 +3949,47 @@ pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palet
             });
             overlay_scroll(canvas, list_bounds, extent, offset);
             let fy = inner.y + inner.height - 36.0;
-            button(
-                canvas,
-                rect(inner.x + inner.width - 190.0, fy, 86.0, 36.0),
-                "file-dialog:cancel",
-                "Cancel",
-                None,
-                ButtonVariant::Outline,
-                true,
-            );
-            button(
-                canvas,
-                rect(inner.x + inner.width - 96.0, fy, 96.0, 36.0),
-                "file-dialog:apply",
-                "Select",
-                None,
-                ButtonVariant::Primary,
-                state.selected_file.is_some(),
-            );
+            if m3 {
+                m3_tonal_pill_button(
+                    canvas,
+                    rect(inner.x + inner.width - 190.0, fy, 86.0, 36.0),
+                    "file-dialog:cancel",
+                    "Cancel",
+                    None,
+                    ColorRole::SurfaceContainerHigh,
+                    ColorRole::OnSurface,
+                    true,
+                );
+                m3_tonal_pill_button(
+                    canvas,
+                    rect(inner.x + inner.width - 96.0, fy, 96.0, 36.0),
+                    "file-dialog:apply",
+                    "Select",
+                    None,
+                    ColorRole::Primary,
+                    ColorRole::OnPrimary,
+                    state.selected_file.is_some(),
+                );
+            } else {
+                dialog_button(
+                    canvas,
+                    rect(inner.x + inner.width - 190.0, fy, 86.0, 36.0),
+                    "file-dialog:cancel",
+                    "Cancel",
+                    None,
+                    ButtonVariant::Outline,
+                    true,
+                );
+                dialog_button(
+                    canvas,
+                    rect(inner.x + inner.width - 96.0, fy, 96.0, 36.0),
+                    "file-dialog:apply",
+                    "Select",
+                    None,
+                    ButtonVariant::Primary,
+                    state.selected_file.is_some(),
+                );
+            }
         }
     })
 }
@@ -2625,6 +4005,12 @@ fn setup_wizard_with_palette(
     selected_palette: &str,
 ) {
     use ColorRole::*;
+    let m3 = is_m3_expressive(canvas.theme);
+    let card_r = if m3 {
+        20.0
+    } else {
+        scaled_radius(canvas.theme, 9.0)
+    };
     let x = area.x + 16.0;
     let y = area.y + 12.0;
     let width = area.width - 32.0;
@@ -2641,12 +4027,23 @@ fn setup_wizard_with_palette(
         SetupStep::Plugins => ("Extensions", "Manage local extensions in Settings."),
         SetupStep::Complete => ("Setup Complete", "Kaze Shell is ready to use."),
     };
-    canvas.glyph(
-        rect(x, y, 44.0, 44.0),
-        "moon-stars",
-        38.0,
-        canvas.color(Primary),
-    );
+    if m3 {
+        let medallion = rect(x, y, 48.0, 48.0);
+        canvas.rect(medallion, 24.0, canvas.color(PrimaryContainer));
+        canvas.glyph(
+            medallion,
+            "moon-stars",
+            28.0,
+            canvas.color(OnPrimaryContainer),
+        );
+    } else {
+        canvas.glyph(
+            rect(x, y, 44.0, 44.0),
+            "moon-stars",
+            38.0,
+            canvas.color(Primary),
+        );
+    }
     label(
         heading,
         18.0,
@@ -2670,7 +4067,7 @@ fn setup_wizard_with_palette(
     };
     if visible_indices.is_empty() {
         let card = rect(x, y + 64.0, width, 136.0);
-        frame(canvas, card, 9.0, SurfaceContainer);
+        card_frame(canvas, card, card_r, SurfaceContainer);
         label(
             "Configuration Summary",
             15.0,
@@ -2739,10 +4136,18 @@ fn setup_wizard_with_palette(
     let mut row_cursor_y = y + 64.0;
     for &index in visible_indices {
         let (title, description) = all_rows[index];
-        let row_h = if index == 2 { 86.0 } else { 70.0 };
+        let row_h = if index == 2 {
+            if m3 {
+                94.0
+            } else {
+                86.0
+            }
+        } else {
+            70.0
+        };
         let row = rect(x, row_cursor_y, width, row_h);
         row_cursor_y += row_h + 10.0;
-        frame(canvas, row, 9.0, SurfaceContainer);
+        card_frame(canvas, row, card_r, SurfaceContainer);
         label(title, 14.0, canvas.color(OnSurface), 700, TextAlign::Start)
             .draw(canvas, rect(row.x + 16.0, row.y + 10.0, 270.0, 22.0));
         let mut hint = label(
@@ -2756,7 +4161,7 @@ fn setup_wizard_with_palette(
         hint.draw(canvas, rect(row.x + 16.0, row.y + 32.0, 270.0, 22.0));
         let right = row.x + row.width - 16.0;
         match index {
-            0 => button(
+            0 => dialog_button(
                 canvas,
                 rect(right - 112.0, row.y + 16.0, 112.0, 38.0),
                 "browse",
@@ -2770,7 +4175,7 @@ fn setup_wizard_with_palette(
                     .into_iter()
                     .enumerate()
                 {
-                    button(
+                    dialog_button(
                         canvas,
                         rect(
                             right - 220.0 + index as f32 * 74.0,
@@ -2822,34 +4227,63 @@ fn setup_wizard_with_palette(
                     );
                     let active =
                         !wallpaper_colors && selected_palette.eq_ignore_ascii_case(preset.name);
-                    let variant = if active {
-                        ButtonVariant::Primary
+                    let (chip_fill, chip_content, chip_border, chip_r) = if m3 {
+                        if active {
+                            (
+                                canvas.color(PrimaryContainer),
+                                canvas.color(OnPrimaryContainer),
+                                None,
+                                15.0,
+                            )
+                        } else {
+                            (
+                                canvas.color(SurfaceContainerHigh),
+                                canvas.color(OnSurface),
+                                None,
+                                15.0,
+                            )
+                        }
                     } else {
-                        ButtonVariant::Outline
+                        let variant = if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        };
+                        let colors = variant.colors(
+                            canvas.palette,
+                            canvas.theme,
+                            ControlState::default(),
+                            None,
+                        );
+                        (
+                            colors.fill,
+                            colors.content,
+                            (colors.border_width > 0.0)
+                                .then_some((colors.border, colors.border_width)),
+                            scaled_radius(canvas.theme, 6.0),
+                        )
                     };
-                    let colors =
-                        variant.colors(canvas.palette, canvas.theme, ControlState::default(), None);
-                    canvas.frame(
-                        chip,
-                        Radii::uniform(6.0),
-                        colors.fill,
-                        Some((colors.border, colors.border_width)),
-                    );
+                    canvas.frame(chip, Radii::uniform(chip_r), chip_fill, chip_border);
+                    let preset_pal = if theme == "light" {
+                        &preset.light.palette
+                    } else {
+                        &preset.dark.palette
+                    };
                     let swatches = [
-                        preset.dark.palette.primary,
-                        preset.dark.palette.secondary,
-                        preset.dark.palette.tertiary,
+                        preset_pal.primary,
+                        preset_pal.secondary,
+                        preset_pal.tertiary,
                     ]
                     .map(ControlPalette::convert);
                     let mut preview = ColorSwatchPreview::new(&swatches, 9.0);
-                    preview.surface = Some(ControlPalette::convert(preset.dark.palette.surface));
+                    preview.surface = Some(ControlPalette::convert(preset_pal.surface));
                     let p_size = preview.measure();
                     preview.draw(
                         canvas,
                         rect(chip.x + 6.0, chip.y, p_size.width, chip.height),
                     );
                     let mut name_lbl =
-                        label(preset.name, 11.0, colors.content, 600, TextAlign::Start);
+                        label(preset.name, 11.0, chip_content, 600, TextAlign::Start);
                     name_lbl.ellipsis = true;
                     name_lbl.draw(
                         canvas,

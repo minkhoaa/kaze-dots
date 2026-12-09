@@ -53,6 +53,13 @@ open_near_click_clipboard = true
 open_near_click_session = true
 open_near_click_wallpaper = true
 
+[shell.screen_corners]
+enabled = false
+size = 24
+frame_thickness = 0
+surface_color = false
+follow_bar_edge = false
+
 [shell.session]
 grid = true
 grid_columns = 5
@@ -111,7 +118,7 @@ show_on_workspace_switch = true
 reserve_space = true
 auto_hide_reserve_space = false
 font_family = ""
-font_weight = 600
+font_weight = 700
 
 [[bar.default.capsule_group]]
 id = "island_left"
@@ -332,6 +339,8 @@ background_opacity = 0.94
 [osd]
 enabled = true
 position = "top_right"
+position_vertical = "top_center"
+orientation = "horizontal"
 border = true
 border_color = "outline_variant"
 border_width = 1.5

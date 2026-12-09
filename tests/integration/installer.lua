@@ -234,7 +234,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
     local CANONICAL_STYLES = {
         "omarchy-rail", "swiss-grid", "corner-hud", "ghost-zero",
-        "dynamic-island", "hardware-notch", "glass-studio", "floating-rail",
+        "dynamic-island", "hardware-notch", "glass-studio", "floating-rail", "caelestia",
         "tui-hacker", "retro-90s", "cinema-frame",
     }
 
@@ -252,6 +252,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         ["concave-notch"] = "hardware-notch",
         ["glass"] = "glass-studio",
         ["macos"] = "glass-studio",
+        ["caelestia-shell"] = "caelestia",
+        ["m3-rail"] = "caelestia",
+        ["material"] = "caelestia",
         ["tui"] = "tui-hacker",
         ["hacker"] = "tui-hacker",
         ["retro"] = "retro-90s",
@@ -1725,7 +1728,7 @@ exit 0
                 assert_true(not sb:calls():find("SYSTEMCTL", 1, true), "--fast --no-reload skips systemctl")
                 assert_eq(read_file(sb.xdg_config .. "/kaze/profile"), "minimal\n", "--fast keeps saved profile")
                 assert_eq(read_file(sb.xdg_config .. "/kaze/style"), "omarchy-rail\n", "--fast keeps saved style")
-                assert_contains(read_file(sb.xdg_config .. "/kaze-shell/config.toml") or "", "font_weight = 600", "--fast applies heavier bar font_weight")
+                assert_contains(read_file(sb.xdg_config .. "/kaze-shell/config.toml") or "", "font_weight = 700", "--fast applies heavier bar font_weight")
             end)
 
             -- --skip-packages + explicit --system-setup overrides SYSTEM_SETUP=true while keeping SET_ZSH=false

@@ -1118,7 +1118,17 @@ pub(super) struct Settings<'a> {
 
 impl Settings<'_> {
     pub(super) fn text(&self, text: &str, nominal_size: f32, color: ColorF) -> BarText {
-        self.text_with_limit(text, nominal_size, color, None)
+        self.text_with_limit(text, nominal_size, self.font_weight, color, None)
+    }
+
+    pub(super) fn text_with_weight(
+        &self,
+        text: &str,
+        nominal_size: f32,
+        weight: u16,
+        color: ColorF,
+    ) -> BarText {
+        self.text_with_limit(text, nominal_size, weight.clamp(600, 900), color, None)
     }
 
     pub(super) fn text_ellipsized(
@@ -1128,20 +1138,27 @@ impl Settings<'_> {
         color: ColorF,
         max_width: f32,
     ) -> BarText {
-        self.text_with_limit(text, nominal_size, color, Some(max_width.max(1.0)))
+        self.text_with_limit(
+            text,
+            nominal_size,
+            self.font_weight,
+            color,
+            Some(max_width.max(1.0)),
+        )
     }
 
     fn text_with_limit(
         &self,
         text: &str,
         nominal_size: f32,
+        weight: u16,
         color: ColorF,
         max_width: Option<f32>,
     ) -> BarText {
         let mut label = Label::new(text);
         label.family = self.font_family;
         label.size = nominal_size * self.font_scale;
-        label.weight = self.font_weight;
+        label.weight = weight;
         label.ellipsis = max_width.is_some();
         let mut spec = label.spec(1.0, max_width);
         let m = with_exact_text(|engine| {
@@ -1274,11 +1291,11 @@ impl BarText {
             font_weight: self.payload.font_weight,
             italic: self.payload.italic,
             scale: 1.0,
-            max_width: None,
+            max_width: self.payload.ellipsis.then_some(w as f32),
             max_lines: self.payload.max_lines,
             wrap: false,
             word_wrap: false,
-            ellipsis: false,
+            ellipsis: self.payload.ellipsis,
             single_pua_ink_center: self.payload.single_pua_ink_center,
         };
         let color = self.payload.color;
@@ -1714,7 +1731,7 @@ impl<'a> Member<'a> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(state.resources.font_family)
             },
-            font_weight: font_weight.clamp(100, 1000) as u16,
+            font_weight: font_weight.clamp(600, 900) as u16,
         };
         let cap = group.map_or_else(
             || {
@@ -1792,7 +1809,15 @@ impl<'a> Member<'a> {
             (Content::Workspaces(layout), len, cross, false)
         } else if visible {
             let mut slots = Vec::new();
-            let icon_size = Style::BASE_GLYPH_SIZE * scale;
+            let icon_size = if kind == "active_window" {
+                config
+                    .and_then(|c| c.find_setting("icon_size"))
+                    .and_then(|v| v.as_f64())
+                    .map_or(Style::BASE_GLYPH_SIZE, |v| (v as f32).clamp(8.0, 64.0))
+                    * scale
+            } else {
+                Style::BASE_GLYPH_SIZE * scale
+            };
             let font_size = if axes.vertical {
                 Style::FONT_SIZE_CAPTION
             } else {
@@ -1887,8 +1912,7 @@ impl<'a> Member<'a> {
                     || label.is_some_and(|text| {
                         crate::widgets_system::split_vertical_clock_tokens(text).len() >= 2
                     }));
-            let compact_vertical =
-                axes.vertical && matches!(kind, "active_window" | "media") && icon_slot.is_some();
+            let compact_vertical = axes.vertical && kind == "media" && icon_slot.is_some();
             let title_scroll = cfg_text("title_scroll", "none");
             let hover_title_scroll =
                 visible && matches!(kind, "active_window" | "media") && title_scroll == "on_hover";
@@ -1944,11 +1968,25 @@ impl<'a> Member<'a> {
             } else if compact_vertical {
                 Vec::new()
             } else if axes.vertical && matches!(kind, "active_window" | "media") {
-                let ccw = state.config.position != "right";
+                let default_ccw = state.config.position != "right";
+                let ccw = if kind == "active_window" && flag("invert_rotation", false) {
+                    !default_ccw
+                } else {
+                    default_ccw
+                };
                 label
                     .filter(|s| !s.is_empty())
                     .and_then(|label| {
-                        let text = settings.text(label, font_size, label_color);
+                        let raw_text = settings.text(label, font_size, label_color);
+                        let text = if !scrolling_active {
+                            if let Some(max_len) = max_text_len.filter(|m| raw_text.size.0 > *m) {
+                                settings.text_ellipsized(label, font_size, label_color, max_len)
+                            } else {
+                                raw_text
+                            }
+                        } else {
+                            raw_text
+                        };
                         let full_len = text.size.0.ceil().max(1.0);
                         let cross = text.size.1.ceil().max(1.0);
                         let visible_len = max_text_len.map_or(full_len, |m| full_len.min(m));
@@ -3524,5 +3562,157 @@ mod tests {
             }
         }
         assert!(saw_ellipsized);
+    }
+
+    #[test]
+    fn vertical_active_window_renders_icon_and_rotated_title_with_invert_rotation() {
+        let vbar = BarConfig {
+            position: "left".into(),
+            thickness: 48,
+            padding: 8,
+            widget_spacing: 8,
+            background_opacity: 1.0,
+            ..BarConfig::default()
+        };
+        let mut aw_cfg = WidgetConfig::default();
+        put(
+            &mut aw_cfg,
+            "display",
+            WidgetSettingValue::String("icon_and_text".into()),
+        );
+        put(
+            &mut aw_cfg,
+            "invert_rotation",
+            WidgetSettingValue::Bool(true),
+        );
+        put(&mut aw_cfg, "icon_size", WidgetSettingValue::Integer(16));
+        put(&mut aw_cfg, "max_length", WidgetSettingValue::Integer(220));
+        put(
+            &mut aw_cfg,
+            "show_empty_label",
+            WidgetSettingValue::Bool(true),
+        );
+        put(
+            &mut aw_cfg,
+            "empty_label",
+            WidgetSettingValue::String("Desktop".into()),
+        );
+        let aw = create_shell_widget("active_window", "active_window", &vbar, Some(&aw_cfg))
+            .expect("active_window");
+        let center = [aw];
+        let cfgs = BTreeMap::from([("active_window".into(), aw_cfg)]);
+        let snap = BarSnapshot {
+            active_window_title: "Caelestia Shell Workspace".into(),
+            active_window_class: "firefox".into(),
+            ..BarSnapshot::default()
+        };
+        let (scene, hits) = paint_configured_bar_scene(
+            &vbar,
+            (48, 800),
+            &[],
+            &center,
+            &[],
+            &snap,
+            &ThemeStyle::dark_default(),
+            None,
+            &cfgs,
+        );
+        assert!(!hits.is_empty());
+        let ops = &scene.paint_scene.as_ref().expect("paint scene").ops;
+        let has_glyph = ops.iter().any(|op| matches!(op, PaintOp::Glyph { .. }));
+        let has_rotated_image = ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::Image { rect, .. } if rect.height > rect.width));
+        assert!(has_glyph, "expected active window icon on vertical bar");
+        assert!(
+            has_rotated_image,
+            "expected rotated title image alongside icon on vertical bar"
+        );
+
+        let empty_snap = BarSnapshot::default();
+        let (empty_scene, _) = paint_configured_bar_scene(
+            &vbar,
+            (48, 800),
+            &[],
+            &center,
+            &[],
+            &empty_snap,
+            &ThemeStyle::dark_default(),
+            None,
+            &cfgs,
+        );
+        let empty_ops = &empty_scene.paint_scene.as_ref().expect("empty scene").ops;
+        assert!(empty_ops.iter().any(|op| matches!(
+            op,
+            PaintOp::Glyph { payload, .. } if payload.name == "device-desktop"
+        )));
+        assert!(empty_ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::Image { rect, .. } if rect.height > rect.width)));
+
+        let mut hover_cfg = cfgs.get("active_window").expect("aw cfg").clone();
+        put(
+            &mut hover_cfg,
+            "title_scroll",
+            WidgetSettingValue::String("on_hover".into()),
+        );
+        put(
+            &mut hover_cfg,
+            "max_length",
+            WidgetSettingValue::Integer(140),
+        );
+        let hover_aw =
+            create_shell_widget("active_window", "active_window", &vbar, Some(&hover_cfg))
+                .expect("active_window");
+        let hover_center = [hover_aw];
+        let hover_cfgs = BTreeMap::from([("active_window".into(), hover_cfg)]);
+        let long_snap = BarSnapshot {
+            active_window_title:
+                "Mozilla Firefox - Very Long Page Title That Should Ellipsize Vertically".into(),
+            active_window_class: "firefox".into(),
+            ..BarSnapshot::default()
+        };
+        let (idle_scene, _) = paint_configured_bar_scene(
+            &vbar,
+            (48, 800),
+            &[],
+            &hover_center,
+            &[],
+            &long_snap,
+            &ThemeStyle::dark_default(),
+            None,
+            &hover_cfgs,
+        );
+        let (hovered_scene, _) = paint_configured_bar_scene(
+            &vbar,
+            (48, 800),
+            &[],
+            &hover_center,
+            &[],
+            &long_snap,
+            &ThemeStyle::dark_default(),
+            Some(&(0, None)),
+            &hover_cfgs,
+        );
+        let tex_h = |s: &Scene| {
+            s.paint_scene
+                .as_ref()
+                .expect("paint")
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    PaintOp::Image { texture, .. } if texture.height > texture.width => {
+                        Some(texture.height)
+                    }
+                    _ => None,
+                })
+                .expect("rotated text texture")
+        };
+        let idle_h = tex_h(&idle_scene);
+        let hovered_h = tex_h(&hovered_scene);
+        assert!(
+            idle_h <= 125 && hovered_h > idle_h + 60,
+            "expected idle vertical title ellipsized ({idle_h}) and hovered full length ({hovered_h})"
+        );
     }
 }

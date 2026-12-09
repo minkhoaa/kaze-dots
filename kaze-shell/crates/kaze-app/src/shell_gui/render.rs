@@ -2044,6 +2044,7 @@ impl ShellGuiState {
                         identity: self.polkit.selected_identity(),
                         identity_switchable: self.polkit.identities.len() > 1,
                         password_chars: self.polkit.password_mask().chars().count(),
+                        theme: parity_session::control_theme_from_config(&self.settings.config),
                         ..PolkitParity::default()
                     },
                 )
@@ -2247,6 +2248,7 @@ impl ShellGuiState {
                     })
                     .collect();
                 parity_bridge::render_dialog_panel_parity(
+                    &self.settings.config,
                     &self.style,
                     &DialogParity::File {
                         directory: dir,
@@ -2287,6 +2289,9 @@ impl ShellGuiState {
                         entries: &entries,
                         selected_file: self.setup_file_dialog_selected,
                         file_scroll: self.setup_file_dialog_scroll,
+                        control_theme: parity_session::control_theme_from_config(
+                            &self.settings.config,
+                        ),
                         ..parity_session::SetupWizardParity::default()
                     },
                     &kaze_ui::Palette::from_theme_style(&self.style),
@@ -2303,8 +2308,13 @@ impl ShellGuiState {
             }
             PanelId::Custom(name) if name == "color-picker" => {
                 let palette = kaze_ui::Palette::from_theme_style(&self.style);
-                let surface =
-                    parity_session::render_color_picker_state(&self.color_picker_state, &palette);
+                let theme = parity_session::control_theme_from_config(&self.settings.config);
+                self.color_picker_state.theme = theme;
+                let surface = parity_session::render_color_picker_state_with_theme(
+                    &self.color_picker_state,
+                    &palette,
+                    theme,
+                );
                 parity_bridge::RenderedPanel {
                     width: surface.0.width,
                     height: surface.0.height,
@@ -3319,6 +3329,302 @@ impl ShellGuiState {
         host_layer
     }
 
+    fn docked_bar_edge_insets_for_output(
+        &self,
+        output_name: Option<&str>,
+        monitor_w: u32,
+        monitor_h: u32,
+        is_primary: bool,
+    ) -> ((u32, u32, u32, u32), Option<f32>) {
+        let mut bar_top = 0_u32;
+        let mut bar_right = 0_u32;
+        let mut bar_bottom = 0_u32;
+        let mut bar_left = 0_u32;
+        let mut bar_opacity = None;
+        let sc = &self.settings.config.shell.screen_corners;
+        if sc.follow_bar_edge
+            && self.bar_visible
+            && !output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
+        {
+            let bar_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
+            let extent = if matches!(bar_cfg.position.as_str(), "left" | "right") {
+                monitor_h as i32
+            } else {
+                monitor_w as i32
+            };
+            let (thickness, margin_edge, margin_ends) = if is_primary {
+                (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
+            } else {
+                (
+                    bar_cfg.thickness.clamp(28, 72) as u32,
+                    bar_cfg.margin_edge.max(0),
+                    bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
+                )
+            };
+            if bar_cfg.enabled
+                && !bar_cfg.auto_hide
+                && !bar_cfg.smart_auto_hide
+                && margin_edge <= 0
+                && margin_ends <= 0
+            {
+                match bar_cfg.position.as_str() {
+                    "left" => bar_left = thickness,
+                    "right" => bar_right = thickness,
+                    "bottom" => bar_bottom = thickness,
+                    _ => bar_top = thickness,
+                }
+                bar_opacity = Some(bar_cfg.background_opacity.clamp(0.0, 1.0));
+            }
+        }
+        ((bar_top, bar_right, bar_bottom, bar_left), bar_opacity)
+    }
+
+    fn screen_frame_insets_for_output(
+        &self,
+        output_name: Option<&str>,
+        monitor_w: u32,
+        monitor_h: u32,
+        is_primary: bool,
+    ) -> (i32, i32, i32, i32) {
+        let sc = &self.settings.config.shell.screen_corners;
+        if self.locked || !sc.enabled || sc.frame_thickness <= 0 {
+            return (0, 0, 0, 0);
+        }
+        let frame_t = sc.frame_thickness.clamp(0, 64) as u32;
+        let ((bar_top, bar_right, bar_bottom, bar_left), _) =
+            self.docked_bar_edge_insets_for_output(output_name, monitor_w, monitor_h, is_primary);
+        (
+            bar_top.max(frame_t) as i32,
+            bar_right.max(frame_t) as i32,
+            bar_bottom.max(frame_t) as i32,
+            bar_left.max(frame_t) as i32,
+        )
+    }
+
+    fn append_screen_corners_and_frame_for_output(
+        &self,
+        output_name: Option<&str>,
+        monitor_w: u32,
+        monitor_h: u32,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        let sc = &self.settings.config.shell.screen_corners;
+        if self.locked || !sc.enabled || (sc.size <= 0 && sc.frame_thickness <= 0) {
+            return;
+        }
+        let corner_size = if sc.size > 0 {
+            sc.size.clamp(4, 128) as u32
+        } else {
+            0
+        };
+        let frame_t = sc.frame_thickness.clamp(0, 64) as u32;
+        let ((bar_top, bar_right, bar_bottom, bar_left), bar_opacity) =
+            self.docked_bar_edge_insets_for_output(output_name, monitor_w, monitor_h, is_primary);
+        let color = if sc.surface_color {
+            let alpha = bar_opacity.map_or(255_u8, |op| (op.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Color::rgba(
+                (self.style.surface.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (self.style.surface.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (self.style.surface.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                alpha,
+            )
+        } else {
+            Color::rgba(0, 0, 0, 255)
+        };
+        let top_inset = bar_top.max(frame_t);
+        let right_inset = bar_right.max(frame_t);
+        let bottom_inset = bar_bottom.max(frame_t);
+        let left_inset = bar_left.max(frame_t);
+        let mk_id = |base: &str| {
+            if is_primary {
+                base.to_owned()
+            } else {
+                format!("{base}:{}", output_name.unwrap_or_default())
+            }
+        };
+        if frame_t > 0 {
+            let horiz_w = monitor_w
+                .saturating_sub(bar_left.saturating_add(bar_right))
+                .max(1);
+            let vert_h = monitor_h
+                .saturating_sub(bar_top.saturating_add(bar_bottom))
+                .max(1);
+            if bar_top == 0 {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-top"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: horiz_w,
+                        height: frame_t,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, bar_left as i32),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    solid_frame_strip_scene(horiz_w, frame_t, color),
+                ));
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-zone-top"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Bottom,
+                        anchor: Anchor::TOP,
+                        width: 1,
+                        height: 1,
+                        exclusive_zone: frame_t as i32,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    Scene::new(1, 1),
+                ));
+            }
+            if bar_bottom == 0 {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-bottom"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor: Anchor::BOTTOM | Anchor::LEFT,
+                        width: horiz_w,
+                        height: frame_t,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, bar_left as i32),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    solid_frame_strip_scene(horiz_w, frame_t, color),
+                ));
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-zone-bottom"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Bottom,
+                        anchor: Anchor::BOTTOM,
+                        width: 1,
+                        height: 1,
+                        exclusive_zone: frame_t as i32,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    Scene::new(1, 1),
+                ));
+            }
+            if bar_left == 0 {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-left"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: frame_t,
+                        height: vert_h,
+                        exclusive_zone: -1,
+                        margins: (bar_top as i32, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    solid_frame_strip_scene(frame_t, vert_h, color),
+                ));
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-zone-left"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Bottom,
+                        anchor: Anchor::LEFT,
+                        width: 1,
+                        height: 1,
+                        exclusive_zone: frame_t as i32,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    Scene::new(1, 1),
+                ));
+            }
+            if bar_right == 0 {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-right"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor: Anchor::TOP | Anchor::RIGHT,
+                        width: frame_t,
+                        height: vert_h,
+                        exclusive_zone: -1,
+                        margins: (bar_top as i32, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    solid_frame_strip_scene(frame_t, vert_h, color),
+                ));
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id("kaze-screen-frame-zone-right"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Bottom,
+                        anchor: Anchor::RIGHT,
+                        width: 1,
+                        height: 1,
+                        exclusive_zone: frame_t as i32,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    Scene::new(1, 1),
+                ));
+            }
+        }
+        if corner_size > 0 {
+            for (id, edge, anchor, margins) in [
+                (
+                    "kaze-screen-corner-tl",
+                    HotCornerEdge::TopLeft,
+                    Anchor::TOP | Anchor::LEFT,
+                    (top_inset as i32, 0, 0, left_inset as i32),
+                ),
+                (
+                    "kaze-screen-corner-tr",
+                    HotCornerEdge::TopRight,
+                    Anchor::TOP | Anchor::RIGHT,
+                    (top_inset as i32, right_inset as i32, 0, 0),
+                ),
+                (
+                    "kaze-screen-corner-bl",
+                    HotCornerEdge::BottomLeft,
+                    Anchor::BOTTOM | Anchor::LEFT,
+                    (0, 0, bottom_inset as i32, left_inset as i32),
+                ),
+                (
+                    "kaze-screen-corner-br",
+                    HotCornerEdge::BottomRight,
+                    Anchor::BOTTOM | Anchor::RIGHT,
+                    (0, right_inset as i32, bottom_inset as i32, 0),
+                ),
+            ] {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: mk_id(id),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor,
+                        width: corner_size,
+                        height: corner_size,
+                        exclusive_zone: -1,
+                        margins,
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    concave_corner_scene(edge, corner_size, color),
+                ));
+            }
+        }
+    }
+
     fn append_hot_corners_for_output(
         &self,
         output_name: Option<&str>,
@@ -3695,50 +4001,13 @@ impl ShellGuiState {
             ));
         }
 
-        if !self.locked
-            && self.settings.config.shell.screen_corners.enabled
-            && self.settings.config.shell.screen_corners.size > 0
-        {
-            let size = self.settings.config.shell.screen_corners.size.clamp(4, 128) as u32;
-            for (id, edge, anchor) in [
-                (
-                    "kaze-screen-corner-tl",
-                    HotCornerEdge::TopLeft,
-                    Anchor::TOP | Anchor::LEFT,
-                ),
-                (
-                    "kaze-screen-corner-tr",
-                    HotCornerEdge::TopRight,
-                    Anchor::TOP | Anchor::RIGHT,
-                ),
-                (
-                    "kaze-screen-corner-bl",
-                    HotCornerEdge::BottomLeft,
-                    Anchor::BOTTOM | Anchor::LEFT,
-                ),
-                (
-                    "kaze-screen-corner-br",
-                    HotCornerEdge::BottomRight,
-                    Anchor::BOTTOM | Anchor::RIGHT,
-                ),
-            ] {
-                surfaces.push((
-                    SurfaceSpec {
-                        id: id.to_owned(),
-                        namespace: "kaze-screen-corners".to_owned(),
-                        role: LayerRole::Top,
-                        anchor,
-                        width: size,
-                        height: size,
-                        exclusive_zone: -1,
-                        margins: (0, 0, 0, 0),
-                        keyboard_mode: KeyboardMode::None,
-                        input_rect: Some((0, 0, 0, 0)),
-                    },
-                    concave_corner_scene(edge, size, Color::rgba(0, 0, 0, 255)),
-                ));
-            }
-        }
+        self.append_screen_corners_and_frame_for_output(
+            primary_out.as_deref(),
+            monitor_w,
+            monitor_h,
+            true,
+            &mut surfaces,
+        );
 
         self.append_hot_corners_for_output(None, host_bar_layer, &mut surfaces);
         self.append_dock_for_output(primary_out.as_deref(), true, &mut surfaces);
@@ -3907,6 +4176,12 @@ impl ShellGuiState {
                                     )
                             )
                     {
+                        let frame_insets = self.screen_frame_insets_for_output(
+                            primary_out.as_deref(),
+                            monitor_w,
+                            monitor_h,
+                            true,
+                        );
                         parity_bridge::resolve_panel_anchor_and_margins(
                             (panel.width, panel.height),
                             panel.input_rect,
@@ -3915,6 +4190,7 @@ impl ShellGuiState {
                             (monitor_w, monitor_h),
                             bar_pos,
                             strip,
+                            frame_insets,
                             (anchor_x, anchor_y),
                             screen_pos,
                             open_near_click,
@@ -4411,50 +4687,13 @@ impl ShellGuiState {
             self.append_dock_for_output(Some(output_name), false, &mut surfaces);
         }
         self.append_hot_corners_for_output(Some(output_name), host_bar_layer, &mut surfaces);
-        if !self.locked
-            && self.settings.config.shell.screen_corners.enabled
-            && self.settings.config.shell.screen_corners.size > 0
-        {
-            let size = self.settings.config.shell.screen_corners.size.clamp(4, 128) as u32;
-            for (id, edge, anchor) in [
-                (
-                    "kaze-screen-corner-tl",
-                    HotCornerEdge::TopLeft,
-                    Anchor::TOP | Anchor::LEFT,
-                ),
-                (
-                    "kaze-screen-corner-tr",
-                    HotCornerEdge::TopRight,
-                    Anchor::TOP | Anchor::RIGHT,
-                ),
-                (
-                    "kaze-screen-corner-bl",
-                    HotCornerEdge::BottomLeft,
-                    Anchor::BOTTOM | Anchor::LEFT,
-                ),
-                (
-                    "kaze-screen-corner-br",
-                    HotCornerEdge::BottomRight,
-                    Anchor::BOTTOM | Anchor::RIGHT,
-                ),
-            ] {
-                surfaces.push((
-                    SurfaceSpec {
-                        id: format!("{id}:{output_name}"),
-                        namespace: "kaze-screen-corners".to_owned(),
-                        role: LayerRole::Top,
-                        anchor,
-                        width: size,
-                        height: size,
-                        exclusive_zone: -1,
-                        margins: (0, 0, 0, 0),
-                        keyboard_mode: KeyboardMode::None,
-                        input_rect: Some((0, 0, 0, 0)),
-                    },
-                    concave_corner_scene(edge, size, Color::rgba(0, 0, 0, 255)),
-                ));
-            }
-        }
+        self.append_screen_corners_and_frame_for_output(
+            Some(output_name),
+            monitor_w,
+            monitor_h,
+            false,
+            &mut surfaces,
+        );
         self.append_osd_for_output(Some(output_name), false, &mut surfaces);
         let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
             || (self.panel_manager.active() == Some(&PanelId::ControlCenter)

@@ -148,10 +148,27 @@ def sync_assets():
         manifest_path = cache / "greeter.toml"
         require(manifest_path.is_file(), "greeter.toml missing")
         bundle = tomllib.loads(manifest_path.read_text())
-        require(set(bundle.keys()) == {"theme", "wallpaper"}, f"unexpected greeter.toml sections: {bundle}")
+        require(
+            set(bundle.keys()) == {"theme", "wallpaper", "shell"},
+            f"unexpected greeter.toml sections: {bundle}",
+        )
+        shell_bundle = bundle["shell"]
+        panel_bundle = shell_bundle.get("panel") if isinstance(shell_bundle, dict) else None
         require(
             set(bundle["theme"].keys()) <= {"mode", "builtin"}
-            and set(bundle["wallpaper"].keys()) == {"path"},
+            and set(bundle["wallpaper"].keys()) == {"path"}
+            and isinstance(shell_bundle, dict)
+            and set(shell_bundle.keys())
+            <= {
+                "corner_radius_scale",
+                "button_borders",
+                "card_borders",
+                "input_borders",
+                "popup_borders",
+                "panel",
+            }
+            and isinstance(panel_bundle, dict)
+            and set(panel_bundle.keys()) <= {"borders"},
             f"unexpected greeter.toml keys: {bundle}",
         )
         for entry in cache.iterdir():

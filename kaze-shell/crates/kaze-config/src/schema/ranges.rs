@@ -48,6 +48,7 @@ pub const CONTROL_CENTER_WIDTH: Range = Range::slider(600.0, 1200.0, 10.0);
 pub const LAUNCHER_WIDTH: Range = Range::slider(560.0, 1100.0, 10.0);
 pub const NOTIFICATION_WIDTH: Range = Range::slider(240.0, 500.0, 10.0);
 pub const SCREEN_CORNERS_SIZE: Range = Range::slider(1.0, 100.0, 1.0);
+pub const SCREEN_FRAME_THICKNESS: Range = Range::slider(0.0, 64.0, 1.0);
 pub const HOT_CORNERS_DELAY_MS: Range = Range::slider(0.0, 2000.0, 50.0);
 pub const CLIPBOARD_HISTORY_MAX_ENTRIES: Range = Range::slider(10.0, 10000.0, 10.0);
 pub const SESSION_GRID_COLUMNS: Range = Range::slider(1.0, 5.0, 1.0);

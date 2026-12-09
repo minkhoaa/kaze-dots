@@ -167,6 +167,17 @@ impl ShellGuiState {
         event: InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> bool {
+        let is_lockscreen_surface = surface_id == "kaze-lockscreen"
+            || surface_id
+                .strip_prefix("kaze-lockscreen:")
+                .is_some_and(|out| !out.is_empty());
+        if self.locked {
+            if !is_lockscreen_surface {
+                return false;
+            }
+        } else if is_lockscreen_surface {
+            return false;
+        }
         match surface_id {
             id if id == "kaze-bar" || id.starts_with("kaze-bar:") => {
                 let raw_suffix = id.strip_prefix("kaze-bar:").unwrap_or("");
@@ -3995,6 +4006,8 @@ impl ShellGuiState {
                             }
                         }
                         let palette = kaze_ui::Palette::from_theme_style(&self.style);
+                        self.color_picker_state.theme =
+                            parity_session::control_theme_from_config(&self.settings.config);
                         self.color_picker_state.now_ms = self.motion_elapsed_ms();
                         if let Some(outcome) =
                             self.color_picker_state.handle_input(&event, &palette)
@@ -4379,9 +4392,9 @@ impl ShellGuiState {
                                 } else if id == "settings" {
                                     self.panel_manager.open(PanelId::Custom("settings".into()));
                                 } else if id == "lock" {
-                                    self.locked = true;
-                                    self.lockscreen.reset_for_lock();
-                                    self.panel_manager.close();
+                                    if !self.begin_lock(false) {
+                                        self.close_active_panel_with_cleanup();
+                                    }
                                 } else if let Some(win_id) = id.strip_prefix("window:") {
                                     self.pending_focus_window = Some(win_id.to_owned());
                                     self.panel_manager.close();
@@ -4659,7 +4672,11 @@ impl ShellGuiState {
                 }
                 false
             }
-            id if id == "kaze-lockscreen" || id.starts_with("kaze-lockscreen:") => {
+            id if id == "kaze-lockscreen"
+                || id
+                    .strip_prefix("kaze-lockscreen:")
+                    .is_some_and(|out| !out.is_empty()) =>
+            {
                 let (lock_w, lock_h) = id
                     .strip_prefix("kaze-lockscreen:")
                     .and_then(|out| self.lock_output_sizes.get(out).copied())
@@ -4667,8 +4684,10 @@ impl ShellGuiState {
                 let grace = self.settings.config.lockscreen.grace_period_seconds;
                 if self.locked && !self.lock_grace_revoked && grace > 0 {
                     if let Some(started) = self.lock_started_boottime_secs {
-                        let elapsed = live_session::clock_boottime_secs().saturating_sub(started);
-                        if elapsed < grace as u64 {
+                        if live_session::clock_boottime_secs()
+                            .checked_sub(started)
+                            .is_some_and(|elapsed| elapsed < grace as u64)
+                        {
                             let grace_unlock = match &event {
                                 InputEvent::KeyPress { .. } | InputEvent::Press { .. } => true,
                                 InputEvent::Move(pos) => {
@@ -4684,10 +4703,7 @@ impl ShellGuiState {
                                 _ => false,
                             };
                             if grace_unlock {
-                                self.locked = false;
-                                self.lock_confirmed = false;
-                                self.lockscreen.reset_for_lock();
-                                self.dirty = true;
+                                self.finish_unlock_cleanup();
                                 return true;
                             }
                         }
@@ -4704,6 +4720,12 @@ impl ShellGuiState {
                 } = event
                 {
                     if modifiers.control && !modifiers.alt && matches!(key.as_str(), "r" | "R") {
+                        if self.lockscreen.authenticating
+                            || self.lockscreen.auth_state
+                                == kaze_shell_session::lockscreen::AuthState::Authenticating
+                        {
+                            return false;
+                        }
                         self.lockscreen.password_revealed = !self.lockscreen.password_revealed;
                         self.mark_lock_dirty();
                         return true;
@@ -4714,6 +4736,7 @@ impl ShellGuiState {
                             && matches!(key.as_str(), "u" | "U"))
                     {
                         let had_state = !self.lockscreen.password_text().is_empty()
+                            || self.lockscreen.password_revealed
                             || self.lockscreen.auth_state
                                 == kaze_shell_session::lockscreen::AuthState::Failed;
                         let _ = self.lockscreen.handle_input(&event, bounds);
@@ -4726,6 +4749,7 @@ impl ShellGuiState {
                 }
                 let prev_mask = self.lockscreen.password_mask();
                 let prev_state = self.lockscreen.auth_state;
+                let prev_revealed = self.lockscreen.password_revealed;
                 let action = if let InputEvent::Press {
                     position,
                     button: 1 | 0x110,
@@ -4749,6 +4773,12 @@ impl ShellGuiState {
                             bounds,
                         ),
                         Some("reveal") => {
+                            if self.lockscreen.authenticating
+                                || self.lockscreen.auth_state
+                                    == kaze_shell_session::lockscreen::AuthState::Authenticating
+                            {
+                                return false;
+                            }
                             self.lockscreen.password_revealed = !self.lockscreen.password_revealed;
                             self.mark_lock_dirty();
                             return true;
@@ -4792,8 +4822,7 @@ impl ShellGuiState {
                             } else {
                                 match (self.password_verifier)(password.as_str()) {
                                     Ok(true) => {
-                                        self.locked = false;
-                                        self.lockscreen.reset_for_lock();
+                                        self.finish_unlock_cleanup();
                                     }
                                     Ok(false) => {
                                         self.lockscreen.set_auth_failed("Invalid password");
@@ -4805,20 +4834,31 @@ impl ShellGuiState {
                             }
                         }
                         LockScreenAction::Suspend => {
+                            self.lockscreen.clear_password();
+                            drop(self.pending_lock_password.take());
+                            self.lock_grace_revoked = true;
+                            self.lock_started_boottime_secs = None;
                             let _ = (self.session_runner)(SessionAction::Suspend);
                         }
                         LockScreenAction::Reboot => {
+                            self.lockscreen.clear_password();
+                            drop(self.pending_lock_password.take());
                             let _ = (self.session_runner)(SessionAction::Reboot);
                         }
                         LockScreenAction::Shutdown => {
+                            self.lockscreen.clear_password();
+                            drop(self.pending_lock_password.take());
                             let _ = (self.session_runner)(SessionAction::Shutdown);
                         }
                     }
-                    self.mark_lock_dirty();
+                    if self.locked {
+                        self.mark_lock_dirty();
+                    }
                     return true;
                 }
                 if self.lockscreen.password_mask() != prev_mask
                     || self.lockscreen.auth_state != prev_state
+                    || self.lockscreen.password_revealed != prev_revealed
                 {
                     self.mark_lock_dirty();
                     return true;
@@ -5191,5 +5231,409 @@ impl ShellGuiState {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod p0_lockscreen_hardening_tests {
+    use super::*;
+    use kaze_ui::input::Modifiers;
+
+    #[test]
+    fn handle_input_rejects_non_lockscreen_surfaces_and_allows_lockscreen_while_locked() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.hot_corners.enabled = true;
+        state.settings.config.hot_corners.delay_ms = 50;
+        state.settings.config.hot_corners.top_left.action = "launcher".to_owned();
+        state.toast_dismiss.insert(
+            "kaze-toast".to_owned(),
+            (
+                42,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 240.0,
+                    height: 80.0,
+                },
+            ),
+        );
+        state.toast_hits.insert(
+            "kaze-toast".to_owned(),
+            (
+                42,
+                vec![HitRegion {
+                    id: "close".to_owned(),
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 240.0,
+                        height: 80.0,
+                    },
+                }],
+            ),
+        );
+
+        assert!(state.begin_lock(false));
+        state.dirty = false;
+        state.dirty_all = false;
+        state.dirty_surfaces.clear();
+
+        let press = InputEvent::Press {
+            position: Point { x: 12.0, y: 12.0 },
+            button: 1,
+        };
+        let move_ev = InputEvent::Move(Point { x: 12.0, y: 12.0 });
+        let esc = InputEvent::KeyPress {
+            key: "Escape".to_owned(),
+            modifiers: Modifiers::default(),
+        };
+
+        for surface in [
+            "kaze-bar",
+            "kaze-bar:DP-1",
+            "kaze-dock",
+            "kaze-dock:DP-1",
+            "kaze-toast",
+            "kaze-toast-1",
+            "kaze-hot-corner-tl",
+            "kaze-hot-corner-br:DP-1",
+            "kaze-desktop-widgets",
+            "kaze-plugin-layer",
+            "kaze-panel",
+            "kaze-panel-shield",
+            "kaze-tray-menu",
+            "kaze-tray-submenu-1",
+            "kaze-tray-shield",
+            "kaze-pin",
+            "kaze-eyedropper:DP-1",
+            "kaze-region-capture:DP-1",
+            "kaze-lockscreen:",
+            "kaze-lockscreen-fake",
+        ] {
+            assert!(
+                !state.handle_input(surface, press.clone()),
+                "press on {surface} must be rejected while locked"
+            );
+            assert!(
+                !state.handle_input(surface, move_ev.clone()),
+                "move on {surface} must be rejected while locked"
+            );
+            assert!(
+                !state.handle_input(surface, esc.clone()),
+                "escape on {surface} must be rejected while locked"
+            );
+        }
+        assert!(state.hot_corner_armed.is_none());
+        assert!(state.hot_corner_triggered.is_none());
+        assert!(state.panel_manager.active().is_none());
+
+        assert!(state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::TextInput(TextEvent::Commit("a".to_owned())),
+        ));
+        assert_eq!(state.lockscreen.password_text(), "a");
+
+        assert!(state.handle_input(
+            "kaze-lockscreen:DP-1",
+            InputEvent::TextInput(TextEvent::Commit("b".to_owned())),
+        ));
+        assert_eq!(state.lockscreen.password_text(), "ab");
+
+        state.finish_unlock_cleanup();
+        assert!(!state.locked);
+        assert!(!state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::TextInput(TextEvent::Commit("c".to_owned())),
+        ));
+        assert!(!state.handle_input(
+            "kaze-lockscreen:DP-1",
+            InputEvent::TextInput(TextEvent::Commit("d".to_owned())),
+        ));
+        assert!(state.lockscreen.password_text().is_empty());
+    }
+
+    #[test]
+    fn launcher_activate_lock_runs_full_begin_lock_lifecycle() {
+        let mut state = ShellGuiState::new();
+        let now = Instant::now();
+        let gen_before = state.lock_auth_generation;
+
+        state.settings.config.lockscreen.enabled = true;
+        state.panel_manager.open(PanelId::Launcher);
+        state.launcher.set_results(vec![LauncherResult {
+            id: "lock".to_owned(),
+            provider_id: "session".to_owned(),
+            title: "Lock".to_owned(),
+            ..LauncherResult::default()
+        }]);
+        state.hot_corner_armed = Some((HotCornerEdge::BottomLeft, now + Duration::from_secs(5)));
+        state.desktop_widgets.set_edit_mode(true);
+        state.toast_reply_state = Some((3, TextInput::new("hi"), "inline-reply".to_owned()));
+        state.session_countdown = Some((0, now + Duration::from_secs(5), 5.0));
+
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(state.locked);
+        assert!(state.lock_started_boottime_secs.is_some());
+        assert_eq!(state.lock_auth_generation, gen_before.wrapping_add(1));
+        assert!(state.panel_manager.active().is_none());
+        assert!(state.hot_corner_armed.is_none());
+        assert!(!state.desktop_widgets.is_editing());
+        assert!(state.toast_reply_state.is_none());
+        assert!(state.session_countdown.is_none());
+
+        state.finish_unlock_cleanup();
+        state.settings.config.lockscreen.enabled = false;
+        state.panel_manager.open(PanelId::Launcher);
+        state.launcher.set_results(vec![LauncherResult {
+            id: "lock".to_owned(),
+            provider_id: "session".to_owned(),
+            title: "Lock".to_owned(),
+            ..LauncherResult::default()
+        }]);
+        let gen_disabled = state.lock_auth_generation;
+
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(!state.locked);
+        assert_eq!(state.lock_auth_generation, gen_disabled);
+        assert!(state.panel_manager.active().is_none());
+    }
+
+    #[test]
+    fn grace_period_unlock_bumps_generation_and_clears_pending_secret() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.grace_period_seconds = 30;
+        assert!(state.begin_lock(false));
+        state.lock_confirmed = true;
+        state.pending_suspend_after_lock = true;
+        state.lockscreen_widgets_editing = true;
+        state.lockscreen.authenticating = true;
+        state.lockscreen.auth_state = AuthState::Authenticating;
+        state.lockscreen.password_revealed = true;
+        state.pending_lock_password = Some(ScrubbedSecret::new("hunter2".to_owned()));
+        state.dirty = false;
+        state.dirty_all = false;
+        let gen_locked = state.lock_auth_generation;
+
+        assert!(state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "space".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(!state.locked);
+        assert!(!state.lock_confirmed);
+        assert!(!state.pending_suspend_after_lock);
+        assert!(!state.lockscreen_widgets_editing);
+        assert!(state.lock_started_boottime_secs.is_none());
+        assert!(state.pending_lock_password.is_none());
+        assert_eq!(state.lock_auth_generation, gen_locked.wrapping_add(1));
+        assert_eq!(state.lockscreen.auth_state, AuthState::Idle);
+        assert!(!state.lockscreen.authenticating);
+        assert!(!state.lockscreen.password_revealed);
+        assert!(state.dirty);
+        assert!(state.dirty_all);
+
+        assert!(state.begin_lock(true));
+        let gen_revoked = state.lock_auth_generation;
+        assert!(!state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "Shift_L".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(state.locked);
+        assert_eq!(state.lock_auth_generation, gen_revoked);
+    }
+
+    #[test]
+    fn lockscreen_escape_and_ctrl_u_dirty_when_only_password_revealed_is_set() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.grace_period_seconds = 0;
+        assert!(state.begin_lock(false));
+
+        state.lockscreen.password_revealed = true;
+        state.dirty = false;
+        state.dirty_all = false;
+        state.dirty_surfaces.clear();
+        assert!(state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "Escape".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(!state.lockscreen.password_revealed);
+        assert!(state.dirty);
+        assert!(state.dirty_surfaces.contains("kaze-lockscreen"));
+
+        state.dirty = false;
+        state.dirty_surfaces.clear();
+        assert!(!state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "Escape".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(!state.dirty);
+
+        state.lockscreen.password_revealed = true;
+        state.dirty = false;
+        state.dirty_surfaces.clear();
+        assert!(state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "u".to_owned(),
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            },
+        ));
+        assert!(!state.lockscreen.password_revealed);
+        assert!(state.dirty);
+        assert!(state.dirty_surfaces.contains("kaze-lockscreen"));
+
+        state.lockscreen.password_revealed = true;
+        state.dirty = false;
+        state.dirty_surfaces.clear();
+        assert!(state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "u".to_owned(),
+                modifiers: Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            },
+        ));
+        assert!(!state.lockscreen.password_revealed);
+        assert!(state.dirty);
+        assert!(state.dirty_surfaces.contains("kaze-lockscreen"));
+    }
+
+    #[test]
+    fn grace_period_pointer_threshold_and_anti_bypass_invariants() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.grace_period_seconds = 30;
+
+        assert!(state.begin_lock(false));
+        state.pending_lock_password = Some(ScrubbedSecret::new("pending".to_owned()));
+        let gen_locked = state.lock_auth_generation;
+
+        assert!(!state.handle_input(
+            "kaze-lockscreen:DP-1",
+            InputEvent::Move(Point { x: 100.0, y: 100.0 }),
+        ));
+        assert!(state.locked);
+        assert!(!state.handle_input(
+            "kaze-lockscreen:DP-1",
+            InputEvent::Move(Point { x: 103.0, y: 104.0 }),
+        ));
+        assert!(state.locked);
+        assert!(state.handle_input(
+            "kaze-lockscreen:DP-1",
+            InputEvent::Move(Point { x: 106.0, y: 100.0 }),
+        ));
+        assert!(!state.locked);
+        assert!(state.pending_lock_password.is_none());
+        assert_eq!(state.lock_auth_generation, gen_locked.wrapping_add(1));
+
+        assert!(state.begin_lock(false));
+        state.lock_started_boottime_secs =
+            Some(live_session::clock_boottime_secs().saturating_sub(60));
+        assert!(state.begin_lock(false));
+        assert!(!state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "Shift_L".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(state.locked);
+
+        state.finish_unlock_cleanup();
+        assert!(state.begin_lock(true));
+        state.lock_grace_revoked = false;
+        assert!(!state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "Shift_L".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(state.locked);
+
+        state.finish_unlock_cleanup();
+        assert!(state.begin_lock(false));
+        state.lock_started_boottime_secs = Some(u64::MAX);
+        assert!(!state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::KeyPress {
+                key: "Shift_L".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+        ));
+        assert!(state.locked);
+    }
+
+    #[test]
+    fn lockscreen_suspend_action_scrubs_password_and_revokes_grace() {
+        fn noop_session(_action: SessionAction) -> Result<(), String> {
+            Ok(())
+        }
+
+        let mut state = ShellGuiState::new();
+        state.set_session_runner(noop_session);
+        state.monitor_w = 1280;
+        state.monitor_h = 720;
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.grace_period_seconds = 0;
+
+        assert!(state.begin_lock(false));
+        state.lock_started_boottime_secs = Some(live_session::clock_boottime_secs());
+        state.lockscreen.set_password("partial-secret");
+        state.pending_lock_password = Some(ScrubbedSecret::new("queued-secret".to_owned()));
+
+        let (_, hits) = parity_session::render_lockscreen_parity(
+            &state.lock_parity_state(1280, 720),
+            &kaze_ui::Palette::from_theme_style(&state.style),
+        );
+        let suspend_hit = hits
+            .iter()
+            .find(|h| h.id == "session:0")
+            .expect("lockscreen suspend hit");
+        assert!(state.handle_input(
+            "kaze-lockscreen",
+            InputEvent::Press {
+                position: Point {
+                    x: suspend_hit.rect.x + suspend_hit.rect.width * 0.5,
+                    y: suspend_hit.rect.y + suspend_hit.rect.height * 0.5,
+                },
+                button: 1,
+            },
+        ));
+        assert!(state.lockscreen.password_text().is_empty());
+        assert!(state.pending_lock_password.is_none());
+        assert!(state.lock_grace_revoked);
+        assert!(state.lock_started_boottime_secs.is_none());
     }
 }

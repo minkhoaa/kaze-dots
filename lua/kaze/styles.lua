@@ -26,7 +26,7 @@ M.GROUPS = {
     {
         id = "dynamic",
         title = "Dynamic & Modern",
-        items = { "dynamic-island", "hardware-notch", "glass-studio", "floating-rail" },
+        items = { "dynamic-island", "hardware-notch", "glass-studio", "floating-rail", "caelestia" },
     },
     {
         id = "retro",
@@ -44,6 +44,7 @@ M.ORDER = {
     "hardware-notch",
     "glass-studio",
     "floating-rail",
+    "caelestia",
     "tui-hacker",
     "retro-90s",
     "cinema-frame",
@@ -63,6 +64,9 @@ M.ALIASES = {
     ["concave-notch"] = "hardware-notch",
     glass = "glass-studio",
     macos = "glass-studio",
+    ["caelestia-shell"] = "caelestia",
+    ["m3-rail"] = "caelestia",
+    material = "caelestia",
     tui = "tui-hacker",
     hacker = "tui-hacker",
     retro = "retro-90s",
@@ -92,6 +96,8 @@ local INT_KEYS = {
     max_length = true,
     max_label_chars = true,
     font_weight = true,
+    size = true,
+    frame_thickness = true,
 }
 
 local FLOAT_KEYS = {
@@ -128,7 +134,34 @@ local BAR_DEFAULT_ORDER = {
     "background_opacity", "compositor_blur", "border", "border_width",
     "radius", "radius_top_left", "radius_top_right", "radius_bottom_left", "radius_bottom_right",
     "concave_edge_corners", "shadow", "contact_shadow", "capsule", "capsule_border_width",
+    "hover_highlight",
     "start", "center", "end",
+}
+
+local SCREEN_CORNERS_ORDER = {
+    "enabled", "size", "frame_thickness", "surface_color", "follow_bar_edge",
+}
+
+local DEFAULT_SCREEN_CORNERS = {
+    order = SCREEN_CORNERS_ORDER,
+    values = {
+        enabled = false,
+        size = 24,
+        frame_thickness = 0,
+        surface_color = false,
+        follow_bar_edge = false,
+    },
+}
+
+local LAUNCHER_ORDER = {
+    "search_position",
+}
+
+local DEFAULT_LAUNCHER = {
+    order = LAUNCHER_ORDER,
+    values = {
+        search_position = "top",
+    },
 }
 
 local SHELL_ORDER = {
@@ -150,17 +183,25 @@ local NOTIF_OSD_ORDER = {
     "position", "border", "border_width", "offset_x", "offset_y",
 }
 
-local function make_shell(scale, popup_shadows)
+local OSD_ORDER = {
+    "position", "position_vertical", "orientation", "border", "border_width", "offset_x", "offset_y",
+}
+
+local function make_shell(scale, popup_shadows, overrides)
+    local vals = {
+        corner_radius_scale = scale,
+        button_borders = true,
+        card_borders = true,
+        input_borders = true,
+        popup_borders = true,
+        popup_shadows = popup_shadows == true,
+    }
+    for k, v in pairs(overrides or {}) do
+        vals[k] = v
+    end
     return {
         order = SHELL_ORDER,
-        values = {
-            corner_radius_scale = scale,
-            button_borders = true,
-            card_borders = true,
-            input_borders = true,
-            popup_borders = true,
-            popup_shadows = popup_shadows == true,
-        },
+        values = vals,
     }
 end
 
@@ -209,7 +250,7 @@ local function make_bar(overrides)
         reserve_space = true,
         auto_hide_reserve_space = false,
         font_family = "",
-        font_weight = 600,
+        font_weight = 700,
         background_opacity = 0.94,
         compositor_blur = true,
         border = "outline_variant",
@@ -224,6 +265,7 @@ local function make_bar(overrides)
         contact_shadow = false,
         capsule = false,
         capsule_border_width = 1.0,
+        hover_highlight = false,
         start = {},
         center = {},
         ["end"] = {},
@@ -237,12 +279,28 @@ local function make_bar(overrides)
     }
 end
 
-local function make_notif(pos, border_w, ox, oy)
+local function make_notif(pos, border_w, ox, oy, border)
     return {
         order = NOTIF_OSD_ORDER,
         values = {
             position = pos,
-            border = true,
+            border = border ~= false,
+            border_width = border_w,
+            offset_x = ox,
+            offset_y = oy,
+        },
+    }
+end
+
+local function make_osd(pos, border_w, ox, oy, opts)
+    opts = opts or {}
+    return {
+        order = OSD_ORDER,
+        values = {
+            position = pos,
+            position_vertical = opts.position_vertical or "top_center",
+            orientation = opts.orientation or "horizontal",
+            border = opts.border ~= false,
             border_width = border_w,
             offset_x = ox,
             offset_y = oy,
@@ -289,6 +347,7 @@ M.PRESETS = {
                 "background_opacity", "compositor_blur", "border", "border_width",
                 "radius", "radius_top_left", "radius_top_right", "radius_bottom_left", "radius_bottom_right",
                 "concave_edge_corners", "shadow", "contact_shadow", "capsule", "capsule_border_width",
+                "hover_highlight",
                 "font_weight",
                 "start", "center", "end",
             },
@@ -314,7 +373,8 @@ M.PRESETS = {
                 contact_shadow = false,
                 capsule = false,
                 capsule_border_width = 1.0,
-                font_weight = 600,
+                hover_highlight = false,
+                font_weight = 700,
                 start = { "launcher", "ws" },
                 center = { "vclock" },
                 ["end"] = { "record", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
@@ -1037,6 +1097,7 @@ M.PRESETS = {
                     show_empty_label = true,
                     empty_label = "Desktop",
                 },
+                drop = { invert_rotation = true, color = true, icon_color = true },
             }
             w["widget.record"] = {
                 order = { "type", "enabled", "glyph", "icon_color", "label", "tooltip" },
@@ -1167,6 +1228,7 @@ M.PRESETS = {
                     show_empty_label = true,
                     empty_label = "Desktop",
                 },
+                drop = { invert_rotation = true, color = true, icon_color = true },
             }
             w["widget.record"] = {
                 order = { "type", "enabled", "glyph", "icon_color", "label", "tooltip" },
@@ -1222,6 +1284,239 @@ M.PRESETS = {
         gtk = { kind = "soft" },
     },
 
+    ["caelestia"] = {
+        id = "caelestia",
+        group = "dynamic",
+        title = "Caelestia Shell",
+        summary = "M3 outer screen frame, 48px left rail, occupied ws pills & vertical OSD",
+        note = "Pairs best with Wallpaper M3 or Kaze-Caelestia palette in Theme Hub.",
+        shell = make_shell(1.45, true, {
+            button_borders = false,
+            card_borders = false,
+            input_borders = false,
+            popup_borders = false,
+        }),
+        shell_screen_corners = {
+            order = SCREEN_CORNERS_ORDER,
+            values = {
+                enabled = true,
+                size = 24,
+                frame_thickness = 10,
+                surface_color = true,
+                follow_bar_edge = true,
+            },
+        },
+        shell_launcher = {
+            order = LAUNCHER_ORDER,
+            values = {
+                search_position = "bottom",
+            },
+        },
+        shell_panel = make_panel(0.0, true, "solid", {
+            borders = false,
+            control_center_placement = "attached",
+            control_center_position = "auto",
+            wallpaper_placement = "attached",
+            wallpaper_position = "auto",
+            launcher_placement = "floating",
+            launcher_position = "bottom_center",
+            open_near_click_launcher = false,
+            session_placement = "floating",
+            session_position = "center",
+            open_near_click_session = false,
+        }),
+        bar_order = { "default" },
+        bar_default = make_bar({
+            position = "left",
+            thickness = 48,
+            padding = 8,
+            widget_spacing = 10,
+            margin_edge = 0,
+            margin_ends = 0,
+            margin_opposite_edge = 0,
+            background_opacity = 1.0,
+            compositor_blur = false,
+            border = "outline_variant",
+            border_width = 0.0,
+            radius = 0,
+            hover_highlight = true,
+            font_family = "",
+            font_weight = 700,
+            start = { "caelestia_os", "group:caelestia_ws" },
+            center = { "active_window" },
+            ["end"] = { "record", "present", "tray", "group:caelestia_clock", "group:caelestia_status", "caelestia_power" },
+        }),
+        capsule_groups = {
+            {
+                id = "caelestia_ws",
+                members = { "ws" },
+                fill = "surface_container",
+                border = "",
+                border_width = 0.0,
+                radius = 18,
+                padding = 6.0,
+                widget_spacing = 6,
+                opacity = 1.0,
+            },
+            {
+                id = "caelestia_clock",
+                members = { "caelestia_clock" },
+                fill = "surface_container",
+                border = "",
+                border_width = 0.0,
+                radius = 18,
+                padding = 6.0,
+                widget_spacing = 4,
+                opacity = 1.0,
+            },
+            {
+                id = "caelestia_status",
+                members = { "net", "bt", "vol", "bat", "theme", "notifications" },
+                fill = "surface_container",
+                border = "",
+                border_width = 0.0,
+                radius = 18,
+                padding = 6.0,
+                widget_spacing = 7,
+                opacity = 1.0,
+            },
+        },
+        dock = {
+            order = { "enabled" },
+            values = { enabled = false },
+        },
+        widget_ws = {
+            order = { "type", "style", "occupied_bg", "show_labels", "show_icons", "label_source", "active_pill_size", "capsule_radius", "focused_color", "occupied_color", "empty_color" },
+            values = {
+                type = "workspaces",
+                style = "focus_hint",
+                occupied_bg = true,
+                show_labels = true,
+                show_icons = false,
+                label_source = "id",
+                active_pill_size = 2.0,
+                capsule_radius = 12,
+                focused_color = "primary",
+                occupied_color = "on_surface",
+                empty_color = "on_surface_variant",
+            },
+            drop = { separator = true },
+        },
+        widgets = (function()
+            local w = make_present_widgets()
+            w["widget.caelestia_os"] = {
+                order = { "type", "glyph", "icon_color", "scale", "tooltip" },
+                values = {
+                    type = "custom_button",
+                    glyph = "kaze-shell",
+                    icon_color = "primary",
+                    scale = 1.15,
+                    tooltip = "Launcher (Left) / Control Center (Right)",
+                },
+            }
+            w["widget.caelestia_os.actions"] = {
+                order = { "left", "right" },
+                values = {
+                    left = "panel-toggle launcher",
+                    right = "panel-toggle control-center",
+                },
+            }
+            w["widget.active_window"] = {
+                order = { "type", "display", "invert_rotation", "icon_size", "min_length", "max_length", "title_scroll", "show_empty_label", "empty_label", "color", "icon_color" },
+                values = {
+                    type = "active_window",
+                    display = "icon_and_text",
+                    invert_rotation = true,
+                    icon_size = 16,
+                    min_length = 40,
+                    max_length = 240,
+                    title_scroll = "on_hover",
+                    show_empty_label = true,
+                    empty_label = "Desktop",
+                    color = "on_surface_variant",
+                    icon_color = "primary",
+                },
+            }
+            w["widget.caelestia_clock"] = {
+                order = { "type", "vertical_format", "show_glyph", "font_scale", "color" },
+                values = {
+                    type = "clock",
+                    vertical_format = "{:%H\n%M}",
+                    show_glyph = false,
+                    font_scale = 1.25,
+                    color = "tertiary",
+                },
+            }
+            w["widget.caelestia_power"] = {
+                order = { "type", "glyph", "icon_color", "scale", "tooltip" },
+                values = {
+                    type = "custom_button",
+                    glyph = "power",
+                    icon_color = "error",
+                    scale = 1.05,
+                    tooltip = "Session & Power",
+                },
+            }
+            w["widget.caelestia_power.actions"] = {
+                order = { "left" },
+                values = {
+                    left = "panel-toggle session",
+                },
+            }
+            w["widget.net"] = {
+                order = { "type", "show_label" },
+                values = {
+                    type = "network",
+                    show_label = false,
+                },
+            }
+            w["widget.vol"] = {
+                order = { "type", "hide_label_when_muted", "hide_when_inactive" },
+                values = {
+                    type = "volume",
+                    hide_label_when_muted = true,
+                    hide_when_inactive = true,
+                },
+            }
+            w["widget.bat"] = {
+                order = { "type", "show_label" },
+                values = {
+                    type = "battery",
+                    show_label = false,
+                },
+            }
+            w["widget.record"] = {
+                order = { "type", "enabled", "glyph", "icon_color", "label", "tooltip" },
+                values = {
+                    type = "custom_button",
+                    enabled = false,
+                    glyph = "video",
+                    icon_color = "on_surface_variant",
+                    label = "",
+                    tooltip = "Screen Recorder (Left: Menu, Right: Toggle)",
+                },
+            }
+            return w
+        end)(),
+        notification = make_notif("top_right", 0.0, 20, 20, false),
+        osd = make_osd("center_right", 0.0, 18, 0, {
+            orientation = "vertical",
+            position_vertical = "center_right",
+            border = false,
+        }),
+        hypr = {
+            gaps_in = 5,
+            gaps_out = 8,
+            border_size = 2,
+            rounding = 16,
+            shadow = { enabled = true, range = 20, render_power = 3, color = "rgba(00000038)" },
+            blur = { enabled = true, size = 6, passes = 2, xray = false },
+            tui_drawer_x = 58,
+            ghost_super_peek = false,
+        },
+        gtk = { kind = "material" },
+    },
+
     ["tui-hacker"] = {
         id = "tui-hacker",
         group = "retro",
@@ -1244,7 +1539,7 @@ M.PRESETS = {
             widget_spacing = 4,
             margin_edge = 0,
             margin_ends = 0,
-            font_family = "JetBrainsMono Nerd Font",
+            font_family = "",
             background_opacity = 1.0,
             compositor_blur = false,
             border = "primary",
@@ -1379,7 +1674,7 @@ M.PRESETS = {
             widget_spacing = 6,
             margin_edge = 0,
             margin_ends = 0,
-            font_family = "JetBrainsMono Nerd Font",
+            font_family = "",
             background_opacity = 1.0,
             compositor_blur = false,
             border = "outline_variant",
@@ -1706,6 +2001,11 @@ local MANAGED_PRESET_WIDGETS = {
     ["widget.retro_clock"] = true,
     ["widget.cinema_clock"] = true,
     ["widget.cinema_bat"] = true,
+    ["widget.caelestia_os"] = true,
+    ["widget.caelestia_os.actions"] = true,
+    ["widget.caelestia_clock"] = true,
+    ["widget.caelestia_power"] = true,
+    ["widget.caelestia_power.actions"] = true,
 }
 
 local CAP_ORDER = {
@@ -2095,7 +2395,8 @@ function M.detect_style(toml_text)
     if toml_text:find("%[dock%][^%[]-enabled%s*=%s*true") then
         return "glass-studio"
     end
-    if toml_text:find("auto_hide%s*=%s*true") and toml_text:find("reserve_space%s*=%s*false") then
+    local bar_def = toml_text:match("%[bar%.default%](.-)\n%[") or toml_text:match("%[bar%.default%](.*)") or ""
+    if bar_def:find("auto_hide%s*=%s*true") and bar_def:find("reserve_space%s*=%s*false") then
         return "ghost-zero"
     end
     if toml_text:find('custom_palette%s*=%s*"Kaze%-Swiss"') then
@@ -2110,7 +2411,10 @@ function M.detect_style(toml_text)
     if toml_text:find("cinema_clock") then
         return "cinema-frame"
     end
-    if toml_text:find('position%s*=%s*"left"') then
+    if toml_text:find("caelestia_clock") or toml_text:find('id%s*=%s*"caelestia_ws"') then
+        return "caelestia"
+    end
+    if bar_def:find('position%s*=%s*"left"') then
         return "omarchy-rail"
     end
     return nil
@@ -2293,15 +2597,51 @@ function M.render_config(toml_text, style_name, opts)
         end
     end
 
+    local ws_drop = {}
+    if preset.widget_ws.drop then
+        for k, v in pairs(preset.widget_ws.drop) do
+            ws_drop[k] = v
+        end
+    end
+    if preset.widget_ws.values.occupied_bg == nil then
+        ws_drop.occupied_bg = true
+        ws_drop.occupied_bg_color = true
+    end
+    local ws_spec = preset.widget_ws
+    if ws_spec and ws_spec.values and ws_spec.values.active_pill_size == nil then
+        local order = {}
+        for i = 1, #ws_spec.order do
+            order[i] = ws_spec.order[i]
+        end
+        order[#order + 1] = "active_pill_size"
+        local values = {}
+        for k, v in pairs(ws_spec.values) do
+            values[k] = v
+        end
+        values.active_pill_size = 1.6
+        ws_spec = { order = order, values = values, drop = ws_spec.drop }
+    end
+    local osd_spec = preset.osd
+    if osd_spec and osd_spec.values and osd_spec.values.orientation == nil then
+        osd_spec = make_osd(
+            osd_spec.values.position,
+            osd_spec.values.border_width,
+            osd_spec.values.offset_x,
+            osd_spec.values.offset_y,
+            { border = osd_spec.values.border }
+        )
+    end
     local section_specs = {
         ["shell"] = { spec = preset.shell },
+        ["shell.launcher"] = { spec = preset.shell_launcher or DEFAULT_LAUNCHER },
         ["shell.panel"] = { spec = preset.shell_panel },
+        ["shell.screen_corners"] = { spec = preset.shell_screen_corners or DEFAULT_SCREEN_CORNERS },
         ["bar"] = { spec = { order = { "order" }, values = { order = preset.bar_order or { "default" } } } },
         ["bar.default"] = { spec = preset.bar_default, drop = preset.bar_default.drop or { capsule_group = true } },
-        ["widget.ws"] = { spec = preset.widget_ws, drop = preset.widget_ws.drop },
+        ["widget.ws"] = { spec = ws_spec, drop = ws_drop },
         ["dock"] = { spec = preset.dock, drop = { auto_hide_delay_ms = true } },
         ["notification"] = { spec = preset.notification },
-        ["osd"] = { spec = preset.osd },
+        ["osd"] = { spec = osd_spec },
     }
     if theme_spec then
         section_specs["theme"] = { spec = theme_spec, drop = drop_theme_keys }
@@ -2365,8 +2705,14 @@ function M.render_config(toml_text, style_name, opts)
     if not seen_sec["shell"] then
         insert_before("bar.default", build_section_block("shell", preset.shell))
     end
+    if not seen_sec["shell.launcher"] then
+        insert_after("shell", { build_section_block("shell.launcher", section_specs["shell.launcher"].spec) })
+    end
     if not seen_sec["shell.panel"] then
-        insert_after("shell", { build_section_block("shell.panel", preset.shell_panel) })
+        insert_after("shell.launcher", { build_section_block("shell.panel", preset.shell_panel) })
+    end
+    if not seen_sec["shell.screen_corners"] then
+        insert_after("shell.panel", { build_section_block("shell.screen_corners", section_specs["shell.screen_corners"].spec) })
     end
     if theme_spec and not seen_sec["theme"] then
         insert_before("bar", build_section_block("theme", theme_spec))
@@ -2649,6 +2995,35 @@ popover.background {
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
 }
 ]]
+    elseif kind == "material" then
+        return hdr .. [[
+window.thunar,
+menu,
+.menu,
+.context-menu,
+popover,
+popover.background {
+    border-radius: 14px;
+}
+
+window.thunar toolbar button,
+window.thunar .path-bar button,
+window.thunar .location-bar button,
+window.thunar entry,
+menu menuitem,
+.menu menuitem {
+    border-radius: 10px;
+}
+
+menu,
+.menu,
+.context-menu,
+popover,
+popover.background {
+    border-width: 0px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+]]
     elseif kind == "soft" then
         return hdr .. [[
 window.thunar,
@@ -2737,6 +3112,25 @@ local DYNAMIC_STATE_WIDGETS = {
     ["widget.present.actions"] = true,
     ["widget.record"] = true,
     ["widget.record.actions"] = true,
+    ["widget.ws"] = true,
+    ["widget.active_window"] = true,
+}
+
+local SHADOWED_LAYOUT_SECTIONS = {
+    ["shell.screen_corners"] = true,
+    ["shell.launcher"] = true,
+    ["shell.panel"] = true,
+    ["osd"] = true,
+    ["notification"] = true,
+}
+
+local SHELL_LAYOUT_KEYS = {
+    corner_radius_scale = true,
+    button_borders = true,
+    card_borders = true,
+    input_borders = true,
+    popup_borders = true,
+    popup_shadows = true,
 }
 
 local function is_shadowed_layout_section(blk)
@@ -2750,7 +3144,7 @@ local function is_shadowed_layout_section(blk)
     if sec == "bar" or sec:sub(1, 4) == "bar." then
         return true
     end
-    if not blk.is_array and DYNAMIC_STATE_WIDGETS[sec] then
+    if not blk.is_array and (SHADOWED_LAYOUT_SECTIONS[sec] or DYNAMIC_STATE_WIDGETS[sec] or MANAGED_PRESET_WIDGETS[sec]) then
         return true
     end
     return false
@@ -2764,12 +3158,29 @@ local function is_shadowed_root_line(line, clean_layout, theme_keys)
         end
     end
     if clean_layout then
-        return line:match("^%s*dock%.") ~= nil or line:match("^%s*bar%.") ~= nil
+        if line:match("^%s*dock%.") ~= nil or line:match("^%s*bar%.") ~= nil then
+            return true
+        end
+        if line:match("^%s*osd%.") ~= nil or line:match("^%s*notification%.") ~= nil then
+            return true
+        end
+        if line:match("^%s*shell%.screen_corners%.") ~= nil
+            or line:match("^%s*shell%.launcher%.") ~= nil
+            or line:match("^%s*shell%.panel%.") ~= nil then
+            return true
+        end
+        if line:match("^%s*widget%.ws%.") ~= nil or line:match("^%s*widget%.active_window%.") ~= nil then
+            return true
+        end
+        local sk = line:match("^%s*shell%.([A-Za-z0-9_%-]+)%s*=")
+        if sk and SHELL_LAYOUT_KEYS[sk] then
+            return true
+        end
     end
     return false
 end
 
-local function prune_theme_block(blk, theme_keys)
+local function prune_section_keys(blk, drop_keys)
     local out = { blk.lines[1] }
     local changed = false
     local has_content = false
@@ -2777,7 +3188,7 @@ local function prune_theme_block(blk, theme_keys)
     for i = 2, #blk.lines do
         local ln = blk.lines[i]
         local k = (not state.ml and state.depth == 0) and ln:match("^%s*([A-Za-z0-9_%-]+)%s*=") or nil
-        if k and theme_keys[k] then
+        if k and drop_keys[k] then
             changed = true
         else
             if ln:match("%S") then
@@ -2807,8 +3218,16 @@ local function clean_shell_state_overrides(state_path, clean_layout, theme_keys)
     for _, blk in ipairs(blocks) do
         if clean_layout and is_shadowed_layout_section(blk) then
             changed = true
+        elseif clean_layout and not blk.is_array and blk.sec == "shell" then
+            local pruned, blk_changed = prune_section_keys(blk, SHELL_LAYOUT_KEYS)
+            if blk_changed then
+                changed = true
+            end
+            for _, ln in ipairs(pruned) do
+                kept[#kept + 1] = ln
+            end
         elseif theme_keys and not blk.is_array and blk.sec == "theme" then
-            local pruned, blk_changed = prune_theme_block(blk, theme_keys)
+            local pruned, blk_changed = prune_section_keys(blk, theme_keys)
             if blk_changed then
                 changed = true
             end

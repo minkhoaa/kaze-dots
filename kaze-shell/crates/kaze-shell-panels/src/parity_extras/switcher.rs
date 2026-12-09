@@ -395,6 +395,7 @@ pub fn render_switcher_parity(
     };
     let host = center(bounds, layout.width, layout.height);
     let boxed = state.mode != SwitcherMode::Carousel;
+    let expressive = draw.expressive();
     let outline = |canvas: &ControlCanvas<'_>| {
         (
             canvas
@@ -417,10 +418,14 @@ pub fn render_switcher_parity(
                 color_frame(
                     canvas,
                     host,
-                    Style::RADIUS_XL,
+                    if expressive {
+                        Style::RADIUS_XL + Style::SPACE_XS
+                    } else {
+                        Style::RADIUS_XL
+                    },
                     Surface,
                     style.panel_opacity,
-                    Some(outline(canvas)),
+                    style.runtime.popup_borders.then(|| outline(canvas)),
                 );
                 canvas.hit("switcher", host, ControlState::default());
             }
@@ -505,14 +510,24 @@ pub fn render_switcher_parity(
                     let start_x = host.x + (host.width - total_w) * 0.5;
                     let count_rect = rect(start_x, badge.y, cw, badge.height);
                     let scope_rect = rect(start_x + cw + pair_gap, badge.y, sw, badge.height);
-                    color_frame(
-                        canvas,
-                        count_rect,
-                        Style::RADIUS_MD,
-                        Surface,
-                        style.card_opacity,
-                        Some(outline(canvas)),
-                    );
+                    if expressive {
+                        canvas.rect(
+                            count_rect,
+                            count_rect.height * 0.5,
+                            canvas
+                                .color(SurfaceContainerHigh)
+                                .multiply_alpha(style.card_opacity),
+                        );
+                    } else {
+                        color_frame(
+                            canvas,
+                            count_rect,
+                            Style::RADIUS_MD,
+                            Surface,
+                            style.card_opacity,
+                            style.runtime.card_borders.then(|| outline(canvas)),
+                        );
+                    }
                     centered(draw.label(
                         canvas,
                         &label,
@@ -530,14 +545,24 @@ pub fn render_switcher_parity(
                         scope_rect,
                     );
                 } else {
-                    color_frame(
-                        canvas,
-                        badge,
-                        Style::RADIUS_MD,
-                        Surface,
-                        style.card_opacity,
-                        Some(outline(canvas)),
-                    );
+                    if expressive {
+                        canvas.rect(
+                            badge,
+                            badge.height * 0.5,
+                            canvas
+                                .color(SurfaceContainerHigh)
+                                .multiply_alpha(style.card_opacity),
+                        );
+                    } else {
+                        color_frame(
+                            canvas,
+                            badge,
+                            Style::RADIUS_MD,
+                            Surface,
+                            style.card_opacity,
+                            style.runtime.card_borders.then(|| outline(canvas)),
+                        );
+                    }
                     centered(draw.label(
                         canvas,
                         &label,
@@ -640,29 +665,60 @@ fn paint_switcher_card(
             preview_h
         },
     );
-    let radius = canvas.theme.radius(Style::RADIUS_XL);
+    let expressive = draw.expressive();
+    let card_radius_token = if expressive {
+        Style::RADIUS_XL + Style::SPACE_XS
+    } else {
+        Style::RADIUS_XL
+    };
+    let radius = canvas.theme.radius(card_radius_token);
     if selected && draw.style.runtime.popup_shadows {
         shadow(canvas, draw.style, frame, radius, draw.style.card_opacity);
     }
-    let (border, bw) = if selected {
-        (canvas.color(Primary), Style::EMPHASIZED_BORDER_WIDTH)
+    let frame_border = if selected {
+        Some((
+            canvas.color(Primary),
+            if expressive {
+                Style::FOCUS_RING_WIDTH
+            } else {
+                Style::EMPHASIZED_BORDER_WIDTH
+            },
+        ))
     } else if control.hovered {
-        (canvas.color(Hover), Style::EMPHASIZED_BORDER_WIDTH)
-    } else {
-        (
+        Some((
+            canvas.color(Hover),
+            if expressive {
+                Style::FOCUS_RING_WIDTH
+            } else {
+                Style::EMPHASIZED_BORDER_WIDTH
+            },
+        ))
+    } else if canvas.theme.card_borders {
+        Some((
             canvas
                 .color(OutlineVariant)
                 .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
             Style::BORDER_WIDTH,
-        )
+        ))
+    } else {
+        None
+    };
+    let card_fill = if expressive {
+        if selected || control.hovered {
+            SurfaceContainerHigh
+        } else {
+            SurfaceContainer
+        }
+    } else {
+        Surface
     };
     color_frame(
         canvas,
         frame,
-        Style::RADIUS_XL,
-        Surface,
+        card_radius_token,
+        card_fill,
         draw.style.card_opacity,
-        Some((border, bw)),
+        frame_border,
     );
     let pad = px(Style::SPACE_XS);
     let preview = inset(rect(frame.x, frame.y, frame.width, preview_h), pad, pad);
@@ -725,23 +781,37 @@ fn paint_switcher_card(
             badge_w,
             badge_h,
         );
-        color_frame(
-            canvas,
-            badge_rect,
-            Style::RADIUS_LG,
-            Surface,
-            0.9,
-            Some((
-                canvas.color(OutlineVariant).multiply_alpha(0.6),
-                Style::BORDER_WIDTH,
-            )),
-        );
+        if expressive {
+            canvas.rect(
+                badge_rect,
+                badge_rect.height * 0.5,
+                canvas.color(SecondaryContainer).multiply_alpha(0.95),
+            );
+        } else {
+            color_frame(
+                canvas,
+                badge_rect,
+                Style::RADIUS_LG,
+                Surface,
+                0.9,
+                canvas.theme.card_borders.then(|| {
+                    (
+                        canvas.color(OutlineVariant).multiply_alpha(0.6),
+                        Style::BORDER_WIDTH,
+                    )
+                }),
+            );
+        }
         centered(draw.label(
             canvas,
             "MIN",
             Style::FONT_SIZE_CAPTION - 2.0,
             700,
-            Secondary,
+            if expressive {
+                OnSecondaryContainer
+            } else {
+                Secondary
+            },
         ))
         .draw(canvas, badge_rect);
         let mark_w = px(Style::SPACE_MD);
@@ -769,24 +839,48 @@ fn paint_switcher_card(
         }
         if nx + num_s <= right(preview) - inset_c && preview.height >= num_s + inset_c {
             let num_rect = rect(nx, preview.y + inset_c, num_s, num_s);
-            color_frame(
-                canvas,
-                num_rect,
-                Style::RADIUS_MD,
-                Surface,
-                0.88,
-                Some((
-                    canvas.color(OutlineVariant).multiply_alpha(0.6),
-                    Style::BORDER_WIDTH,
-                )),
-            );
+            if expressive {
+                canvas.rect(
+                    num_rect,
+                    num_s * 0.5,
+                    canvas
+                        .color(if selected {
+                            PrimaryContainer
+                        } else {
+                            SurfaceContainerHigh
+                        })
+                        .multiply_alpha(0.94),
+                );
+            } else {
+                color_frame(
+                    canvas,
+                    num_rect,
+                    Style::RADIUS_MD,
+                    Surface,
+                    0.88,
+                    canvas.theme.card_borders.then(|| {
+                        (
+                            canvas.color(OutlineVariant).multiply_alpha(0.6),
+                            Style::BORDER_WIDTH,
+                        )
+                    }),
+                );
+            }
             let num_text = format!("{}", card.index + 1);
             centered(draw.label(
                 canvas,
                 &num_text,
                 Style::FONT_SIZE_MINI,
                 700,
-                if selected { Primary } else { OnSurfaceVariant },
+                if selected {
+                    if expressive {
+                        OnPrimaryContainer
+                    } else {
+                        Primary
+                    }
+                } else {
+                    OnSurfaceVariant
+                },
             ))
             .draw(canvas, num_rect);
         }
@@ -814,31 +908,58 @@ fn paint_switcher_card(
             size,
             size,
         );
-        draw.icon(
-            canvas,
-            &close_id,
-            "close",
-            box_,
-            ButtonVariant::Tonal,
-            Style::FONT_SIZE_CAPTION,
-        );
+        if expressive {
+            let close_ctrl = draw.input.control(&close_id);
+            let (bg, fg) = if close_ctrl.hovered || close_ctrl.pressed {
+                (canvas.color(Error), canvas.color(OnError))
+            } else {
+                (
+                    canvas.color(SurfaceContainerHighest).multiply_alpha(0.95),
+                    canvas.color(OnSurface),
+                )
+            };
+            canvas.rect(box_, size * 0.5, bg);
+            canvas.glyph(box_, "close", px(Style::FONT_SIZE_CAPTION), fg);
+            canvas.hit(&close_id, box_, close_ctrl);
+        } else {
+            draw.icon(
+                canvas,
+                &close_id,
+                "close",
+                box_,
+                ButtonVariant::Tonal,
+                Style::FONT_SIZE_CAPTION,
+            );
+        }
     }
     if caption_h > 0.0 {
         let badge = rect(frame.x, frame.y + preview_h + gap, frame.width, caption_h);
         if !integrated {
-            color_frame(
-                canvas,
-                badge,
-                Style::RADIUS_XL,
-                Surface,
-                draw.style.card_opacity,
-                Some((
+            if expressive {
+                canvas.rect(
+                    badge,
+                    badge.height * 0.5,
                     canvas
-                        .color(OutlineVariant)
-                        .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
-                    Style::BORDER_WIDTH,
-                )),
-            );
+                        .color(SurfaceContainer)
+                        .multiply_alpha(draw.style.card_opacity),
+                );
+            } else {
+                color_frame(
+                    canvas,
+                    badge,
+                    Style::RADIUS_XL,
+                    Surface,
+                    draw.style.card_opacity,
+                    canvas.theme.card_borders.then(|| {
+                        (
+                            canvas
+                                .color(OutlineVariant)
+                                .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
+                            Style::BORDER_WIDTH,
+                        )
+                    }),
+                );
+            }
             canvas.hit(&id, badge, control);
         }
         let text = inset(badge, px(Style::SPACE_LG), 0.0);

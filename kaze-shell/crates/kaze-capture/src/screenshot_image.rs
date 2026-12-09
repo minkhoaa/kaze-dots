@@ -189,9 +189,12 @@ pub fn encode(
         return Err(CaptureError::Geometry);
     }
     match format {
-        ScreenshotFormat::Png => {
-            PngEncoder::new(sink).write_image(image.as_raw(), w, h, ExtendedColorType::Rgba8)?
-        }
+        ScreenshotFormat::Png => PngEncoder::new_with_quality(
+            sink,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(image.as_raw(), w, h, ExtendedColorType::Rgba8)?,
         ScreenshotFormat::Jpeg => {
             let rgb: Vec<_> = image.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
             JpegEncoder::new_with_quality(sink, quality.clamp(1, 100)).encode(

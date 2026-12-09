@@ -622,6 +622,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         let mut need_monitor = false;
         let mut animating = false;
         let mut timeout_ms = ms_until_next_minute();
+        let has_osd_surface = has_active_osd_surface(&active_ids);
         if let Ok(mut state) = gui.lock() {
             state.expire_notifications(loop_now);
             need_monitor = state.needs_system_monitor();
@@ -663,9 +664,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 };
                 timeout_ms = timeout_ms.min(clamped);
             }
-            let osd_rem = state.osd.remaining_ms(loop_now);
-            if osd_rem > 0 {
-                timeout_ms = timeout_ms.min(osd_rem.min(i32::MAX as u64) as i32);
+            let osd_visible = !state.locked
+                && !session_lock_active
+                && (has_osd_surface || state.osd_absorbed_active);
+            let osd_animating = state.motion.has_osd_animations() && !state.osd_absorbed_active;
+            if let Some(osd_ms) =
+                osd_poll_timeout_ms(&state.osd, osd_visible, osd_animating, loop_now)
+            {
+                timeout_ms = timeout_ms.min(osd_ms);
             }
             if let Some(timer_ms) = state.focus_timer_next_tick_ms(loop_now) {
                 timeout_ms = timeout_ms.min(timer_ms);
@@ -765,6 +771,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 presenter.request_frame();
             }
             timeout_ms = timeout_ms.min(50);
+        } else if presenter.has_pending_frame_for("kaze-panel") {
+            let region_dirty = gui.lock().is_ok_and(|state| {
+                state.region_overlay.is_some() && (state.dirty || !state.dirty_surfaces.is_empty())
+            });
+            if region_dirty {
+                timeout_ms = timeout_ms.min(33);
+            }
         }
         if ipc_timeout >= 0 {
             timeout_ms = timeout_ms.min(ipc_timeout);
@@ -1054,6 +1067,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 let mut start_move = false;
                 if !events.is_empty() {
                     let was_switcher = state.panel_manager.active() == Some(&PanelId::Switcher);
+                    let events =
+                        if state.region_overlay.is_some() || state.eyedropper_overlay.is_some() {
+                            coalesce_pointer_moves(events)
+                        } else {
+                            events
+                        };
                     for (surface_id, event, scroll_meta) in events {
                         let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
                         if handled && surface_id == "kaze-panel" {
@@ -1678,8 +1697,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 if state.settings.config.lockscreen.enabled
                                     && state.settings.config.lockscreen.lock_before_suspend
                                 {
+                                    let had_dmenu =
+                                        state.dmenu_active || state.dmenu_finished.is_some();
                                     state.begin_lock(true);
-                                    if state.dmenu_active {
+                                    if had_dmenu {
                                         state.dmenu_active = false;
                                         state.dmenu_finished = None;
                                         state.active_dmenu_source_command = None;
@@ -1844,10 +1865,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             }
                             LivePowerEvent::SessionLockChanged(locked) => {
                                 if locked {
+                                    let had_dmenu =
+                                        state.dmenu_active || state.dmenu_finished.is_some();
                                     if state.settings.config.lockscreen.enabled
                                         && state.begin_lock(false)
                                     {
-                                        if state.dmenu_active {
+                                        if had_dmenu {
                                             state.dmenu_active = false;
                                             state.dmenu_finished = None;
                                             state.active_dmenu_source_command = None;
@@ -2348,16 +2371,17 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         let now = Instant::now();
-        let has_osd_surface = active_ids.contains("kaze-osd")
-            || active_ids.iter().any(|id| id.starts_with("kaze-osd:"));
+        let has_osd_surface = has_active_osd_surface(&active_ids);
         if let Ok(mut state) = gui.lock() {
             if !state.osd.is_active_at(now) {
-                if has_osd_surface {
+                if has_osd_surface && !state.locked && !session_lock_active {
                     state.mark_osd_dirty();
                 }
                 if state.osd_absorbed_active {
                     state.osd_absorbed_active = false;
-                    state.mark_bar_dirty();
+                    if !state.locked && !session_lock_active {
+                        state.mark_bar_dirty();
+                    }
                 }
             }
         }
@@ -3093,11 +3117,35 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
         }
-        let needs_draw = gui
+        let (needs_draw, defer_region_drag) = gui
             .lock()
-            .map(|state| state.dirty || state.dirty_all || !state.dirty_surfaces.is_empty())
-            .unwrap_or(false);
-        if needs_draw {
+            .map(|state| {
+                let dirty = state.dirty || state.dirty_all || !state.dirty_surfaces.is_empty();
+                let dragging = state.region_overlay.as_ref().is_some_and(|region| {
+                    region.overlay.drag_mode()
+                        != kaze_capture::screenshot_region_gesture::DragMode::None
+                });
+                let only_region_dirty = !state.dirty_all
+                    && !state.dirty_surfaces.is_empty()
+                    && state.dirty_surfaces.iter().all(|id| {
+                        id == "kaze-panel"
+                            || id == "kaze-panel-shield"
+                            || id.starts_with("kaze-region-capture:")
+                            || id.starts_with("kaze-eyedropper:")
+                    });
+                let defer = dirty
+                    && dragging
+                    && only_region_dirty
+                    && state.panel_manager.active()
+                        == Some(&PanelId::Custom("region-capture".to_owned()))
+                    && state.rendered_panel == Some(PanelId::Custom("region-capture".to_owned()))
+                    && presenter.has_pending_frame_for("kaze-panel")
+                    && ready != 0
+                    && ready_frames.is_empty();
+                (dirty, defer)
+            })
+            .unwrap_or((false, false));
+        if needs_draw && !defer_region_drag {
             let had_heavy_state = gui
                 .lock()
                 .map(|state| {
@@ -3305,9 +3353,9 @@ pub(super) fn apply_lock_auth_events(
                         state.dirty = true;
                         break;
                     }
-                } else {
+                } else if state.locked {
                     state.lockscreen.set_auth_failed(message);
-                    if state.locked && state.settings.config.lockscreen.fingerprint {
+                    if state.settings.config.lockscreen.fingerprint {
                         restart_fp = true;
                     }
                     state.dirty = true;
@@ -3317,7 +3365,7 @@ pub(super) fn apply_lock_auth_events(
                 generation,
                 message,
                 is_error,
-            } if generation == current_gen => {
+            } if generation == current_gen && state.locked => {
                 state.lockscreen.fingerprint_status = message;
                 state.lockscreen.fingerprint_error = is_error;
                 state.dirty = true;
@@ -3872,6 +3920,14 @@ fn is_per_output_surface_id(id: &str) -> bool {
             | "kaze-screen-corner-tr"
             | "kaze-screen-corner-bl"
             | "kaze-screen-corner-br"
+            | "kaze-screen-frame-top"
+            | "kaze-screen-frame-right"
+            | "kaze-screen-frame-bottom"
+            | "kaze-screen-frame-left"
+            | "kaze-screen-frame-zone-top"
+            | "kaze-screen-frame-zone-right"
+            | "kaze-screen-frame-zone-bottom"
+            | "kaze-screen-frame-zone-left"
             | "kaze-hot-corner-tl"
             | "kaze-hot-corner-tr"
             | "kaze-hot-corner-bl"
@@ -3976,6 +4032,47 @@ fn capture_switcher_thumbnails(
                 }
             }
         }
+    }
+    out
+}
+
+pub(super) fn has_active_osd_surface(active_ids: &HashSet<String>) -> bool {
+    active_ids.contains("kaze-osd") || active_ids.iter().any(|id| id.starts_with("kaze-osd:"))
+}
+
+pub(super) fn osd_poll_timeout_ms(
+    osd: &Osd,
+    osd_visible: bool,
+    osd_animating: bool,
+    now: Instant,
+) -> Option<i32> {
+    if !osd_visible {
+        return None;
+    }
+    let rem = osd.remaining_ms(now);
+    if rem > 0 {
+        Some(rem.min(i32::MAX as u64) as i32)
+    } else if !osd_animating {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+pub(super) fn coalesce_pointer_moves<M>(
+    events: Vec<(String, InputEvent, M)>,
+) -> Vec<(String, InputEvent, M)> {
+    let mut out: Vec<(String, InputEvent, M)> = Vec::with_capacity(events.len());
+    for item in events {
+        if matches!(item.1, InputEvent::Move(_)) {
+            if let Some(last) = out.last_mut() {
+                if last.0 == item.0 && matches!(last.1, InputEvent::Move(_)) {
+                    *last = item;
+                    continue;
+                }
+            }
+        }
+        out.push(item);
     }
     out
 }
@@ -4358,7 +4455,94 @@ fn reconcile_surfaces(
             })
             .collect()
     };
+    type SurfaceUpdateBatch = Vec<(SurfaceSpec, Option<String>, Scene)>;
     let multi_output = live_outputs.len() > 1;
+    let fast_region_updates: Option<(SurfaceUpdateBatch, bool)> = if wallpaper_key
+        .as_ref()
+        .is_some_and(|key| key.3 == output_rects)
+        && active_ids.contains("kaze-panel")
+        && cached_specs.contains_key("kaze-panel")
+    {
+        let mut state = gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+        let is_region_panel = state.panel_manager.active()
+            == Some(&PanelId::Custom("region-capture".to_owned()))
+            && state.rendered_panel == Some(PanelId::Custom("region-capture".to_owned()))
+            && state.region_overlay.is_some();
+        let only_region_dirty = !state.dirty_all
+            && !state.dirty_surfaces.is_empty()
+            && state.dirty_surfaces.iter().all(|id| {
+                id == "kaze-panel"
+                    || id == "kaze-panel-shield"
+                    || id.starts_with("kaze-region-capture:")
+                    || id.starts_with("kaze-eyedropper:")
+            });
+        let no_animations = !state.motion.has_active_animations()
+            && !state.bar_has_active_marquee()
+            && !state.has_bar_auto_hide_slide_animating()
+            && !state.has_dock_auto_hide_slide_animating();
+        if is_region_panel && only_region_dirty && no_animations {
+            let target_output: Option<String> = presenter_focused
+                .clone()
+                .filter(|name| output_rects.iter().any(|(n, _, _, _, _)| n == name))
+                .or_else(|| {
+                    state
+                        .focused_output
+                        .clone()
+                        .filter(|name| output_rects.iter().any(|(n, _, _, _, _)| n == name))
+                })
+                .or_else(|| live_outputs.first().map(|out| out.name.clone()));
+            let dragging = state.region_overlay.as_ref().is_some_and(|region| {
+                region.overlay.drag_mode()
+                    != kaze_capture::screenshot_region_gesture::DragMode::None
+            });
+            let mut updates = Vec::new();
+            if let Some(spec) = cached_specs.get("kaze-panel").cloned() {
+                let scene = state.render_region_capture_scene(
+                    target_output.as_deref(),
+                    spec.width,
+                    spec.height,
+                );
+                updates.push((spec, target_output.clone(), scene));
+            }
+            for id in active_ids.iter() {
+                if let Some(out_name) = id.strip_prefix("kaze-region-capture:") {
+                    if let Some(spec) = cached_specs.get(id).cloned() {
+                        let scene = state.render_region_capture_scene(
+                            Some(out_name),
+                            spec.width,
+                            spec.height,
+                        );
+                        updates.push((spec, Some(out_name.to_owned()), scene));
+                    }
+                }
+            }
+            state.dirty = false;
+            state.dirty_surfaces.clear();
+            Some((updates, dragging))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((updates, dragging)) = fast_region_updates {
+        for (spec, output_name, scene) in updates {
+            let damage = Some((0, 0, spec.width as i32, spec.height as i32));
+            presenter.upsert_surface_with_frame(
+                spec,
+                output_name.as_deref(),
+                &scene,
+                damage,
+                dragging,
+            )?;
+        }
+        if let Ok(mut state) = gui.lock() {
+            state.render_telemetry = presenter.render_telemetry();
+        }
+        return presenter.flush();
+    }
     let (
         desired,
         current_key,
@@ -4905,4 +5089,73 @@ fn reconcile_surfaces(
     *active_ids = desired_layer_ids;
     *active_popups = desired_popup_ids;
     presenter.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_active_osd_surface, osd_poll_timeout_ms};
+    use kaze_shell_panels::osd::{Osd, OsdKind};
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn osd_poll_timeout_handles_hidden_unexpired_and_expired_states() {
+        let now = Instant::now();
+
+        let mut hidden = Osd::new(OsdKind::Volume, 0.5, Duration::ZERO);
+        hidden.deadline = now;
+        assert_eq!(osd_poll_timeout_ms(&hidden, false, false, now), None);
+        assert_eq!(
+            osd_poll_timeout_ms(&hidden, false, false, now + Duration::from_millis(50)),
+            None
+        );
+
+        hidden.deadline = now + Duration::from_millis(750);
+        assert_eq!(osd_poll_timeout_ms(&hidden, false, false, now), None);
+        assert_eq!(osd_poll_timeout_ms(&hidden, false, true, now), None);
+
+        let mut active = Osd::new(OsdKind::Volume, 0.5, Duration::from_secs(2));
+        active.deadline = now + Duration::from_millis(750);
+        assert_eq!(osd_poll_timeout_ms(&active, true, false, now), Some(750));
+        assert_eq!(osd_poll_timeout_ms(&active, true, true, now), Some(750));
+
+        active.deadline = now + Duration::from_micros(250);
+        assert_eq!(osd_poll_timeout_ms(&active, true, false, now), Some(1));
+
+        if let Some(far_future) = now.checked_add(Duration::from_secs(3_000_000)) {
+            active.deadline = far_future;
+            assert_eq!(
+                osd_poll_timeout_ms(&active, true, false, now),
+                Some(i32::MAX)
+            );
+        }
+
+        active.deadline = now;
+        assert_eq!(osd_poll_timeout_ms(&active, true, false, now), Some(0));
+        assert_eq!(
+            osd_poll_timeout_ms(&active, true, false, now + Duration::from_millis(25)),
+            Some(0)
+        );
+        assert_eq!(osd_poll_timeout_ms(&active, true, true, now), None);
+        assert_eq!(
+            osd_poll_timeout_ms(&active, true, true, now + Duration::from_millis(25)),
+            None
+        );
+    }
+
+    #[test]
+    fn active_osd_surface_matches_primary_and_per_output_ids_only() {
+        let mut ids = HashSet::new();
+        ids.insert("kaze-wallpaper".to_owned());
+        ids.insert("kaze-bar".to_owned());
+        ids.insert("kaze-osd-other".to_owned());
+        assert!(!has_active_osd_surface(&ids));
+
+        ids.insert("kaze-osd".to_owned());
+        assert!(has_active_osd_surface(&ids));
+
+        ids.remove("kaze-osd");
+        ids.insert("kaze-osd:DP-2".to_owned());
+        assert!(has_active_osd_surface(&ids));
+    }
 }

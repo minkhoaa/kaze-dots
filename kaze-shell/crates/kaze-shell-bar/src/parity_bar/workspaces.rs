@@ -27,10 +27,12 @@ struct Slot<'a> {
     item: &'a WidgetSubItem,
     workspace_id: i32,
     active: bool,
+    occupied: bool,
     start: f32,
     len: f32,
     cross_len: f32,
     dot: bool,
+    dot_size: f32,
     fill: ColorSpec,
     inactive_fill: ColorSpec,
     alpha: f32,
@@ -51,6 +53,8 @@ pub(super) struct Layout<'a> {
     icon_gap: f32,
     hover_color: bool,
     hover_overlay: bool,
+    occupied_bg: bool,
+    occupied_bg_color: ColorSpec,
     radius: Option<f32>,
     size: (f32, f32),
     active_color: ColorSpec,
@@ -91,6 +95,8 @@ impl<'a> Layout<'a> {
         let hide_empty = boolean("hide_when_empty", !boolean("show_empty", true));
         let labels = boolean("show_labels", mode != Mode::Dots && mode != Mode::Icons);
         let occupied_only = boolean("labels_only_when_occupied", false);
+        let occupied_bg = boolean("occupied_bg", false);
+        let occupied_bg_color = spec("occupied_bg_color", ColorRole::SecondaryContainer);
         let show_icons = boolean("show_icons", true);
         let focused_only = boolean("focused_output_only", false);
         let use_id = config.is_none_or(|c| c.get_string("label_source", "id") != "name");
@@ -113,15 +119,16 @@ impl<'a> Layout<'a> {
         let font_size = if mode == Mode::Minimal {
             Style::FONT_SIZE_BODY
         } else {
-            Style::FONT_SIZE_MINI
+            Style::FONT_SIZE_CAPTION
         };
         let separator = config
             .map(|c| c.get_string("separator", ""))
             .filter(|s| !s.is_empty())
             .map(|s| {
-                settings.text(
+                settings.text_with_weight(
                     s,
                     font_size,
+                    700,
                     color(
                         resources.palette,
                         spec("separator_color", ColorRole::OnSurface),
@@ -236,7 +243,7 @@ impl<'a> Layout<'a> {
                 )
             };
             let text = (show_label && !label.is_empty())
-                .then(|| settings.text(&label, font_size, text_color));
+                .then(|| settings.text_with_weight(&label, font_size, 700, text_color));
             let show_icon =
                 show_icons && (mode == Mode::Icons || mode == Mode::FocusHint && active);
             let icon_name = show_icon
@@ -264,6 +271,20 @@ impl<'a> Layout<'a> {
                 0.0
             };
             let dot = mode == Mode::Dots || (mode == Mode::FocusHint && !active && morph < 0.01);
+            let slot_dot_size = if occupied_bg && mode == Mode::FocusHint {
+                let occ_dot = (base * 0.44)
+                    .round()
+                    .max(6.0)
+                    .min((indicator - 4.0).max(dot_size));
+                let empty_dot = (base * 0.34).round().max(5.0).min(occ_dot);
+                if occupied || active || attention {
+                    occ_dot
+                } else {
+                    empty_dot
+                }
+            } else {
+                dot_size
+            };
             let text_main = text.as_ref().map_or(0.0, |text| {
                 if axes.vertical {
                     text.size.1
@@ -284,8 +305,14 @@ impl<'a> Layout<'a> {
                     min
                 }
             };
-            let inactive_len = if mode == Mode::Dots || mode == Mode::FocusHint {
+            let inactive_len = if mode == Mode::Dots {
                 dot_size
+            } else if mode == Mode::FocusHint {
+                if occupied_bg {
+                    (base * 0.88).round().max(slot_dot_size + 4.0)
+                } else {
+                    dot_size
+                }
             } else if mode == Mode::Minimal {
                 active_len
             } else {
@@ -306,13 +333,13 @@ impl<'a> Layout<'a> {
                     inactive_len
                 };
                 let c = if mode == Mode::FocusHint {
-                    dot_size + (indicator - dot_size) * morph
+                    slot_dot_size + (indicator - slot_dot_size) * morph
                 } else {
                     indicator
                 };
                 (l, c)
             } else if dot {
-                (dot_size, dot_size)
+                (inactive_len, if occupied_bg { indicator } else { dot_size })
             } else {
                 let len = if active { active_len } else { inactive_len };
                 (len, indicator)
@@ -327,10 +354,12 @@ impl<'a> Layout<'a> {
                 item,
                 workspace_id: id,
                 active,
+                occupied,
                 start: cursor,
                 len,
                 cross_len,
                 dot,
+                dot_size: slot_dot_size,
                 fill,
                 inactive_fill,
                 alpha,
@@ -357,6 +386,8 @@ impl<'a> Layout<'a> {
             icon_gap,
             hover_color: boolean("change_color_on_hover", hover_overlay),
             hover_overlay,
+            occupied_bg,
+            occupied_bg_color,
             radius,
             size: axes.xy(cursor, cross),
             active_color,
@@ -390,6 +421,31 @@ impl<'a> Layout<'a> {
             && active_slot.is_some()
             && prev_slot.map(|s| s.workspace_id) != active_slot.map(|s| s.workspace_id);
         if self.mode != Mode::Minimal {
+            if self.occupied_bg {
+                let occ_fill = color(palette, self.occupied_bg_color);
+                let mut i = 0;
+                while i < self.slots.len() {
+                    if self.slots[i].occupied || self.slots[i].active {
+                        let start_idx = i;
+                        while i + 1 < self.slots.len()
+                            && (self.slots[i + 1].occupied || self.slots[i + 1].active)
+                        {
+                            i += 1;
+                        }
+                        let bg_start = main + self.slots[start_idx].start.round();
+                        let bg_end = main + self.slots[i].start.round() + self.slots[i].len;
+                        let bg_rect = axes.rect(
+                            bg_start,
+                            middle - self.indicator * 0.5,
+                            (bg_end - bg_start).max(self.indicator),
+                            self.indicator,
+                        );
+                        let bg_radius = self.radius.unwrap_or(self.indicator * 0.5);
+                        pill(ops, bg_rect, bg_radius, occ_fill, None);
+                    }
+                    i += 1;
+                }
+            }
             for slot in &self.slots {
                 let is_hovered = self.hover_color && hovered == Some(slot.item.id.as_str());
                 let rect = axes.rect(
@@ -398,12 +454,18 @@ impl<'a> Layout<'a> {
                     slot.len,
                     self.indicator,
                 );
-                let fill_rect = if slot.dot {
+                let draw_centered_dot = slot.dot
+                    || (liquid_glide
+                        && slot.morph > 0.001
+                        && self.occupied_bg
+                        && self.mode == Mode::FocusHint);
+                let fill_rect = if draw_centered_dot {
+                    let d = slot.dot_size;
                     axes.rect(
-                        main + slot.start.round(),
-                        middle - slot.len * 0.5,
-                        slot.len,
-                        slot.len,
+                        main + slot.start.round() + (slot.len - d) * 0.5,
+                        middle - d * 0.5,
+                        d,
+                        d,
                     )
                 } else if liquid_glide {
                     axes.rect(
@@ -415,8 +477,8 @@ impl<'a> Layout<'a> {
                 } else {
                     rect
                 };
-                let radius = if slot.dot {
-                    slot.len * 0.5
+                let radius = if draw_centered_dot {
+                    slot.dot_size * 0.5
                 } else {
                     self.radius.unwrap_or(f32::INFINITY)
                 };
@@ -720,6 +782,136 @@ mod tests {
                     assert_eq!(mid, settled);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn occupied_bg_paints_connected_occupied_runs_and_keeps_strip_length_stable() {
+        let bar = BarConfig {
+            position: "left".into(),
+            thickness: 48,
+            ..BarConfig::default()
+        };
+        let snapshot = BarSnapshot {
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".into(),
+                    active: true,
+                    occupied: true,
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 2,
+                    name: "2".into(),
+                    occupied: true,
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 3,
+                    name: "3".into(),
+                    occupied: false,
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 4,
+                    name: "4".into(),
+                    occupied: true,
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 5,
+                    name: "5".into(),
+                    occupied: false,
+                    ..WorkspaceSnapshot::default()
+                },
+            ],
+            ..BarSnapshot::default()
+        };
+        let theme = ThemeStyle::dark_default();
+        let palette = kaze_ui::kit_layout::Palette::from_theme_style(&theme);
+        let occ_color = super::color(
+            &palette,
+            kaze_config::color_spec::ColorSpec::Role(
+                kaze_config::color_spec::ColorRole::SecondaryContainer,
+            ),
+        );
+        let mut ws_cfg = WidgetConfig::default();
+        ws_cfg.settings.insert(
+            "style".into(),
+            WidgetSettingValue::String("focus_hint".into()),
+        );
+        ws_cfg
+            .settings
+            .insert("occupied_bg".into(), WidgetSettingValue::Bool(true));
+        ws_cfg
+            .settings
+            .insert("show_labels".into(), WidgetSettingValue::Bool(true));
+        ws_cfg
+            .settings
+            .insert("active_pill_size".into(), WidgetSettingValue::Float(2.0));
+        let widget =
+            create_shell_widget("ws", "workspaces", &bar, Some(&ws_cfg)).expect("ws widget");
+        let widgets = [widget];
+        let configs = BTreeMap::from([("ws".into(), ws_cfg)]);
+        let (scene, hits) = paint_configured_bar_scene_with_motion(
+            &bar,
+            (48, 600),
+            &widgets,
+            &[],
+            &[],
+            &snapshot,
+            &theme,
+            None,
+            &configs,
+            BarMotion::default(),
+        );
+        let ws_hits: Vec<_> = hits.iter().filter(|h| h.sub_item.is_some()).collect();
+        assert_eq!(ws_hits.len(), 5);
+        let ops = &scene.paint_scene.as_ref().expect("paint scene").ops;
+        let occ_rects: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                kaze_render::PaintOp::Rect { rect, style, .. }
+                    if matches!(
+                        style.fill,
+                        kaze_render::core::styles::FillStyle::Solid(c)
+                            if (c.r - occ_color.r).abs() < 0.01
+                                && (c.g - occ_color.g).abs() < 0.01
+                                && (c.b - occ_color.b).abs() < 0.01
+                    ) =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(occ_rects.len(), 2);
+        assert!(occ_rects[0].height > ws_hits[0].rect.height + ws_hits[1].rect.height * 0.5);
+        assert!(occ_rects[1].height >= ws_hits[3].rect.height);
+
+        let settled_end = ws_hits[4].rect.y + ws_hits[4].rect.height;
+        for progress in [0.0_f32, 0.25, 0.5, 0.75] {
+            let (_, mid_hits) = paint_configured_bar_scene_with_motion(
+                &bar,
+                (48, 600),
+                &widgets,
+                &[],
+                &[],
+                &snapshot,
+                &theme,
+                None,
+                &configs,
+                BarMotion {
+                    prev_workspace: Some(4),
+                    workspace_progress: progress,
+                    ..BarMotion::default()
+                },
+            );
+            let mid_ws: Vec<_> = mid_hits.iter().filter(|h| h.sub_item.is_some()).collect();
+            assert_eq!(mid_ws.len(), 5);
+            let mid_end = mid_ws[4].rect.y + mid_ws[4].rect.height;
+            assert!((mid_end - settled_end).abs() < 0.01);
         }
     }
 }

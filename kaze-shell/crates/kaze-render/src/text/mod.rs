@@ -32,14 +32,26 @@ impl Default for TextEngine {
 }
 
 pub(crate) fn configure_default_families(db: &mut cosmic_text::fontdb::Database) {
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        let default_local = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".local/share"));
+        if default_local.as_ref() != Some(&xdg_data) {
+            let xdg_fonts = xdg_data.join("fonts");
+            if xdg_fonts.is_dir() {
+                db.load_fonts_dir(xdg_fonts);
+            }
+        }
+    }
     const SANS: &[&str] = &[
+        "Google Sans Flex",
         "Inter",
-        "Inter Variable",
-        "Adwaita Sans",
+        "Rubik",
         "Noto Sans",
         "DejaVu Sans",
         "Liberation Sans",
-        "Cantarell",
         "Roboto",
         "Open Sans",
         "Ubuntu",

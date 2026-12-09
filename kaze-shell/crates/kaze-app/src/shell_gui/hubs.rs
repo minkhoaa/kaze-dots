@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const THEME_HUB_PRESETS: [(&str, &str, &str, &str, &str); 11] = [
+pub(super) const THEME_HUB_PRESETS: [(&str, &str, &str, &str, &str); 12] = [
     (
         "omarchy-rail",
         "Omarchy / Brutalist",
@@ -55,6 +55,13 @@ pub(super) const THEME_HUB_PRESETS: [(&str, &str, &str, &str, &str); 11] = [
         "Floating Rail",
         "Dynamic & Modern",
         "Detached rounded left rail",
+        "",
+    ),
+    (
+        "caelestia",
+        "Caelestia Shell",
+        "Dynamic & Modern",
+        "M3 screen frame, left bar & pills",
         "",
     ),
     (

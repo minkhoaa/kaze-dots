@@ -83,6 +83,7 @@ local PRESETS = {
   "hardware-notch",
   "glass-studio",
   "floating-rail",
+  "caelestia",
   "tui-hacker",
   "retro-90s",
   "cinema-frame",
@@ -102,6 +103,9 @@ local ALIASES = {
   ["concave-notch"] = "hardware-notch",
   glass = "glass-studio",
   macos = "glass-studio",
+  ["caelestia-shell"] = "caelestia",
+  ["m3-rail"] = "caelestia",
+  material = "caelestia",
   tui = "tui-hacker",
   hacker = "tui-hacker",
   retro = "retro-90s",
@@ -209,7 +213,7 @@ exit 0
     write_file(self:config_toml_path(), tpl)
     write_file(self.config .. "/foot/foot.ini", "[main]\n")
     for _, pal in ipairs({
-      "Kaze-Amber", "Kaze-Everforest", "Kaze-Monochrome", "Kaze-Phosphor",
+      "Kaze-Amber", "Kaze-Caelestia", "Kaze-Everforest", "Kaze-Monochrome", "Kaze-Phosphor",
       "Kaze-Retro90s", "Kaze-RosePine", "Kaze-Sakura", "Kaze-Swiss",
     }) do
       write_file(
@@ -703,6 +707,93 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       assert_eq(r_custom_env.code, 0, r_custom_env.stderr)
       local cur_custom_env = json.decode(r_custom_env.stdout)
       assert_eq(cur_custom_env.mode, "dark", "shell_state_file must honor KAZE_SHELL_STATE_HOME before XDG_STATE_HOME")
+    end)
+  end)
+
+  test("bb.style.caelestia_screen_frame_vertical_osd_and_clean_switch_away", function()
+    with_sandbox(abs_repo, function(sb)
+      local styles = require("kaze.styles")
+      sb:seed()
+
+      local r_cael = sb:run("bin/kaze-style", { "caelestia", "--no-reload" })
+      assert_eq(r_cael.code, 0, r_cael.stderr)
+      local cael_cfg = assert(read_file(sb:config_toml_path()))
+      assert_eq(styles.detect_style(cael_cfg), "caelestia")
+      assert_contains(cael_cfg, "[shell.screen_corners]")
+      assert_contains(cael_cfg, "frame_thickness = 10")
+      assert_contains(cael_cfg, "surface_color = true")
+      assert_contains(cael_cfg, "follow_bar_edge = true")
+      assert_contains(cael_cfg, 'search_position = "bottom"')
+      assert_contains(cael_cfg, 'launcher_position = "bottom_center"')
+      assert_contains(cael_cfg, 'orientation = "vertical"')
+      assert_contains(cael_cfg, 'position_vertical = "center_right"')
+      assert_contains(cael_cfg, "occupied_bg = true")
+      assert_contains(cael_cfg, 'display = "icon_and_text"')
+      assert_contains(cael_cfg, "invert_rotation = true")
+      assert_contains(cael_cfg, "[widget.caelestia_os]")
+      assert_contains(cael_cfg, "[widget.caelestia_clock]")
+      assert_contains(cael_cfg, "[widget.caelestia_power]")
+      assert_contains(cael_cfg, 'members = [ "net", "bt", "vol", "bat", "theme", "notifications" ]')
+      assert_contains(assert(read_file(sb:hypr_style_path())), "rounding = 16")
+      assert_contains(assert(read_file(sb:hypr_style_path())), "gaps_out = 8")
+      assert_contains(assert(read_file(sb:gtk_style_path())), "border-radius: 14px;")
+
+      assert_eq(sb:run("bin/kaze-style", { "floating-rail", "--no-reload" }).code, 0)
+      local fr_cfg = assert(read_file(sb:config_toml_path()))
+      assert_eq(styles.detect_style(fr_cfg), "floating-rail")
+      assert_true(not fr_cfg:find("invert_rotation"), "switching caelestia -> floating-rail must drop invert_rotation")
+      assert_contains(fr_cfg, "active_pill_size = 1.6")
+
+      assert_eq(sb:run("bin/kaze-style", { "caelestia", "--no-reload" }).code, 0)
+      assert_eq(sb:run("bin/kaze-style", { "glass-studio", "--no-reload" }).code, 0)
+      local gs_cfg = assert(read_file(sb:config_toml_path()))
+      assert_eq(styles.detect_style(gs_cfg), "glass-studio")
+      assert_true(not gs_cfg:find("invert_rotation"), "switching caelestia -> glass-studio must drop invert_rotation")
+      assert_true(not gs_cfg:find('icon_color = "primary"'), "switching caelestia -> glass-studio must drop active_window icon_color")
+      assert_contains(gs_cfg, "active_pill_size = 1.6")
+
+      local state_path = sb.state .. "/kaze-shell/settings.toml"
+      mkdir_p(sb.state .. "/kaze-shell")
+      write_file(state_path, table.concat({
+        "[shell]",
+        "clipboard_enabled = false",
+        "popup_borders = true",
+        "corner_radius_scale = 0.5",
+        "",
+        "[shell.screen_corners]",
+        "enabled = false",
+        "frame_thickness = 0",
+        "",
+        "[shell.launcher]",
+        'search_position = "top"',
+        "",
+        "[osd]",
+        'orientation = "horizontal"',
+        "",
+        "[widget.ws]",
+        "occupied_bg = false",
+        "",
+      }, "\n"))
+      assert_eq(sb:run("bin/kaze-style", { "caelestia", "--no-reload" }).code, 0)
+      local cleaned_state = read_file(state_path) or ""
+      assert_contains(cleaned_state, "clipboard_enabled = false", "layout switch must preserve non-layout [shell] user settings")
+      assert_true(not cleaned_state:find("popup_borders"), "layout switch must prune shadowed shell.popup_borders")
+      assert_true(not cleaned_state:find("corner_radius_scale"), "layout switch must prune shadowed shell.corner_radius_scale")
+      assert_true(not cleaned_state:find("%[shell%.screen_corners%]"), "layout switch must clean shadowed [shell.screen_corners]")
+      assert_true(not cleaned_state:find("%[shell%.launcher%]"), "layout switch must clean shadowed [shell.launcher]")
+      assert_true(not cleaned_state:find("%[osd%]"), "layout switch must clean shadowed [osd]")
+      assert_true(not cleaned_state:find("%[widget%.ws%]"), "layout switch must clean shadowed [widget.ws]")
+
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local om_cfg = assert(read_file(sb:config_toml_path()))
+      assert_eq(styles.detect_style(om_cfg), "omarchy-rail", "switching caelestia -> omarchy-rail must detect omarchy-rail")
+      assert_true(not om_cfg:find("caelestia_clock"), "switching away must drop widget.caelestia_clock")
+      assert_true(not om_cfg:find("caelestia_os"), "switching away must drop widget.caelestia_os")
+      assert_true(not om_cfg:find("caelestia_power"), "switching away must drop widget.caelestia_power")
+      assert_true(not om_cfg:find("occupied_bg"), "switching away must drop occupied_bg")
+      assert_contains(om_cfg, "frame_thickness = 0")
+      assert_contains(om_cfg, 'orientation = "horizontal"')
+      assert_contains(om_cfg, 'search_position = "top"')
     end)
   end)
 end

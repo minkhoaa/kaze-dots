@@ -40,11 +40,11 @@ local function print_usage(out)
     out:write("  --hub-window     Open/focus/toggle floating kaze-theme-hub Foot window\n")
     out:write("  --hub-tui        Run 2-column visual Theme Hub directly in the current terminal\n")
     out:write("  --hub-dmenu      Open compact kaze-shell dmenu Theme Hub\n")
-    out:write("  --menu           Open interactive 11-preset visual style picker (default when no args)\n")
+    out:write("  --menu           Open interactive 12-preset visual style picker (default when no args)\n")
     out:write("  --theme [NAME]   Apply a color theme directly, or open the interactive color theme picker\n")
     out:write("  --themes         List built-in, custom, and wallpaper color themes\n")
     out:write("  --current        Print active visual preset\n")
-    out:write("  --list           List all 11 visual presets\n")
+    out:write("  --list           List all 12 visual presets\n")
     out:write("  --next           Apply the next visual preset in canonical group order\n")
     out:write("  --prev           Apply the previous visual preset in canonical group order\n")
     out:write("  --json           Output JSON for --current, --list, or --themes\n")
@@ -278,7 +278,7 @@ local function run_theme_hub_dmenu(reload)
         local themes_count = #styles.list_themes()
         local entries = {
             string.format("Color Palette       | %s (%d + M3)", cur_theme.display, themes_count - 1),
-            string.format("Visual Style        | %s (11 layouts)", cur_style),
+            string.format("Visual Style        | %s (12 layouts)", cur_style),
             string.format("Toggle Dark/Light   | Current: %s", cur_theme.mode),
             "Wallpaper Picker    | 10 curated 4K wallpapers",
             "Kaze Shell Settings | Native Appearance & Bar GUI",

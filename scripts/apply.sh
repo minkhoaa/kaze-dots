@@ -33,7 +33,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $0 [--yes]"
-            echo "Backs up existing configs, writes a reversible rollback.sh, symlinks Hyprland/Foot/Zsh/Starship/App/MIME/systemd/CLI files, and seeds editable kaze-shell config."
+            echo "Backs up existing configs, writes a reversible rollback.sh, installs Hyprland/Foot/Zsh/Starship/App/MIME/systemd/CLI files and compiled binaries directly, and seeds editable configs."
             exit 0
             ;;
         *)
@@ -44,7 +44,7 @@ for arg in "$@"; do
 done
 
 if [ "$AUTO_YES" = false ]; then
-    read -r -p "Apply kaze-dots symlinks and seed default kaze-shell config in $HOME? [y/N] " reply
+    read -r -p "Install kaze-dots configs, binaries, and default kaze-shell config in $HOME? [y/N] " reply
     case "$reply" in
         [yY]|[yY][eE][sS]) ;;
         *)
@@ -73,14 +73,12 @@ BACKED_UP_LIST="$BACKUP_DIR/backed_up.list"
 : > "$INSTALLED_LIST"
 : > "$BACKED_UP_LIST"
 
-# A reapply is an update to the current installation, not a new uninstall
-# baseline. Keep its original backups and include any newly installed paths.
 REAPPLY=false
 if [ -f "$LAST_BACKUP" ]; then
     previous=$(<"$LAST_BACKUP")
     if [[ "$(dirname -- "$previous")" == "$CONFIG_HOME" && "$(basename -- "$previous")" == .kaze-backup-* ]] &&
         [ -f "$previous/installed.list" ] && [ -f "$previous/backed_up.list" ] && [ -d "$previous/files" ] &&
-        { [ -f "$previous/active-install" ] || [ -L "$BIN_HOME/kaze-session" ]; }; then
+        { [ -f "$previous/active-install" ] || [ -e "$BIN_HOME/kaze-session" ] || [ -L "$BIN_HOME/kaze-session" ]; }; then
         cp -a -- "$previous/files/." "$BACKUP_DIR/files/"
         cp -- "$previous/installed.list" "$INSTALLED_LIST"
         cp -- "$previous/backed_up.list" "$BACKED_UP_LIST"
@@ -140,6 +138,93 @@ backup_existing_copy() {
     printf '%s\t%s\n' "$rel" "$dst" >> "$BACKED_UP_LIST"
 }
 
+atomic_copy_file() {
+    local src="$1"
+    local dst="$2"
+    local mode="${3:-}"
+    local dst_dir tmp_file
+    dst_dir="$(dirname -- "$dst")"
+    mkdir -p -- "$dst_dir"
+    tmp_file="$(mktemp -- "$dst_dir/.kaze-copy.XXXXXXXX")"
+    if ! cp -- "$src" "$tmp_file"; then
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+    if [ -n "$mode" ]; then
+        chmod "$mode" -- "$tmp_file"
+    elif [ -x "$src" ]; then
+        chmod 0755 -- "$tmp_file"
+    else
+        chmod 0644 -- "$tmp_file"
+    fi
+    mv -fT -- "$tmp_file" "$dst"
+}
+
+backup_and_install_file() {
+    local src="$1"
+    local dst="$2"
+    local mode="${3:-}"
+    local already_managed=false
+    if [ "$REAPPLY" = true ] && grep -Fxq "$dst" "$INSTALLED_LIST" 2>/dev/null; then
+        already_managed=true
+    fi
+    record_installed "$dst"
+
+    if [ "$already_managed" = true ] && [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s -- "$src" "$dst" 2>/dev/null; then
+        if [ "$mode" = "0755" ] || { [ -z "$mode" ] && [ -x "$src" ]; }; then
+            if [ -x "$dst" ]; then
+                return 0
+            fi
+        elif [ ! -x "$dst" ]; then
+            return 0
+        fi
+    fi
+
+    mkdir -p -- "$(dirname -- "$dst")"
+    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        if [ "$already_managed" = false ]; then
+            backup_existing "$dst"
+        else
+            rm -rf -- "$dst"
+        fi
+        atomic_copy_file "$src" "$dst" "$mode"
+        return 0
+    fi
+    if [ "$already_managed" = false ]; then
+        backup_existing_copy "$dst"
+    fi
+    atomic_copy_file "$src" "$dst" "$mode"
+}
+
+backup_and_install_dir() {
+    local src="$1"
+    local dst="$2"
+    local already_managed=false
+    if [ "$REAPPLY" = true ] && grep -Fxq "$dst" "$INSTALLED_LIST" 2>/dev/null; then
+        already_managed=true
+    fi
+    record_installed "$dst"
+
+    local dst_parent tmp_dir
+    dst_parent="$(dirname -- "$dst")"
+    mkdir -p -- "$dst_parent"
+    tmp_dir="$(mktemp -d -- "$dst_parent/.kaze-dir.XXXXXXXX")"
+    if ! cp -RL -- "$src/." "$tmp_dir/"; then
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    chmod 0755 -- "$tmp_dir"
+
+    if [ "$already_managed" = false ] && { [ -e "$dst" ] || [ -L "$dst" ]; }; then
+        backup_existing "$dst"
+    elif [ -L "$dst" ] || [ -f "$dst" ]; then
+        rm -f -- "$dst"
+    elif [ -d "$dst" ]; then
+        rm -rf -- "$dst"
+    fi
+    mv -fT -- "$tmp_dir" "$dst"
+}
+
 atomic_symlink() {
     local src="$1"
     local dst="$2"
@@ -187,8 +272,14 @@ seed_editable_file() {
         return 0
     fi
     mkdir -p -- "$(dirname -- "$dst")"
-    backup_existing "$dst"
-    cp -- "$src" "$dst"
+    if [ "$already_managed" = false ]; then
+        backup_existing "$dst"
+    elif [ -L "$dst" ] || [ -f "$dst" ]; then
+        rm -f -- "$dst"
+    elif [ -d "$dst" ]; then
+        rm -rf -- "$dst"
+    fi
+    atomic_copy_file "$src" "$dst" 0644
 }
 
 ensure_gtk3_css_imports() {
@@ -256,39 +347,40 @@ seed_placeholder_file() {
     fi
 }
 
-backup_and_link "$REPO_DIR/lua/kaze" "$DATA_HOME/kaze-dots/lua/kaze"
+backup_and_install_dir "$REPO_DIR/lua/kaze" "$DATA_HOME/kaze-dots/lua/kaze"
+backup_and_install_file "$REPO_DIR/config/kaze-shell/config.toml" "$DATA_HOME/kaze-dots/config/kaze-shell/config.toml" 0644
 
 for f in env.lua core.lua rules.lua execs.lua keybinds.lua hyprland.lua; do
-    backup_and_link "$REPO_DIR/hypr/$f" "$CONFIG_HOME/hypr/$f"
+    backup_and_install_file "$REPO_DIR/hypr/$f" "$CONFIG_HOME/hypr/$f" 0644
 done
-backup_and_link "$REPO_DIR/config/hypr/xdph.conf" "$CONFIG_HOME/hypr/xdph.conf"
+backup_and_install_file "$REPO_DIR/config/hypr/xdph.conf" "$CONFIG_HOME/hypr/xdph.conf" 0644
 
-backup_and_link "$REPO_DIR/config/foot/foot.ini" "$CONFIG_HOME/foot/foot.ini"
-backup_and_link "$REPO_DIR/config/fontconfig/conf.d/60-kaze-fonts.conf" "$CONFIG_HOME/fontconfig/conf.d/60-kaze-fonts.conf"
+backup_and_install_file "$REPO_DIR/config/foot/foot.ini" "$CONFIG_HOME/foot/foot.ini" 0644
+backup_and_install_file "$REPO_DIR/config/fontconfig/conf.d/60-kaze-fonts.conf" "$CONFIG_HOME/fontconfig/conf.d/60-kaze-fonts.conf" 0644
 seed_editable_file "$REPO_DIR/config/btop/btop.conf" "$CONFIG_HOME/btop/btop.conf"
 seed_placeholder_file "$CONFIG_HOME/btop/themes/kaze-shell.theme"
-backup_and_link "$REPO_DIR/config/starship/starship.toml" "$CONFIG_HOME/starship.toml"
-backup_and_link "$REPO_DIR/config/fastfetch/config.jsonc" "$CONFIG_HOME/fastfetch/config.jsonc"
-backup_and_link "$REPO_DIR/config/zsh/zshrc" "$HOME/.zshrc"
-backup_and_link "$REPO_DIR/config/zsh/zprofile" "$HOME/.zprofile"
-backup_and_link "$REPO_DIR/config/zsh/conf.d" "$CONFIG_HOME/zsh/conf.d"
+backup_and_install_file "$REPO_DIR/config/starship/starship.toml" "$CONFIG_HOME/starship.toml" 0644
+backup_and_install_file "$REPO_DIR/config/fastfetch/config.jsonc" "$CONFIG_HOME/fastfetch/config.jsonc" 0644
+backup_and_install_file "$REPO_DIR/config/zsh/zshrc" "$HOME/.zshrc" 0644
+backup_and_install_file "$REPO_DIR/config/zsh/zprofile" "$HOME/.zprofile" 0644
+backup_and_install_dir "$REPO_DIR/config/zsh/conf.d" "$CONFIG_HOME/zsh/conf.d"
 
 for yazi_cfg in yazi.toml theme.toml keymap.toml; do
-    backup_and_link "$REPO_DIR/config/yazi/$yazi_cfg" "$CONFIG_HOME/yazi/$yazi_cfg"
+    backup_and_install_file "$REPO_DIR/config/yazi/$yazi_cfg" "$CONFIG_HOME/yazi/$yazi_cfg" 0644
 done
-backup_and_link "$REPO_DIR/config/zathura/zathurarc" "$CONFIG_HOME/zathura/zathurarc"
+backup_and_install_file "$REPO_DIR/config/zathura/zathurarc" "$CONFIG_HOME/zathura/zathurarc" 0644
 seed_placeholder_file "$CONFIG_HOME/zathura/kaze-theme"
-backup_and_link "$REPO_DIR/config/imv/config" "$CONFIG_HOME/imv/config"
-backup_and_link "$REPO_DIR/config/mimeapps.list" "$CONFIG_HOME/mimeapps.list"
-backup_and_link "$REPO_DIR/config/xdg-terminals.list" "$CONFIG_HOME/xdg-terminals.list"
+backup_and_install_file "$REPO_DIR/config/imv/config" "$CONFIG_HOME/imv/config" 0644
+seed_editable_file "$REPO_DIR/config/mimeapps.list" "$CONFIG_HOME/mimeapps.list"
+backup_and_install_file "$REPO_DIR/config/xdg-terminals.list" "$CONFIG_HOME/xdg-terminals.list" 0644
 for browser_flags in chrome-flags.conf chromium-flags.conf brave-flags.conf microsoft-edge-stable-flags.conf vivaldi-stable.conf; do
-    backup_and_link "$REPO_DIR/config/browsers/chromium-flags.conf" "$CONFIG_HOME/$browser_flags"
+    backup_and_install_file "$REPO_DIR/config/browsers/chromium-flags.conf" "$CONFIG_HOME/$browser_flags" 0644
 done
-backup_and_link "$REPO_DIR/config/applications/yazi.desktop" "$DATA_HOME/applications/yazi.desktop"
+backup_and_install_file "$REPO_DIR/config/applications/yazi.desktop" "$DATA_HOME/applications/yazi.desktop" 0644
 
-backup_and_link "$REPO_DIR/config/gtk-3.0/settings.ini" "$CONFIG_HOME/gtk-3.0/settings.ini"
-backup_and_link "$REPO_DIR/config/gtk-3.0/kaze-thunar.css" "$CONFIG_HOME/gtk-3.0/kaze-thunar.css"
-backup_and_link "$REPO_DIR/config/Thunar/uca.xml" "$CONFIG_HOME/Thunar/uca.xml"
+backup_and_install_file "$REPO_DIR/config/gtk-3.0/settings.ini" "$CONFIG_HOME/gtk-3.0/settings.ini" 0644
+backup_and_install_file "$REPO_DIR/config/gtk-3.0/kaze-thunar.css" "$CONFIG_HOME/gtk-3.0/kaze-thunar.css" 0644
+backup_and_install_file "$REPO_DIR/config/Thunar/uca.xml" "$CONFIG_HOME/Thunar/uca.xml" 0644
 seed_editable_file "$REPO_DIR/config/Thunar/accels.scm" "$CONFIG_HOME/Thunar/accels.scm"
 seed_editable_file "$REPO_DIR/config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml" "$CONFIG_HOME/xfce4/xfconf/xfce-perchannel-xml/thunar.xml"
 ensure_gtk3_css_imports
@@ -306,40 +398,45 @@ FOOT_THEME="$CONFIG_HOME/foot/themes/kaze-shell"
 seed_placeholder_file "$FOOT_THEME"
 DEFAULT_FOOT_THEME="$(realpath -ms -- "$HOME/.config/foot/themes/kaze-shell")"
 if [ "$FOOT_THEME" != "$DEFAULT_FOOT_THEME" ]; then
-    # foot.ini uses include=~/.config/foot/themes/kaze-shell (Foot expands ~ via $HOME, not XDG_CONFIG_HOME).
     backup_and_link "$FOOT_THEME" "$DEFAULT_FOOT_THEME"
 fi
 
 if [ -d "$REPO_DIR/config/kaze-shell/palettes" ]; then
     for pal_file in "$REPO_DIR"/config/kaze-shell/palettes/*.json; do
         [ -e "$pal_file" ] || continue
-        backup_and_link "$pal_file" "$CONFIG_HOME/kaze-shell/palettes/$(basename "$pal_file")"
+        backup_and_install_file "$pal_file" "$CONFIG_HOME/kaze-shell/palettes/$(basename "$pal_file")" 0644
+    done
+fi
+
+if [ -d "$REPO_DIR/assets/fonts/google-sans-flex" ]; then
+    for font_file in "$REPO_DIR"/assets/fonts/google-sans-flex/*; do
+        [ -f "$font_file" ] || continue
+        backup_and_install_file "$font_file" "$DATA_HOME/fonts/kaze-dots/$(basename "$font_file")" 0644
     done
 fi
 
 if [ -d "$REPO_DIR/assets/wallpapers" ]; then
     for wall_file in "$REPO_DIR"/assets/wallpapers/*; do
         [ -f "$wall_file" ] || continue
-        backup_and_link "$wall_file" "$HOME/Pictures/Wallpapers/$(basename "$wall_file")"
+        backup_and_install_file "$wall_file" "$HOME/Pictures/Wallpapers/$(basename "$wall_file")" 0644
     done
 fi
 
-# Includes on-demand units; linking them does not enable or start them.
 UNIT_SRC="$REPO_DIR/config/systemd/user"
 while IFS= read -r -d '' unit; do
-    backup_and_link "$unit" "$CONFIG_HOME/systemd/user/${unit#"$UNIT_SRC"/}"
+    backup_and_install_file "$unit" "$CONFIG_HOME/systemd/user/${unit#"$UNIT_SRC"/}" 0644
 done < <(find "$UNIT_SRC" -type f -print0)
 
 for bin_file in "$REPO_DIR"/bin/kaze-*; do
-    backup_and_link "$bin_file" "$BIN_HOME/$(basename "$bin_file")"
+    backup_and_install_file "$bin_file" "$BIN_HOME/$(basename "$bin_file")" 0755
 done
 
 if [ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]; then
-    backup_and_link "$REPO_DIR/kaze-shell/target/release/kaze-shell" "$BIN_HOME/kaze-shell"
+    backup_and_install_file "$REPO_DIR/kaze-shell/target/release/kaze-shell" "$BIN_HOME/kaze-shell" 0755
 fi
 for helper_bin in kaze-dmenu kaze-pam-helper; do
     if [ -x "$REPO_DIR/kaze-shell/target/release/$helper_bin" ]; then
-        backup_and_link "$REPO_DIR/kaze-shell/target/release/$helper_bin" "$BIN_HOME/$helper_bin"
+        backup_and_install_file "$REPO_DIR/kaze-shell/target/release/$helper_bin" "$BIN_HOME/$helper_bin" 0755
     fi
 done
 
@@ -390,7 +487,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $0 [--yes] [--system]"
-            echo "Removes kaze-dots symlinks/seeded files and restores backed-up configs from $BACKUP_DIR."
+            echo "Removes kaze-dots installed/seeded files and restores backed-up configs from $BACKUP_DIR."
             echo "Pass --system to also revert recorded login shell, systemd/DM units, and greetd config (uses sudo)."
             echo "Packages are never auto-removed; use Snapper undochange or packages-added.list for package changes."
             exit 0
@@ -436,8 +533,11 @@ if [ "$DO_DOTFILES" = true ]; then
     if [ -f "$BACKUP_DIR/installed.list" ]; then
         while IFS= read -r target; do
             [ -n "$target" ] || continue
+            [ "$target" != "/" ] && [ "$target" != "$HOME" ] || continue
             if [ -L "$target" ] || [ -f "$target" ]; then
-                rm -f "$target"
+                rm -f -- "$target"
+            elif [ -d "$target" ]; then
+                rm -rf -- "$target"
             fi
         done < "$BACKUP_DIR/installed.list"
     fi
@@ -447,9 +547,11 @@ if [ "$DO_DOTFILES" = true ]; then
             [ -n "$rel" ] && [ -n "$dst" ] || continue
             src="$BACKUP_DIR/files/$rel"
             if [ -e "$src" ] || [ -L "$src" ]; then
-                mkdir -p "$(dirname "$dst")"
-                if [ -e "$dst" ] || [ -L "$dst" ]; then
-                    rm -f "$dst"
+                mkdir -p -- "$(dirname -- "$dst")"
+                if [ -L "$dst" ] || [ -f "$dst" ]; then
+                    rm -f -- "$dst"
+                elif [ -d "$dst" ]; then
+                    rm -rf -- "$dst"
                 fi
                 cp -aT -- "$src" "$dst"
             fi

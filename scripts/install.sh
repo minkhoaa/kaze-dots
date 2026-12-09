@@ -59,8 +59,8 @@ usage() {
 Usage: $0 [OPTIONS]
 
 Installs official Arch Linux [core]/[extra] and AUR packages for the chosen Kaze + kaze-shell profile,
-builds the native Rust kaze-shell release binary if needed,
-applies symlinks and default kaze-shell/Foot configs via scripts/apply.sh, configures system
+builds the native Rust kaze-shell release binaries if needed,
+installs configs, binaries, and default kaze-shell/Foot configs directly via scripts/apply.sh, configures system
 services and Display Manager, and records the active profile and visual style under
 ~/.config/kaze without overwriting existing hypr/user.lua.
 
@@ -68,7 +68,7 @@ Options:
   --profile <minimal|full>      Select installation profile (default: full)
   --style <preset>              Select visual layout preset (default: dynamic-island)
                                   Angular: omarchy-rail, swiss-grid, corner-hud, ghost-zero
-                                  Dynamic: dynamic-island, hardware-notch, glass-studio, floating-rail
+                                  Dynamic: dynamic-island, hardware-notch, glass-studio, floating-rail, caelestia
                                   Retro:   tui-hacker, retro-90s, cinema-frame
   --dm <none|kaze|ly|greetd>    Official display manager (default: kaze; none = TTY1)
   --aur <none|yay-bin|paru-bin> AUR helper built after core install (default: yay-bin)
@@ -305,7 +305,7 @@ case "$AUR_HELPER" in
 esac
 
 case "$STYLE" in
-    omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|tui-hacker|retro-90s|cinema-frame) ;;
+    omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|caelestia|tui-hacker|retro-90s|cinema-frame) ;;
     brutalist|omarchy|rail|zentui) STYLE="omarchy-rail" ;;
     swiss|notion)                  STYLE="swiss-grid" ;;
     floating-islands)              STYLE="corner-hud" ;;
@@ -313,11 +313,12 @@ case "$STYLE" in
     island)                        STYLE="dynamic-island" ;;
     concave-notch)                 STYLE="hardware-notch" ;;
     glass|macos)                   STYLE="glass-studio" ;;
+    caelestia-shell|m3-rail|material) STYLE="caelestia" ;;
     tui|hacker)                    STYLE="tui-hacker" ;;
     retro|win95|pixel)             STYLE="retro-90s" ;;
     cinema)                        STYLE="cinema-frame" ;;
     *)
-        echo "install.sh: invalid style '$STYLE' (expected: omarchy-rail, swiss-grid, corner-hud, ghost-zero, dynamic-island, hardware-notch, glass-studio, floating-rail, tui-hacker, retro-90s, cinema-frame)" >&2
+        echo "install.sh: invalid style '$STYLE' (expected: omarchy-rail, swiss-grid, corner-hud, ghost-zero, dynamic-island, hardware-notch, glass-studio, floating-rail, caelestia, tui-hacker, retro-90s, cinema-frame)" >&2
         exit 2
         ;;
 esac
@@ -384,7 +385,7 @@ resolve_effective_defaults() {
             local saved_style=""
             saved_style="$(tr -d '[:space:]' < "$STYLE_FILE" 2>/dev/null || true)"
             case "$saved_style" in
-                omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|tui-hacker|retro-90s|cinema-frame)
+                omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|caelestia|tui-hacker|retro-90s|cinema-frame)
                     STYLE="$saved_style"
                     ;;
             esac

@@ -877,8 +877,7 @@ esac
     end)
 end)
 
-test("palettes & kaze-style: validates 8 custom v2 palettes and wraps kaze-shell presets via CLI/menu", function()
-    -- Verify all 8 custom Version-2 palettes decode cleanly and contain strict 6-digit hex colors
+test("palettes & kaze-style: validates 9 custom v2 palettes and wraps kaze-shell presets via CLI/menu", function()
     local required_roles = {
         "primary", "on_primary", "secondary", "on_secondary", "tertiary", "on_tertiary",
         "error", "on_error", "surface", "on_surface", "surface_container", "on_surface_container",
@@ -893,6 +892,7 @@ test("palettes & kaze-style: validates 8 custom v2 palettes and wraps kaze-shell
     for _, pal_name in ipairs({
         "Kaze-Swiss", "Kaze-Phosphor", "Kaze-Amber", "Kaze-Retro90s",
         "Kaze-RosePine", "Kaze-Everforest", "Kaze-Monochrome", "Kaze-Sakura",
+        "Kaze-Caelestia",
     }) do
         local raw = assert(fs.read_file(repo_dir .. "/config/kaze-shell/palettes/" .. pal_name .. ".json"))
         local pal = json.decode(raw)

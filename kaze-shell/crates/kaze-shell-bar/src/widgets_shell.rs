@@ -307,7 +307,8 @@ impl BarWidget for ShellWidget {
                 if is_empty {
                     view.visible = !hide_when_empty || show_empty_label;
                     view.label = show_empty_label.then(|| empty_label.to_owned());
-                    view.icon = None;
+                    view.icon = (show_empty_label && display_mode != "text_only")
+                        .then(|| "device-desktop".to_owned());
                 } else {
                     view.visible = true;
                     if display_mode != "text_only" {

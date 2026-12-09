@@ -415,25 +415,59 @@ impl Default for ExactTextEngine {
     }
 }
 
+fn canonical_ui_family(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("googlesansflex") {
+        "Google Sans Flex"
+    } else {
+        trimmed
+    }
+}
+
+fn is_thin_or_variable_ui_family(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "inter variable" | "adwaita sans" | "cantarell"
+    )
+}
+
+fn is_monospace_ui_family(db: &cosmic_text::fontdb::Database, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("monospace") {
+        return true;
+    }
+    db.query(&cosmic_text::fontdb::Query {
+        families: &[Family::Name(trimmed)],
+        ..Default::default()
+    })
+    .and_then(|id| db.face(id))
+    .is_some_and(|face| face.monospaced)
+}
+
 impl ExactTextEngine {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
         super::configure_default_families(font_system.db_mut());
         let mut system_font = SystemFont::read();
-        if !system_font.family.is_empty()
-            && !matches!(
-                system_font.family.as_str(),
-                "sans-serif" | "serif" | "monospace"
-            )
-            && font_system
-                .db()
-                .query(&cosmic_text::fontdb::Query {
-                    families: &[Family::Name(system_font.family.as_str())],
-                    ..Default::default()
-                })
-                .is_none()
-        {
+        let canonical = canonical_ui_family(&system_font.family).to_owned();
+        if canonical != system_font.family {
+            system_font.family = canonical;
+        }
+        let reject_system_family = !system_font.family.is_empty()
+            && (is_thin_or_variable_ui_family(&system_font.family)
+                || is_monospace_ui_family(font_system.db(), &system_font.family)
+                || (!matches!(system_font.family.as_str(), "sans-serif" | "serif")
+                    && font_system
+                        .db()
+                        .query(&cosmic_text::fontdb::Query {
+                            families: &[Family::Name(system_font.family.as_str())],
+                            ..Default::default()
+                        })
+                        .is_none()));
+        if reject_system_family {
             system_font.family.clear();
+            system_font.size_px = None;
         }
         Self {
             font_system,
@@ -899,10 +933,12 @@ impl ExactTextEngine {
             "" => self.system_font.family.as_str(),
             family => family,
         };
+        let family = canonical_ui_family(family);
         let family = match family {
             "" | "sans-serif" => Family::SansSerif,
             "serif" => Family::Serif,
             "monospace" => Family::Monospace,
+            family if is_thin_or_variable_ui_family(family) => Family::SansSerif,
             family => {
                 let exists = self
                     .font_system
@@ -1283,6 +1319,88 @@ mod tests {
                 "weight {weight} resolved to monospace font"
             );
         }
+    }
+
+    #[test]
+    fn default_ui_font_rejects_monospace_and_thin_variable_families_with_real_bold_weight() {
+        let mut engine = ExactTextEngine::new();
+        assert!(!is_monospace_ui_family(
+            engine.font_system.db(),
+            &engine.system_font.family
+        ));
+        assert!(!is_thin_or_variable_ui_family(&engine.system_font.family));
+
+        for requested in ["", "Inter Variable", "Adwaita Sans", "Cantarell"] {
+            for weight in [600_u16, 700] {
+                let spec = TextSpec {
+                    text: "123456 Wi-Fi Recording".to_owned(),
+                    font_family: requested.to_owned(),
+                    font_weight: weight,
+                    ..TextSpec::default()
+                };
+                let buffer = engine.shape(&spec, Some(300.0));
+                let glyph = buffer
+                    .layout_runs()
+                    .flat_map(|run| run.glyphs.iter())
+                    .next()
+                    .expect("shaped glyph");
+                assert!(
+                    !engine.font_system.is_monospace(glyph.font_id),
+                    "family {requested:?} at weight {weight} resolved to monospace"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_google_sans_flex_renders_bold_variable_weight_and_vietnamese() {
+        let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../assets/fonts/google-sans-flex/GoogleSansFlex-VariableFont_GRAD,ROND,opsz,slnt,wdth,wght.ttf");
+        assert!(font_path.is_file(), "missing bundled Google Sans Flex font");
+
+        let mut engine = ExactTextEngine::new();
+        engine
+            .font_system
+            .db_mut()
+            .load_font_file(&font_path)
+            .expect("load Google Sans Flex");
+        crate::text::configure_default_families(engine.font_system.db_mut());
+        engine.system_font = SystemFont::default();
+
+        let white = crate::core::styles::ColorF::white();
+        let ink_sum = |engine: &mut ExactTextEngine, family: &str, weight: u16| -> u64 {
+            let spec = TextSpec {
+                text: "123456 Wi-Fi Recording Ti\u{1ebf}ng Vi\u{1ec7}t".to_owned(),
+                font_family: family.to_owned(),
+                font_size: 16.0,
+                font_weight: weight,
+                ..TextSpec::default()
+            };
+            let buffer = engine.shape(&spec, Some(400.0));
+            for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter()) {
+                assert!(!engine.font_system.is_monospace(glyph.font_id));
+                let face = engine.font_system.db().face(glyph.font_id).expect("face");
+                assert!(
+                    face.families
+                        .iter()
+                        .any(|(name, _)| name == "Google Sans Flex"),
+                    "unexpected family: {:?}",
+                    face.families
+                );
+            }
+            let raster = engine.rasterize_text(&spec, 400.0, 32.0, 0, 0, white);
+            raster.data.iter().map(|&a| u64::from(a)).sum()
+        };
+
+        let w400 = ink_sum(&mut engine, "", 400);
+        let w600 = ink_sum(&mut engine, "", 600);
+        let w700 = ink_sum(&mut engine, "", 700);
+        assert!(
+            w400 > 0 && w600 > w400 && w700 > w600,
+            "{w400} < {w600} < {w700}"
+        );
+        let alias_700 = ink_sum(&mut engine, "GoogleSansFlex", 700);
+        assert_eq!(alias_700, w700);
     }
 
     #[test]

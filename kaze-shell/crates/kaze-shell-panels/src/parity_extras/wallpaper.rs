@@ -94,6 +94,7 @@ pub fn render_wallpaper_parity(
         style,
         input: state.interaction,
     };
+    let expressive = draw.expressive();
     let px = |n| draw.px(n);
     render_popup(
         palette,
@@ -102,8 +103,13 @@ pub fn render_wallpaper_parity(
         px(WALLPAPER_PANEL_HEIGHT),
         panel_frame(style),
         |canvas, bounds| {
-            let inner = inset(bounds, px(Style::PANEL_PADDING), px(Style::PANEL_PADDING));
-            let gap = px(Style::SPACE_SM);
+            let panel_pad = px(if expressive {
+                Style::PANEL_PADDING + Style::SPACE_XS
+            } else {
+                Style::PANEL_PADDING
+            });
+            let inner = inset(bounds, panel_pad, panel_pad);
+            let gap = px(if expressive { 10.0 } else { Style::SPACE_SM });
             let side = px(Style::CONTROL_HEIGHT_SM);
             let end = right(inner);
             let y = inner.y;
@@ -161,12 +167,39 @@ pub fn render_wallpaper_parity(
                 rect(x, y, px(136.0), side),
             );
             x -= gap + px(40.0);
-            Toggle::new(ToggleSize::Md, state.flatten).draw(
-                canvas,
-                "flatten",
-                Point { x, y: y + px(4.0) },
-                draw.input.control("flatten"),
-            );
+            let flatten_ctrl = draw.input.control("flatten");
+            if expressive {
+                let geom = ToggleSize::Md.geometry(
+                    Point { x, y: y + px(4.0) },
+                    canvas.theme,
+                    if state.flatten { 1.0 } else { 0.0 },
+                    canvas.rtl,
+                );
+                let (track_role, thumb_role) = if state.flatten {
+                    (ColorRole::Primary, ColorRole::OnPrimary)
+                } else if flatten_ctrl.hovered {
+                    (ColorRole::Hover, ColorRole::OnSurface)
+                } else {
+                    (
+                        ColorRole::SurfaceContainerHighest,
+                        ColorRole::OnSurfaceVariant,
+                    )
+                };
+                canvas.rect(
+                    geom.track,
+                    geom.track.height * 0.5,
+                    canvas.color(track_role),
+                );
+                canvas.rect(geom.thumb, geom.thumb.width * 0.5, canvas.color(thumb_role));
+                canvas.hit("flatten", geom.track, flatten_ctrl);
+            } else {
+                Toggle::new(ToggleSize::Md, state.flatten).draw(
+                    canvas,
+                    "flatten",
+                    Point { x, y: y + px(4.0) },
+                    flatten_ctrl,
+                );
+            }
             let flatten = draw.label(
                 canvas,
                 "Flatten",
@@ -177,7 +210,8 @@ pub fn render_wallpaper_parity(
             let w = flatten.measure(canvas, None).width;
             let flatten_left = x - gap - w;
             flatten.draw(canvas, rect(flatten_left, y, w, side));
-            let search_w = (flatten_left - gap - search_x).clamp(px(120.0), px(184.0));
+            let search_avail = (flatten_left - gap - search_x).max(px(64.0));
+            let search_w = search_avail.min(px(184.0));
             draw.search_with_state(
                 canvas,
                 rect(search_x, y, search_w, side),
@@ -203,12 +237,13 @@ pub fn render_wallpaper_parity(
                 state.mode,
                 rect(end - mode_w, y, mode_w, side),
             );
+            let crop_x = end - mode_w - gap - px(100.0);
             select(
                 canvas,
                 draw,
                 "crop",
                 fill_mode_label(state.crop),
-                rect(end - mode_w - gap - px(100.0), y, px(100.0), side),
+                rect(crop_x, y, px(100.0), side),
             );
             segments(
                 canvas,
@@ -219,7 +254,26 @@ pub fn render_wallpaper_parity(
                 rect(inner.x, y, source_w, side),
             );
             let mut x = inner.x + source_w + gap;
+            let fav_w = if expressive {
+                (draw
+                    .label(
+                        canvas,
+                        "Favorites",
+                        Style::FONT_SIZE_BODY,
+                        600,
+                        ColorRole::OnSurface,
+                    )
+                    .measure(canvas, None)
+                    .width
+                    + px(24.0))
+                .max(px(88.0))
+            } else {
+                px(84.0)
+            };
             if !state.palette_name.is_empty() {
+                let max_palette_w = (crop_x - gap - fav_w - gap - side - gap - x)
+                    .min(px(160.0))
+                    .max(px(64.0));
                 let palette_w = (draw
                     .label(
                         canvas,
@@ -231,7 +285,7 @@ pub fn render_wallpaper_parity(
                     .measure(canvas, None)
                     .width
                     + 2.0 * gap)
-                    .clamp(px(96.0), px(160.0));
+                    .clamp(px(80.0).min(max_palette_w), max_palette_w);
                 draw.button(
                     canvas,
                     Button {
@@ -264,7 +318,7 @@ pub fn render_wallpaper_parity(
             draw.button(
                 canvas,
                 Button::new("favorites-filter", "Favorites", fav_variant),
-                rect(x, y, px(84.0), side),
+                rect(x, y, fav_w.min((crop_x - gap - x).max(px(48.0))), side),
             );
             let top = y + side + gap;
             paint_grid(
@@ -356,16 +410,28 @@ fn paint_dropdown_popover(
     active: &str,
     prefix: &str,
 ) {
+    let expressive = draw.expressive();
     let px = |n| draw.px(n);
-    let pad = px(Style::SPACE_SM);
-    let gap = px(Style::SPACE_XS);
+    let pad = px(if expressive {
+        Style::SPACE_MD
+    } else {
+        Style::SPACE_SM
+    });
+    let gap = px(if expressive { 6.0 } else { Style::SPACE_XS });
     let btn_h = px(Style::CONTROL_HEIGHT_SM);
     canvas.hit("menu-close", backdrop, ControlState::default());
     canvas.frame(
         bounds,
-        Radii::uniform(canvas.theme.radius(Style::RADIUS_LG)),
+        Radii::uniform(canvas.theme.radius(if expressive {
+            Style::RADIUS_XL + Style::SPACE_XS
+        } else {
+            Style::RADIUS_LG
+        })),
         canvas.color(ColorRole::SurfaceContainerHigh),
-        Some((canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
+        canvas
+            .theme
+            .popup_borders
+            .then(|| (canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
     );
     let inner = inset(bounds, pad, pad);
     let head_h = px(Style::FONT_SIZE_CAPTION + Style::SPACE_SM);
@@ -383,22 +449,55 @@ fn paint_dropdown_popover(
             break;
         }
         let id = format!("{prefix}:{opt}");
-        draw.button(
-            canvas,
-            Button {
-                align: TextAlign::Start,
-                ..Button::new(
-                    &id,
-                    opt,
-                    if *opt == active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Tonal
-                    },
+        let row_rect = rect(inner.x, cy, inner.width, btn_h);
+        if expressive {
+            let ctrl = draw.input.control(&id);
+            let active_opt = *opt == active;
+            let (bg, fg) = if active_opt {
+                (Some(ColorRole::Primary), ColorRole::OnPrimary)
+            } else if ctrl.pressed {
+                (
+                    Some(ColorRole::SecondaryContainer),
+                    ColorRole::OnSecondaryContainer,
                 )
-            },
-            rect(inner.x, cy, inner.width, btn_h),
-        );
+            } else if ctrl.hovered || ctrl.focused {
+                (
+                    Some(ColorRole::SurfaceContainerHighest),
+                    ColorRole::OnSurface,
+                )
+            } else {
+                (None, ColorRole::OnSurface)
+            };
+            if let Some(role) = bg {
+                canvas.rect(row_rect, btn_h * 0.5, canvas.color(role));
+            }
+            draw.label(
+                canvas,
+                opt,
+                Style::FONT_SIZE_BODY,
+                if active_opt { 700 } else { 500 },
+                fg,
+            )
+            .draw(canvas, inset(row_rect, px(Style::SPACE_MD), 0.0));
+            canvas.hit(&id, row_rect, ctrl);
+        } else {
+            draw.button(
+                canvas,
+                Button {
+                    align: TextAlign::Start,
+                    ..Button::new(
+                        &id,
+                        opt,
+                        if *opt == active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Tonal
+                        },
+                    )
+                },
+                row_rect,
+            );
+        }
         cy += btn_h + gap;
     }
 }
@@ -410,15 +509,27 @@ fn paint_color_popover(
     bounds: Rect,
     presets: &[&str],
 ) {
+    let expressive = draw.expressive();
     let px = |n| draw.px(n);
-    let pad = px(Style::SPACE_SM);
-    let gap = px(Style::SPACE_XS);
+    let pad = px(if expressive {
+        Style::SPACE_MD
+    } else {
+        Style::SPACE_SM
+    });
+    let gap = px(if expressive { 6.0 } else { Style::SPACE_XS });
     canvas.hit("menu-close", backdrop, ControlState::default());
     canvas.frame(
         bounds,
-        Radii::uniform(canvas.theme.radius(Style::RADIUS_LG)),
+        Radii::uniform(canvas.theme.radius(if expressive {
+            Style::RADIUS_XL + Style::SPACE_XS
+        } else {
+            Style::RADIUS_LG
+        })),
         canvas.color(ColorRole::SurfaceContainerHigh),
-        Some((canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
+        canvas
+            .theme
+            .popup_borders
+            .then(|| (canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
     );
     let inner = inset(bounds, pad, pad);
     let head_h = px(Style::FONT_SIZE_CAPTION + Style::SPACE_SM);
@@ -458,34 +569,53 @@ fn paint_color_popover(
             .unwrap_or_else(|| canvas.color(ColorRole::Primary));
         let id = format!("color-preset:{hex}");
         let ctrl = draw.input.control(&id);
+        let swatch_border = if ctrl.hovered || ctrl.focused {
+            Some((
+                canvas.color(ColorRole::Primary),
+                if expressive {
+                    px(Style::FOCUS_RING_WIDTH)
+                } else {
+                    Style::BORDER_WIDTH
+                },
+            ))
+        } else {
+            tonal_card_border(canvas, ColorRole::OutlineVariant, Style::BORDER_WIDTH)
+        };
         canvas.frame(
             swatch,
-            Radii::uniform(canvas.theme.radius(Style::RADIUS_SM)),
+            Radii::uniform(canvas.theme.radius(if expressive {
+                Style::RADIUS_MD
+            } else {
+                Style::RADIUS_SM
+            })),
             fill,
-            Some((
-                canvas.color(if ctrl.hovered || ctrl.focused {
-                    ColorRole::Primary
-                } else {
-                    ColorRole::OutlineVariant
-                }),
-                Style::BORDER_WIDTH,
-            )),
+            swatch_border,
         );
         canvas.hit(&id, swatch, ctrl);
     }
 }
 
 fn select(canvas: &mut ControlCanvas<'_>, draw: Draw<'_>, id: &str, value: &str, bounds: Rect) {
+    let expressive = draw.expressive();
     let state = draw.input.control(id);
     let paint = ButtonVariant::Tonal.colors(canvas.palette, canvas.theme, state, Some(true));
+    let radii = if expressive {
+        Radii::uniform(bounds.height * 0.5)
+    } else {
+        Radii::uniform(canvas.theme.radius(Style::RADIUS_MD))
+    };
     canvas.frame(
         bounds,
-        Radii::uniform(canvas.theme.radius(Style::RADIUS_MD)),
+        radii,
         paint.fill,
-        Some((paint.border, paint.border_width)),
+        (paint.border_width > 0.0).then_some((paint.border, paint.border_width)),
     );
     canvas.hit(id, bounds, state);
-    let pad = draw.px(Style::SPACE_SM);
+    let pad = draw.px(if expressive {
+        Style::SPACE_MD
+    } else {
+        Style::SPACE_SM
+    });
     let chevron = draw.px(Style::FONT_SIZE_CAPTION);
     let text_w = (bounds.width - pad * 2.5 - chevron).max(0.0);
     let mut text = draw.label(
@@ -514,6 +644,9 @@ fn select(canvas: &mut ControlCanvas<'_>, draw: Draw<'_>, id: &str, value: &str,
 }
 
 fn segments_width(canvas: &mut ControlCanvas<'_>, draw: Draw<'_>, values: &[&str]) -> f32 {
+    let expressive = draw.expressive();
+    let extra = if expressive { draw.px(12.0) } else { 0.0 };
+    let weight = if expressive { 700 } else { 400 };
     values
         .iter()
         .map(|text| {
@@ -521,14 +654,15 @@ fn segments_width(canvas: &mut ControlCanvas<'_>, draw: Draw<'_>, values: &[&str
                 canvas,
                 text,
                 Style::FONT_SIZE_BODY,
-                400,
+                weight,
                 ColorRole::OnSurface,
             )
             .measure(canvas, None)
             .width
                 + draw.px(2.0 * Style::SPACE_SM)
         })
-        .sum()
+        .sum::<f32>()
+        + extra
 }
 
 fn segments(
@@ -539,6 +673,67 @@ fn segments(
     selected: usize,
     bounds: Rect,
 ) {
+    if draw.expressive() {
+        let pad = draw.px(3.0);
+        let body = inset(bounds, pad, pad);
+        canvas.rect(
+            bounds,
+            bounds.height * 0.5,
+            canvas
+                .color(ColorRole::SurfaceContainer)
+                .multiply_alpha(draw.style.card_opacity),
+        );
+        let widths: Vec<f32> = values
+            .iter()
+            .map(|text| {
+                draw.label(
+                    canvas,
+                    text,
+                    Style::FONT_SIZE_BODY,
+                    600,
+                    ColorRole::OnSurface,
+                )
+                .measure(canvas, None)
+                .width
+                    + draw.px(2.0 * Style::SPACE_SM)
+            })
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>().max(1.0);
+        let mut x = body.x;
+        for (i, (&text, raw_w)) in values.iter().zip(widths).enumerate() {
+            let w = body.width * raw_w / total;
+            let area = rect(x, body.y, w, body.height);
+            let seg_id = format!("{id}/{i}");
+            let ctrl = draw.input.control(&seg_id);
+            let active = i == selected;
+            let (bg, fg) = if active {
+                (Some(ColorRole::Primary), ColorRole::OnPrimary)
+            } else if ctrl.pressed {
+                (
+                    Some(ColorRole::PrimaryContainer),
+                    ColorRole::OnPrimaryContainer,
+                )
+            } else if ctrl.hovered || ctrl.focused {
+                (Some(ColorRole::Hover), ColorRole::OnHover)
+            } else {
+                (None, ColorRole::OnSurfaceVariant)
+            };
+            if let Some(role) = bg {
+                canvas.rect(area, area.height * 0.5, canvas.color(role));
+            }
+            centered(draw.label(
+                canvas,
+                text,
+                Style::FONT_SIZE_BODY,
+                if active { 700 } else { 500 },
+                fg,
+            ))
+            .draw(canvas, area);
+            canvas.hit(&seg_id, area, ctrl);
+            x += w;
+        }
+        return;
+    }
     let items: Vec<_> = values
         .iter()
         .enumerate()
@@ -668,6 +863,7 @@ fn paint_tile(
     show_names: bool,
 ) {
     use ColorRole::*;
+    let expressive = draw.expressive();
     let px = |n| draw.px(n);
     let id = format!("wallpaper:{index}");
     let control = draw.input.control(&id);
@@ -683,7 +879,11 @@ fn paint_tile(
     };
     let height = photo.height * zoom - if active { px(2.0) } else { 0.0 };
     let frame = center(photo, photo.width * zoom, height);
-    let radius = canvas.theme.radius(Style::RADIUS_LG);
+    let radius = canvas.theme.radius(if expressive {
+        Style::RADIUS_LG + Style::SPACE_XS
+    } else {
+        Style::RADIUS_LG
+    });
     let solid_color = tile.color.or_else(|| {
         parse_solid_color_hex(tile.path).map(|(r, g, b)| {
             ColorF::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
@@ -702,16 +902,26 @@ fn paint_tile(
     let border = canvas.color(if selected {
         Primary
     } else if tile.active || control.focused {
-        Secondary
+        if expressive {
+            Primary
+        } else {
+            Secondary
+        }
     } else if control.hovered {
         Hover
     } else {
         OutlineVariant
     });
     let bw = px(if highlighted {
-        Style::EMPHASIZED_BORDER_WIDTH
-    } else {
+        if expressive && !selected && !tile.active {
+            Style::FOCUS_RING_WIDTH
+        } else {
+            Style::EMPHASIZED_BORDER_WIDTH
+        }
+    } else if canvas.theme.card_borders {
         Style::BORDER_WIDTH
+    } else {
+        0.0
     });
     if let Some(texture) = tile.thumbnail.or(decoded.as_ref()) {
         canvas.image(
@@ -731,10 +941,14 @@ fn paint_tile(
             Radii::uniform(radius),
             solid_color.unwrap_or_else(|| {
                 canvas
-                    .color(SurfaceContainer)
+                    .color(if expressive {
+                        SurfaceContainerHigh
+                    } else {
+                        SurfaceContainer
+                    })
                     .multiply_alpha(draw.style.card_opacity)
             }),
-            Some((border, bw)),
+            (bw > 0.0).then_some((border, bw)),
         );
         if solid_color.is_none() {
             let glyph = if tile.directory {
@@ -760,21 +974,45 @@ fn paint_tile(
     if !tile.directory {
         let star_id = format!("favorite:{index}");
         let state = draw.input.control(&star_id);
-        let size = px(Style::CONTROL_HEIGHT_SM);
-        let hit = rect(right(frame) - size, frame.y, size, size);
+        let size = px(if expressive {
+            28.0
+        } else {
+            Style::CONTROL_HEIGHT_SM
+        });
+        let star_pad = if expressive { px(6.0) } else { 0.0 };
+        let hit = rect(
+            right(frame) - size - star_pad,
+            frame.y + star_pad,
+            size,
+            size,
+        );
         let glyph = if tile.favorite { "star-filled" } else { "star" };
         let fg = if tile.favorite || state.hovered {
             canvas.color(Primary)
         } else {
             UNFAVORITED_STAR_COLOR
         };
-        let icon = px(Style::FONT_SIZE_BODY) * zoom;
-        canvas.glyph(
-            rect(hit.x, hit.y + px(1.0), size, size),
-            glyph,
-            icon,
-            canvas.color(Shadow).multiply_alpha(0.58),
-        );
+        let icon = px(Style::FONT_SIZE_BODY) * if expressive { 0.95 } else { zoom };
+        if expressive {
+            canvas.rect(
+                hit,
+                size * 0.5,
+                canvas
+                    .color(Shadow)
+                    .multiply_alpha(if state.hovered || tile.favorite {
+                        0.62
+                    } else {
+                        0.42
+                    }),
+            );
+        } else {
+            canvas.glyph(
+                rect(hit.x, hit.y + px(1.0), size, size),
+                glyph,
+                icon,
+                canvas.color(Shadow).multiply_alpha(0.58),
+            );
+        }
         canvas.glyph(hit, glyph, icon, fg);
         canvas.hit(&star_id, hit, state);
     }
@@ -784,8 +1022,22 @@ fn paint_tile(
         } else {
             tile.name
         };
-        let role = if active { Secondary } else { OnSurfaceVariant };
-        let label = centered(draw.label(canvas, text, Style::FONT_SIZE_CAPTION, 400, role));
+        let role = if active {
+            if expressive {
+                Primary
+            } else {
+                Secondary
+            }
+        } else {
+            OnSurfaceVariant
+        };
+        let label = centered(draw.label(
+            canvas,
+            text,
+            Style::FONT_SIZE_CAPTION,
+            if active && expressive { 700 } else { 400 },
+            role,
+        ));
         let height = label.measure(canvas, Some(photo.width)).height;
         label.draw(
             canvas,

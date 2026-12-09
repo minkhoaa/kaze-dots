@@ -404,6 +404,29 @@ function M.render_style_illustration(style_id, sw, pal, opts)
                 { "  top status pill + left app rail", p.muted },
             }, sw),
         }
+    elseif style_id == "caelestia" then
+        local cw1 = math.max(7, math.floor((sw - 8) / 2))
+        local cw2 = math.max(7, sw - cw1 - 8)
+        return {
+            paint_screen_line(p.bar, {
+                { " * ", p.pri, p.bar }, { string.rep(" ", math.max(0, sw - 3)), p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { " ", p.pri, p.bar }, { "1", p.bg, p.pri }, { " ", p.bar, p.bar }, { " (" .. string.rep("-", cw1 - 2) .. ") (" .. string.rep("-", cw2 - 2) .. ") ", p.pri }, { " ", p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { " . ", p.sec, p.bar }, { " |", p.pri }, { fit_plain(" M3 16px", cw1 - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" frame", cw2 - 2), p.ter, p.card }, { "| ", p.border }, { "|", p.pri, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { " | ", p.muted, p.bar }, { " |", p.pri }, { fit_plain(" flex", cw1 - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" osd", cw2 - 2), p.pri, p.card }, { "| ", p.border }, { " ", p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bg, {
+                { "12 ", p.ter, p.bar }, { " (" .. string.rep("-", cw1 - 2) .. ") (" .. string.rep("-", cw2 - 2) .. ") ", p.border }, { " ", p.bar, p.bar },
+            }, sw),
+            paint_screen_line(p.bar, {
+                { " P ", p.err, p.bar }, { " 48px rail + 10px M3 frame + v-OSD", p.muted, p.bar },
+            }, sw),
+        }
     elseif style_id == "tui-hacker" then
         return {
             paint_screen_line(p.bar, {

@@ -146,8 +146,13 @@ pub fn render_keybinds_parity(
         panel_h,
         panel_frame(style),
         |canvas, bounds| {
-            let pad = px(Style::PANEL_PADDING);
-            let gap = px(Style::SPACE_SM);
+            let expressive = draw.expressive();
+            let pad = px(if expressive {
+                Style::PANEL_PADDING + Style::SPACE_XS
+            } else {
+                Style::PANEL_PADDING
+            });
+            let gap = px(if expressive { 10.0 } else { Style::SPACE_SM });
             let inner = inset(bounds, pad, pad);
             let toolbar = px(Style::CONTROL_HEIGHT_SM);
 
@@ -178,15 +183,27 @@ pub fn render_keybinds_parity(
             );
             canvas.rect(
                 badge,
-                canvas.theme.radius(Style::RADIUS_MD),
-                canvas.color(ColorRole::SurfaceContainerHigh),
+                if expressive {
+                    badge.height * 0.5
+                } else {
+                    canvas.theme.radius(Style::RADIUS_MD)
+                },
+                canvas.color(if expressive {
+                    ColorRole::PrimaryContainer
+                } else {
+                    ColorRole::SurfaceContainerHigh
+                }),
             );
             centered(draw.label(
                 canvas,
                 &count_txt,
                 Style::FONT_SIZE_MINI,
                 700,
-                ColorRole::OnSurfaceVariant,
+                if expressive {
+                    ColorRole::OnPrimaryContainer
+                } else {
+                    ColorRole::OnSurfaceVariant
+                },
             ))
             .draw(canvas, badge);
 
@@ -331,13 +348,34 @@ pub fn render_keybinds_parity(
                     |canvas, offset| {
                         let keycap_bg = canvas.color(ColorRole::SurfaceContainerHigh);
                         let keycap_border = canvas.color(ColorRole::OutlineVariant);
-                        let mod_bg = canvas.color(ColorRole::Primary).multiply_alpha(0.18);
+                        let mod_bg = if expressive {
+                            canvas.color(ColorRole::PrimaryContainer)
+                        } else {
+                            canvas.color(ColorRole::Primary).multiply_alpha(0.18)
+                        };
                         let mod_border = canvas.color(ColorRole::Primary).multiply_alpha(0.55);
-                        let sel_bg = canvas.color(ColorRole::Primary).multiply_alpha(0.16);
+                        let sel_bg = if expressive {
+                            canvas.color(ColorRole::PrimaryContainer)
+                        } else {
+                            canvas.color(ColorRole::Primary).multiply_alpha(0.16)
+                        };
                         let sel_border = canvas.color(ColorRole::Primary).multiply_alpha(0.55);
-                        let hover_bg = canvas.color(ColorRole::OnSurface).multiply_alpha(0.08);
-                        let cap_r = canvas.theme.radius(Style::RADIUS_SM);
-                        let row_r = Radii::uniform(px(6.0));
+                        let hover_bg = if expressive {
+                            canvas.color(ColorRole::SurfaceContainerHigh)
+                        } else {
+                            canvas.color(ColorRole::OnSurface).multiply_alpha(0.08)
+                        };
+                        let cap_r = if expressive {
+                            px(20.0) * 0.5
+                        } else {
+                            canvas.theme.radius(Style::RADIUS_SM)
+                        };
+                        let row_radius = canvas.theme.radius(if expressive {
+                            Style::RADIUS_MD
+                        } else {
+                            Style::RADIUS_SM
+                        });
+                        let row_r = Radii::uniform(row_radius);
                         let cap_h = px(20.0);
                         let cap_pad = px(6.0);
                         let cap_gap = px(4.0);
@@ -353,13 +391,14 @@ pub fn render_keybinds_parity(
                             color_frame(
                                 canvas,
                                 card,
-                                Style::RADIUS_LG,
+                                if expressive {
+                                    Style::RADIUS_XL
+                                } else {
+                                    Style::RADIUS_LG
+                                },
                                 ColorRole::SurfaceContainer,
                                 style.card_opacity,
-                                style
-                                    .runtime
-                                    .card_borders
-                                    .then_some((canvas.color(ColorRole::OutlineVariant), px(1.0))),
+                                tonal_card_border(canvas, ColorRole::OutlineVariant, px(1.0)),
                             );
                             let ci = inset(card, card_pad, card_pad);
                             let (group_name, items) = &groups[g_idx];
@@ -394,9 +433,14 @@ pub fn render_keybinds_parity(
                                     let is_selected = state.selected_index == Some(orig_idx);
                                     let is_hovered = row_state.hovered || row_state.pressed;
                                     if is_selected {
-                                        canvas.frame(row, row_r, sel_bg, Some((sel_border, 1.0)));
+                                        canvas.frame(
+                                            row,
+                                            row_r,
+                                            sel_bg,
+                                            canvas.theme.card_borders.then_some((sel_border, 1.0)),
+                                        );
                                     } else if is_hovered {
-                                        canvas.rect(row, px(6.0), hover_bg);
+                                        canvas.rect(row, row_radius, hover_bg);
                                     }
                                     let clip_y0 = row.y.max(body.y);
                                     let clip_y1 = bottom(row).min(bottom(body));
@@ -455,16 +499,38 @@ pub fn render_keybinds_parity(
                                         }
                                         for token in tokens {
                                             let is_mod = is_modifier_token(token);
+                                            let (cap_fill, cap_fg) = if expressive && is_selected {
+                                                if is_mod {
+                                                    (
+                                                        canvas.color(ColorRole::Primary),
+                                                        ColorRole::OnPrimary,
+                                                    )
+                                                } else {
+                                                    (
+                                                        canvas
+                                                            .color(ColorRole::OnPrimaryContainer)
+                                                            .multiply_alpha(0.14),
+                                                        ColorRole::OnPrimaryContainer,
+                                                    )
+                                                }
+                                            } else if is_mod {
+                                                (
+                                                    mod_bg,
+                                                    if expressive {
+                                                        ColorRole::OnPrimaryContainer
+                                                    } else {
+                                                        ColorRole::Primary
+                                                    },
+                                                )
+                                            } else {
+                                                (keycap_bg, ColorRole::OnSurface)
+                                            };
                                             let lbl = draw.label(
                                                 canvas,
                                                 token,
                                                 Style::FONT_SIZE_MINI,
                                                 700,
-                                                if is_mod {
-                                                    ColorRole::Primary
-                                                } else {
-                                                    ColorRole::OnSurface
-                                                },
+                                                cap_fg,
                                             );
                                             let tw = lbl.measure(canvas, None).width;
                                             let kw = (tw + 2.0 * cap_pad).max(px(20.0));
@@ -475,8 +541,8 @@ pub fn render_keybinds_parity(
                                             canvas.frame(
                                                 pill,
                                                 Radii::uniform(cap_r),
-                                                if is_mod { mod_bg } else { keycap_bg },
-                                                Some((
+                                                cap_fill,
+                                                canvas.theme.card_borders.then_some((
                                                     if is_mod { mod_border } else { keycap_border },
                                                     1.0,
                                                 )),
@@ -495,7 +561,11 @@ pub fn render_keybinds_parity(
                                         item.desc,
                                         Style::FONT_SIZE_CAPTION,
                                         400,
-                                        ColorRole::OnSurface,
+                                        if expressive && is_selected {
+                                            ColorRole::OnPrimaryContainer
+                                        } else {
+                                            ColorRole::OnSurface
+                                        },
                                     )
                                     .draw(canvas, rect(desc_x, row.y, desc_w, row_h));
                                     if show_copy {
@@ -509,7 +579,11 @@ pub fn render_keybinds_parity(
                                             "copy",
                                             px(13.0),
                                             canvas.color(if is_selected {
-                                                ColorRole::Primary
+                                                if expressive {
+                                                    ColorRole::OnPrimaryContainer
+                                                } else {
+                                                    ColorRole::Primary
+                                                }
                                             } else {
                                                 ColorRole::OnSurfaceVariant
                                             }),

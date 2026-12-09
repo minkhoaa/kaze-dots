@@ -116,7 +116,7 @@ impl Tooltip {
                 .map(|line| {
                     let spec = Label {
                         size: 12.0,
-                        weight: 600,
+                        weight: 700,
                         ..Label::new(line)
                     }
                     .spec(1.0, None);
@@ -310,7 +310,7 @@ impl Tooltip {
                     text: self.text.clone(),
                     font_family: String::new(),
                     font_size: 12.0,
-                    font_weight: 600,
+                    font_weight: 700,
                     italic: false,
                     color: ColorF::rgba(fg.r, fg.g, fg.b, fg.a * opacity),
                     align: TextAlign::Start,

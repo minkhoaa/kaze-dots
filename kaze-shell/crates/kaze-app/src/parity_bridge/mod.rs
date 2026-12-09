@@ -553,13 +553,23 @@ pub fn render_polkit_panel_parity(style: &ThemeStyle, state: &PolkitParity<'_>) 
     RenderedPanel::new(surface, Anchor::empty(), (0, 0, 0, 0))
 }
 
-pub fn render_dialog_panel_parity(style: &ThemeStyle, state: &DialogParity<'_>) -> RenderedPanel {
-    let surface = parity_session::render_dialog_parity(state, &Palette::from_theme_style(style));
+pub fn render_dialog_panel_parity(
+    config: &Config,
+    style: &ThemeStyle,
+    state: &DialogParity<'_>,
+) -> RenderedPanel {
+    let theme = parity_session::control_theme_from_config(config);
+    let surface = parity_session::render_dialog_parity_with_theme(
+        state,
+        &Palette::from_theme_style(style),
+        theme,
+    );
     RenderedPanel::new(surface, Anchor::empty(), (0, 0, 0, 0))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_color_picker_panel_parity(
+    config: &Config,
     style: &ThemeStyle,
     color: kaze_render::core::styles::ColorF,
     hue: f32,
@@ -568,7 +578,8 @@ pub fn render_color_picker_panel_parity(
     hex_text: Option<&str>,
     hex_focused: bool,
 ) -> RenderedPanel {
-    let surface = parity_session::render_color_picker_parity(
+    let theme = parity_session::control_theme_from_config(config);
+    let surface = parity_session::render_color_picker_parity_with_theme(
         color,
         hue,
         saturation,
@@ -576,6 +587,7 @@ pub fn render_color_picker_panel_parity(
         hex_text,
         hex_focused,
         &Palette::from_theme_style(style),
+        theme,
     );
     RenderedPanel::new(surface, Anchor::empty(), (0, 0, 0, 0))
 }
@@ -638,6 +650,7 @@ pub fn resolve_panel_anchor_and_margins(
     monitor_size: (u32, u32),
     bar_pos: &str,
     bar_strip: i32,
+    frame_insets: (i32, i32, i32, i32),
     anchor_xy: (Option<f32>, Option<f32>),
     screen_position: &str,
     open_near_click: bool,
@@ -651,6 +664,17 @@ pub fn resolve_panel_anchor_and_margins(
     let body_cx = bleed_l + body_w / 2;
     let body_cy = bleed_t + body_h / 2;
     let (anchor_x, anchor_y) = anchor_xy;
+    let (f_top, f_right, f_bottom, f_left) = (
+        frame_insets.0.max(0),
+        frame_insets.1.max(0),
+        frame_insets.2.max(0),
+        frame_insets.3.max(0),
+    );
+    let bar_edge = (bar_strip - 6).max(0);
+    let edge_top = f_top.max(bar_strip_for(bar_pos, "top", bar_edge));
+    let edge_right = f_right.max(bar_strip_for(bar_pos, "right", bar_edge));
+    let edge_bottom = f_bottom.max(bar_strip_for(bar_pos, "bottom", bar_edge));
+    let edge_left = f_left.max(bar_strip_for(bar_pos, "left", bar_edge));
 
     if !is_dropdown && !open_near_click {
         let pos = screen_position.trim();
@@ -661,31 +685,28 @@ pub fn resolve_panel_anchor_and_margins(
                 anchor = default_anchor;
             }
             let top = if sp.margin_top > 0 {
-                (sp.margin_top.max(bar_strip_for(bar_pos, "top", bar_strip)) - bleed_t).max(0)
+                ((sp.margin_top + f_top).max(bar_strip_for(bar_pos, "top", bar_strip)) - bleed_t)
+                    .max(edge_top)
             } else {
                 0
             };
             let right = if sp.margin_right > 0 {
-                (sp.margin_right
-                    .max(bar_strip_for(bar_pos, "right", bar_strip))
+                ((sp.margin_right + f_right).max(bar_strip_for(bar_pos, "right", bar_strip))
                     - bleed_r)
-                    .max(0)
+                    .max(edge_right)
             } else {
                 0
             };
             let bottom = if sp.margin_bottom > 0 {
-                (sp.margin_bottom
-                    .max(bar_strip_for(bar_pos, "bottom", bar_strip))
+                ((sp.margin_bottom + f_bottom).max(bar_strip_for(bar_pos, "bottom", bar_strip))
                     - bleed_b)
-                    .max(0)
+                    .max(edge_bottom)
             } else {
                 0
             };
             let left = if sp.margin_left > 0 {
-                (sp.margin_left
-                    .max(bar_strip_for(bar_pos, "left", bar_strip))
-                    - bleed_l)
-                    .max(0)
+                ((sp.margin_left + f_left).max(bar_strip_for(bar_pos, "left", bar_strip)) - bleed_l)
+                    .max(edge_left)
             } else {
                 0
             };
@@ -696,36 +717,42 @@ pub fn resolve_panel_anchor_and_margins(
 
     if !is_dropdown && open_near_click {
         if let (Some(ax), Some(ay)) = (anchor_x, anchor_y) {
-            let min_left = (bar_strip_for(bar_pos, "left", bar_strip) - bleed_l).max(8 - bleed_l);
-            let right_edge = bar_strip_for(bar_pos, "right", bar_strip).max(8);
-            let max_left = (mw - pw - right_edge + bleed_r).max(min_left);
-            let min_top = (bar_strip_for(bar_pos, "top", bar_strip) - bleed_t).max(8 - bleed_t);
-            let bottom_edge = bar_strip_for(bar_pos, "bottom", bar_strip).max(8);
-            let max_top = (mh - ph - bottom_edge + bleed_b).max(min_top);
+            let min_left = (bar_strip_for(bar_pos, "left", bar_strip).max(f_left + 8) - bleed_l)
+                .max(edge_left);
+            let right_edge = bar_strip_for(bar_pos, "right", bar_strip).max(f_right + 8);
+            let max_left = (mw - pw - right_edge + bleed_r)
+                .min(mw - pw - edge_right)
+                .max(min_left);
+            let min_top =
+                (bar_strip_for(bar_pos, "top", bar_strip).max(f_top + 8) - bleed_t).max(edge_top);
+            let bottom_edge = bar_strip_for(bar_pos, "bottom", bar_strip).max(f_bottom + 8);
+            let max_top = (mh - ph - bottom_edge + bleed_b)
+                .min(mh - ph - edge_bottom)
+                .max(min_top);
             let left = (ax.round() as i32 - body_cx).clamp(min_left, max_left);
             let top = (ay.round() as i32 - body_cy).clamp(min_top, max_top);
             if bar_pos == "left" && ax <= bar_strip as f32 + 12.0 {
                 return (
                     Anchor::TOP | Anchor::LEFT,
-                    (top, 0, 0, (bar_strip - bleed_l).max(0)),
+                    (top, 0, 0, (bar_strip - bleed_l).max(edge_left)),
                 );
             }
             if bar_pos == "right" && ax >= (mw - bar_strip - 12) as f32 {
                 return (
                     Anchor::TOP | Anchor::RIGHT,
-                    (top, (bar_strip - bleed_r).max(0), 0, 0),
+                    (top, (bar_strip - bleed_r).max(edge_right), 0, 0),
                 );
             }
             if bar_pos == "bottom" && ay >= (mh - bar_strip - 12) as f32 {
                 return (
                     Anchor::BOTTOM | Anchor::LEFT,
-                    (0, 0, (bar_strip - bleed_b).max(0), left),
+                    (0, 0, (bar_strip - bleed_b).max(edge_bottom), left),
                 );
             }
             if bar_pos == "top" && ay <= bar_strip as f32 + 12.0 {
                 return (
                     Anchor::TOP | Anchor::LEFT,
-                    ((bar_strip - bleed_t).max(0), 0, 0, left),
+                    ((bar_strip - bleed_t).max(edge_top), 0, 0, left),
                 );
             }
             return (Anchor::TOP | Anchor::LEFT, (top, 0, 0, left));
@@ -743,10 +770,26 @@ pub fn resolve_panel_anchor_and_margins(
             return (
                 anchor,
                 (
-                    (sp.margin_top - bleed_t).max(0),
-                    (sp.margin_right - bleed_r).max(0),
-                    (sp.margin_bottom - bleed_b).max(0),
-                    (sp.margin_left - bleed_l).max(0),
+                    if sp.margin_top > 0 {
+                        (sp.margin_top + f_top - bleed_t).max(edge_top)
+                    } else {
+                        0
+                    },
+                    if sp.margin_right > 0 {
+                        (sp.margin_right + f_right - bleed_r).max(edge_right)
+                    } else {
+                        0
+                    },
+                    if sp.margin_bottom > 0 {
+                        (sp.margin_bottom + f_bottom - bleed_b).max(edge_bottom)
+                    } else {
+                        0
+                    },
+                    if sp.margin_left > 0 {
+                        (sp.margin_left + f_left - bleed_l).max(edge_left)
+                    } else {
+                        0
+                    },
                 ),
             );
         }
@@ -754,10 +797,12 @@ pub fn resolve_panel_anchor_and_margins(
 
     match bar_pos {
         "bottom" => {
-            let bottom_margin = (bar_strip - bleed_b).max(0);
+            let bottom_margin = (bar_strip - bleed_b).max(edge_bottom);
             if let Some(ax) = anchor_x {
-                let min_left = 8 - bleed_l;
-                let max_left = (mw - pw - 8 + bleed_r).max(min_left);
+                let min_left = (f_left + 8 - bleed_l).max(edge_left);
+                let max_left = (mw - pw - (f_right + 8) + bleed_r)
+                    .min(mw - pw - edge_right)
+                    .max(min_left);
                 let left = (ax.round() as i32 - body_cx).clamp(min_left, max_left);
                 (Anchor::BOTTOM | Anchor::LEFT, (0, 0, bottom_margin, left))
             } else {
@@ -765,28 +810,34 @@ pub fn resolve_panel_anchor_and_margins(
             }
         }
         "left" => {
-            let left_margin = (bar_strip - bleed_l).max(0);
-            let min_top = 8 - bleed_t;
-            let max_top = (mh - ph - 8 + bleed_b).max(min_top);
+            let left_margin = (bar_strip - bleed_l).max(edge_left);
+            let min_top = (f_top + 8 - bleed_t).max(edge_top);
+            let max_top = (mh - ph - (f_bottom + 8) + bleed_b)
+                .min(mh - ph - edge_bottom)
+                .max(min_top);
             let top = anchor_y
                 .map(|ay| (ay.round() as i32 - body_cy).clamp(min_top, max_top))
-                .unwrap_or_else(|| (24 - bleed_t).max(0));
+                .unwrap_or_else(|| (24 + f_top - bleed_t).max(edge_top));
             (Anchor::TOP | Anchor::LEFT, (top, 0, 0, left_margin))
         }
         "right" => {
-            let right_margin = (bar_strip - bleed_r).max(0);
-            let min_top = 8 - bleed_t;
-            let max_top = (mh - ph - 8 + bleed_b).max(min_top);
+            let right_margin = (bar_strip - bleed_r).max(edge_right);
+            let min_top = (f_top + 8 - bleed_t).max(edge_top);
+            let max_top = (mh - ph - (f_bottom + 8) + bleed_b)
+                .min(mh - ph - edge_bottom)
+                .max(min_top);
             let top = anchor_y
                 .map(|ay| (ay.round() as i32 - body_cy).clamp(min_top, max_top))
-                .unwrap_or_else(|| (24 - bleed_t).max(0));
+                .unwrap_or_else(|| (24 + f_top - bleed_t).max(edge_top));
             (Anchor::TOP | Anchor::RIGHT, (top, right_margin, 0, 0))
         }
         _ => {
-            let top_margin = (bar_strip - bleed_t).max(default_margins.0);
+            let top_margin = (bar_strip - bleed_t).max(default_margins.0).max(edge_top);
             if let Some(ax) = anchor_x {
-                let min_left = 8 - bleed_l;
-                let max_left = (mw - pw - 8 + bleed_r).max(min_left);
+                let min_left = (f_left + 8 - bleed_l).max(edge_left);
+                let max_left = (mw - pw - (f_right + 8) + bleed_r)
+                    .min(mw - pw - edge_right)
+                    .max(min_left);
                 let left = (ax.round() as i32 - body_cx).clamp(min_left, max_left);
                 (Anchor::TOP | Anchor::LEFT, (top_margin, 0, 0, left))
             } else {

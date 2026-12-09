@@ -121,6 +121,7 @@ local function resolve_kaze_shell_template()
     if repo_root_dir and repo_root_dir ~= "" then
         candidates[#candidates + 1] = repo_root_dir .. "/config/kaze-shell/config.toml"
     end
+    candidates[#candidates + 1] = fs.data_dir() .. "/kaze-dots/config/kaze-shell/config.toml"
     for _, path in ipairs(candidates) do
         if fs.file_exists(path) then
             return path
@@ -449,7 +450,7 @@ for p in %s/hypr/*.lua \
          %s/kaze-*; do
     if [ -L "$p" ] && [ ! -e "$p" ]; then
         printf 'BROKEN\t%%s\n' "$p"
-    elif [ -L "$p" ]; then
+    elif [ -e "$p" ]; then
         printf 'VALID\t%%s\n' "$p"
     fi
 done
@@ -491,7 +492,7 @@ done
         end
     end
 
-    local required_links = {
+    local required_files = {
         data_home .. "/kaze-dots/lua/kaze",
         data_home .. "/applications/yazi.desktop",
         config_home .. "/hypr/hyprland.lua",
@@ -520,25 +521,25 @@ done
         bin_home .. "/kaze-session",
     }
     if profile == "full" then
-        required_links[#required_links + 1] = config_home .. "/systemd/user/kaze-fcitx5.service"
+        required_files[#required_files + 1] = config_home .. "/systemd/user/kaze-fcitx5.service"
     end
 
-    local missing_links = {}
-    for _, req in ipairs(required_links) do
-        local ok_link = os.execute("[ -L " .. q(req) .. " ] && [ -e " .. q(req) .. " ]")
-        if not (ok_link == true or ok_link == 0) then
-            missing_links[#missing_links + 1] = req
+    local missing_files = {}
+    for _, req in ipairs(required_files) do
+        local ok_file = os.execute("[ -e " .. q(req) .. " ]")
+        if not (ok_file == true or ok_file == 0) then
+            missing_files[#missing_files + 1] = req
         end
     end
 
     if #broken > 0 then
-        report_fail("symlinks: broken symlink(s): " .. table.concat(broken, ", "))
-    elseif #missing_links == 0 then
-        report_ok(string.format("symlinks: %d deployed symlinks verified with zero broken links", valid_count))
+        report_fail("dotfiles: broken symlink(s): " .. table.concat(broken, ", "))
+    elseif #missing_files == 0 then
+        report_ok(string.format("dotfiles: %d deployed files verified with zero broken links", valid_count))
     elseif offline then
-        report_warn("symlinks: dotfiles not yet applied to $HOME (zero broken symlinks)")
+        report_warn("dotfiles: dotfiles not yet applied to $HOME (zero broken symlinks)")
     else
-        report_fail("symlinks: missing deployed symlink(s): " .. table.concat(missing_links, ", "))
+        report_fail("dotfiles: missing deployed file(s): " .. table.concat(missing_files, ", "))
     end
 end
 
