@@ -422,6 +422,7 @@ impl ParsedTemplate<'_> {
             error_count: self.error_count,
             scopes: Vec::new(),
             steps: 0,
+            filter_bytes: 0,
             limit_exceeded: false,
         };
         let mut text = String::new();
@@ -770,6 +771,7 @@ struct Renderer<'a> {
     error_count: usize,
     scopes: Vec<[Option<(&'a str, Value<'a>)>; 3]>,
     steps: usize,
+    filter_bytes: usize,
     limit_exceeded: bool,
 }
 
@@ -1051,8 +1053,22 @@ impl<'a> Renderer<'a> {
             },
         };
         for &filter in &expr.filters {
+            if self.limit_exceeded {
+                return Value::text("");
+            }
             if is_string_filter(filter.name) {
-                value = Value::Text(Cow::Owned(string_filter(&value.as_text(), filter)));
+                let remaining = MAX_RENDER_OUTPUT_BYTES.saturating_sub(self.filter_bytes);
+                match string_filter(&value.as_text(), filter, remaining) {
+                    Ok(rendered) => {
+                        self.filter_bytes = self.filter_bytes.saturating_add(rendered.len());
+                        value = Value::Text(Cow::Owned(rendered));
+                    }
+                    Err(()) => {
+                        self.limit_exceeded = true;
+                        self.error_count += 1;
+                        return Value::text("");
+                    }
+                }
             } else if filter.name == "to_color" {
                 if !matches!(value, Value::Text(_)) {
                     value = Value::Text(Cow::Owned(value.as_text().into_owned()));
@@ -1130,7 +1146,18 @@ impl<'a> Renderer<'a> {
         let format = Format::parse(format).unwrap_or(Format::Hex);
         for &filter in filters {
             if is_string_filter(filter.name) {
-                return Value::Text(Cow::Owned(string_filter(&format.color(color), filter)));
+                let remaining = MAX_RENDER_OUTPUT_BYTES.saturating_sub(self.filter_bytes);
+                return match string_filter(&format.color(color), filter, remaining) {
+                    Ok(rendered) => {
+                        self.filter_bytes = self.filter_bytes.saturating_add(rendered.len());
+                        Value::Text(Cow::Owned(rendered))
+                    }
+                    Err(()) => {
+                        self.limit_exceeded = true;
+                        self.error_count += 1;
+                        Value::text("")
+                    }
+                };
             }
             if is_color_filter(filter.name) {
                 match color_filter(color, filter) {
@@ -1159,7 +1186,7 @@ fn is_string_filter(name: &str) -> bool {
     )
 }
 
-fn string_filter(value: &str, filter: Filter<'_>) -> String {
+fn string_filter(value: &str, filter: Filter<'_>, max_bytes: usize) -> Result<String, ()> {
     match filter.name {
         "replace" => {
             if let Some((from, to)) = filter.arg.and_then(replace_args) {
@@ -1169,18 +1196,30 @@ fn string_filter(value: &str, filter: Filter<'_>) -> String {
                     let projected = value
                         .len()
                         .saturating_add(occurrences.saturating_mul(extra));
-                    if projected <= MAX_RENDER_OUTPUT_BYTES {
-                        return value.replace(from, to);
+                    if projected > max_bytes {
+                        return Err(());
                     }
+                    return Ok(value.replace(from, to));
                 }
             }
-            value.to_owned()
+            if value.len() > max_bytes {
+                return Err(());
+            }
+            Ok(value.to_owned())
         }
-        "lower_case" => value.to_ascii_lowercase(),
+        "lower_case" => {
+            if value.len() > max_bytes {
+                return Err(());
+            }
+            Ok(value.to_ascii_lowercase())
+        }
         name => {
+            if value.len() > max_bytes {
+                return Err(());
+            }
             let mut words = word_parts(value).peekable();
             if words.peek().is_none() && matches!(name, "camel_case" | "pascal_case") {
-                return value.to_owned();
+                return Ok(value.to_owned());
             }
             let sep = match name {
                 "snake_case" => "_",
@@ -1202,7 +1241,10 @@ fn string_filter(value: &str, filter: Filter<'_>) -> String {
                     }));
                 }
             }
-            out
+            if out.len() > max_bytes {
+                return Err(());
+            }
+            Ok(out)
         }
     }
 }
@@ -1823,5 +1865,12 @@ mod output_tests {
         let nested_step_bomb = context
             .render("<* for a in 0..500 *><* for b in 0..500 *>{{ a }}<* endfor *><* endfor *>");
         assert!(nested_step_bomb.error_count > 0);
+
+        let grow = "a".repeat(256);
+        let replace_bomb = context.render(&format!(
+            "{{{{ mode | replace: 'd', '{grow}' | replace: 'a', '{grow}' | replace: 'a', '{grow}' }}}}"
+        ));
+        assert!(replace_bomb.error_count > 0);
+        assert!(replace_bomb.text.len() <= MAX_RENDER_OUTPUT_BYTES);
     }
 }

@@ -383,15 +383,20 @@ fn send_message(socket: &OwnedFd, kind: u32, argument: u32) -> bool {
     let mut bytes = [0u8; 8];
     bytes[..4].copy_from_slice(&kind.to_le_bytes());
     bytes[4..].copy_from_slice(&argument.to_le_bytes());
-    let sent = unsafe {
-        libc::send(
-            socket.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-        )
-    };
-    sent == bytes.len() as isize
+    loop {
+        let sent = unsafe {
+            libc::send(
+                socket.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return sent == bytes.len() as isize;
+    }
 }
 
 #[cfg(test)]

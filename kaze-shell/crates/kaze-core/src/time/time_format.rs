@@ -80,8 +80,9 @@ fn c_string(text: &str) -> CString {
     CString::new(text.split('\0').next().unwrap_or_default()).expect("prefix before the first NUL")
 }
 
+const MAX_STRFTIME_BYTES: usize = 64 * 1024;
+
 fn strftime_bytes(spec: &str, tm: &libc::tm, locale: Option<libc::locale_t>) -> Vec<u8> {
-    const MAX_STRFTIME_BYTES: usize = 64 * 1024;
     if spec.is_empty() {
         return Vec::new();
     }
@@ -324,7 +325,11 @@ fn chrono_field(spec: &str, tm: &libc::tm, locale: libc::locale_t) -> Option<Str
         if spec.starts_with('0') {
             return None;
         }
-        spec[..width_len].parse().ok()?
+        let parsed: usize = spec[..width_len].parse().ok()?;
+        if parsed > MAX_STRFTIME_BYTES {
+            return None;
+        }
+        parsed
     };
     spec = &spec[width_len..];
     spec = spec.strip_prefix('L').unwrap_or(spec);
@@ -387,9 +392,16 @@ fn chrono_format(mut format: &str, tm: &libc::tm) -> Option<String> {
                 (None | Some(false), "0") => mode = Some(false),
                 _ => return None,
             }
-            out.push_str(&chrono_field(spec, tm, locale.0)?);
+            let field_out = chrono_field(spec, tm, locale.0)?;
+            if out.len().saturating_add(field_out.len()) > MAX_STRFTIME_BYTES {
+                return None;
+            }
+            out.push_str(&field_out);
             format = rest;
         }
+    }
+    if out.len().saturating_add(format.len()) > MAX_STRFTIME_BYTES {
+        return None;
     }
     out.push_str(format);
     Some(out)
@@ -656,6 +668,15 @@ mod tests {
         assert_eq!(
             format_timezone_unix_time(stamp, "bad {name}", "UTC"),
             "bad {name}"
+        );
+        assert_eq!(
+            format_timezone_unix_time(stamp, "{:1000000000}", "UTC"),
+            "{:1000000000}"
+        );
+        let huge_repeat = "{0:*^40000}".repeat(4);
+        assert_eq!(
+            format_timezone_unix_time(stamp, &huge_repeat, "UTC"),
+            huge_repeat
         );
         assert_eq!(
             format_timezone_unix_time(stamp, "%~a|%%~a", "UTC"),

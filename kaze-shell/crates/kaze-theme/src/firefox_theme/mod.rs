@@ -12,6 +12,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -103,8 +104,8 @@ pub struct ColorsPayload {
 }
 
 pub fn load_colors(path: &Path) -> Result<ColorsPayload, String> {
-    let source =
-        fs::read(path).map_err(|_| format!("Could not read colors from: {}", path.display()))?;
+    let source = read_regular_file_bounded(path, 4 * 1024 * 1024, false)
+        .map_err(|_| format!("Could not read colors from: {}", path.display()))?;
     let root: Value = serde_json::from_slice(&source)
         .map_err(|error| format!("Failed to read colors: {error}"))?;
     let colors = root
@@ -352,6 +353,7 @@ fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) ->
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC)
             .open(&temp)
         {
             Ok(file) => break (temp, file),

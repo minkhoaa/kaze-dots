@@ -9,7 +9,7 @@ static std::mutex mutex;
 static std::unique_ptr<Calculator> engine;
 
 extern "C" size_t kaze_evaluate(const char* input, char* output, size_t capacity, int user_data) noexcept {
-    if (!input || (!output && capacity > 0)) {
+    if (!input || !output || capacity == 0) {
         return 0;
     }
     try {
@@ -48,12 +48,12 @@ extern "C" size_t kaze_evaluate(const char* input, char* output, size_t capacity
 }
 
 extern "C" size_t kaze_qalculate_data_dir(char* output, size_t capacity) noexcept {
-    if (!output && capacity > 0) {
+    if (!output || capacity == 0) {
         return 0;
     }
     try {
         auto path = getLocalDataDir();
-        if (path.size() > capacity) return 0;
+        if (path.empty() || path.size() > capacity) return 0;
         std::memcpy(output, path.data(), path.size());
         return path.size();
     } catch (...) {
@@ -62,6 +62,9 @@ extern "C" size_t kaze_qalculate_data_dir(char* output, size_t capacity) noexcep
 }
 
 extern "C" void kaze_reset_calculator() noexcept {
-    std::lock_guard<std::mutex> guard(mutex);
-    engine.reset();
+    try {
+        std::lock_guard<std::mutex> guard(mutex);
+        engine.reset();
+    } catch (...) {
+    }
 }

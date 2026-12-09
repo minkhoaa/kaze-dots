@@ -420,7 +420,42 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     text[..text.floor_char_boundary(max_bytes)].to_owned()
 }
 
-pub fn sanitize_markup(mut text: &str) -> String {
+fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn classify_markup_tag(raw: &str) -> Option<bool> {
+    let trimmed = trim_left_view(raw);
+    if strip_ascii_prefix_ci(trimmed, "a href=").is_some()
+        || strip_ascii_prefix_ci(trimmed, "img src=").is_some()
+    {
+        return Some(false);
+    }
+    for (name, is_br) in [
+        ("br /", true),
+        ("br/", true),
+        ("br", true),
+        ("/br", false),
+        ("/b", false),
+        ("/i", false),
+        ("/u", false),
+        ("/a", false),
+        ("b", false),
+        ("i", false),
+        ("u", false),
+    ] {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, name) {
+            if rest.chars().all(is_space) {
+                return Some(is_br);
+            }
+        }
+    }
+    None
+}
+
+pub fn sanitize_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     const ENTITIES: [(&str, char); 5] = [
         ("&lt;", '<'),
@@ -429,44 +464,37 @@ pub fn sanitize_markup(mut text: &str) -> String {
         ("&quot;", '"'),
         ("&apos;", '\''),
     ];
-    let mut has_close = true;
-    while !text.is_empty() {
-        if has_close {
-            if let Some(after_open) = text.strip_prefix('<') {
-                if let Some((tag, rest)) = after_open.split_once('>') {
-                    let tag = trim_view(tag).to_ascii_lowercase();
-                    if matches!(tag.as_str(), "br" | "br/" | "br /") {
+    let mut pos = 0usize;
+    let mut next_close = text.find('>');
+    while pos < text.len() {
+        if next_close.is_some_and(|close| close < pos) {
+            next_close = text[pos..].find('>').map(|rel| pos + rel);
+        }
+        let rest = &text[pos..];
+        if rest.starts_with('<') {
+            if let Some(close) = next_close {
+                if let Some(is_br) = classify_markup_tag(&text[pos + 1..close]) {
+                    if is_br {
                         out.push('\n');
-                        text = rest;
-                        continue;
                     }
-                    if matches!(
-                        tag.as_str(),
-                        "b" | "/b" | "i" | "/i" | "u" | "/u" | "/br" | "/a"
-                    ) || tag.starts_with("a href=")
-                        || tag.starts_with("img src=")
-                    {
-                        text = rest;
-                        continue;
-                    }
-                } else {
-                    has_close = false;
+                    pos = close + 1;
+                    continue;
                 }
             }
         }
-        if text.starts_with('&') {
-            if let Some((rest, ch)) = ENTITIES
+        if rest.starts_with('&') {
+            if let Some((entity_len, ch)) = ENTITIES
                 .iter()
-                .find_map(|(entity, ch)| text.strip_prefix(entity).map(|rest| (rest, *ch)))
+                .find_map(|(entity, ch)| rest.starts_with(entity).then_some((entity.len(), *ch)))
             {
                 out.push(ch);
-                text = rest;
+                pos += entity_len;
                 continue;
             }
         }
-        let ch = text.chars().next().expect("nonempty markup");
+        let ch = rest.chars().next().expect("nonempty markup");
         out.push(ch);
-        text = &text[ch.len_utf8()..];
+        pos += ch.len_utf8();
     }
     out
 }
@@ -649,6 +677,24 @@ mod tests {
         assert_eq!(
             sanitize_markup("<B>A</b><br />&lt;b&gt;&#65;<unknown>"),
             "A\n<b>&#65;<unknown>"
+        );
+        assert_eq!(
+            sanitize_markup("< a href='x' >ok</A>< IMG src='y'><b>hi</b>"),
+            "okhi"
+        );
+        let many_opens = format!("{}>", "<".repeat(100_000));
+        let start = std::time::Instant::now();
+        assert_eq!(sanitize_markup(&many_opens).len(), many_opens.len());
+        let spaced_opens = format!("{}{}>", "<b ".repeat(50_000), " ".repeat(50_000));
+        assert_eq!(sanitize_markup(&spaced_opens).len(), 49_999 * 3);
+        let unclosed_spaced = format!("{}{}x>", "<b ".repeat(50_000), " ".repeat(50_000));
+        assert_eq!(
+            sanitize_markup(&unclosed_spaced).len(),
+            unclosed_spaced.len()
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "sanitize_markup regressed to quadratic runtime"
         );
         assert_eq!(
             split_shell_words("a''b '' \"a\\q\\$\" x\\ y \\"),

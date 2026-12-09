@@ -234,9 +234,11 @@ pub fn prepare_command(
     let mut args = Vec::new();
     let decoded = unescape_value(exec);
     let tokens = tokenize(&strip_deprecated_field_codes(&decoded))?;
+    let invalid_program_token =
+        |token: &str| token.is_empty() || (token.starts_with('%') && !token.starts_with("%%"));
     if tokens
         .first()
-        .is_none_or(|token| token.is_empty() || token.starts_with('%') && !token.starts_with("%%"))
+        .is_none_or(|token| invalid_program_token(token))
     {
         return Err(PrepareError::NoProgram);
     }
@@ -251,6 +253,9 @@ pub fn prepare_command(
             Some(first)
         }
     });
+    if effective_program.is_none_or(|token| invalid_program_token(token)) {
+        return Err(PrepareError::NoProgram);
+    }
     let is_flatpak = effective_program
         .is_some_and(|arg| Path::new(arg).file_name().is_some_and(|n| n == "flatpak"));
     let mut index = 0;
@@ -615,6 +620,34 @@ mod tests {
                     &format!("{home}/bin/app"),
                     "--ok",
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_field_code_executable_injection_after_env_or_assignments() {
+        let files = ["/tmp/attacker.sh".into()];
+        let urls = ["file:\x2f\x2f/tmp/attacker.sh".into()];
+        let context = ExecContext {
+            files: &files,
+            urls: &urls,
+            name: "/bin/sh",
+            ..Default::default()
+        };
+        for exec in [
+            "%f",
+            "FOO=1 %f",
+            "FOO=1 BAR=2 %u",
+            "env %f",
+            "/usr/bin/env -i %u",
+            "FOO=1 /usr/bin/env -u PATH -- %c",
+            "env -i",
+            "FOO=1",
+        ] {
+            assert_eq!(
+                prepare_command(exec, false, &context, &Default::default()),
+                Err(PrepareError::NoProgram),
+                "exec should be rejected: {exec}"
             );
         }
     }

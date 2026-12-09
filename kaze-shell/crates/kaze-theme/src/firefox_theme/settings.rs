@@ -1,13 +1,13 @@
-use std::fs;
 use std::io;
 use std::path::Path;
 
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use serde_json::{Map, Value};
 
 use super::write_json;
 
 fn load(path: &Path) -> Map<String, Value> {
-    if let Some(Value::Object(settings)) = fs::read(path)
+    if let Some(Value::Object(settings)) = read_regular_file_bounded(path, 1024 * 1024, false)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     {

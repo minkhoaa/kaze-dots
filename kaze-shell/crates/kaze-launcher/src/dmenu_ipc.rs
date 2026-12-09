@@ -111,6 +111,15 @@ pub struct DmenuIpc {
     sessions: Vec<Session>,
     requests: Vec<DmenuRequest>,
     next_id: u64,
+    poll_session_fds: usize,
+}
+
+fn remove_socket_if_matches(path: &Path, expected: (u64, u64)) {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected)
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 impl DmenuIpc {
@@ -136,6 +145,7 @@ impl DmenuIpc {
             }
         }
         let listener = UnixListener::bind(path)?;
+        let mut bound_identity = None;
         let setup = (|| {
             let before = fs::symlink_metadata(path)?;
             if !before.file_type().is_socket() {
@@ -144,6 +154,7 @@ impl DmenuIpc {
                     "bound dmenu path is not a socket",
                 ));
             }
+            bound_identity = Some((before.dev(), before.ino()));
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
             let meta = fs::symlink_metadata(path)?;
@@ -158,7 +169,9 @@ impl DmenuIpc {
             Ok(meta)
         })();
         let meta = setup.inspect_err(|_| {
-            let _ = fs::remove_file(path);
+            if let Some(identity) = bound_identity {
+                remove_socket_if_matches(path, identity);
+            }
         })?;
         Ok(Self {
             listener,
@@ -167,6 +180,7 @@ impl DmenuIpc {
             sessions: Vec::new(),
             requests: Vec::new(),
             next_id: 1,
+            poll_session_fds: 0,
         })
     }
 
@@ -224,6 +238,7 @@ impl PollSource for DmenuIpc {
             events: libc::POLLIN,
             revents: 0,
         });
+        self.poll_session_fds = self.sessions.len();
         fds.extend(self.sessions.iter().map(|s| PollFd {
             fd: s.stream.as_raw_fd(),
             events: match s.state {
@@ -254,13 +269,17 @@ impl PollSource for DmenuIpc {
     fn dispatch(&mut self, fds: &[PollFd], start: usize) {
         let now = Instant::now();
         let mut latest_new_choosing: Option<u64> = None;
-        let mut at = start + 1;
+        let session_fds_start = start.saturating_add(1).min(fds.len());
+        let session_fds_end = session_fds_start
+            .saturating_add(self.poll_session_fds)
+            .min(fds.len());
+        let session_fds = &fds[session_fds_start..session_fds_end];
         self.sessions.retain_mut(|s| {
-            let ready = fds
-                .get(at)
-                .filter(|fd| fd.fd == s.stream.as_raw_fd())
+            let fd_num = s.stream.as_raw_fd();
+            let ready = session_fds
+                .iter()
+                .find(|fd| fd.fd == fd_num)
                 .map_or(0, |fd| fd.revents);
-            at += 1;
             match &mut s.state {
                 State::Choosing => {
                     let keep = ready & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0;
@@ -368,6 +387,59 @@ mod tests {
         assert!(DmenuIpc::bind(&path).is_err());
         drop(listener);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_cleanup_checks_identity_and_dispatch_matches_fd_after_swap_remove() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dmenu.sock");
+        let first = UnixListener::bind(&path)?;
+        let first_meta = fs::symlink_metadata(&path)?;
+        let first_id = (first_meta.dev(), first_meta.ino());
+        fs::remove_file(&path)?;
+        drop(first);
+
+        let mut ipc = DmenuIpc::bind(&path)?;
+        remove_socket_if_matches(&path, first_id);
+        assert!(path.exists());
+
+        let (c1_server, _c1_client) = UnixStream::pair()?;
+        let (c2_server, mut c2_client) = UnixStream::pair()?;
+        c1_server.set_nonblocking(true)?;
+        c2_server.set_nonblocking(true)?;
+        let c2_fd = c2_server.as_raw_fd();
+        let now = Instant::now();
+        ipc.sessions.push(Session {
+            stream: c1_server,
+            token: 1,
+            state: State::Choosing,
+            deadline: now + Duration::from_secs(5),
+            hard_deadline: now + Duration::from_secs(5),
+        });
+        ipc.sessions.push(Session {
+            stream: c2_server,
+            token: 2,
+            state: State::Reading(Vec::new()),
+            deadline: now + Duration::from_secs(5),
+            hard_deadline: now + Duration::from_secs(5),
+        });
+        c2_client.write_all(b"prompt\nalpha\n")?;
+        c2_client.shutdown(std::net::Shutdown::Write)?;
+
+        let mut fds = Vec::new();
+        ipc.append_poll_fds(&mut fds);
+        assert!(ipc.complete(1, None));
+        for poll_fd in &mut fds {
+            if poll_fd.fd == c2_fd {
+                poll_fd.revents = libc::POLLIN;
+            }
+        }
+        ipc.dispatch(&fds, 0);
+        let requests = ipc.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].token, 2);
+        assert_eq!(requests[0].prompt, "prompt");
         Ok(())
     }
 }

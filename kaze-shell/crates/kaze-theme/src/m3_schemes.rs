@@ -585,7 +585,11 @@ fn is_monochrome(scheme: &DynamicScheme) -> bool {
 
 fn find_desired_chroma_by_tone(hue: f64, chroma: f64, tone: f64, by_decreasing_tone: bool) -> f64 {
     if !hue.is_finite() || !chroma.is_finite() || !tone.is_finite() {
-        return tone.clamp(0.0, 100.0);
+        return if tone.is_finite() {
+            tone.clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
     }
     let mut answer = tone.clamp(0.0, 100.0);
     let mut closest = Hct::new(hue, chroma, answer);
@@ -2364,5 +2368,9 @@ mod tests {
         assert!((0.0..=100.0).contains(&low));
         let high = find_desired_chroma_by_tone(120.0, 200.0, 99.0, false);
         assert!((0.0..=100.0).contains(&high));
+        let nan_tone = find_desired_chroma_by_tone(120.0, 50.0, f64::NAN, true);
+        assert!(nan_tone.is_finite() && (0.0..=100.0).contains(&nan_tone));
+        let nan_hue = find_desired_chroma_by_tone(f64::NAN, 50.0, 20.0, false);
+        assert_eq!(nan_hue, 20.0);
     }
 }

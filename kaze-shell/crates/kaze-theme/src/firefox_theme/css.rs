@@ -1,11 +1,14 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+
+use kaze_core::util::file_utils::read_regular_file_bounded;
 
 use super::{atomic_write, settings};
 
 pub fn default_profile_path(root: &Path) -> Option<PathBuf> {
-    let ini = fs::read_to_string(root.join("profiles.ini")).ok()?;
+    let bytes = read_regular_file_bounded(root.join("profiles.ini"), 1024 * 1024, false).ok()?;
+    let ini = String::from_utf8(bytes).ok()?;
     let mut section = "";
     let mut install_default = "";
     let mut profile_path = "";
@@ -88,11 +91,8 @@ pub fn enable(chrome: &Path, assets: &Path, name: &str) -> Result<String, String
         return Err("Could not locate shipped Firefox theme CSS assets".into());
     }
     let copy = || {
-        let mut source = File::open(assets.join(&*filename))?;
-        atomic_write(&chrome.join(&*filename), |out| {
-            io::copy(&mut source, out)?;
-            Ok(())
-        })
+        let content = read_regular_file_bounded(assets.join(&*filename), 4 * 1024 * 1024, false)?;
+        atomic_write(&chrome.join(&*filename), |out| out.write_all(&content))
     };
     copy().map_err(|error| format!("Could not copy custom CSS to folder: {error}"))?;
     Ok(format!("Custom CSS: {filename} has been enabled"))
@@ -112,7 +112,8 @@ pub fn disable(chrome: &Path, name: &str) -> Result<String, String> {
 
 pub fn set_font_size(chrome: &Path, name: &str, size: i32) -> Result<String, String> {
     let path = chrome.join(&*filename(name)?);
-    let content = fs::read(&path).map_err(|_| "Could not set font size: file not found")?;
+    let content = read_regular_file_bounded(&path, 4 * 1024 * 1024, false)
+        .map_err(|_| "Could not set font size: file not found")?;
     atomic_write(&path, |out| {
         const PROPERTY: &[u8] = b"--pywalfox-font-size:";
         for line in content.split_inclusive(|&byte| byte == b'\n') {

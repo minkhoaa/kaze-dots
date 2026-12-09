@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kaze_core::core::log::Logger;
-use kaze_core::util::file_utils::expand_xdg_base_dir;
+use kaze_core::util::file_utils::{expand_xdg_base_dir, read_regular_file_bounded};
 
 use super::kde_color_scheme::write_atomic;
 
@@ -151,7 +151,8 @@ pub fn sync_gtk_extensions(gtk_dir: &Path, mut file_names: Vec<String>) -> bool 
         let _ = writeln!(desired, "@import url(\"{GTK_EXTENSION_DIR}/{name}\");");
     }
     let index = gtk_dir.join(GTK_EXTENSION_INDEX_FILE);
-    if !fs::read(&index).is_ok_and(|current| current == desired.as_bytes())
+    if !read_regular_file_bounded(&index, 4 * 1024 * 1024, false)
+        .is_ok_and(|current| current == desired.as_bytes())
         && write_atomic(&index, desired.as_bytes(), None, false).is_err()
     {
         LOG.warn(format_args!(

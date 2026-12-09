@@ -917,3 +917,282 @@ fn string_utilities_and_write_file_reject_oversized_and_non_regular_targets() {
     );
     good(&res);
 }
+
+#[test]
+fn host_bindings_enforce_string_byte_budgets_and_sanitize_image_dims() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let widget_vm = LuauHost::new(
+        context(dir.path(), "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits::default(),
+        None,
+    )
+    .expect("widget vm");
+    let res = load(
+        &widget_vm,
+        r#"
+        local big = string.rep('x', 100 * 1024)
+        assert(not pcall(function() kaze.log(big) end))
+        assert(not pcall(function() kaze.notify('t', big) end))
+        assert(not pcall(function() kaze.copyToClipboard(string.rep('a', 2 * 1024 * 1024)) end))
+        local rows = {}
+        for i = 1, 20 do
+            rows[i] = { key = big, value = big }
+        end
+        assert(not pcall(function() widget.setTooltip(rows) end))
+        local subst = {}
+        for i = 1, 10 do
+            subst['k' .. tostring(i)] = big
+        end
+        assert(not pcall(function() kaze.tr('hello', subst) end))
+        widget.setImage('icon.png', false, 0/0, -5)
+    "#,
+    );
+    good(&res);
+    let image = res.patch.image.expect("image patch");
+    assert_eq!(image.width, 0.0);
+    assert_eq!(image.height, 0.0);
+
+    let launcher_vm = LuauHost::new(
+        context(
+            dir.path(),
+            "test/demo:launcher",
+            PluginEntryKind::LauncherProvider,
+        ),
+        ScriptSettings::new(),
+        LuauLimits::default(),
+        None,
+    )
+    .expect("launcher vm");
+    let res = load(
+        &launcher_vm,
+        r#"
+        local big = string.rep('a', 64 * 1024)
+        local rows = {}
+        for i = 1, 100 do
+            rows[i] = { id = tostring(i), title = big }
+        end
+        assert(not pcall(function() launcher.setResults('q', rows) end))
+        launcher.setResults('q', { { id = '1', title = 'ok' } })
+    "#,
+    );
+    good(&res);
+    assert_eq!(
+        res.patch.launcher_results.expect("results").results.len(),
+        1
+    );
+
+    let store = PluginStateStore::default();
+    let payload = "v".repeat(2 * 1024 * 1024);
+    for i in 0..3 {
+        store
+            .try_set("mem/plugin", &format!("k{i}"), json!(payload))
+            .expect("within 8MiB");
+    }
+    store
+        .try_set("mem/plugin", "k0", json!(payload))
+        .expect("overwrite reuses budget");
+    assert!(store.try_set("mem/plugin", "k4", json!(payload)).is_err());
+    assert!(store.try_set("mem/plugin", "k5", json!(payload)).is_err());
+}
+
+#[test]
+fn pcall_cannot_bypass_interrupt_budget_and_rollback_handles_async_and_http_stop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("note.txt"), "hello").expect("note");
+
+    let budget_vm = LuauHost::new(
+        context(dir.path(), "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits {
+            interrupts: 64,
+            ..LuauLimits::default()
+        },
+        None,
+    )
+    .expect("budget vm");
+    good(&load(
+        &budget_vm,
+        r#"
+        function sneeky()
+            pcall(function() while true do end end)
+            widget.setText('escaped')
+        end
+    "#,
+    ));
+    let timed = call(&budget_vm, "sneeky");
+    assert!(timed.timed_out && timed.patch.is_empty());
+
+    let mut cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    cx.api.io = Some(ScriptIoPool::new(1, 4).expect("IO"));
+    let pool = ScriptRuntimePool::new(1, 8).expect("pool");
+    let (rt, wake) = runtime(&pool, cx);
+    rt.load_source(
+        r#"
+        local stream = nil
+        function setup()
+            stream = kaze.httpStream(
+                { url = 'https:\x2f\x2fexample.com' },
+                function(line) widget.setText('line:' .. line) end,
+                function() end
+            )
+        end
+        function failStop()
+            stream.stop()
+            error('abort stop')
+        end
+        function failAsyncRead()
+            kaze.readFileAsync('note.txt', function()
+                widget.setText('leaked-read')
+            end)
+            error('abort read')
+        end
+        function watchOverflow()
+            for i = 1, 260 do
+                kaze.state.watch('k', function() end)
+            end
+        end
+        function ping()
+            widget.setText('alive')
+        end
+    "#
+        .into(),
+        "=edge".into(),
+        ScriptSettings::new(),
+    )
+    .expect("load");
+    let loaded = receive(&rt, &wake, |r| r.callback_name == "=edge");
+    good(&loaded);
+
+    rt.call(
+        "setup",
+        Vec::new(),
+        ScriptSnapshot::default(),
+        ScriptCallOptions::default(),
+    )
+    .expect("setup");
+    let setup_res = receive(&rt, &wake, |r| r.callback_name == "setup");
+    good(&setup_res);
+    let line_key = setup_res
+        .side_effects
+        .iter()
+        .find_map(|effect| match effect {
+            ScriptSideEffect::HttpStream { on_line, .. } => Some(*on_line),
+            _ => None,
+        })
+        .expect("httpStream effect");
+
+    rt.call(
+        "failStop",
+        Vec::new(),
+        ScriptSnapshot::default(),
+        ScriptCallOptions::default(),
+    )
+    .expect("failStop");
+    assert!(!receive(&rt, &wake, |r| r.callback_name == "failStop").is_ok());
+
+    rt.complete(
+        setup_res.host_id,
+        line_key,
+        vec![json!("still-open")],
+        false,
+    )
+    .expect("deliver line");
+    let line_res = receive(&rt, &wake, |r| r.patch.text.is_some());
+    good(&line_res);
+    assert_eq!(line_res.patch.text.as_deref(), Some("line:still-open"));
+
+    rt.call(
+        "failAsyncRead",
+        Vec::new(),
+        ScriptSnapshot::default(),
+        ScriptCallOptions::default(),
+    )
+    .expect("failAsyncRead");
+    assert!(!receive(&rt, &wake, |r| r.callback_name == "failAsyncRead").is_ok());
+
+    rt.call(
+        "watchOverflow",
+        Vec::new(),
+        ScriptSnapshot::default(),
+        ScriptCallOptions::default(),
+    )
+    .expect("watchOverflow");
+    let overflow = receive(&rt, &wake, |r| r.callback_name == "watchOverflow");
+    assert!(!overflow.is_ok());
+
+    std::thread::sleep(Duration::from_millis(50));
+    rt.call(
+        "ping",
+        Vec::new(),
+        ScriptSnapshot::default(),
+        ScriptCallOptions::default(),
+    )
+    .expect("ping");
+    let ping = receive(&rt, &wake, |r| r.callback_name == "ping");
+    good(&ping);
+    assert_eq!(ping.patch.text.as_deref(), Some("alive"));
+}
+
+#[test]
+fn git_export_disables_symlinks_when_materializing_plugin_source() {
+    use kaze_scripting::{
+        plugin_catalog::{discover_catalog, CatalogAccess},
+        plugin_manager::materialize,
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let remote = tmp.path().join("remote");
+    fs::create_dir_all(remote.join("demo")).expect("remote worktree");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&remote)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(
+        remote.join("catalog.toml"),
+        "[[plugin]]\nid='test/demo'\nname='Demo'\nplugin_api=60\nversion='1.2.3'\n",
+    )
+    .expect("catalog");
+    fs::write(remote.join("demo/plugin.toml"), META).expect("manifest");
+    std::os::unix::fs::symlink("/etc/passwd", remote.join("demo/escape.luau")).expect("symlink");
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-qm",
+        "symlink-fixture",
+    ]);
+    let source = PluginSourceConfig {
+        kind: PluginSourceKind::Git,
+        name: "symfix".into(),
+        location: remote.to_string_lossy().into_owned(),
+        enabled: true,
+    };
+    let paths = PluginPaths {
+        state: tmp.path().join("state"),
+        local: tmp.path().join("local"),
+    };
+    let catalog = discover_catalog(&paths, &source, CatalogAccess::Network).expect("discover");
+    materialize(&paths, &source, &catalog.entries[0]).expect("materialize");
+    let exported = paths
+        .git_materialized_root(&source.name)
+        .expect("root")
+        .join("demo/escape.luau");
+    let meta = fs::symlink_metadata(&exported).expect("exported file");
+    assert!(!meta.is_symlink(), "git checkout must not create symlinks");
+}

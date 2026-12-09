@@ -337,6 +337,7 @@ impl IpcService {
             }
             result => result?,
         };
+        let mut bound_identity = None;
         let listener_result: io::Result<Listener> = (|| {
             let before = fs::symlink_metadata(&path)?;
             if !before.file_type().is_socket() {
@@ -345,6 +346,7 @@ impl IpcService {
                     "bound path is not a socket",
                 ));
             }
+            bound_identity = Some((before.dev(), before.ino()));
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             let metadata = fs::symlink_metadata(&path)?;
             if !metadata.file_type().is_socket()
@@ -365,8 +367,8 @@ impl IpcService {
         let listener = match listener_result {
             Ok(listener) => listener,
             Err(error) => {
-                if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_socket()) {
-                    let _ = fs::remove_file(&path);
+                if let Some(identity) = bound_identity {
+                    remove_bound_socket_if_matches(&path, identity);
                 }
                 return Err(error);
             }
@@ -690,6 +692,14 @@ impl IpcService {
             };
             self.advance_connection(fd, connection, 0);
         }
+    }
+}
+
+fn remove_bound_socket_if_matches(path: &Path, expected: (u64, u64)) {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected)
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -1130,6 +1140,30 @@ mod tests {
             service.execute(&framed),
             format!("copied:safe{HOOK_DEPTH_SEPARATOR}status\n")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_error_cleanup_preserves_replacement_socket_identity() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let first = UnixListener::bind(&path)?;
+        let first_meta = fs::symlink_metadata(&path)?;
+        let first_id = (first_meta.dev(), first_meta.ino());
+        fs::remove_file(&path)?;
+        drop(first);
+
+        let replacement = UnixListener::bind(&path)?;
+        let replacement_meta = fs::symlink_metadata(&path)?;
+        let replacement_id = (replacement_meta.dev(), replacement_meta.ino());
+        assert_ne!(first_id, replacement_id);
+
+        remove_bound_socket_if_matches(&path, first_id);
+        assert!(path.exists());
+
+        remove_bound_socket_if_matches(&path, replacement_id);
+        assert!(!path.exists());
+        drop(replacement);
         Ok(())
     }
 }

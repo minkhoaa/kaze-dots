@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
@@ -8,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::language_tag::{catalog_language_candidates, is_rtl_language, normalize_language_tag};
 use crate::core::log::Logger;
+use crate::util::file_utils::read_regular_file_bounded;
 
 pub type Catalog = HashMap<String, String>;
 
@@ -188,11 +187,11 @@ fn resolve_requested_language(preferred: &str) -> String {
 
 fn load_catalog(root: &Path, lang: &str) -> Option<Catalog> {
     let path = root.join(format!("translations/{lang}.json"));
-    let file = BufReader::new(File::open(&path).ok()?);
-    match serde_json::from_reader(file) {
+    let bytes = read_regular_file_bounded(&path, 4 * 1024 * 1024, false).ok()?;
+    match serde_json::from_slice(&bytes) {
         Ok(Value::Object(value)) => {
             let mut catalog = Catalog::new();
-            flatten(value, "", &mut catalog);
+            flatten(value, "", &mut catalog, 0);
             Some(catalog)
         }
         Ok(_) => {
@@ -209,7 +208,10 @@ fn load_catalog(root: &Path, lang: &str) -> Option<Catalog> {
     }
 }
 
-fn flatten(object: Map<String, Value>, prefix: &str, catalog: &mut Catalog) {
+fn flatten(object: Map<String, Value>, prefix: &str, catalog: &mut Catalog, depth: usize) {
+    if depth >= 64 {
+        return;
+    }
     for (key, value) in object {
         let path = if prefix.is_empty() {
             key
@@ -217,7 +219,7 @@ fn flatten(object: Map<String, Value>, prefix: &str, catalog: &mut Catalog) {
             format!("{prefix}.{key}")
         };
         match value {
-            Value::Object(value) => flatten(value, &path, catalog),
+            Value::Object(value) => flatten(value, &path, catalog, depth + 1),
             Value::String(value) => {
                 catalog.insert(path, value);
             }
@@ -287,5 +289,17 @@ mod tests {
             detect_system_language(|key| (key == "LC_MESSAGES").then(|| "sr_RS@latin".into())),
             "sr-RS"
         );
+    }
+
+    #[test]
+    fn load_catalog_rejects_fifo_without_blocking() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let translations = root.path().join("translations");
+        fs::create_dir(&translations)?;
+        let fifo = translations.join("en.json");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(load_catalog(root.path(), "en").is_none());
+        Ok(())
     }
 }

@@ -199,12 +199,20 @@ pub fn ensure_contrast(
 }
 
 pub fn ratio_of_ys(y1: f64, y2: f64) -> f64 {
+    if !y1.is_finite() || !y2.is_finite() {
+        return 1.0;
+    }
+    let y1 = y1.max(0.0);
+    let y2 = y2.max(0.0);
     let lighter = y1.max(y2);
     let darker = y1.min(y2);
     (lighter + 5.0) / (darker + 5.0)
 }
 
 pub fn ratio_of_tones(tone_a: f64, tone_b: f64) -> f64 {
+    if !tone_a.is_finite() || !tone_b.is_finite() {
+        return 1.0;
+    }
     let ta = tone_a.clamp(0.0, 100.0);
     let tb = tone_b.clamp(0.0, 100.0);
     ratio_of_ys(y_from_lstar(ta), y_from_lstar(tb))
@@ -279,5 +287,9 @@ mod tests {
         let bg = Color::new(110, 110, 110);
         assert_eq!(ensure_contrast(fg, bg, f64::NAN, 0), fg);
         assert_eq!(ensure_contrast(fg, bg, f64::INFINITY, 0), fg);
+        assert_eq!(ratio_of_ys(-5.0, -5.0), 1.0);
+        assert_eq!(ratio_of_ys(f64::NAN, 50.0), 1.0);
+        assert_eq!(ratio_of_tones(f64::NAN, 50.0), 1.0);
+        assert_eq!(ratio_of_tones(f64::INFINITY, 50.0), 1.0);
     }
 }
