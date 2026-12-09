@@ -322,8 +322,10 @@ impl ShellGuiState {
     }
 
     pub(super) fn handle_panel_input(&mut self, event: &InputEvent) -> Option<bool> {
-        if self.locked
-            || self.rendered_panel.is_none()
+        if self.locked {
+            return Some(false);
+        }
+        if self.rendered_panel.is_none()
             || self.rendered_panel.as_ref() != self.panel_manager.active()
         {
             return None;
@@ -530,6 +532,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_control_action(&mut self, id: &str) -> Option<ControlCenterAction> {
+        if self.locked {
+            return None;
+        }
         if id == "timer-dnd-toggle" {
             self.cc_timer_dnd = !self.cc_timer_dnd;
             self.mark_panel_dirty();
@@ -1610,6 +1615,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_launcher_action(&mut self, id: &str) -> Option<LauncherAction> {
+        if self.locked {
+            return None;
+        }
         if id == "ctx:close" {
             self.launcher_context_menu_index = None;
             self.dirty = true;
@@ -1634,8 +1642,7 @@ impl ShellGuiState {
                             if entry.actions.iter().any(|a| a.id == action_id) {
                                 let _ = spawn_desktop_entry(&entry, action_id);
                                 self.launcher_context_menu_index = None;
-                                self.panel_manager.close();
-                                self.dirty = true;
+                                self.close_active_panel_with_cleanup();
                                 return None;
                             }
                         }
@@ -1863,6 +1870,9 @@ impl ShellGuiState {
         event: &InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> Option<ClipboardAction> {
+        if self.locked {
+            return None;
+        }
         self.clipboard_cursor = self.clipboard_cursor.min(self.clipboard_query.len());
         while self.clipboard_cursor > 0
             && !self.clipboard_query.is_char_boundary(self.clipboard_cursor)
@@ -2328,6 +2338,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_clipboard_action(&mut self, id: &str) -> Option<ClipboardAction> {
+        if self.locked {
+            return None;
+        }
         let resolve_index = |raw: Option<usize>, this: &Self| -> Option<usize> {
             match raw {
                 Some(filtered_pos) => this.clipboard_indices().get(filtered_pos).copied(),
@@ -2543,6 +2556,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_wallpaper_action(&mut self, id: &str) -> Option<WallpaperPanelAction> {
+        if self.locked {
+            return None;
+        }
         match id {
             "menu-close" => {
                 self.wallpaper_monitor_menu_open = false;
@@ -2818,6 +2834,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn activate_session_entry_at(&mut self, index: usize) -> bool {
+        if self.locked {
+            return false;
+        }
         let session = SessionParity::from_config(&self.settings.config);
         let Some(entry) = session.entries.get(index) else {
             return false;
@@ -2862,6 +2881,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_session_action(&mut self, id: &str) -> bool {
+        if self.locked {
+            return false;
+        }
         if id == "confirm-cancel" {
             self.session_countdown = None;
             self.session_pending_entry = None;
@@ -2876,20 +2898,7 @@ impl ShellGuiState {
     }
 
     pub(super) fn shift_calendar(&mut self, delta: i32) {
-        let month = i32::from(self.calendar.month.clamp(1, 12)) - 1 + delta;
-        self.calendar.year = self.calendar.year.saturating_add(month.div_euclid(12));
-        self.calendar.month = (month.rem_euclid(12) + 1) as u8;
-        let max_day = match self.calendar.month {
-            2 if self.calendar.year % 4 == 0
-                && (self.calendar.year % 100 != 0 || self.calendar.year % 400 == 0) =>
-            {
-                29
-            }
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-        self.calendar.selected_day = self.calendar.selected_day.clamp(1, max_day);
+        self.calendar.shift_month(delta);
     }
 
     pub(super) fn populate_setup_file_dialog(&mut self, dir: &Path) {
@@ -2962,6 +2971,9 @@ impl ShellGuiState {
         event: &InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> bool {
+        if self.locked {
+            return false;
+        }
         let now_ms = self.motion_elapsed_ms();
         match event {
             InputEvent::Move(position) => {
@@ -2989,7 +3001,7 @@ impl ShellGuiState {
                 }
                 return false;
             }
-            InputEvent::Release { .. } => {
+            InputEvent::Release { .. } | InputEvent::Leave => {
                 let mut released = false;
                 if self.settings_scrollbar_drag.release(true) {
                     released = true;
@@ -3200,6 +3212,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_settings_press(&mut self, hit: HitRegion, position: Point) -> bool {
+        if self.locked {
+            return false;
+        }
         let id = hit.id.as_str();
         let now_ms = self.motion_elapsed_ms();
         if id == "header-drag" {
@@ -4160,5 +4175,126 @@ mod cycle5c_tests {
         assert!(state.dirty_surfaces.contains("kaze-bar"));
         let expired = state.expire_notifications(Instant::now() + Duration::from_secs(5));
         assert!(expired.contains(&9903));
+    }
+
+    #[test]
+    fn locked_panel_input_blocks_surface_fallthrough_and_parity_handlers() {
+        let mut state = ShellGuiState::new();
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.rendered_panel = Some(PanelId::ControlCenter);
+        let hit_rect = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 120.0,
+            height: 36.0,
+        };
+        state.last_panel_hits = vec![HitRegion {
+            id: "shortcut:settings".to_owned(),
+            rect: hit_rect,
+        }];
+        state.locked = true;
+
+        let click = Point { x: 20.0, y: 20.0 };
+        assert!(!state.handle_input(
+            "kaze-panel",
+            InputEvent::Press {
+                position: click,
+                button: 1,
+            },
+        ));
+        assert!(!state.handle_input(
+            "kaze-panel",
+            InputEvent::Release {
+                position: click,
+                button: 1,
+            },
+        ));
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+
+        state.cc_timer_dnd = false;
+        assert!(state.parity_control_action("timer-dnd-toggle").is_none());
+        assert!(!state.cc_timer_dnd);
+
+        state.launcher_context_menu_index = Some(0);
+        assert!(state.parity_launcher_action("ctx:close").is_none());
+        assert_eq!(state.launcher_context_menu_index, Some(0));
+
+        state.clipboard_query = "secret".to_owned();
+        state.clipboard_cursor = 6;
+        assert!(state
+            .parity_clipboard_input(
+                &InputEvent::KeyPress {
+                    key: "u".to_owned(),
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                },
+                None,
+            )
+            .is_none());
+        assert_eq!(state.clipboard_query, "secret");
+
+        state.clipboard.entries = vec![ClipboardEntry {
+            text: "keep".to_owned(),
+            pinned: false,
+        }];
+        assert!(state.parity_clipboard_action("clear-confirm").is_none());
+        assert_eq!(state.clipboard.entries.len(), 1);
+
+        assert!(state.parity_wallpaper_action("monitor").is_none());
+        assert!(!state.wallpaper_monitor_menu_open);
+
+        state.session_runner = |_| Ok(());
+        assert!(!state.activate_session_entry_at(0));
+        assert!(!state.parity_session_action("action:0"));
+        assert!(state.session_countdown.is_none());
+
+        assert!(!state.parity_settings_input(
+            &InputEvent::KeyPress {
+                key: "o".to_owned(),
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            },
+            None,
+        ));
+        assert!(!state.settings_overridden_only);
+        assert!(!state.parity_settings_press(
+            HitRegion {
+                id: "menu".to_owned(),
+                rect: hit_rect,
+            },
+            click,
+        ));
+        assert!(!state.settings_menu_open);
+    }
+
+    #[test]
+    fn shift_calendar_delegates_effective_year_and_extreme_deltas() {
+        let mut state = ShellGuiState::new();
+        state.calendar = CalendarPanel::default();
+        state.shift_calendar(-1);
+        assert_eq!((state.calendar.year, state.calendar.month), (2024, 12));
+
+        state.shift_calendar(i32::MAX);
+        assert!(state.calendar.year <= 999_999);
+        assert!((1..=12).contains(&state.calendar.month));
+
+        state.shift_calendar(i32::MIN);
+        assert!(state.calendar.year >= -999_999);
+        assert!((1..=12).contains(&state.calendar.month));
+    }
+
+    #[test]
+    fn parity_settings_leave_releases_scrollbar_drags() {
+        let mut state = ShellGuiState::new();
+        state.settings_scrollbar_drag.active_id = Some("settings-scrollbar".to_owned());
+        state.settings_sidebar_drag.active_id = Some("sidebar-scroll".to_owned());
+
+        assert!(state.parity_settings_input(&InputEvent::Leave, None));
+        assert!(state.settings_scrollbar_drag.active_id.is_none());
+        assert!(state.settings_sidebar_drag.active_id.is_none());
     }
 }

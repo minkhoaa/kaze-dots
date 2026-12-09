@@ -251,14 +251,14 @@ impl DesktopWidgetsHost {
                 x: if card.rect.x.is_finite() {
                     card.rect
                         .x
-                        .clamp(bounds.x, (bounds.width - card_w).max(0.0))
+                        .clamp(bounds.x, (bounds.x + bounds.width - card_w).max(bounds.x))
                 } else {
                     bounds.x
                 },
                 y: if card.rect.y.is_finite() {
                     card.rect
                         .y
-                        .clamp(bounds.y, (bounds.height - card_h).max(0.0))
+                        .clamp(bounds.y, (bounds.y + bounds.height - card_h).max(bounds.y))
                 } else {
                     bounds.y
                 },

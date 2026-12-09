@@ -263,13 +263,24 @@ impl SettingsWindow {
             if changed {
                 self.scroll = 0;
                 self.pressed_target = None;
+                self.cancel_scrollbar_drag();
             }
             if handled {
                 return None;
             }
         }
+        let finite_bounds = bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && bounds.width > 0.0
+            && bounds.height > 0.0;
         let entries_len = self.visible_entries().len();
-        let side = 180.0_f32.min(bounds.width);
+        let side = if finite_bounds {
+            180.0_f32.min(bounds.width)
+        } else {
+            0.0
+        };
         let list_viewport = Rect {
             x: bounds.x + side + 16.0,
             y: bounds.y + 56.0,
@@ -282,7 +293,7 @@ impl SettingsWindow {
         let (position, press_event, release_event) = match event {
             InputEvent::Move(point) => {
                 if self.scrollbar_dragging {
-                    if point.y.is_finite() && bounds.y.is_finite() && bounds.height.is_finite() {
+                    if point.y.is_finite() && finite_bounds {
                         if let Some(geom) = self.scrollbar.track_and_thumb_rects(
                             list_viewport,
                             content_extent,
@@ -309,7 +320,7 @@ impl SettingsWindow {
             }
             InputEvent::Press { position, button } => {
                 let left = button == 1 || button == 0x110;
-                if left {
+                if left && finite_bounds {
                     if let Some(geom) = self.scrollbar.track_and_thumb_rects(
                         list_viewport,
                         content_extent,
@@ -348,6 +359,8 @@ impl SettingsWindow {
                         height: 30.0,
                     };
                     self.search_focused = search_rect.contains(position);
+                } else if left {
+                    self.search_focused = false;
                 }
                 (position, left, false)
             }
@@ -361,6 +374,9 @@ impl SettingsWindow {
                 (position, false, true)
             }
             InputEvent::Scroll { dy, .. } => {
+                if !dy.is_finite() {
+                    return None;
+                }
                 if dy < 0.0 {
                     self.scroll = self.scroll.saturating_add(1).min(max_scroll);
                 } else if dy > 0.0 {
@@ -1271,6 +1287,49 @@ mod tests {
                 modifiers: kaze_ui::input::Modifiers::default(),
             },
             b,
+        );
+        assert!(!settings.scrollbar_dragging);
+
+        settings.search_focused = true;
+        settings.scrollbar_dragging = true;
+        settings.handle_pointer(
+            InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("bar".to_owned())),
+            b,
+        );
+        assert!(!settings.scrollbar_dragging);
+        assert_eq!(settings.query(), "bar");
+
+        settings.set_query("");
+        settings.scroll = 1;
+        settings.handle_pointer(
+            InputEvent::Scroll {
+                dx: 0.0,
+                dy: f32::INFINITY,
+                position: Point { x: 400.0, y: 200.0 },
+            },
+            b,
+        );
+        settings.handle_pointer(
+            InputEvent::Scroll {
+                dx: 0.0,
+                dy: f32::NEG_INFINITY,
+                position: Point { x: 400.0, y: 200.0 },
+            },
+            b,
+        );
+        assert_eq!(settings.scroll, 1);
+
+        settings.scrollbar_dragging = false;
+        settings.handle_pointer(
+            InputEvent::Press {
+                position: Point { x: 200.0, y: 70.0 },
+                button: 1,
+            },
+            Rect {
+                width: f32::NAN,
+                height: f32::NAN,
+                ..b
+            },
         );
         assert!(!settings.scrollbar_dragging);
 

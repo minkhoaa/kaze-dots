@@ -504,10 +504,11 @@ impl UiRoot {
                         || key == "ArrowLeft"
                         || key == "Left") =>
             {
+                let cur = (*active).min(items.len() - 1);
                 *active = if key.ends_with("Right") {
-                    (*active + 1) % items.len()
+                    (cur + 1) % items.len()
                 } else {
-                    active.saturating_sub(1)
+                    cur.saturating_sub(1)
                 };
                 action = Some("change");
             }
@@ -528,17 +529,18 @@ impl UiRoot {
                 };
                 match key {
                     "Escape" => *open = false,
-                    "ArrowDown" | "Down" | "ArrowUp" | "Up" if *open => {
-                        let direction = if key.ends_with("Down") {
-                            1isize
-                        } else {
-                            -1isize
-                        };
-                        let mut index = *selected as isize;
-                        for _ in 0..items.len() {
-                            index = (index + direction).rem_euclid(items.len().max(1) as isize);
-                            if eligible(index as usize) {
-                                *selected = index as usize;
+                    "ArrowDown" | "Down" | "ArrowUp" | "Up" if *open && !items.is_empty() => {
+                        let down = key.ends_with("Down");
+                        let len = items.len();
+                        let mut index = (*selected).min(len - 1);
+                        for _ in 0..len {
+                            index = if down {
+                                (index + 1) % len
+                            } else {
+                                index.checked_sub(1).unwrap_or(len - 1)
+                            };
+                            if eligible(index) {
+                                *selected = index;
                                 break;
                             }
                         }
@@ -870,5 +872,90 @@ mod password_widget_tests {
             assert_eq!(w.caret, 2);
             assert!(matches!(&w.kind, WidgetKind::TextInput(v) if v == "ac"));
         }
+    }
+
+    #[test]
+    fn tabs_and_context_menu_clamp_oob_indices_without_overflow() {
+        use crate::widget::{MenuItem, MenuItemKind, Widget};
+
+        let mut root = UiRoot::new();
+        let tabs_id = root.insert(Widget::new(WidgetKind::Tabs {
+            items: vec!["One".to_owned(), "Two".to_owned(), "Three".to_owned()],
+            active: usize::MAX,
+        }));
+        root.set_rect(
+            tabs_id,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 30.0,
+            },
+        );
+        root.focus.set_order(vec![tabs_id.0]);
+        root.focus.focus(tabs_id.0);
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "ArrowRight".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        assert!(matches!(
+            root.widget(tabs_id).map(|w| &w.kind),
+            Some(WidgetKind::Tabs { active: 0, .. })
+        ));
+        if let Some(WidgetKind::Tabs { active, .. }) =
+            root.widgets.get_mut(&tabs_id).map(|w| &mut w.kind)
+        {
+            *active = usize::MAX;
+        }
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "ArrowLeft".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        assert!(matches!(
+            root.widget(tabs_id).map(|w| &w.kind),
+            Some(WidgetKind::Tabs { active: 1, .. })
+        ));
+
+        let menu_id = root.insert(Widget::new(WidgetKind::ContextMenu {
+            items: vec![
+                MenuItem {
+                    label: "A".to_owned(),
+                    kind: MenuItemKind::Action,
+                },
+                MenuItem {
+                    label: "B".to_owned(),
+                    kind: MenuItemKind::Action,
+                },
+                MenuItem {
+                    label: "C".to_owned(),
+                    kind: MenuItemKind::Action,
+                },
+            ],
+            selected: isize::MAX as usize,
+            open: true,
+        }));
+        root.focus.set_order(vec![menu_id.0]);
+        root.focus.focus(menu_id.0);
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "ArrowDown".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        assert!(matches!(
+            root.widget(menu_id).map(|w| &w.kind),
+            Some(WidgetKind::ContextMenu { selected: 0, .. })
+        ));
+        if let Some(WidgetKind::ContextMenu { selected, .. }) =
+            root.widgets.get_mut(&menu_id).map(|w| &mut w.kind)
+        {
+            *selected = usize::MAX;
+        }
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "ArrowUp".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        assert!(matches!(
+            root.widget(menu_id).map(|w| &w.kind),
+            Some(WidgetKind::ContextMenu { selected: 1, .. })
+        ));
     }
 }

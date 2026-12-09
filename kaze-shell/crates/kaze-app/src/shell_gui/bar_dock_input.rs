@@ -344,7 +344,13 @@ impl ShellGuiState {
                         page,
                         Some(screen_anchor),
                     );
-                    self.cleanup_departing_panel_state(prev_panel.as_ref());
+                    if prev_panel.is_some() && self.panel_manager.active().is_none() {
+                        self.cleanup_closed_panel_state();
+                    } else {
+                        self.cleanup_departing_panel_state(prev_panel.as_ref());
+                    }
+                    self.sync_panel_lifecycle(prev_panel.as_ref());
+                    self.cancel_polkit_if_inactive();
                     self.mark_panel_dirty();
                     return;
                 }
@@ -367,7 +373,13 @@ impl ShellGuiState {
                     .then_some(args.as_str());
                     let prev_panel = self.panel_manager.active().cloned();
                     self.open_or_toggle_panel(toggle, target, page, Some(screen_anchor));
-                    self.cleanup_departing_panel_state(prev_panel.as_ref());
+                    if prev_panel.is_some() && self.panel_manager.active().is_none() {
+                        self.cleanup_closed_panel_state();
+                    } else {
+                        self.cleanup_departing_panel_state(prev_panel.as_ref());
+                    }
+                    self.sync_panel_lifecycle(prev_panel.as_ref());
+                    self.cancel_polkit_if_inactive();
                     self.mark_panel_dirty();
                     return;
                 }
@@ -412,13 +424,10 @@ impl ShellGuiState {
                             self.launcher.prompt_title.as_deref(),
                         ));
                 if same_active_dmenu {
-                    self.dmenu_finished = Some(None);
-                    self.active_dmenu_source_command = None;
                     self.last_bar_exec_command = None;
                     self.last_bar_exec_anchor = None;
                     self.suppress_bar_exec_dmenu_until = None;
-                    self.panel_manager.close();
-                    self.mark_panel_dirty();
+                    self.close_active_panel_with_cleanup();
                     return;
                 }
                 let rapid_repeat = !self.dmenu_active
@@ -438,10 +447,7 @@ impl ShellGuiState {
                     return;
                 }
                 if self.dmenu_active {
-                    self.dmenu_finished = Some(None);
-                    self.active_dmenu_source_command = None;
-                    self.panel_manager.close();
-                    self.mark_panel_dirty();
+                    self.close_active_panel_with_cleanup();
                     self.last_bar_exec_anchor =
                         Some((screen_anchor.0, screen_anchor.1, Instant::now()));
                     self.last_bar_exec_command = Some((command.clone(), Instant::now()));
@@ -1138,6 +1144,28 @@ mod cycle5c_tests {
         assert!(state.settings_scrollbar_drag.active_id.is_none());
         assert!(!state.settings_menu_open);
         assert!(state.settings_text_input.is_none());
+
+        state.launcher_context_menu_index = Some(0);
+        state.launcher_drag_source = Some(1);
+        state.apply_bar_widget_action(
+            &bar_cfg,
+            None,
+            "launcher",
+            WidgetAction::Ipc {
+                verb: "panel-toggle".to_owned(),
+                args: "launcher".to_owned(),
+            },
+            (12.0, 12.0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+        );
+        assert!(state.panel_manager.active().is_none());
+        assert!(state.launcher_context_menu_index.is_none());
+        assert!(state.launcher_drag_source.is_none());
     }
 
     #[test]
