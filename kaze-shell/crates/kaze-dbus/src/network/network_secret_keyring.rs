@@ -116,7 +116,7 @@ impl NetworkSecretKeyring {
                     if returned == session && !data.is_empty() {
                         secrets.insert(key.clone(), SecureBuffer::from_bytes(&data));
                     }
-                    data.fill(0);
+                    SecureBuffer::zeroize_vec(&mut data);
                 }
             }
             Ok(secrets)
@@ -281,8 +281,11 @@ pub(crate) async fn remember(
         let Ok(flags) = value.parse::<u32>() else {
             continue;
         };
-        let secret = secrets.remove(key);
+        let mut secret = secrets.remove(key);
         apply(keyring, uuid, label, VPN, key, flags, secret.as_deref()).await;
+        if let Some(secret) = secret.as_mut() {
+            SecureBuffer::zeroize_string(secret);
+        }
     }
 }
 

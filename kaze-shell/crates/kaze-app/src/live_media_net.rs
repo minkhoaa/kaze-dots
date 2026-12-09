@@ -367,26 +367,18 @@ fn emit(sender: &Sender<LiveMediaNetEvent>, wake: Option<&Arc<OwnedFd>>, event: 
     }
 }
 
+const MPRIS_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_MPRIS_PLAYERS: usize = 64;
+const MAX_PENDING_PROMPTS: usize = 32;
+
 fn decode_file_art_url(url: &str) -> Option<String> {
-    let raw = url.strip_prefix("file://")?;
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    out.push(byte);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+    if !url.starts_with("file://") {
+        return None;
     }
-    let path = String::from_utf8(out).ok()?;
-    std::path::Path::new(&path).is_file().then_some(path)
+    let path = kaze_dbus::mpris::mpris_art::local_art_path(url)?;
+    path.is_file()
+        .then(|| path.to_str().map(str::to_owned))
+        .flatten()
 }
 
 fn bt_device_glyph(icon: &str) -> String {
@@ -407,12 +399,18 @@ async fn refresh_mpris(
     preferred: Option<&str>,
     snapshot: &mut LiveMediaNetSnapshot,
 ) -> Option<String> {
-    let names = mpris.players().await.unwrap_or_default();
+    let mut names = tokio::time::timeout(MPRIS_RPC_TIMEOUT, mpris.players())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    names.truncate(MAX_MPRIS_PLAYERS);
     snapshot.media_players = names.clone();
     let mut states: Vec<PlayerState> = Vec::with_capacity(names.len());
     for name in &names {
         if let Some(player) = mpris.player(name) {
-            if let Ok(state) = player.snapshot().await {
+            if let Ok(Ok(state)) = tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.snapshot()).await
+            {
                 states.push(state);
             }
         }
@@ -490,10 +488,15 @@ async fn refresh_network(
             "Connected".to_owned()
         };
         raw_aps.clear();
+        let mut active_wifi_device: Option<String> = None;
+        let mut first_wifi_device: Option<String> = None;
         let mut by_ssid: HashMap<String, AccessPoint> = HashMap::new();
         for ap in net.access_points {
-            if snapshot.wifi_device_path.is_none() {
-                snapshot.wifi_device_path = Some(ap.device.to_string());
+            if ap.active && active_wifi_device.is_none() {
+                active_wifi_device = Some(ap.device.to_string());
+            }
+            if first_wifi_device.is_none() {
+                first_wifi_device = Some(ap.device.to_string());
             }
             let ssid = ap.label();
             if ssid.trim().is_empty() {
@@ -509,6 +512,9 @@ async fn refresh_network(
             if replace {
                 by_ssid.insert(ssid, ap);
             }
+        }
+        if let Some(device) = active_wifi_device.or(first_wifi_device) {
+            snapshot.wifi_device_path = Some(device);
         }
         let saved_ssids = network.saved_wifi_ssids().await.unwrap_or_default();
         let mut aps: Vec<AccessPoint> = by_ssid.into_values().collect();
@@ -1034,7 +1040,11 @@ async fn run_async(
                                 .or_else(|| snapshot.media_players.first().cloned());
                             if let Some(name) = target {
                                 if let Some(player) = mpris.player(&name) {
-                                    let _ = player.control(control).await;
+                                    let _ = tokio::time::timeout(
+                                        MPRIS_RPC_TIMEOUT,
+                                        player.control(control),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1064,7 +1074,11 @@ async fn run_async(
                                         _ => None,
                                     };
                                     if let Some(c) = ctrl {
-                                        let _ = p.control(c).await;
+                                        let _ = tokio::time::timeout(
+                                            MPRIS_RPC_TIMEOUT,
+                                            p.control(c),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -1073,7 +1087,9 @@ async fn run_async(
                     LiveMediaNetCommand::MediaSeekUs(offset_us) => {
                         if let (Some(mpris), Some(name)) = (&mpris, active_player_name.as_deref()) {
                             if let Some(player) = mpris.player(name) {
-                                let _ = player.seek(offset_us).await;
+                                let _ =
+                                    tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.seek(offset_us))
+                                        .await;
                             }
                         }
                     }
@@ -1083,14 +1099,23 @@ async fn run_async(
                                 let mut used_set_pos = false;
                                 if let Some(tid) = snapshot.media_track_id.as_deref() {
                                     if let Ok(obj) = ObjectPath::try_from(tid) {
-                                        if player.set_position(&obj, target_us).await.is_ok() {
+                                        if matches!(
+                                            tokio::time::timeout(
+                                                MPRIS_RPC_TIMEOUT,
+                                                player.set_position(&obj, target_us),
+                                            )
+                                            .await,
+                                            Ok(Ok(()))
+                                        ) {
                                             used_set_pos = true;
                                         }
                                     }
                                 }
                                 if !used_set_pos {
-                                    let delta = target_us - snapshot.media_position_us;
-                                    let _ = player.seek(delta).await;
+                                    let delta = target_us.saturating_sub(snapshot.media_position_us);
+                                    let _ =
+                                        tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.seek(delta))
+                                            .await;
                                 }
                             }
                         }
@@ -1098,7 +1123,11 @@ async fn run_async(
                     LiveMediaNetCommand::MediaToggleShuffle => {
                         if let (Some(mpris), Some(name)) = (&mpris, active_player_name.as_deref()) {
                             if let Some(player) = mpris.player(name) {
-                                let _ = player.set_shuffle(!snapshot.media_shuffle).await;
+                                let _ = tokio::time::timeout(
+                                    MPRIS_RPC_TIMEOUT,
+                                    player.set_shuffle(!snapshot.media_shuffle),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1110,7 +1139,11 @@ async fn run_async(
                                     "Playlist" => LoopStatus::Track,
                                     _ => LoopStatus::None,
                                 };
-                                let _ = player.set_loop_status(next).await;
+                                let _ = tokio::time::timeout(
+                                    MPRIS_RPC_TIMEOUT,
+                                    player.set_loop_status(next),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1376,22 +1409,26 @@ async fn run_async(
                         accepted,
                         response,
                     } => {
-                        if let Some((pid, kind, tx)) = pending_bt_pair.take() {
-                            if pid == id {
+                        if pending_bt_pair
+                            .as_ref()
+                            .is_some_and(|(pid, _, _)| *pid == id)
+                        {
+                            if let Some((_, kind, tx)) = pending_bt_pair.take() {
                                 let reply = if !accepted {
                                     PairingResponse::Reject
                                 } else {
                                     match kind {
                                         PairingKind::PinCode => PairingResponse::Pin(response),
-                                        PairingKind::Passkey => PairingResponse::Passkey(
-                                            response.trim().parse::<u32>().unwrap_or(0),
-                                        ),
+                                        PairingKind::Passkey => match response.trim().parse::<u32>() {
+                                            Ok(passkey) if passkey <= 999_999 => {
+                                                PairingResponse::Passkey(passkey)
+                                            }
+                                            _ => PairingResponse::Reject,
+                                        },
                                         _ => PairingResponse::Accept,
                                     }
                                 };
                                 let _ = tx.send(reply);
-                            } else {
-                                let _ = tx.send(PairingResponse::Reject);
                             }
                         }
                     }
@@ -1494,6 +1531,7 @@ async fn run_async(
             }
             ev = mpris_rx.recv() => {
                 if ev.is_some() {
+                    while mpris_rx.try_recv().is_ok() {}
                     if let Some(mpris) = &mpris {
                         active_player_name = refresh_mpris(mpris, preferred_player.as_deref(), &mut snapshot).await;
                         sync_mpris_watchers(session.as_ref(), &snapshot.media_players, &mut mpris_watchers, &mpris_tx);
@@ -1510,6 +1548,11 @@ async fn run_async(
             req = async { match network_agent.as_mut() { Some((_, rx)) => rx.recv().await, None => std::future::pending().await } } => {
                 match req {
                     Some(req) => {
+                        pending_net_secrets.retain(|_, (entry, _)| !entry.response.is_closed());
+                        if pending_net_secrets.len() >= MAX_PENDING_PROMPTS {
+                            let _ = req.response.send(None);
+                            continue;
+                        }
                         secret_seq = secret_seq.wrapping_add(1);
                         let id = format!("secret:{secret_seq}");
                         let ssid = if !req.ssid.is_empty() {
@@ -1721,6 +1764,11 @@ async fn run_async(
             request = async { match authentication.as_mut() { Some((_, receiver)) => receiver.recv().await, None => std::future::pending().await } } => {
                 match request {
                     Some(request) => {
+                        pending.retain(|_, tx| !tx.is_closed());
+                        if pending.len() >= MAX_PENDING_PROMPTS {
+                            let _ = request.response.try_send(UserResponse::Cancel);
+                            continue;
+                        }
                         cookie_id = cookie_id.wrapping_add(1);
                         let cookie = cookie_id.to_string();
                         let identities = request.users.clone();
@@ -2536,6 +2584,139 @@ mod tests {
         );
 
         pk_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn decode_file_art_url_supports_localhost_and_rejects_nul() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let art = dir.path().join("cover art.png");
+        std::fs::write(&art, b"png")?;
+        let encoded = art.to_string_lossy().replace(' ', "%20");
+        assert_eq!(
+            decode_file_art_url(&format!("file://localhost{encoded}")).as_deref(),
+            art.to_str()
+        );
+        assert_eq!(decode_file_art_url(&format!("file://{encoded}%00")), None);
+        assert_eq!(decode_file_art_url("https://example.com/art.png"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_bluetooth_pairing_response_does_not_destroy_active_prompt(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use crate::live_runtime::BusRetryPolicy;
+        use kaze_dbus::zbus;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let mut bus_daemon = RestartablePrivateBus::new_stopped()?;
+        bus_daemon.start()?;
+        let agent_sender: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let agent_sender_task = Arc::clone(&agent_sender);
+        let bluez = bus_daemon.builder()?.name("org.bluez")?.build().await?;
+        let bluez_task_conn = bluez.clone();
+        let bluez_task = tokio::spawn(async move {
+            let stream = zbus::MessageStream::from(&bluez_task_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                match member.as_str() {
+                    "RegisterAgent" => {
+                        if let Some(sender) = msg.header().sender() {
+                            if let Ok(mut guard) = agent_sender_task.lock() {
+                                *guard = Some(sender.as_str().to_owned());
+                            }
+                        }
+                        let _ = bluez_task_conn.reply(&msg.header(), &()).await;
+                    }
+                    "RequestDefaultAgent" | "UnregisterAgent" => {
+                        let _ = bluez_task_conn.reply(&msg.header(), &()).await;
+                    }
+                    "GetManagedObjects" => {
+                        let objects: HashMap<
+                            zbus::zvariant::OwnedObjectPath,
+                            HashMap<String, kaze_dbus::Properties>,
+                        > = HashMap::new();
+                        let _ = bluez_task_conn.reply(&msg.header(), &objects).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let policy = BusRetryPolicy {
+            initial: Duration::from_millis(25),
+            max: Duration::from_millis(75),
+        };
+        let buses = SharedBuses::with_addresses(None, Some(bus_daemon.address()), policy);
+        let rt = LiveRuntime::new().map_err(std::io::Error::other)?;
+        let mut media_net = LiveMediaNet::new_with_buses_and_runtime(&rt, buses);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let dest = loop {
+            let _ = media_net.drain_events();
+            if let Some(sender) = agent_sender.lock().ok().and_then(|g| g.clone()) {
+                break sender;
+            }
+            assert!(Instant::now() < deadline, "BluetoothAgent did not register");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let bluez_call_conn = bluez.clone();
+        let confirm_call = tokio::spawn(async move {
+            let proxy = zbus::Proxy::new(
+                &bluez_call_conn,
+                dest.as_str(),
+                "/org/kaze_shell/BluetoothAgent",
+                "org.bluez.Agent1",
+            )
+            .await?;
+            let dev =
+                zbus::zvariant::ObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")?;
+            proxy
+                .call::<_, _, ()>("RequestConfirmation", &(dev, 654321u32))
+                .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut active_id = None;
+        while Instant::now() < deadline && active_id.is_none() {
+            for ev in media_net.drain_events() {
+                if let LiveMediaNetEvent::BluetoothPairingRequested { id, .. } = ev {
+                    active_id = Some(id);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let active_id = active_id.expect("BluetoothPairingRequested received");
+
+        media_net.send_command(LiveMediaNetCommand::RespondBluetoothPairing {
+            id: "btpair:stale".to_owned(),
+            accepted: false,
+            response: String::new(),
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        media_net.send_command(LiveMediaNetCommand::RespondBluetoothPairing {
+            id: active_id,
+            accepted: true,
+            response: String::new(),
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(3), confirm_call).await??;
+        assert!(
+            result.is_ok(),
+            "stale pairing ID must not reject active prompt: {result:?}"
+        );
+        bluez_task.abort();
         Ok(())
     }
 }

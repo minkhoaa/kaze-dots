@@ -147,3 +147,41 @@ fn history_text_and_preview_are_encrypted() -> Result<(), Box<dyn Error>> {
     assert!(store.load(&wrong).is_err());
     Ok(())
 }
+
+#[test]
+fn bounds_oversized_utf8_fields_and_rejects_symlink_legacy_history() -> Result<(), Box<dyn Error>> {
+    assert!(initialize_security_primitives());
+    let now = Instant::now();
+    let mut manager = NotificationManager::default();
+    let id = manager.add_or_replace(
+        NotificationRequest {
+            app_name: "a".repeat(2048),
+            summary: "\u{00e9}".repeat(800),
+            body: "\u{00e9}".repeat(3000),
+            actions: vec!["k".repeat(512), "v".repeat(512)],
+            timeout: i32::MAX,
+            ..Default::default()
+        },
+        now,
+        1000,
+    );
+    let live = manager.all().back().ok_or("missing live notification")?;
+    assert_eq!(live.id, id);
+    assert!(live.data.app_name.len() <= 1024);
+    assert!(live.data.summary.len() <= 1024);
+    assert!(live.data.body.len() <= 4096);
+    assert!(live.data.actions.iter().all(|a| a.len() <= 256));
+    assert!(live.expiry_time.is_some());
+
+    assert!(manager.update_body(id, "b".repeat(8000)));
+    assert!(manager.all().back().ok_or("missing live")?.data.body.len() <= 4096);
+
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("target.json");
+    fs::write(&target, r#"{"version":2,"entries":[]}"#)?;
+    std::os::unix::fs::symlink(&target, dir.path().join("history.json"))?;
+    let store = HistoryStore::new(dir.path().join("history.enc"))?;
+    let key = SecureKey::from_bytes(&[3; 32]).ok_or("fixture key")?;
+    assert!(store.load(&key).is_err());
+    Ok(())
+}

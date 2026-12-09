@@ -2468,9 +2468,11 @@ impl LiveFeatures {
             let password = if acct.credential_source == CalendarCredentialSource::File
                 && !acct.password_file.is_empty()
             {
-                fs::read_to_string(&acct.password_file)
-                    .ok()
-                    .map(|s| Arc::new(SecureBuffer::from_bytes(s.trim().as_bytes())))
+                kaze_calendar::calendar_credential_store::read_credential_file(Path::new(
+                    &acct.password_file,
+                ))
+                .ok()
+                .map(Arc::new)
             } else {
                 None
             };
@@ -2575,15 +2577,22 @@ impl LiveFeatures {
     }
 
     pub fn request_media_art_download(&mut self, url: &str) {
-        if url.is_empty() || self.http_in_flight.contains_key(url) {
+        if url.is_empty()
+            || url.len() > 2048
+            || !(url.starts_with("http://") || url.starts_with("https://"))
+            || self.http_in_flight.contains_key(url)
+            || self.http_in_flight.len() >= 16
+        {
             return;
         }
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let dir = runtime_dir.join("kaze-shell");
-        let _ = fs::create_dir_all(&dir);
+            .map(|base| PathBuf::from(base).join("kaze-shell"))
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/tmp/kaze-shell-{uid}"))
+            });
+        let _ = kaze_core::util::file_utils::create_private_directories(&dir);
         let mut hash = 5381u64;
         for b in url.as_bytes() {
             hash = hash.wrapping_mul(33).wrapping_add(u64::from(*b));
@@ -6007,5 +6016,17 @@ mod tests {
             ),
             super::ClipboardTextProbe::NoTextSelection
         );
+    }
+
+    #[test]
+    fn request_media_art_download_rejects_non_http_and_oversized_urls() {
+        let mut features = super::LiveFeatures::new_headless();
+        features.request_media_art_download("");
+        features.request_media_art_download("file:///etc/passwd");
+        features.request_media_art_download("javascript:alert(1)");
+        let huge = format!("https://example.com/{}", "a".repeat(2050));
+        features.request_media_art_download(&huge);
+        assert!(features.http_in_flight.is_empty());
+        assert!(features.media_art_downloaded.is_none());
     }
 }

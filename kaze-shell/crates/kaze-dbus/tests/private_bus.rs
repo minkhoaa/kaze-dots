@@ -1158,3 +1158,139 @@ async fn polkit_agent_resolves_systemd_user_display_session_and_user_fallback(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn screensaver_and_tray_enforce_caps_and_secret_agent_preserves_eap_identity(
+) -> Result<(), Box<dyn Error>> {
+    use kaze_dbus::{
+        bluetooth::bluetooth_agent::PairingResponse,
+        network::{
+            network_secret_agent::NetworkSecretAgent, network_secret_keyring::Secrets, Settings,
+        },
+        tray::TrayService,
+        SessionBus,
+    };
+    use kaze_security::SecureBuffer;
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    let pin_dbg = format!("{:?}", PairingResponse::Pin("123456".into()));
+    assert!(!pin_dbg.contains("123456"));
+    assert!(pin_dbg.contains("REDACTED"));
+
+    let bus = PrivateBus::start()?;
+    let saver = ScreenSaverService::start(bus.builder()?).await?;
+    let client = bus.connect().await?;
+    let saver_proxy = Proxy::new(&client, idle::NAME, idle::PATHS[0], idle::NAME).await?;
+    let big = "x".repeat(1024);
+    let first: u32 = saver_proxy.call("Inhibit", &(&big, &big)).await?;
+    let map = saver.state().inhibitors().await;
+    let entry = map.get(&first).ok_or("missing inhibitor")?;
+    assert_eq!(entry.application.len(), 256);
+    assert_eq!(entry.reason.len(), 256);
+    for idx in 1..1024usize {
+        let _: u32 = saver_proxy
+            .call("Inhibit", &(format!("a{idx}"), "reason"))
+            .await?;
+    }
+    assert!(saver_proxy
+        .call::<_, _, u32>("Inhibit", &("overflow", "reason"))
+        .await
+        .is_err());
+    drop(saver);
+
+    let tray = TrayService::start(bus.builder()?).await?;
+    let tray_client = bus.connect().await?;
+    let watcher_proxy = Proxy::new(
+        &tray_client,
+        "org.kde.StatusNotifierWatcher",
+        "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher",
+    )
+    .await?;
+    for idx in 0..256usize {
+        watcher_proxy
+            .call::<_, _, ()>("RegisterStatusNotifierItem", &(format!("/Item{idx}"),))
+            .await?;
+    }
+    assert!(watcher_proxy
+        .call::<_, _, ()>("RegisterStatusNotifierItem", &("/ItemOverflow",))
+        .await
+        .is_err());
+    drop(tray);
+
+    struct MockNmAgentManager;
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.AgentManager")]
+    impl MockNmAgentManager {
+        fn register_with_capabilities(&self, _id: &str, _caps: u32) {}
+        fn unregister(&self) {}
+    }
+
+    let nm_conn = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/NetworkManager/AgentManager",
+            MockNmAgentManager,
+        )?
+        .name("org.freedesktop.NetworkManager")?
+        .build()
+        .await?;
+    let session_bus = SessionBus::from_connection(bus.connect().await?);
+    let agent_conn = bus.connect().await?;
+    let agent_unique = agent_conn
+        .unique_name()
+        .ok_or("missing unique name")?
+        .as_str()
+        .to_owned();
+    let (agent, mut rx) = NetworkSecretAgent::start_on(agent_conn, session_bus).await?;
+
+    let nm_to_agent = Proxy::new(
+        &nm_conn,
+        agent_unique.as_str(),
+        "/org/freedesktop/NetworkManager/SecretAgent",
+        "org.freedesktop.NetworkManager.SecretAgent",
+    )
+    .await?;
+    let mut settings: Settings = HashMap::new();
+    settings.insert(
+        "connection".into(),
+        HashMap::from([
+            (
+                "uuid".into(),
+                OwnedValue::try_from(Value::from("eap-uuid-1"))?,
+            ),
+            ("id".into(), OwnedValue::try_from(Value::from("CorpWiFi"))?),
+        ]),
+    );
+    let conn_path = OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/1")?;
+
+    let responder = tokio::spawn(async move {
+        let req = rx.recv().await.ok_or("missing eap secret request")?;
+        let mut secrets = Secrets::new();
+        secrets.insert("identity".into(), SecureBuffer::from_bytes(b"alice@corp"));
+        secrets.insert("password".into(), SecureBuffer::from_bytes(b"s3cr3t"));
+        let _ = req.response.send(Some(secrets));
+        Ok::<(), &'static str>(())
+    });
+
+    let reply: Settings = nm_to_agent
+        .call(
+            "GetSecrets",
+            &(settings, conn_path, "802-1x", Vec::<String>::new(), 1u32),
+        )
+        .await?;
+    responder.await??;
+    let eap = reply.get("802-1x").ok_or("missing 802-1x setting")?;
+    assert_eq!(
+        eap.get("identity").and_then(|v| <&str>::try_from(v).ok()),
+        Some("alice@corp")
+    );
+    assert_eq!(
+        eap.get("password").and_then(|v| <&str>::try_from(v).ok()),
+        Some("s3cr3t")
+    );
+
+    agent.stop().await?;
+    nm_conn.close().await?;
+    Ok(())
+}

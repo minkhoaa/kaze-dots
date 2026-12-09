@@ -77,6 +77,14 @@ fn camera_apps(proc: &Path, devices: &BTreeSet<PathBuf>) -> BTreeSet<String> {
         .collect()
 }
 
+struct NotifyOnDrop(UnixDatagram);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(&[1]);
+    }
+}
+
 struct Scan {
     read: UnixDatagram,
     worker: thread::JoinHandle<BTreeSet<String>>,
@@ -192,14 +200,13 @@ impl CameraWatch {
         let worker = thread::Builder::new()
             .name("kaze-camera-scan".into())
             .spawn(move || {
+                let _notify = NotifyOnDrop(write);
                 let devices = device_paths(
                     Path::new(VIDEO_CLASS),
                     Path::new("/dev"),
                     Path::new(UDEV_DATA),
                 );
-                let apps = camera_apps(Path::new("/proc"), &devices);
-                let _ = write.send(&[1]);
-                apps
+                camera_apps(Path::new("/proc"), &devices)
             })?;
         self.scan = Some(Scan { read, worker });
         Ok(())
@@ -275,6 +282,21 @@ mod tests {
             camera_apps(&proc, &devices),
             BTreeSet::from(["firefox".to_owned()])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn notify_on_drop_wakes_reader_when_worker_panics() -> io::Result<()> {
+        let (read, write) = UnixDatagram::pair()?;
+        read.set_nonblocking(true)?;
+        let worker = thread::spawn(move || {
+            let _notify = NotifyOnDrop(write);
+            panic!("simulated camera scan panic");
+        });
+        assert!(worker.join().is_err());
+        let mut buf = [0u8; 1];
+        assert_eq!(read.recv(&mut buf)?, 1);
+        assert_eq!(buf[0], 1);
         Ok(())
     }
 }

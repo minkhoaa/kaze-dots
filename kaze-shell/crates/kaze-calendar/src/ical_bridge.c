@@ -25,13 +25,17 @@ struct icaltimetype kaze_ical_local_bound(int64_t when) {
 }
 
 icalrecur_iterator* kaze_ical_recur(icalproperty *property, struct icaltimetype start, struct icaltimetype lower) {
+    if (!property) return NULL;
 #if ICAL_CHECK_VERSION(4, 0, 0)
     struct icalrecurrencetype *rule = icalproperty_get_rrule(property);
-    if (!rule) return NULL;
+    if (!rule || rule->interval <= 0 ||
+        rule->freq == ICAL_NO_RECURRENCE || rule->freq == ICAL_SECONDLY_RECURRENCE) return NULL;
     icalrecur_iterator *it = icalrecur_iterator_new(rule, start);
     int count = rule->count;
 #else
     struct icalrecurrencetype rule = icalproperty_get_rrule(property);
+    if (rule.interval <= 0 ||
+        rule.freq == ICAL_NO_RECURRENCE || rule.freq == ICAL_SECONDLY_RECURRENCE) return NULL;
     icalrecur_iterator *it = icalrecur_iterator_new(rule, start);
     int count = rule.count;
 #endif
@@ -44,5 +48,6 @@ int kaze_ical_bad_trigger(struct icaltriggertype trigger) {
 }
 
 int kaze_ical_excluded(icalcomponent *component, struct icaltimetype *start, struct icaltimetype *occurrence) {
+    if (!component || !start || !occurrence) return 0;
     return icalproperty_recurrence_is_excluded(component, start, occurrence);
 }

@@ -5,8 +5,9 @@ use crate::{
 use kaze_core::util::string_utils::natural_case_insensitive_compare;
 use std::{
     env,
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -48,16 +49,34 @@ fn ics_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn read(path: &Path, max: u64) -> io::Result<String> {
-    let mut out = Vec::new();
-    if !fs::metadata(path)?.is_file() {
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    File::open(path)?.take(max + 1).read_to_end(&mut out)?;
+    Ok(file)
+}
+
+fn read(path: &Path, max: u64) -> io::Result<String> {
+    let mut out = Vec::new();
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > max {
+        return Err(io::Error::other("calendar file too large"));
+    }
+    file.take(max + 1).read_to_end(&mut out)?;
     if out.len() as u64 > max {
         return Err(io::Error::other("calendar file too large"));
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn read_prefix(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    open_regular(path)?.take(max).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 fn collection(root: &Path, path: PathBuf, first: &Path) -> VdirCollection {
@@ -79,11 +98,7 @@ fn collection(root: &Path, path: PathBuf, first: &Path) -> VdirCollection {
     };
     let mut name = text("displayname");
     if name.is_empty() {
-        let mut header = Vec::new();
-        if File::open(first)
-            .and_then(|f| f.take(4096).read_to_end(&mut header))
-            .is_ok()
-        {
+        if let Ok(header) = read_prefix(first, 4096) {
             name = String::from_utf8_lossy(&header)
                 .lines()
                 .filter_map(|line| line.split_once(':'))

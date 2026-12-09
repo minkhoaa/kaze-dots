@@ -114,17 +114,19 @@ impl AsyncLockAuth {
         self.generation
     }
 
-    pub fn start_pam(&mut self, mut password: String) -> u64 {
+    pub fn start_pam(&mut self, password: String) -> u64 {
         self.stop_fingerprint();
         let gen = self.generation;
         let tx = self.sender.clone();
         let wake = self.wake_write.clone();
+        let secret = kaze_security::SecureBuffer::from_string(password);
         if let Some(handle) = &self.runtime {
-            let bytes = password.into_bytes();
             handle.spawn(async move {
-                let outcome = if bytes.is_empty() {
+                let outcome = if secret.is_empty() {
                     Ok((false, "Password is empty".to_owned()))
                 } else {
+                    let bytes = secret.bytes().to_vec();
+                    drop(secret);
                     authenticate_current_user_bytes(bytes)
                         .await
                         .map(|reply| {
@@ -162,16 +164,11 @@ impl AsyncLockAuth {
             return gen;
         }
         std::thread::spawn(move || {
-            let outcome = verify_user_password_with_message(&password);
-            let vec = unsafe { password.as_mut_vec() };
-            vec.clear();
-            for slot in vec.spare_capacity_mut() {
-                unsafe {
-                    std::ptr::write_volatile(slot.as_mut_ptr(), 0);
-                }
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            drop(password);
+            let outcome = match std::str::from_utf8(secret.bytes()) {
+                Ok(text) => verify_user_password_with_message(text),
+                Err(_) => Ok((false, "Invalid password encoding".to_owned())),
+            };
+            drop(secret);
             let event = match outcome {
                 Ok((ok, message)) => LockAuthEvent::PamResult {
                     generation: gen,
@@ -464,10 +461,9 @@ impl HyprlandEventStream {
                         while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n')
                         {
                             let line: Vec<_> = self.pending.drain(..=index).collect();
-                            if let Ok(line) = std::str::from_utf8(&line) {
-                                if let Some(event) = parse_hyprland_event_line(line) {
-                                    events.push(event);
-                                }
+                            let line = String::from_utf8_lossy(&line);
+                            if let Some(event) = parse_hyprland_event_line(&line) {
+                                events.push(event);
                             }
                         }
                         if self.pending.len() > MAX_PENDING_BYTES {
@@ -683,5 +679,22 @@ mod tests {
     fn verify_user_password_builds_runtime_with_io_driver() {
         let result = verify_user_password("non-empty-probe");
         assert!(!matches!(result, Ok(true)));
+    }
+
+    #[test]
+    fn stream_preserves_non_utf8_xwayland_window_event() -> io::Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        let mut stream = event_stream(reader)?;
+        let mut payload = b"activewindow>>xwayland,Title ".to_vec();
+        payload.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        writer.write_all(&payload)?;
+        let events = stream.drain_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            HyprlandEvent::ActiveWindowChanged(class, title)
+                if class == "xwayland" && title.starts_with("Title ")
+        ));
+        Ok(())
     }
 }

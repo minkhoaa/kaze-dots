@@ -25,7 +25,17 @@ pub fn normalize_notify_expire_timeout(expire_timeout: i32) -> i32 {
 
 const MAX_LIVE: usize = 100;
 const MAX_QUEUED_EVENTS: usize = 4096;
+const MAX_FIELD_BYTES: usize = 1024;
+const MAX_BODY_BYTES: usize = 4096;
+const MAX_ACTION_BYTES: usize = 256;
 const INLINE_REPLY: &str = "inline-reply";
+
+fn truncate_utf8(value: &mut String, max_bytes: usize) {
+    if value.len() > max_bytes {
+        let end = value.floor_char_boundary(max_bytes);
+        value.truncate(end);
+    }
+}
 
 type Handler = Box<dyn FnMut(&str, &str)>;
 
@@ -126,6 +136,8 @@ impl NotificationManager {
             self.history.next_id = id.wrapping_add(1).max(1);
             if !self.live.iter().any(|n| n.id == id)
                 && !self.suppressed.iter().any(|s| s.0 == id)
+                && !self.pending.contains_key(&id)
+                && !self.handlers.contains_key(&id)
                 && !self.history.entries.iter().any(|e| e.notification.id == id)
             {
                 return id;
@@ -161,9 +173,24 @@ impl NotificationManager {
         wall_ms: i64,
         forced_id: Option<u32>,
     ) -> u32 {
+        truncate_utf8(&mut request.app_name, MAX_FIELD_BYTES);
+        truncate_utf8(&mut request.summary, MAX_FIELD_BYTES);
+        truncate_utf8(&mut request.body, MAX_BODY_BYTES);
+        if let Some(category) = request.category.as_mut() {
+            truncate_utf8(category, MAX_FIELD_BYTES);
+        }
+        if let Some(icon) = request.icon.as_mut() {
+            truncate_utf8(icon, MAX_FIELD_BYTES);
+        }
+        if let Some(desktop_entry) = request.desktop_entry.as_mut() {
+            truncate_utf8(desktop_entry, MAX_FIELD_BYTES);
+        }
         request
             .actions
             .truncate((request.actions.len().min(12) / 2) * 2);
+        for item in &mut request.actions {
+            truncate_utf8(item, MAX_ACTION_BYTES);
+        }
         if request
             .image_data
             .as_mut()
@@ -490,7 +517,8 @@ impl NotificationManager {
         }
     }
 
-    pub fn update_body(&mut self, id: u32, body: String) -> bool {
+    pub fn update_body(&mut self, id: u32, mut body: String) -> bool {
+        truncate_utf8(&mut body, MAX_BODY_BYTES);
         let Some(n) = self
             .live
             .iter_mut()

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <gio/gio.h>
+#include <math.h>
 #include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <poll.h>
@@ -76,6 +77,7 @@ static const struct spa_pod *value(const struct spa_pod *pod) {
 
 static bool read_channel_volume(const struct spa_pod *pod, float *volume, uint32_t *channels) {
     if (spa_pod_get_float(pod, volume) == 0) {
+        if (!isfinite(*volume)) return false;
         *channels = 1;
         return true;
     }
@@ -86,9 +88,13 @@ static bool read_channel_volume(const struct spa_pod *pod, float *volume, uint32
     if (!values || count == 0 || count > SPA_AUDIO_MAX_CHANNELS) return false;
     *channels = count;
     *volume = 0;
-    for (uint32_t i = 0; i < count; ++i)
+    bool any_finite = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!isfinite(values[i])) continue;
+        any_finite = true;
         if (values[i] > *volume) *volume = values[i];
-    return true;
+    }
+    return any_finite;
 }
 
 static struct volume parse_volume(const struct spa_pod *pod) {
@@ -104,7 +110,7 @@ static struct volume parse_volume(const struct spa_pod *pod) {
         uint32_t count = 0;
         switch (prop->key) {
         case SPA_PROP_volume:
-            scalar = spa_pod_get_float(item, &scalar_value) == 0;
+            scalar = spa_pod_get_float(item, &scalar_value) == 0 && isfinite(scalar_value);
             break;
         case SPA_PROP_channelVolumes:
             if (read_channel_volume(item, &result.volume, &result.channels)) result.present |= 1;
@@ -155,10 +161,11 @@ static void emit_route(struct binding *b, bool device, bool current, const struc
 
 static void node_info(void *data, const struct pw_node_info *info) {
     struct binding *b = data;
+    if (!b || !info) return;
     if (info->change_mask & (PW_NODE_CHANGE_MASK_PROPS | PW_NODE_CHANGE_MASK_STATE))
         b->media->events->info(b->media->user, b->id,
             info->change_mask & PW_NODE_CHANGE_MASK_PROPS ? info->props : NULL, info->state);
-    if (info->change_mask & PW_NODE_CHANGE_MASK_PARAMS) {
+    if ((info->change_mask & PW_NODE_CHANGE_MASK_PARAMS) && (info->n_params == 0 || info->params)) {
         for (uint32_t i = 0; i < info->n_params; ++i) {
             const struct spa_param_info *p = &info->params[i];
             if (!(p->flags & SPA_PARAM_INFO_READ)) continue;
@@ -174,6 +181,7 @@ static void node_info(void *data, const struct pw_node_info *info) {
 static void node_param(void *data, int seq, uint32_t id, uint32_t index, uint32_t next, const struct spa_pod *pod) {
     (void)seq; (void)index; (void)next;
     struct binding *b = data;
+    if (!b) return;
     if (id == SPA_PARAM_Props && pod) {
         const struct volume props = parse_volume(pod);
         b->media->events->volume(b->media->user, b->id, &props);
@@ -186,7 +194,8 @@ static const struct pw_node_events node_events = {
 
 static void device_info(void *data, const struct pw_device_info *info) {
     struct binding *b = data;
-    if (!(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)) return;
+    if (!b || !info || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)) return;
+    if (info->n_params > 0 && !info->params) return;
     for (uint32_t i = 0; i < info->n_params; ++i) {
         const struct spa_param_info *p = &info->params[i];
         if (!(p->flags & SPA_PARAM_INFO_READ)) continue;
@@ -200,7 +209,7 @@ static void device_info(void *data, const struct pw_device_info *info) {
 
 static void device_param(void *data, int seq, uint32_t id, uint32_t index, uint32_t next, const struct spa_pod *pod) {
     (void)seq; (void)index; (void)next;
-    if (id == SPA_PARAM_Route) emit_route(data, true, true, pod);
+    if (data && id == SPA_PARAM_Route) emit_route(data, true, true, pod);
 }
 
 static const struct pw_device_events device_events = {
@@ -209,6 +218,7 @@ static const struct pw_device_events device_events = {
 
 static void client_info(void *data, const struct pw_client_info *info) {
     struct binding *b = data;
+    if (!b || !info) return;
     if (info->change_mask & PW_CLIENT_CHANGE_MASK_PROPS)
         b->media->events->info(b->media->user, b->id, info->props, 0);
 }
@@ -241,6 +251,7 @@ static struct binding *binding(struct media *m, uint32_t id) {
 static void global(void *data, uint32_t id, uint32_t permissions, const char *type, uint32_t version, const struct spa_dict *props) {
     (void)permissions;
     struct media *m = data;
+    if (!m || !type) return;
     const void *callbacks = NULL;
     uint32_t supported = 0;
     const char *kind = NULL;
@@ -274,6 +285,8 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
     if (!kind) return;
     m->events->global(m->user, id, kind, props);
     if (!callbacks) return;
+    struct binding *existing = binding(m, id);
+    if (existing) unbind(existing);
     struct pw_proxy *proxy = pw_registry_bind(m->registry, id, type, SPA_MIN(version, supported), sizeof(struct binding));
     if (!proxy) return;
     struct binding *b = pw_proxy_get_user_data(proxy);
@@ -318,6 +331,7 @@ static void core_error(void *data, uint32_t id, int seq, int result, const char 
 
 static void core_info(void *data, const struct pw_core_info *info) {
     struct media *m = data;
+    if (!m || !info) return;
     unsigned int major, minor;
     m->passive_follow = info->version && sscanf(info->version, "%u.%u", &major, &minor) == 2 &&
         (major > 1 || (major == 1 && minor >= 7));
@@ -393,6 +407,7 @@ int nt_media_property(struct media *m, uint32_t id, const char *key, const char 
 
 int nt_media_mixer_props(struct media *m, uint32_t id, uint32_t channels, const struct volume *value) {
     if (!m || !value) return -EINVAL;
+    if ((value->present & 1) && (!isfinite(value->volume) || value->volume < 0.0f)) return -EINVAL;
     struct binding *b = binding(m, id);
     if (!b || !b->is_node) return -ENOENT;
     uint8_t buffer[2048];
@@ -465,14 +480,17 @@ static void stream_process(void *data) {
             if (s->input) {
                 uint32_t offset = d->chunk->offset % d->maxsize;
                 uint32_t size = SPA_MIN(d->chunk->size, d->maxsize - offset);
-                if (s->channels && s->rate && offset % sizeof(float) == 0 && size >= sizeof(float))
-                    s->events.capture(s->user, (const float *)((const uint8_t *)d->data + offset), size / sizeof(float), s->channels, s->rate);
-            } else if (s->channels > 0 && s->channels <= SPA_AUDIO_MAX_CHANNELS) {
+                const uint8_t *ptr = (const uint8_t *)d->data + offset;
+                if (s->channels && s->rate && ((uintptr_t)ptr % sizeof(float)) == 0 && size >= sizeof(float))
+                    s->events.capture(s->user, (const float *)ptr, size / sizeof(float), s->channels, s->rate);
+            } else if (s->channels > 0 && s->channels <= SPA_AUDIO_MAX_CHANNELS &&
+                       ((uintptr_t)d->data % sizeof(float)) == 0) {
                 uint32_t frames = d->maxsize / (s->channels * sizeof(float));
                 if (b->requested) frames = SPA_MIN(frames, b->requested);
                 uint32_t max_samples = frames * s->channels;
                 uint32_t samples = (s->ended || max_samples == 0) ? 0 : s->events.play(s->user, d->data, max_samples);
                 if (samples > max_samples) samples = max_samples;
+                samples -= samples % s->channels;
                 d->chunk->offset = 0;
                 d->chunk->stride = s->channels * sizeof(float);
                 d->chunk->size = samples * sizeof(float);
@@ -567,7 +585,7 @@ static void mixer_disconnected(WpCore *core, struct mixer *m) {
 
 static void mixer_changed(WpPlugin *plugin, guint id, struct mixer *m) {
     (void)plugin;
-    m->changed(m->user, id);
+    if (m && m->changed) m->changed(m->user, id);
 }
 
 static void mixer_activated(GObject *object, GAsyncResult *result, gpointer data) {
@@ -637,6 +655,7 @@ void nt_mixer_free(struct mixer *m) {
 }
 
 struct mixer *nt_mixer_new(void (*changed)(void *, uint32_t), void *user) {
+    if (!changed) return NULL;
     wp_init(WP_INIT_PIPEWIRE | WP_INIT_SPA_TYPES);
     struct mixer *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
@@ -644,6 +663,7 @@ struct mixer *nt_mixer_new(void (*changed)(void *, uint32_t), void *user) {
     m->user = user;
     m->context = g_main_context_new();
     m->cancel = g_cancellable_new();
+    if (!m->context || !m->cancel) { nt_mixer_free(m); return NULL; }
     g_main_context_push_thread_default(m->context);
     m->core = wp_core_new(m->context, NULL, wp_properties_new("module.rt", "false", NULL));
     bool connected = false;
@@ -662,6 +682,7 @@ struct mixer *nt_mixer_new(void (*changed)(void *, uint32_t), void *user) {
 }
 
 int nt_mixer_poll(struct mixer *m, const GPollFD **fds, int *timeout) {
+    if (!m || !m->context || !fds || !timeout) return -EINVAL;
     if (!g_main_context_acquire(m->context)) return -EBUSY;
     m->prepared = g_main_context_prepare(m->context, &m->priority);
     while ((m->count = g_main_context_query(m->context, m->priority, timeout, m->poll, m->capacity)) > m->capacity) {
@@ -675,17 +696,20 @@ int nt_mixer_poll(struct mixer *m, const GPollFD **fds, int *timeout) {
 }
 
 uint32_t nt_mixer_dispatch(struct mixer *m, const GPollFD *fds, int count) {
-    if (count != m->count) return m->flags;
+    if (!m || !m->context) return 0;
+    if (count < 0 || (count > 0 && !fds) || count != m->count) return m->flags;
+    if (!g_main_context_acquire(m->context)) return m->flags;
     g_main_context_push_thread_default(m->context);
     for (int i = 0; i < count; ++i)
         m->poll[i].revents = m->poll[i].fd == fds[i].fd ? fds[i].revents : 0;
     if (g_main_context_check(m->context, m->priority, m->poll, m->count) || m->prepared) g_main_context_dispatch(m->context);
     g_main_context_pop_thread_default(m->context);
+    g_main_context_release(m->context);
     return m->flags;
 }
 
 bool nt_mixer_read(struct mixer *m, uint32_t id, float *volume, bool *mute) {
-    if (!(m->flags & 1)) return false;
+    if (!m || !m->volume || !volume || !mute || !(m->flags & 1)) return false;
     GVariant *value = NULL;
     g_signal_emit_by_name(m->volume, "get-volume", id, &value);
     if (!value) return false;
@@ -694,13 +718,15 @@ bool nt_mixer_read(struct mixer *m, uint32_t id, float *volume, bool *mute) {
     gboolean ok = g_variant_lookup(value, "volume", "d", &gain);
     g_variant_lookup(value, "mute", "b", &muted);
     g_variant_unref(value);
+    if (!ok || !isfinite(gain)) return false;
     *volume = (float)gain;
     *mute = muted;
-    return ok;
+    return true;
 }
 
 bool nt_mixer_write(struct mixer *m, uint32_t id, const struct volume *value) {
-    if (!(m->flags & 1)) return false;
+    if (!m || !m->volume || !value || !(m->flags & 1)) return false;
+    if ((value->present & 1) && (!isfinite(value->volume) || value->volume < 0.0f)) return false;
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
     if (value->present & 1) g_variant_builder_add(&builder, "{sv}", "volume", g_variant_new_double(value->volume));
@@ -714,7 +740,7 @@ bool nt_mixer_write(struct mixer *m, uint32_t id, const struct volume *value) {
 }
 
 bool nt_mixer_default(struct mixer *m, const char *class, const char *name) {
-    if (!(m->flags & 2)) return false;
+    if (!m || !m->defaults || !class || !name || !(m->flags & 2)) return false;
     gboolean ok = FALSE;
     g_signal_emit_by_name(m->defaults, "set-default-configured-node-name", class, name, &ok);
     g_main_context_wakeup(m->context);

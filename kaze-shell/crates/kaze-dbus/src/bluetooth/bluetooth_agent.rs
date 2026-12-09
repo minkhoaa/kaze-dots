@@ -1,6 +1,7 @@
 use super::bluetooth_service::NAME;
 use crate::{call, proxy};
-use std::time::Duration;
+use kaze_security::SecureBuffer;
+use std::{fmt, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use zbus::{
     connection::Builder,
@@ -34,12 +35,23 @@ pub enum PairingKind {
     AuthorizeService(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum PairingResponse {
     Pin(String),
     Passkey(u32),
     Accept,
     Reject,
+}
+
+impl fmt::Debug for PairingResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pin(_) => f.write_str("Pin([REDACTED])"),
+            Self::Passkey(_) => f.write_str("Passkey([REDACTED])"),
+            Self::Accept => f.write_str("Accept"),
+            Self::Reject => f.write_str("Reject"),
+        }
+    }
 }
 
 pub enum PairingEvent {
@@ -142,11 +154,14 @@ impl Agent {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String, AgentError> {
         match self.prompt(device, PairingKind::PinCode, &header).await? {
-            PairingResponse::Pin(pin)
-                if (1..=16).contains(&pin.len())
-                    && pin.bytes().all(|byte| byte.is_ascii_graphic()) =>
-            {
-                Ok(pin)
+            PairingResponse::Pin(mut pin) => {
+                if (1..=16).contains(&pin.len()) && pin.bytes().all(|byte| byte.is_ascii_graphic())
+                {
+                    Ok(pin)
+                } else {
+                    SecureBuffer::zeroize_string(&mut pin);
+                    Err(AgentError::Rejected("Invalid PIN".into()))
+                }
             }
             _ => Err(AgentError::Rejected("Invalid PIN".into())),
         }

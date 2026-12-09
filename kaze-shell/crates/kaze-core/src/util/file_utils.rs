@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry, File, Permissions};
+use std::fs::{self, DirEntry, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::core::application_identity::{application_env_var, application_identity};
@@ -298,6 +298,38 @@ pub fn state_dir() -> PathBuf {
 }
 pub fn data_dir() -> PathBuf {
     application_xdg_dir("DATA_HOME", "XDG_DATA_HOME", ".local/share")
+}
+
+pub fn read_regular_file_bounded(
+    path: impl AsRef<Path>,
+    max_bytes: u64,
+    no_follow: bool,
+) -> io::Result<Vec<u8>> {
+    let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if no_follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a bounded regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum byte limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn read_binary_file(path: impl AsRef<Path>) -> Vec<u8> {

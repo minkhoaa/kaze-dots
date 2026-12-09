@@ -852,11 +852,14 @@ fn tray_item_from_info(id: String, info: TrayItemInfo) -> LiveTrayItem {
     }
 }
 
+const TRAY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_LIVE_TRAY_ITEMS: usize = 64;
+
 async fn fetch_tray_items(service: &TrayService, ids: Vec<String>) -> Vec<LiveTrayItem> {
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
+    let mut out = Vec::with_capacity(ids.len().min(MAX_LIVE_TRAY_ITEMS));
+    for id in ids.into_iter().take(MAX_LIVE_TRAY_ITEMS) {
         if let Ok(item) = service.item(&id) {
-            if let Ok(info) = item.info().await {
+            if let Ok(Ok(info)) = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info()).await {
                 if is_passive_status(&info) {
                     continue;
                 }
@@ -896,13 +899,19 @@ async fn open_tray_dbus_menu(
     req: TrayMenuOpenRequest<'_>,
 ) -> Option<(String, String, i32, i32, OwnedObjectPath)> {
     let item = service.item(req.id).ok()?;
-    let info = item.info().await.ok()?;
+    let info = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info())
+        .await
+        .ok()?
+        .ok()?;
     let menu_path = info.menu?;
     let path_str = menu_path.as_str().to_owned();
     let menu = item.menu(menu_path.clone());
-    let _ = menu.opened(0, 0).await;
-    let _ = menu.about_to_show(0).await;
-    let (_, root) = menu.layout_with_retry(0, 4).await.ok()?;
+    let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.opened(0, 0)).await;
+    let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.about_to_show(0)).await;
+    let (_, root) = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.layout_with_retry(0, 4))
+        .await
+        .ok()?
+        .ok()?;
     let items = convert_menu_entries(&root.children);
     if items.is_empty() {
         return None;
@@ -927,10 +936,13 @@ fn sync_tray_item_watchers(
     service: &Arc<TrayService>,
     ids: &[String],
     watchers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
-    sender: &Sender<LiveBackendEvent>,
-    wake: Option<&Arc<OwnedFd>>,
+    watcher_notify: &Arc<tokio::sync::Notify>,
 ) {
-    let active_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let active_set: HashSet<&str> = ids
+        .iter()
+        .take(MAX_LIVE_TRAY_ITEMS)
+        .map(String::as_str)
+        .collect();
     watchers.retain(|id, handle| {
         if active_set.contains(id.as_str()) {
             true
@@ -939,21 +951,21 @@ fn sync_tray_item_watchers(
             false
         }
     });
-    for id in ids {
+    for id in ids.iter().take(MAX_LIVE_TRAY_ITEMS) {
         if watchers.contains_key(id) {
             continue;
         }
         let service_item = Arc::clone(service);
         let id_owned = id.clone();
-        let sender_item = sender.clone();
-        let wake_item = wake.cloned();
+        let notify = Arc::clone(watcher_notify);
         let handle = tokio::spawn(async move {
             use kaze_dbus::zbus::export::futures_core::Stream;
             use std::future::poll_fn;
             let Ok(item) = service_item.item(&id_owned) else {
                 return;
             };
-            let Ok(stream) = item.changes().await else {
+            let Ok(Ok(stream)) = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.changes()).await
+            else {
                 return;
             };
             let mut stream = std::pin::pin!(stream);
@@ -961,13 +973,7 @@ fn sync_tray_item_watchers(
                 .await
                 .is_some()
             {
-                let current_ids = service_item.registered_items().await.unwrap_or_default();
-                let rich = fetch_tray_items(&service_item, current_ids).await;
-                signal(
-                    &sender_item,
-                    wake_item.as_ref(),
-                    LiveBackendEvent::TrayItemsChanged(rich),
-                );
+                notify.notify_one();
             }
         });
         watchers.insert(id.clone(), handle);
@@ -986,6 +992,7 @@ struct NotifSnapshot {
     body: String,
     icon: String,
     icon_is_app_icon: bool,
+    raw_image: Option<Arc<ImageData>>,
     image: Option<LiveImageData>,
     image_bytes: Option<Arc<Vec<u8>>>,
     actions: Vec<(String, String)>,
@@ -1019,7 +1026,7 @@ fn spawn_tray_menu_watch(
             return;
         };
         let menu = item.menu(menu_path);
-        let Ok(stream) = menu.changes().await else {
+        let Ok(Ok(stream)) = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.changes()).await else {
             return;
         };
         let mut stream = std::pin::pin!(stream);
@@ -1027,7 +1034,9 @@ fn spawn_tray_menu_watch(
             .await
             .is_some()
         {
-            if let Ok((_, root)) = menu.layout_with_retry(0, 4).await {
+            if let Ok(Ok((_, root))) =
+                tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.layout_with_retry(0, 4)).await
+            {
                 let items = convert_menu_entries(&root.children);
                 if !items.is_empty() {
                     signal(
@@ -1059,8 +1068,17 @@ async fn handle_tray_command(
     match command {
         LiveTrayCommand::Activate { id, x, y } => {
             if let Ok(item) = service_cmd.item(&id) {
-                let is_menu = item.info().await.is_ok_and(|info| info.item_is_menu);
-                if is_menu {
+                let is_menu = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|info| info.item_is_menu);
+                if is_menu
+                    || !matches!(
+                        tokio::time::timeout(TRAY_RPC_TIMEOUT, item.activate(x, y)).await,
+                        Ok(Ok(()))
+                    )
+                {
                     if let Some((mid, pstr, ax, ay, mpath)) = open_tray_dbus_menu(
                         service_cmd,
                         cmd_sender,
@@ -1089,31 +1107,15 @@ async fn handle_tray_command(
                             mpath,
                         ));
                     } else {
-                        let _ = item.context_menu(x, y).await;
+                        let _ =
+                            tokio::time::timeout(TRAY_RPC_TIMEOUT, item.context_menu(x, y)).await;
                     }
-                } else if item.activate(x, y).await.is_err()
-                    && open_tray_dbus_menu(
-                        service_cmd,
-                        cmd_sender,
-                        cmd_wake,
-                        TrayMenuOpenRequest {
-                            id: &id,
-                            x,
-                            y,
-                            local_anchor_rect: None,
-                            serial: None,
-                        },
-                    )
-                    .await
-                    .is_none()
-                {
-                    let _ = item.context_menu(x, y).await;
                 }
             }
         }
         LiveTrayCommand::SecondaryActivate { id, x, y } => {
             if let Ok(item) = service_cmd.item(&id) {
-                let _ = item.secondary_activate(x, y).await;
+                let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.secondary_activate(x, y)).await;
             }
         }
         LiveTrayCommand::Scroll {
@@ -1122,7 +1124,8 @@ async fn handle_tray_command(
             horizontal,
         } => {
             if let Ok(item) = service_cmd.item(&id) {
-                let _ = item.scroll(delta, horizontal).await;
+                let _ =
+                    tokio::time::timeout(TRAY_RPC_TIMEOUT, item.scroll(delta, horizontal)).await;
             }
         }
         LiveTrayCommand::OpenMenu {
@@ -1160,7 +1163,7 @@ async fn handle_tray_command(
                     mpath,
                 ));
             } else if let Ok(item) = service_cmd.item(&id) {
-                let _ = item.context_menu(x, y).await;
+                let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.context_menu(x, y)).await;
             }
         }
         LiveTrayCommand::CloseMenu { item_id, menu_path } => {
@@ -1171,7 +1174,7 @@ async fn handle_tray_command(
                 service_cmd.item(&item_id),
                 OwnedObjectPath::try_from(menu_path),
             ) {
-                let _ = item.menu(path).closed(0, 0).await;
+                let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.menu(path).closed(0, 0)).await;
             }
         }
         LiveTrayCommand::AboutToShow {
@@ -1186,8 +1189,13 @@ async fn handle_tray_command(
                 OwnedObjectPath::try_from(menu_path.clone()),
             ) {
                 let menu = item.menu(path);
-                if menu.about_to_show(menu_item_id).await.unwrap_or(false) {
-                    if let Ok((_, root)) = menu.layout_with_retry(0, 4).await {
+                if matches!(
+                    tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.about_to_show(menu_item_id)).await,
+                    Ok(Ok(true))
+                ) {
+                    if let Ok(Ok((_, root))) =
+                        tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.layout_with_retry(0, 4)).await
+                    {
                         let items = convert_menu_entries(&root.children);
                         if !items.is_empty() {
                             signal(
@@ -1217,7 +1225,11 @@ async fn handle_tray_command(
                 service_cmd.item(&item_id),
                 OwnedObjectPath::try_from(menu_path),
             ) {
-                let _ = item.menu(path).clicked(menu_item_id, 0).await;
+                let _ = tokio::time::timeout(
+                    TRAY_RPC_TIMEOUT,
+                    item.menu(path).clicked(menu_item_id, 0),
+                )
+                .await;
             }
         }
     }
@@ -1300,26 +1312,6 @@ async fn run_dbus_connected(
     let tray_service = match TrayService::start_on(conn).await {
         Ok(service) => {
             let service = Arc::new(service);
-            if let Ok(items) = service.registered_items().await {
-                if let Ok(mut watchers) = item_watchers.lock() {
-                    sync_tray_item_watchers(
-                        &service,
-                        &items,
-                        &mut watchers,
-                        sender,
-                        wake_write.as_ref(),
-                    );
-                }
-                if !items.is_empty() {
-                    had_tray_items = true;
-                    let rich = fetch_tray_items(&service, items).await;
-                    signal(
-                        sender,
-                        wake_write.as_ref(),
-                        LiveBackendEvent::TrayItemsChanged(rich),
-                    );
-                }
-            }
             if let Ok(changes) = service.watcher_changes().await {
                 let notify = Arc::clone(&watcher_notify);
                 tray_watcher_pump = Some(tokio::spawn(async move {
@@ -1333,6 +1325,20 @@ async fn run_dbus_connected(
                         notify.notify_one();
                     }
                 }));
+            }
+            if let Ok(items) = service.registered_items().await {
+                if let Ok(mut watchers) = item_watchers.lock() {
+                    sync_tray_item_watchers(&service, &items, &mut watchers, &watcher_notify);
+                }
+                if !items.is_empty() {
+                    had_tray_items = true;
+                    let rich = fetch_tray_items(&service, items).await;
+                    signal(
+                        sender,
+                        wake_write.as_ref(),
+                        LiveBackendEvent::TrayItemsChanged(rich),
+                    );
+                }
             }
             Some(service)
         }
@@ -1392,6 +1398,20 @@ async fn run_dbus_connected(
                         } else {
                             item.desktop_entry.clone()
                         };
+                        let image = match (
+                            previous.get(&item.id).and_then(|prev| {
+                                prev.raw_image
+                                    .as_ref()
+                                    .zip(item.image.as_ref())
+                                    .filter(|(a, b)| Arc::ptr_eq(a, b))
+                                    .map(|_| prev.image.clone())
+                            }),
+                            item.image.as_deref(),
+                        ) {
+                            (Some(cached), _) => cached,
+                            (None, Some(raw)) => image_data_to_live(raw),
+                            (None, None) => None,
+                        };
                         (
                             item.id,
                             NotifSnapshot {
@@ -1400,7 +1420,8 @@ async fn run_dbus_connected(
                                 body: item.body,
                                 icon,
                                 icon_is_app_icon: item.icon_is_app_icon,
-                                image: item.image.as_deref().and_then(image_data_to_live),
+                                raw_image: item.image,
+                                image,
                                 image_bytes: item.image_bytes,
                                 actions: item.actions,
                                 urgency: item.urgency,
@@ -1476,13 +1497,7 @@ async fn run_dbus_connected(
                 if let Some(ref service) = tray_service {
                     let items = service.registered_items().await.unwrap_or_default();
                     if let Ok(mut watchers) = item_watchers.lock() {
-                        sync_tray_item_watchers(
-                            service,
-                            &items,
-                            &mut watchers,
-                            sender,
-                            wake_write.as_ref(),
-                        );
+                        sync_tray_item_watchers(service, &items, &mut watchers, &watcher_notify);
                     }
                     had_tray_items = !items.is_empty();
                     let rich = fetch_tray_items(service, items).await;

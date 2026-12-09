@@ -18,6 +18,10 @@ const ITEM: &str = "org.kde.StatusNotifierItem";
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const AYATANA_ITEM_PATH: &str = "/org/ayatana/NotificationItem";
 const MENU: &str = "com.canonical.dbusmenu";
+const MAX_TRAY_ITEMS: usize = 256;
+const MAX_TRAY_HOSTS: usize = 64;
+const MAX_MENU_TOTAL_ICON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MENU_TEXT_BYTES: usize = 512;
 
 #[derive(Default)]
 struct State {
@@ -93,6 +97,11 @@ impl Watcher {
         let mut registered = Vec::new();
         for path in paths {
             let id = format!("{name}{path}");
+            if !state.items.contains_key(&id) && state.items.len() >= MAX_TRAY_ITEMS {
+                return Err(fdo::Error::LimitsExceeded(
+                    "StatusNotifierItem limit exceeded".into(),
+                ));
+            }
             if state.items.insert(id.clone(), peer.into()).is_none() {
                 registered.push(id);
             }
@@ -115,10 +124,15 @@ impl Watcher {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         let peer = sender(&header)?;
-        let mut state = self.0.lock().await;
         if owner(emitter.connection(), service).await? != peer {
             return Err(fdo::Error::AccessDenied(
                 "Host name is owned by another peer".into(),
+            ));
+        }
+        let mut state = self.0.lock().await;
+        if !state.hosts.contains_key(service) && state.hosts.len() >= MAX_TRAY_HOSTS {
+            return Err(fdo::Error::LimitsExceeded(
+                "StatusNotifierHost limit exceeded".into(),
             ));
         }
         let new = state.hosts.insert(service.into(), peer.into()).is_none();
@@ -522,7 +536,12 @@ impl TrayItem<'_> {
 }
 
 fn text(properties: &Properties, key: &str) -> String {
-    get::<&str>(properties, key).unwrap_or_default().into()
+    let raw = get::<&str>(properties, key).unwrap_or_default();
+    if raw.len() > MAX_MENU_TEXT_BYTES {
+        raw[..raw.floor_char_boundary(MAX_MENU_TEXT_BYTES)].to_owned()
+    } else {
+        raw.to_owned()
+    }
 }
 
 type WireLayout = (i32, Properties, Vec<OwnedValue>);
@@ -572,9 +591,24 @@ impl MenuEntry {
             _ => MenuToggleState::Indeterminate,
         })
     }
-    fn decode(layout: WireLayout, remaining_depth: u8, budget: &mut usize) -> Self {
+    fn decode(
+        layout: WireLayout,
+        remaining_depth: u8,
+        budget: &mut usize,
+        icon_bytes_remaining: &mut usize,
+    ) -> Self {
         *budget = budget.saturating_sub(1);
         let (id, mut properties, children) = layout;
+        let icon_data = properties
+            .remove("icon-data")
+            .and_then(|value| Vec::try_from(value).ok())
+            .filter(|data: &Vec<u8>| {
+                data.len() <= 1024 * 1024 && data.len() <= *icon_bytes_remaining
+            })
+            .inspect(|data| {
+                *icon_bytes_remaining -= data.len();
+            })
+            .unwrap_or_default();
         let mut entries = Vec::new();
         if remaining_depth > 0 {
             for child in children {
@@ -582,7 +616,12 @@ impl MenuEntry {
                     break;
                 }
                 if let Ok(layout) = WireLayout::try_from(child) {
-                    entries.push(Self::decode(layout, remaining_depth - 1, budget));
+                    entries.push(Self::decode(
+                        layout,
+                        remaining_depth - 1,
+                        budget,
+                        icon_bytes_remaining,
+                    ));
                 }
             }
         }
@@ -598,11 +637,7 @@ impl MenuEntry {
             toggle_type: text(&properties, "toggle-type"),
             toggle_state: get(&properties, "toggle-state").unwrap_or(-1),
             children: entries,
-            icon_data: properties
-                .remove("icon-data")
-                .and_then(|value| Vec::try_from(value).ok())
-                .filter(|data: &Vec<u8>| data.len() <= 1024 * 1024)
-                .unwrap_or_default(),
+            icon_data,
         }
     }
 }
@@ -632,7 +667,12 @@ impl TrayMenu<'_> {
             &(parent, i32::from(depth), Vec::<String>::new()),
         )
         .await?;
-        Ok((revision, MenuEntry::decode(layout, depth, &mut 4096)))
+        let mut budget = 4096;
+        let mut icon_budget = MAX_MENU_TOTAL_ICON_BYTES;
+        Ok((
+            revision,
+            MenuEntry::decode(layout, depth, &mut budget, &mut icon_budget),
+        ))
     }
 
     pub async fn about_to_show(&self, id: i32) -> zbus::Result<bool> {

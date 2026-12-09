@@ -34,8 +34,13 @@ const IMAGE: &[&str] = &[
     "image/heif",
     "image/webp",
 ];
-const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+const SENSITIVE_MIMES: &[&str] = &[
+    "x-kde-passwordManagerHint",
+    "application/x-nspasteboard-concealed-type",
+    "ExcludeClipboardContentFromMonitorProcessing",
+];
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DESERIALIZE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WRITES: usize = 16;
 const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
 const IO_BUDGET: usize = 256 * 1024;
@@ -86,6 +91,10 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
     }
     if !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length");
+    }
+    let decoded_max = (bytes.len() / 4).saturating_mul(3);
+    if decoded_max > MAX_DESERIALIZE_BYTES {
+        return Err("base64 payload exceeds limit");
     }
     let val = |b: u8| -> Option<u8> {
         match b {
@@ -150,8 +159,12 @@ fn deserialize_data<'de, D: serde::Deserializer<'de>>(
             self,
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            let cap = seq.size_hint().unwrap_or(0).min(64 * 1024);
+            let mut bytes = Vec::with_capacity(cap);
             while let Some(byte) = seq.next_element::<u8>()? {
+                if bytes.len() >= MAX_DESERIALIZE_BYTES {
+                    return Err(serde::de::Error::custom("clipboard payload exceeds limit"));
+                }
                 bytes.push(byte);
             }
             Ok(Arc::from(bytes))
@@ -277,6 +290,7 @@ impl Drop for Source {
 struct Offered {
     offer: Offer,
     mimes: Vec<String>,
+    sensitive: bool,
 }
 struct Transfer {
     id: u64,
@@ -482,8 +496,18 @@ impl ClipboardService {
         match persistence.load() {
             Ok(entries) => {
                 self.persistence_state = ClipboardPersistenceState::Ready;
+                let live = std::mem::take(&mut self.history);
+                let had_live = !live.is_empty();
+                let loaded_len = entries.len();
                 for entry in entries.into_iter().rev() {
                     self.add_history(entry);
+                }
+                let unchanged_load = !had_live && self.history.len() == loaded_len;
+                for entry in live.into_iter().rev() {
+                    self.add_history(entry);
+                }
+                if unchanged_load {
+                    self.unsaved = false;
                 }
             }
             Err(error) => self.persistence_state = error,
@@ -665,6 +689,7 @@ impl ClipboardService {
             Offered {
                 offer,
                 mimes: Vec::new(),
+                sensitive: false,
             },
         );
     }
@@ -674,10 +699,16 @@ impl ClipboardService {
     }
 
     fn offer_mime(&mut self, offer: &ObjectId, mime: String) {
-        if let Some(state) = self.offers.get_mut(offer).filter(|state| {
-            state.mimes.len() < 128 && mime.len() <= 256 && !state.mimes.contains(&mime)
-        }) {
-            state.mimes.push(mime);
+        if let Some(state) = self.offers.get_mut(offer) {
+            if SENSITIVE_MIMES
+                .iter()
+                .any(|hint| hint.eq_ignore_ascii_case(&mime))
+            {
+                state.sensitive = true;
+            }
+            if state.mimes.len() < 128 && mime.len() <= 256 && !state.mimes.contains(&mime) {
+                state.mimes.push(mime);
+            }
         }
     }
 
@@ -693,12 +724,17 @@ impl ClipboardService {
             self.revision += 1;
         }
         let Some(id) = id else {
-            self.orphan = true;
+            self.orphan = self.keep_from_closed_apps && self.backup.is_some();
             return false;
         };
         self.orphan = false;
         self.backup = None;
-        let Some(Offered { offer, mimes }) = self.offers.remove(&id) else {
+        let Some(Offered {
+            offer,
+            mimes,
+            sensitive,
+        }) = self.offers.remove(&id)
+        else {
             return false;
         };
         let Some(mime) = TEXT
@@ -708,7 +744,6 @@ impl ClipboardService {
         else {
             return true;
         };
-        let sensitive = mimes.iter().any(|mime| mime == PASSWORD_HINT);
         let Ok((read, write)) = receive_pipe() else {
             return true;
         };
@@ -1265,5 +1300,145 @@ mod tests {
         assert!(wire_reqs
             .iter()
             .any(|(sender, op, _)| *sender == newest_id && *op == 0));
+    }
+
+    #[test]
+    fn sensitive_hint_survives_mime_flood_and_select_none_avoids_spurious_orphan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut service = ClipboardService::default();
+        assert!(!service.select(None));
+        assert!(!service.has_pending_orphan_adopt());
+
+        service.backup = Some(make_entry(TEXT[0], b"cached".to_vec()));
+        service.set_keep_from_closed_apps(false);
+        assert!(!service.select(None));
+        assert!(!service.has_pending_orphan_adopt());
+
+        let huge_b64 = "AAAA".repeat((MAX_DESERIALIZE_BYTES / 3) + 2);
+        assert!(decode_base64(&huge_b64).is_err());
+
+        struct MockStore {
+            entries: Vec<ClipboardEntry>,
+            saves: Arc<AtomicUsize>,
+        }
+        impl ClipboardPersistence for MockStore {
+            fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
+                Ok(self.entries.clone())
+            }
+            fn save(
+                &mut self,
+                _entries: &VecDeque<ClipboardEntry>,
+            ) -> Result<(), ClipboardPersistenceState> {
+                self.saves.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let saves = Arc::new(AtomicUsize::new(0));
+        let mut clean = ClipboardService::default();
+        clean.set_persistence(Box::new(MockStore {
+            entries: vec![make_entry(TEXT[0], b"persisted".to_vec())],
+            saves: Arc::clone(&saves),
+        }));
+        clean.sync_persistence();
+        assert_eq!(saves.load(Ordering::Relaxed), 0);
+        assert_eq!(clean.history().len(), 1);
+        assert_eq!(clean.history()[0].data.as_ref(), b"persisted");
+
+        let mut with_live = ClipboardService::default();
+        with_live.add_history(make_entry(TEXT[0], b"fresh-live".to_vec()));
+        with_live.set_persistence(Box::new(MockStore {
+            entries: vec![make_entry(TEXT[0], b"older-disk".to_vec())],
+            saves: Arc::clone(&saves),
+        }));
+        assert_eq!(with_live.history().len(), 2);
+        assert_eq!(with_live.history()[0].data.as_ref(), b"fresh-live");
+        assert_eq!(with_live.history()[1].data.as_ref(), b"older-disk");
+        with_live.sync_persistence();
+        assert_eq!(saves.load(Ordering::Relaxed), 1);
+
+        let (_a2, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let conn2 = Connection::from_socket(_a2).expect("wayland conn2");
+        let mut core = crate::core_wl::wayland_connection::WaylandConnection::from_connection(
+            conn2.clone(),
+            crate::core_wl::wayland_connection::ConnectionPurpose::Primary,
+        );
+        let mut shell = crate::shell_wl::state::ShellWayland::new(
+            &core,
+            crate::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        )
+        .expect("shell");
+        conn2.flush().expect("flush");
+        let mut hdr = [0u8; 8];
+        peer.read_exact(&mut hdr).expect("hdr");
+        let size = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) >> 16;
+        let mut body = vec![0u8; size as usize - 8];
+        peer.read_exact(&mut body).expect("body");
+        let reg = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+        let send_ev =
+            |peer: &mut std::os::unix::net::UnixStream, obj: u32, op: u16, args: &[u8]| {
+                peer.write_all(&obj.to_ne_bytes()).expect("obj");
+                let h = ((args.len() as u32 + 8) << 16) | u32::from(op);
+                peer.write_all(&h.to_ne_bytes()).expect("hdr");
+                peer.write_all(args).expect("args");
+            };
+        let push_s = |buf: &mut Vec<u8>, s: &str| {
+            let len = s.len() + 1;
+            buf.extend_from_slice(&(len as u32).to_ne_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        };
+        for (name, iface, ver) in [
+            (1u32, "wl_seat", 7u32),
+            (2u32, "ext_data_control_manager_v1", 1u32),
+        ] {
+            let mut d = name.to_ne_bytes().to_vec();
+            push_s(&mut d, iface);
+            d.extend_from_slice(&ver.to_ne_bytes());
+            send_ev(&mut peer, reg, 0, &d);
+        }
+        conn2.prepare_read().expect("prep").read().expect("read");
+        core.dispatch_pending().expect("core");
+        shell.synchronize(&mut core);
+        conn2.flush().expect("flush");
+        peer.set_nonblocking(true).expect("nb");
+        let mut device_id = 0u32;
+        while peer.read_exact(&mut hdr).is_ok() {
+            let sz_op = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let op = sz_op as u16;
+            let sz = (sz_op >> 16) as usize;
+            let mut b = vec![0u8; sz - 8];
+            peer.read_exact(&mut b).expect("req body");
+            if op == 1 && b.len() == 8 {
+                device_id = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
+        assert_ne!(device_id, 0);
+        let offer_id = 0xff00_0000u32;
+        send_ev(&mut peer, device_id, 0, &offer_id.to_ne_bytes());
+        let mut m = Vec::new();
+        push_s(&mut m, "text/plain;charset=utf-8");
+        send_ev(&mut peer, offer_id, 0, &m);
+        for idx in 0..140 {
+            let mut flood = Vec::new();
+            push_s(&mut flood, &format!("application/x-dummy-{idx}"));
+            send_ev(&mut peer, offer_id, 0, &flood);
+        }
+        let mut secret_mime = Vec::new();
+        push_s(&mut secret_mime, "x-kde-passwordManagerHint");
+        send_ev(&mut peer, offer_id, 0, &secret_mime);
+        send_ev(&mut peer, device_id, 1, &offer_id.to_ne_bytes());
+        conn2.prepare_read().expect("prep").read().expect("read");
+        shell.dispatch_pending().expect("dispatch");
+        assert!(shell
+            .state
+            .clipboard
+            .read
+            .as_ref()
+            .is_some_and(|r| r.sensitive));
     }
 }

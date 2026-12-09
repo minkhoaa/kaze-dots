@@ -1,8 +1,11 @@
 use super::{polkit_poll_source::Conversation, polkit_session_support::AgentSubject};
 use crate::{call, get, proxy, Properties};
 use kaze_security::SecureBuffer;
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, watch};
 use zbus::{
     connection::Builder, fdo::DBusProxy, message::Header, names::OwnedUniqueName, Connection,
 };
@@ -47,6 +50,14 @@ pub struct AuthenticationRequest {
 }
 
 type Pending = Arc<Mutex<Option<(String, watch::Sender<bool>)>>>;
+
+struct PendingGuard(Pending);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 struct Interface {
     owner: OwnedUniqueName,
@@ -165,15 +176,18 @@ impl Interface {
         if users.is_empty() {
             return Err(Error::Failed("No supported polkit identities".into()));
         }
-        let mut pending = self.pending.lock().await;
-        if pending.is_some() {
-            return Err(Error::Failed(
-                "Authentication is already in progress".into(),
-            ));
-        }
-        let (cancel, mut cancelled) = watch::channel(false);
-        *pending = Some((cookie.clone(), cancel));
-        drop(pending);
+        let mut cancelled = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_some() {
+                return Err(Error::Failed(
+                    "Authentication is already in progress".into(),
+                ));
+            }
+            let (cancel, cancelled) = watch::channel(false);
+            *pending = Some((cookie.clone(), cancel));
+            cancelled
+        };
+        let _pending_guard = PendingGuard(self.pending.clone());
         let (response, answered) = mpsc::channel(4);
         let (closed_tx, closed) = oneshot::channel();
         let request = AuthenticationRequest {
@@ -190,7 +204,6 @@ impl Interface {
             result = tokio::time::timeout(Duration::from_secs(240), self.authenticate(request, answered, cookie)) => result.map_err(|_| Error::Cancelled("Authentication timed out".into())).and_then(|result| result),
         };
         let _ = closed_tx.send(result.is_ok());
-        *self.pending.lock().await = None;
         result
     }
 
@@ -200,7 +213,12 @@ impl Interface {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), Error> {
         self.validate(&header)?;
-        if let Some((current, cancel)) = self.pending.lock().await.as_ref() {
+        if let Some((current, cancel)) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             if current == cookie {
                 cancel.send_replace(true);
             }
@@ -302,7 +320,12 @@ impl PolkitAgent {
     }
 
     pub async fn stop(self) -> zbus::Result<()> {
-        if let Some((_, cancel)) = self.pending.lock().await.as_ref() {
+        if let Some((_, cancel)) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             cancel.send_replace(true);
         }
         let result = match proxy(

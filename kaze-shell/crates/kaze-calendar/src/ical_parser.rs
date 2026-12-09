@@ -11,7 +11,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
+    time::Instant,
 };
+
+const MAX_COMPONENTS: usize = 50_000;
 
 static ICAL: Mutex<()> = Mutex::new(());
 type Handle = *mut c_void;
@@ -155,10 +158,13 @@ impl ParseControl<'_> {
         }
     }
     fn consume(&mut self) -> Result<(), ParseError> {
+        self.consume_units(1)
+    }
+    fn consume_units(&mut self, units: usize) -> Result<(), ParseError> {
         self.check()?;
         self.remaining_work = self
             .remaining_work
-            .checked_sub(1)
+            .checked_sub(units)
             .ok_or(ParseError::WorkBudgetExceeded)?;
         Ok(())
     }
@@ -301,12 +307,14 @@ impl IcalTime {
 
 impl IcalDuration {
     fn seconds(self) -> i64 {
+        let weeks_days =
+            i64::from(self.days).saturating_add(i64::from(self.weeks).saturating_mul(7));
         let seconds = i64::from(self.seconds)
-            + 60 * i64::from(self.minutes)
-            + 3600 * i64::from(self.hours)
-            + 86400 * (i64::from(self.days) + 7 * i64::from(self.weeks));
+            .saturating_add(i64::from(self.minutes).saturating_mul(60))
+            .saturating_add(i64::from(self.hours).saturating_mul(3600))
+            .saturating_add(weeks_days.saturating_mul(86400));
         if self.negative != 0 {
-            -seconds
+            seconds.saturating_neg()
         } else {
             seconds
         }
@@ -379,7 +387,7 @@ pub(crate) fn parse_iso(input: &str, zone: Option<&str>) -> Option<(i64, bool)> 
         }
         _ => return None,
     };
-    Some((time.wall_unix() - offset, false))
+    Some((time.wall_unix().saturating_sub(offset), false))
 }
 
 fn alarms(component: Handle, event: &CalendarEvent, recurring: bool) -> Option<Vec<i32>> {
@@ -402,11 +410,15 @@ fn alarms(component: Handle, event: &CalendarEvent, recurring: bool) -> Option<V
             event.start.saturating_sub(absolute)
         } else {
             let anchor = if parameter(property, c"RELATED").eq_ignore_ascii_case("END") {
-                (event.end - event.start).max(0)
+                event.end.saturating_sub(event.start).max(0)
             } else {
                 0
             };
-            -trigger.duration.seconds() - anchor
+            trigger
+                .duration
+                .seconds()
+                .saturating_neg()
+                .saturating_sub(anchor)
         };
         if (0..=i64::from(MAX_LEAD_SECONDS)).contains(&lead) {
             leads.push(lead as i32);
@@ -452,16 +464,24 @@ pub(crate) fn normalize_color(color: &str) -> String {
     .into()
 }
 
-fn collect_events(root: Handle, out: &mut Vec<Handle>) {
-    unsafe {
-        if icalcomponent_isa(root) == icalcomponent_string_to_kind(c"VEVENT".as_ptr()) {
-            out.push(root);
-            return;
+fn collect_events(root: Handle, out: &mut Vec<Handle>) -> Result<(), ParseError> {
+    let vevent_kind = unsafe { icalcomponent_string_to_kind(c"VEVENT".as_ptr()) };
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_COMPONENTS {
+            return Err(ParseError::WorkBudgetExceeded);
         }
+        if unsafe { icalcomponent_isa(node) } == vevent_kind {
+            out.push(node);
+            continue;
+        }
+        let mut kids = children(node, c"ANY");
+        kids.reverse();
+        stack.extend(kids);
     }
-    for child in children(root, c"ANY") {
-        collect_events(child, out);
-    }
+    Ok(())
 }
 
 struct Occurrences<'a> {
@@ -531,14 +551,14 @@ pub fn parse_ical_events(
     );
     let root = root.0.as_ptr();
     let mut components = Vec::new();
-    collect_events(root, &mut components);
+    collect_events(root, &mut components)?;
     let mut overrides: HashMap<String, HashSet<i64>> = HashMap::new();
     for &component in &components {
         control.check()?;
         if let Some(&prop) = properties(component, c"RECURRENCE-ID").first() {
             let id = resolve_zone(
                 unsafe { icalcomponent_get_recurrenceid(component) },
-                component,
+                root,
                 prop,
             );
             if (unsafe { icalcomponent_get_dtstart(component) }.valid()
@@ -565,7 +585,7 @@ pub fn parse_ical_events(
         };
         let start = resolve_zone(
             unsafe { icalcomponent_get_dtstart(component) },
-            component,
+            root,
             property,
         );
         let Some(unix_start) = start.unix() else {
@@ -573,7 +593,7 @@ pub fn parse_ical_events(
         };
         let mut end = unsafe { icalcomponent_get_dtend(component) };
         if let Some(&end_prop) = properties(component, c"DTEND").first() {
-            end = resolve_zone(end, component, end_prop);
+            end = resolve_zone(end, root, end_prop);
         }
         if end.zone.is_null() && !start.local() {
             end.zone = start.zone;
@@ -638,7 +658,7 @@ pub fn parse_ical_events(
             component,
             start,
             duration: if end.valid() {
-                end.wall_unix() - start.wall_unix()
+                end.wall_unix().saturating_sub(start.wall_unix()).max(0)
             } else {
                 0
             },
@@ -655,12 +675,31 @@ pub fn parse_ical_events(
             else {
                 continue;
             };
+            let mut prev_stamp: Option<(c_int, c_int, c_int, c_int, c_int, c_int)> = None;
             loop {
                 control.consume()?;
+                let step_start = Instant::now();
                 let occurrence = unsafe { icalrecur_iterator_next(iter.0.as_ptr()) };
+                let elapsed_ms = step_start.elapsed().as_millis();
+                if elapsed_ms >= 5 {
+                    let penalty = (elapsed_ms as usize).saturating_mul(2_000).min(100_000);
+                    control.consume_units(penalty)?;
+                }
                 let Some(when) = occurrence.unix() else {
                     break;
                 };
+                let stamp = (
+                    occurrence.year,
+                    occurrence.month,
+                    occurrence.day,
+                    occurrence.hour,
+                    occurrence.minute,
+                    occurrence.second,
+                );
+                if prev_stamp == Some(stamp) {
+                    break;
+                }
+                prev_stamp = Some(stamp);
                 if when > window.end {
                     break;
                 }
@@ -671,14 +710,14 @@ pub fn parse_ical_events(
             control.consume()?;
             let rdate = unsafe { icalproperty_get_rdate(prop) };
             if rdate.time.valid() {
-                data.add(resolve_zone(rdate.time, component, prop), None, None);
+                data.add(resolve_zone(rdate.time, root, prop), None, None);
             } else if rdate.period.start.valid() {
-                let time = resolve_zone(rdate.period.start, component, prop);
+                let time = resolve_zone(rdate.period.start, root, prop);
                 let end = rdate
                     .period
                     .end
                     .valid()
-                    .then(|| resolve_zone(rdate.period.end, component, prop));
+                    .then(|| resolve_zone(rdate.period.end, root, prop));
                 data.add(time, end, Some(rdate.period.duration.seconds()));
             }
         }

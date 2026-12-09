@@ -18,7 +18,8 @@ pub(crate) async fn expire(
                     None => pending().await,
                 }
             } => {
-                for notification in store.take_expired(Instant::now()).await {
+                let now = deadline.map_or_else(Instant::now, |due| Instant::now().max(due));
+                for notification in store.take_expired(now).await {
                     let _result = notification.emit(&connection, "NotificationClosed", &(notification.id, CloseReason::Expired as u32)).await;
                 }
             }

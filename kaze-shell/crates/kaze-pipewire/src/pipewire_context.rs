@@ -93,9 +93,9 @@ unsafe extern "C" fn global(queue: *mut Queue, id: u32, kind: *const c_char, pro
     }
     unsafe {
         if let Some(kind) = string(kind) {
-            (*queue)
-                .borrow_mut()
-                .push(Event::Global(id, kind, dict(props)));
+            if let Ok(mut guard) = (*queue).try_borrow_mut() {
+                guard.push(Event::Global(id, kind, dict(props)));
+            }
         }
     }
 }
@@ -104,14 +104,18 @@ unsafe extern "C" fn removed(queue: *mut Queue, id: u32) {
     if queue.is_null() {
         return;
     }
-    unsafe { (*queue).borrow_mut().push(Event::Remove(id)) };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Remove(id));
+    }
 }
 
 unsafe extern "C" fn info(queue: *mut Queue, id: u32, props: *const Dict, _state: i32) {
     if queue.is_null() {
         return;
     }
-    unsafe { (*queue).borrow_mut().push(Event::Info(id, dict(props))) };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Info(id, unsafe { dict(props) }));
+    }
 }
 
 unsafe extern "C" fn volume(queue: *mut Queue, id: u32, props: *const Volume) {
@@ -121,7 +125,9 @@ unsafe extern "C" fn volume(queue: *mut Queue, id: u32, props: *const Volume) {
     let Some(props) = (unsafe { props.as_ref() }).copied() else {
         return;
     };
-    unsafe { (*queue).borrow_mut().push(Event::Volume(id, props)) };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Volume(id, props));
+    }
 }
 
 unsafe extern "C" fn route(
@@ -134,11 +140,11 @@ unsafe extern "C" fn route(
     if queue.is_null() {
         return;
     }
-    unsafe {
-        (*queue)
-            .borrow_mut()
-            .push(Event::Route(id, device, current, props.as_ref().copied()))
-    };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Route(id, device, current, unsafe {
+            props.as_ref().copied()
+        }));
+    }
 }
 
 unsafe extern "C" fn property(
@@ -150,18 +156,20 @@ unsafe extern "C" fn property(
     if queue.is_null() {
         return;
     }
-    unsafe {
-        (*queue)
-            .borrow_mut()
-            .push(Event::Metadata(id, string(key), string(value)))
-    };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Metadata(id, unsafe { string(key) }, unsafe {
+            string(value)
+        }));
+    }
 }
 
 unsafe extern "C" fn ready(queue: *mut Queue) {
     if queue.is_null() {
         return;
     }
-    unsafe { (*queue).borrow_mut().push(Event::Ready) };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Ready);
+    }
 }
 
 unsafe extern "C" fn error(queue: *mut Queue, id: u32, code: i32, message: *const c_char) {
@@ -169,7 +177,9 @@ unsafe extern "C" fn error(queue: *mut Queue, id: u32, code: i32, message: *cons
         return;
     }
     let message = unsafe { string(message) }.unwrap_or_else(|| format!("native error {code}"));
-    unsafe { (*queue).borrow_mut().push(Event::Error(id, code, message)) };
+    if let Ok(mut guard) = unsafe { (*queue).try_borrow_mut() } {
+        guard.push(Event::Error(id, code, message));
+    }
 }
 
 static CALLBACKS: Events = Events {
@@ -225,21 +235,25 @@ unsafe extern "C" {
 
 pub(crate) struct Context {
     native: NonNull<c_void>,
-    queue: Box<Queue>,
+    queue: NonNull<Queue>,
 }
 
 impl Context {
     pub fn connect() -> Result<Rc<Self>, PipeWireError> {
-        let queue = Box::<Queue>::default();
+        let queue_ptr = Box::into_raw(Box::<Queue>::default());
         let mut error = 0;
         let native = unsafe {
             nt_media_new(
                 ptr::from_ref(&CALLBACKS).cast(),
-                ptr::from_ref(queue.as_ref()).cast_mut().cast(),
+                queue_ptr.cast(),
                 &mut error,
             )
         };
-        let native = NonNull::new(native).ok_or_else(|| PipeWireError::native("connect", error))?;
+        let Some(native) = NonNull::new(native) else {
+            unsafe { drop(Box::from_raw(queue_ptr)) };
+            return Err(PipeWireError::native("connect", error));
+        };
+        let queue = unsafe { NonNull::new_unchecked(queue_ptr) };
         Ok(Rc::new(Self { native, queue }))
     }
 
@@ -252,7 +266,11 @@ impl Context {
         if result != -libc::EINTR {
             PipeWireError::check("dispatch", result)?;
         }
-        Ok(self.queue.take())
+        let events = unsafe { self.queue.as_ref() }
+            .try_borrow_mut()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        Ok(events)
     }
 
     pub fn set_property(
@@ -277,7 +295,10 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { nt_media_free(self.native.as_ptr()) };
+        unsafe {
+            nt_media_free(self.native.as_ptr());
+            drop(Box::from_raw(self.queue.as_ptr()));
+        }
     }
 }
 
@@ -297,7 +318,7 @@ pub(crate) struct StreamSpec<'a> {
 
 pub(crate) struct Stream<T: StreamData> {
     native: NonNull<c_void>,
-    data: Box<RefCell<T>>,
+    data: NonNull<RefCell<T>>,
     _context: Rc<Context>,
 }
 
@@ -314,14 +335,14 @@ impl<T: StreamData> Stream<T> {
         spec: StreamSpec<'_>,
         data: T,
     ) -> Result<Self, PipeWireError> {
-        let data = Box::new(RefCell::new(data));
+        let data_ptr = Box::into_raw(Box::new(RefCell::new(data)));
         let mut error = 0;
         let target = spec.target.map_or(ptr::null(), CStr::as_ptr);
         let native = unsafe {
             nt_stream_new(
                 context.native.as_ptr(),
                 &Self::CALLBACKS,
-                ptr::from_ref(data.as_ref()).cast_mut().cast(),
+                data_ptr.cast(),
                 spec.target.is_some(),
                 spec.name.as_ptr(),
                 target,
@@ -330,8 +351,11 @@ impl<T: StreamData> Stream<T> {
                 &mut error,
             )
         };
-        let native =
-            NonNull::new(native).ok_or_else(|| PipeWireError::native("stream connect", error))?;
+        let Some(native) = NonNull::new(native) else {
+            unsafe { drop(Box::from_raw(data_ptr)) };
+            return Err(PipeWireError::native("stream connect", error));
+        };
+        let data = unsafe { NonNull::new_unchecked(data_ptr) };
         Ok(Self {
             native,
             data,
@@ -340,14 +364,16 @@ impl<T: StreamData> Stream<T> {
     }
 
     pub fn data(&self) -> &RefCell<T> {
-        &self.data
+        unsafe { self.data.as_ref() }
     }
 
     unsafe extern "C" fn state(data: *mut c_void, state: i32) {
         if data.is_null() {
             return;
         }
-        unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().state(state) };
+        if let Ok(mut guard) = unsafe { (*data.cast::<RefCell<T>>()).try_borrow_mut() } {
+            guard.state(state);
+        }
     }
 
     unsafe extern "C" fn capture(
@@ -363,17 +389,16 @@ impl<T: StreamData> Stream<T> {
         let samples: &[f32] = if len == 0 {
             &[]
         } else if input.is_null()
+            || !input.is_aligned()
             || (len as usize) > (isize::MAX as usize) / std::mem::size_of::<f32>()
         {
             return;
         } else {
             unsafe { std::slice::from_raw_parts(input, len as usize) }
         };
-        unsafe {
-            (*data.cast::<RefCell<T>>())
-                .borrow_mut()
-                .capture(samples, channels as usize, rate)
-        };
+        if let Ok(mut guard) = unsafe { (*data.cast::<RefCell<T>>()).try_borrow_mut() } {
+            guard.capture(samples, channels as usize, rate);
+        }
     }
 
     unsafe extern "C" fn play(data: *mut c_void, output: *mut f32, len: u32) -> u32 {
@@ -383,13 +408,17 @@ impl<T: StreamData> Stream<T> {
         let samples: &mut [f32] = if len == 0 {
             &mut []
         } else if output.is_null()
+            || !output.is_aligned()
             || (len as usize) > (isize::MAX as usize) / std::mem::size_of::<f32>()
         {
             return 0;
         } else {
             unsafe { std::slice::from_raw_parts_mut(output, len as usize) }
         };
-        let written = unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().play(samples) };
+        let Ok(mut guard) = (unsafe { (*data.cast::<RefCell<T>>()).try_borrow_mut() }) else {
+            return 0;
+        };
+        let written = guard.play(samples);
         written.min(samples.len()) as u32
     }
 
@@ -397,13 +426,18 @@ impl<T: StreamData> Stream<T> {
         if data.is_null() {
             return;
         }
-        unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().drained() };
+        if let Ok(mut guard) = unsafe { (*data.cast::<RefCell<T>>()).try_borrow_mut() } {
+            guard.drained();
+        }
     }
 }
 
 impl<T: StreamData> Drop for Stream<T> {
     fn drop(&mut self) {
-        unsafe { nt_stream_free(self.native.as_ptr()) };
+        unsafe {
+            nt_stream_free(self.native.as_ptr());
+            drop(Box::from_raw(self.data.as_ptr()));
+        }
     }
 }
 
@@ -490,7 +524,38 @@ mod tests {
             unsafe { Stream::<DummyStream>::play(data_ptr, buf.as_mut_ptr(), buf.len() as u32) };
         assert_eq!(clamped, 4);
 
+        let mut unaligned = [0u8; 16];
+        let misaligned = unsafe { unaligned.as_mut_ptr().add(1) };
+        unsafe {
+            Stream::<DummyStream>::capture(data_ptr, misaligned.cast::<f32>(), 1, 1, 48_000);
+            assert_eq!(
+                Stream::<DummyStream>::play(data_ptr, misaligned.cast::<f32>(), 1),
+                0
+            );
+        }
+
+        let _reentrant_queue = queue.borrow_mut();
+        unsafe {
+            ready(queue_ptr);
+        }
+        drop(_reentrant_queue);
+        let _reentrant_stream = stream_data.borrow_mut();
+        unsafe {
+            Stream::<DummyStream>::state(data_ptr, 1);
+            Stream::<DummyStream>::drained(data_ptr);
+            assert_eq!(
+                Stream::<DummyStream>::play(data_ptr, buf.as_mut_ptr(), buf.len() as u32),
+                0
+            );
+        }
+        drop(_reentrant_stream);
+
         let vol = Volume::default();
+        let nan_vol = Volume {
+            present: 1,
+            gain: f32::NAN,
+            ..Volume::default()
+        };
         let mut err = 0;
         unsafe {
             assert_eq!(nt_media_fd(ptr::null_mut()), -libc::EINVAL);
@@ -501,6 +566,10 @@ mod tests {
             );
             assert_eq!(
                 nt_media_mixer_props(ptr::null_mut(), 1, 2, &vol),
+                -libc::EINVAL
+            );
+            assert_eq!(
+                nt_media_mixer_props(ptr::null_mut(), 1, 2, &nan_vol),
                 -libc::EINVAL
             );
             assert!(nt_media_new(ptr::null(), ptr::null_mut(), &mut err).is_null());

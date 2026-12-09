@@ -2,14 +2,14 @@ use crate::{
     notification_image::NotificationImageData,
     notifications::{HistoryEntry, MAX_HISTORY_ENTRIES},
 };
+use kaze_core::util::file_utils::read_regular_file_bounded;
 use kaze_security::{
     read_encrypted_file, write_encrypted_file, EncryptedReadStatus, EncryptionContext, SecureKey,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -217,24 +217,7 @@ impl HistoryStore {
 }
 
 fn read_legacy(path: &Path) -> io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid legacy history file",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(path)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "legacy history file too large",
-        ));
-    }
-    Ok(bytes)
+    read_regular_file_bounded(path, MAX_BYTES as u64, true)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

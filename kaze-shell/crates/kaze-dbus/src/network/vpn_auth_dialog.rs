@@ -1,3 +1,5 @@
+use kaze_core::util::file_utils::read_regular_file_bounded;
+use kaze_security::SecureBuffer;
 use std::{
     collections::BTreeMap,
     io,
@@ -116,6 +118,14 @@ pub fn plugin_directories() -> Vec<PathBuf> {
     .collect()
 }
 
+struct ZeroizingString(String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        SecureBuffer::zeroize_string(&mut self.0);
+    }
+}
+
 pub fn find_plugin(service: &str, directories: &[PathBuf]) -> Option<Plugin> {
     if service.is_empty() {
         return None;
@@ -135,7 +145,8 @@ pub fn find_plugin(service: &str, directories: &[PathBuf]) -> Option<Plugin> {
         files.sort();
         for file in files {
             let found = (|| {
-                let data = std::fs::read_to_string(file).ok()?;
+                let raw = read_regular_file_bounded(&file, LIMIT as u64, false).ok()?;
+                let data = String::from_utf8(raw).ok()?;
                 let groups = key_file(&data).ok()?;
                 let connection = &groups
                     .iter()
@@ -241,7 +252,7 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
     if !Path::new(&plugin.dialog).is_absolute() {
         return Err(io::Error::other("VPN dialog path must be absolute"));
     }
-    let input = dialog_input(request)?;
+    let input = ZeroizingString(dialog_input(request)?);
     let mut command = Command::new(&plugin.dialog);
     command.args([
         "-u",
@@ -282,16 +293,16 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
     let ((), output) = tokio::time::timeout(Duration::from_secs(180), async {
         tokio::try_join!(
             async {
-                stdin.write_all(input.as_bytes()).await?;
+                stdin.write_all(input.0.as_bytes()).await?;
                 stdin.shutdown().await
             },
             async {
-                let mut output = String::new();
+                let mut output = ZeroizingString(String::new());
                 stdout
                     .take((LIMIT + 1) as u64)
-                    .read_to_string(&mut output)
+                    .read_to_string(&mut output.0)
                     .await?;
-                if output.len() > LIMIT {
+                if output.0.len() > LIMIT {
                     return Err(io::Error::other("VPN dialog output exceeds limit"));
                 }
                 if !child.wait().await?.success() {
@@ -303,10 +314,10 @@ pub async fn run(plugin: &Plugin, request: &Request) -> io::Result<Prompt> {
     })
     .await??;
     if plugin.external_ui {
-        parse_external_ui(&output)
+        parse_external_ui(&output.0)
     } else {
         Ok(Prompt {
-            known: parse_legacy(&output),
+            known: parse_legacy(&output.0),
             ..Default::default()
         })
     }

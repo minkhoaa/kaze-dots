@@ -193,6 +193,27 @@ impl Drop for Conversation {
     }
 }
 
+struct SessionGuard {
+    api: &'static Api,
+    session: Object,
+    handlers: Vec<c_ulong>,
+    state: *mut CallbackState,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        unsafe {
+            for &handler in &self.handlers {
+                (self.api.g_signal_handler_disconnect)(self.session.0, handler);
+            }
+            if (*self.state).completed.is_none() {
+                (self.api.polkit_agent_session_cancel)(self.session.0);
+            }
+            drop(Box::from_raw(self.state));
+        }
+    }
+}
+
 fn run(
     api: &'static Api,
     context: Pointer,
@@ -206,19 +227,23 @@ fn run(
         return false;
     }
     let identity = Object(identity, api);
-    let mut state = Box::new(CallbackState {
-        events,
-        completed: None,
-        failed: false,
-        awaiting_answer: false,
-    });
     let session = unsafe { (api.polkit_agent_session_new)(identity.0, cookie.as_ptr()) };
     if session.is_null() {
         return false;
     }
-    let session = Object(session, api);
-    let data = std::ptr::from_mut(state.as_mut()).cast();
-    let mut handlers = Vec::new();
+    let state_ptr = Box::into_raw(Box::new(CallbackState {
+        events,
+        completed: None,
+        failed: false,
+        awaiting_answer: false,
+    }));
+    let mut guard = SessionGuard {
+        api,
+        session: Object(session, api),
+        handlers: Vec::with_capacity(4),
+        state: state_ptr,
+    };
+    let data = state_ptr.cast();
     unsafe {
         for (signal, callback) in [
             (
@@ -249,29 +274,43 @@ fn run(
                 >(error),
             ),
         ] {
-            let id =
-                (api.g_signal_connect_data)(session.0, signal.as_ptr(), callback, data, None, 0);
+            let id = (api.g_signal_connect_data)(
+                guard.session.0,
+                signal.as_ptr(),
+                callback,
+                data,
+                None,
+                0,
+            );
             if id == 0 {
-                for handler in handlers {
-                    (api.g_signal_handler_disconnect)(session.0, handler);
-                }
                 return false;
             }
-            handlers.push(id);
+            guard.handlers.push(id);
         }
-        (api.polkit_agent_session_initiate)(session.0);
+        (api.polkit_agent_session_initiate)(guard.session.0);
     }
     let mut pending_answer: Option<SecureBuffer> = None;
-    while state.completed.is_none() && !state.failed {
-        if state.awaiting_answer {
+    loop {
+        let (done, failed, awaiting) = unsafe {
+            let state = &*state_ptr;
+            (
+                state.completed.is_some(),
+                state.failed,
+                state.awaiting_answer,
+            )
+        };
+        if done || failed {
+            break;
+        }
+        if awaiting {
             if let Some(secret) = pending_answer.take() {
                 if !secret.bytes().contains(&0) {
-                    state.awaiting_answer = false;
+                    unsafe { (*state_ptr).awaiting_answer = false };
                     let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
                     terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
                     unsafe {
                         (api.polkit_agent_session_response)(
-                            session.0,
+                            guard.session.0,
                             terminated.bytes().as_ptr().cast(),
                         )
                     };
@@ -281,13 +320,13 @@ fn run(
         }
         match answers.try_recv() {
             Ok(Some(secret)) if !secret.bytes().contains(&0) => {
-                if state.awaiting_answer {
-                    state.awaiting_answer = false;
+                if unsafe { (*state_ptr).awaiting_answer } {
+                    unsafe { (*state_ptr).awaiting_answer = false };
                     let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
                     terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
                     unsafe {
                         (api.polkit_agent_session_response)(
-                            session.0,
+                            guard.session.0,
                             terminated.bytes().as_ptr().cast(),
                         )
                     };
@@ -302,16 +341,7 @@ fn run(
             }
         }
     }
-    let success = state.completed == Some(true);
-    unsafe {
-        for handler in handlers {
-            (api.g_signal_handler_disconnect)(session.0, handler);
-        }
-        if state.completed.is_none() {
-            (api.polkit_agent_session_cancel)(session.0);
-        }
-    }
-    success
+    unsafe { (*state_ptr).completed == Some(true) }
 }
 
 #[cfg(test)]

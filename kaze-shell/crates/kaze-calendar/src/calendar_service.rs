@@ -339,7 +339,7 @@ impl CalendarService {
             thread::Builder::new()
                 .name("calendar-local".into())
                 .spawn(move || {
-                    let result = (|| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let collections = vdir_reader::discover(&path, 4).map_err(|e| {
                             if e.kind() == io::ErrorKind::NotFound {
                                 SyncFailure::NotFound
@@ -367,7 +367,8 @@ impl CalendarService {
                             );
                         }
                         Ok((sources, events))
-                    })();
+                    }))
+                    .unwrap_or(Err(SyncFailure::InvalidResponse));
                     done(Reply::Vdir(result));
                 })
                 .map_err(|_| SyncFailure::InvalidResponse)?,
@@ -500,16 +501,21 @@ impl CalendarService {
                     thread::Builder::new()
                         .name("calendar-caldav".into())
                         .spawn(move || {
-                            let mut control = ParseControl {
-                                cancelled: Some(&cancel),
-                                ..Default::default()
-                            };
-                            done(Reply::Parsed(caldav_client::parse_report(
-                                &response,
-                                &collection,
-                                window,
-                                &mut control,
-                            )));
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let mut control = ParseControl {
+                                        cancelled: Some(&cancel),
+                                        ..Default::default()
+                                    };
+                                    caldav_client::parse_report(
+                                        &response,
+                                        &collection,
+                                        window,
+                                        &mut control,
+                                    )
+                                }))
+                                .unwrap_or(Err(SyncFailure::InvalidResponse));
+                            done(Reply::Parsed(result));
                         })
                         .map_err(|_| SyncFailure::InvalidResponse)?,
                 );

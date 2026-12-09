@@ -82,16 +82,24 @@ impl SecureBuffer {
         buffer
     }
 
-    pub fn from_string(mut secret: String) -> Self {
-        let buffer = Self::from_bytes(secret.as_bytes());
-        let vec = unsafe { secret.as_mut_vec() };
-        vec.clear();
-        for slot in vec.spare_capacity_mut() {
+    pub fn zeroize_vec(secret: &mut Vec<u8>) {
+        secret.clear();
+        for slot in secret.spare_capacity_mut() {
             unsafe {
                 std::ptr::write_volatile(slot.as_mut_ptr(), 0);
             }
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn zeroize_string(secret: &mut String) {
+        let vec = unsafe { secret.as_mut_vec() };
+        Self::zeroize_vec(vec);
+    }
+
+    pub fn from_string(mut secret: String) -> Self {
+        let buffer = Self::from_bytes(secret.as_bytes());
+        Self::zeroize_string(&mut secret);
         buffer
     }
 

@@ -1010,7 +1010,12 @@ fn emit_battery_snapshot(
     power: &kaze_dbus::upower::upower_service::PowerSnapshot,
 ) {
     let battery = power.primary_battery().or_else(|| power.system_battery());
-    let percent = battery.map(|device| device.percentage.round().clamp(0.0, 100.0) as u8);
+    let percent = battery.and_then(|device| {
+        device
+            .percentage
+            .is_finite()
+            .then(|| device.percentage.round().clamp(0.0, 100.0) as u8)
+    });
     let charging = battery.is_some_and(|device| {
         matches!(
             device.state,
@@ -1063,6 +1068,7 @@ fn emit_battery_snapshot(
     let sys_bat = power.system_battery().or(battery);
     let health_percent = sys_bat.and_then(|d| {
         d.health_percent()
+            .filter(|v| v.is_finite())
             .map(|v| v.round().clamp(0.0, 100.0) as u8)
     });
     let cycles = sys_bat.and_then(read_battery_cycles);
@@ -1088,7 +1094,11 @@ fn emit_battery_snapshot(
             } else {
                 "Peripheral".to_owned()
             },
-            percent: d.percentage.round().clamp(0.0, 100.0) as u8,
+            percent: if d.percentage.is_finite() {
+                d.percentage.round().clamp(0.0, 100.0) as u8
+            } else {
+                0
+            },
             charging: matches!(
                 d.state,
                 BatteryState::Charging | BatteryState::PendingCharge
@@ -1178,7 +1188,8 @@ async fn set_backlight_with_logind(logind: &LogindService, percent: u8) -> std::
     if maximum == 0 {
         return Err(std::io::Error::other("Invalid maximum brightness"));
     }
-    let value = ((maximum * u64::from(percent.clamp(1, 100)) + 50) / 100).max(1) as u32;
+    let value = ((u128::from(maximum) * u128::from(percent.clamp(1, 100)) + 50) / 100)
+        .clamp(1, u128::from(u32::MAX)) as u32;
     let session_path = logind
         .session_path()
         .await
@@ -1234,7 +1245,8 @@ fn write_backlight_percent(percent: u8) -> std::io::Result<()> {
     if maximum == 0 {
         return Err(std::io::Error::other("Invalid maximum brightness"));
     }
-    let value = (maximum * u64::from(percent.min(100)) + 50) / 100;
+    let value = ((u128::from(maximum) * u128::from(percent.min(100)) + 50) / 100)
+        .min(u128::from(u64::MAX)) as u64;
     std::fs::write(path.join("brightness"), value.to_string())
 }
 

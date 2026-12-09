@@ -17,6 +17,10 @@ unsafe extern "C" {
         context: *mut c_void,
     ) -> *mut c_void;
     fn pcre2_match_data_free_8(data: *mut c_void);
+    fn pcre2_match_context_create_8(context: *mut c_void) -> *mut c_void;
+    fn pcre2_match_context_free_8(context: *mut c_void);
+    fn pcre2_set_match_limit_8(context: *mut c_void, limit: u32) -> c_int;
+    fn pcre2_set_depth_limit_8(context: *mut c_void, limit: u32) -> c_int;
     fn pcre2_match_8(
         code: *mut c_void,
         subject: *const u8,
@@ -50,13 +54,23 @@ pub struct PrivacyFilter {
     error: Option<RegexError>,
 }
 
+const MAX_PATTERN_BYTES: usize = 4096;
+const MAX_SUBJECT_BYTES: usize = 8192;
+const MATCH_LIMIT: u32 = 20_000;
+const DEPTH_LIMIT: u32 = 100;
+
 impl PrivacyFilter {
     pub fn update(&mut self, pattern: &str) -> Result<(), RegexError> {
         if self.pattern != pattern {
             self.pattern = pattern.to_owned();
             self.regex = None;
             self.error = None;
-            if !pattern.is_empty() {
+            if pattern.len() > MAX_PATTERN_BYTES {
+                self.error = Some(RegexError {
+                    code: -1,
+                    offset: MAX_PATTERN_BYTES,
+                });
+            } else if !pattern.is_empty() {
                 let (mut code, mut offset) = (0, 0);
                 let raw = unsafe {
                     pcre2_compile_8(
@@ -81,11 +95,21 @@ impl PrivacyFilter {
         let Some(code) = &self.regex else {
             return false;
         };
+        if subject.len() > MAX_SUBJECT_BYTES {
+            return false;
+        }
         unsafe {
             let data = pcre2_match_data_create_from_pattern_8(code.0.as_ptr(), ptr::null_mut());
             if data.is_null() {
                 return false;
             }
+            let context = pcre2_match_context_create_8(ptr::null_mut());
+            if context.is_null() {
+                pcre2_match_data_free_8(data);
+                return false;
+            }
+            pcre2_set_match_limit_8(context, MATCH_LIMIT);
+            pcre2_set_depth_limit_8(context, DEPTH_LIMIT);
             let match_result = pcre2_match_8(
                 code.0.as_ptr(),
                 subject.as_ptr(),
@@ -93,8 +117,9 @@ impl PrivacyFilter {
                 0,
                 0,
                 data,
-                ptr::null_mut(),
+                context,
             );
+            pcre2_match_context_free_8(context);
             pcre2_match_data_free_8(data);
             match_result >= 0
         }
@@ -112,6 +137,17 @@ mod tests {
         assert!(filter.matches("Mozilla Firefox"));
         assert!(filter.update("[").is_err());
         assert!(!filter.matches("Mozilla Firefox"));
+        Ok(())
+    }
+
+    #[test]
+    fn catastrophic_backtracking_is_bounded_by_match_limit() -> Result<(), RegexError> {
+        let mut filter = PrivacyFilter::default();
+        filter.update("(a+)+b")?;
+        let subject = format!("{}c", "a".repeat(64));
+        let started = std::time::Instant::now();
+        assert!(!filter.matches(&subject));
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
         Ok(())
     }
 }
