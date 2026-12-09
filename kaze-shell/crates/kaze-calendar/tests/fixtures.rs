@@ -1080,3 +1080,30 @@ fn custom_vtimezone_and_pathological_rrules_and_vdir_fifo_safety() -> TestResult
     assert_eq!(loaded.len(), 1);
     Ok(())
 }
+
+#[test]
+fn ical_custom_vtimezone_exdate_and_cumulative_rrule_init_dos_budget() -> TestResult {
+    let tz_exdate_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Custom/Plus0530\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:tz-exdate\r\nSUMMARY:Custom Recurring\r\nDTSTART;TZID=Custom/Plus0530:20240308T100000\r\nDTEND;TZID=Custom/Plus0530:20240308T110000\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEXDATE;TZID=Custom/Plus0530:20240309T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let mut events = parse_ical_events(tz_exdate_ics, WINDOW, &mut ParseControl::default())?;
+    events.sort_by_key(|e| e.start);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].start, 1709872200);
+    assert_eq!(events[1].start, 1710045000);
+
+    let negative_rdate_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:neg-rdate\r\nSUMMARY:Period\r\nDTSTART:20240308T100000Z\r\nRDATE;VALUE=PERIOD:20240309T100000Z/-PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let rdate_events = parse_ical_events(negative_rdate_ics, WINDOW, &mut ParseControl::default())?;
+    assert!(rdate_events.iter().all(|e| e.end >= e.start));
+
+    let mut flood = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+    for idx in 0..2000 {
+        flood.push_str(&format!(
+            "BEGIN:VEVENT\r\nUID:f{idx}\r\nSUMMARY:Flood\r\nDTSTART:20200101T000000Z\r\nRRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=30;UNTIL=20240310T000000Z\r\nEND:VEVENT\r\n"
+        ));
+    }
+    flood.push_str("END:VCALENDAR\r\n");
+    let start = Instant::now();
+    let res = parse_ical_events(&flood, WINDOW, &mut ParseControl::default());
+    assert_eq!(res, Err(ParseError::WorkBudgetExceeded));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    Ok(())
+}

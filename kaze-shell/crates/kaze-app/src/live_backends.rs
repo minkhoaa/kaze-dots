@@ -29,6 +29,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
@@ -855,33 +856,67 @@ fn tray_item_from_info(id: String, info: TrayItemInfo) -> LiveTrayItem {
 const TRAY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LIVE_TRAY_ITEMS: usize = 64;
 
-async fn fetch_tray_items(service: &TrayService, ids: Vec<String>) -> Vec<LiveTrayItem> {
-    let mut out = Vec::with_capacity(ids.len().min(MAX_LIVE_TRAY_ITEMS));
-    for id in ids.into_iter().take(MAX_LIVE_TRAY_ITEMS) {
-        if let Ok(item) = service.item(&id) {
-            if let Ok(Ok(info)) = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info()).await {
-                if is_passive_status(&info) {
-                    continue;
+fn fallback_tray_item(id: String) -> LiveTrayItem {
+    LiveTrayItem {
+        id: id.clone(),
+        title: id.clone(),
+        icon_name: id.clone(),
+        icon_theme_path: String::new(),
+        icon_rgba: None,
+        attention_icon_rgba: None,
+        overlay_icon_rgba: None,
+        tooltip: id,
+        has_menu: true,
+        item_is_menu: false,
+        attention: false,
+    }
+}
+
+async fn fetch_tray_items(service: &Arc<TrayService>, ids: Vec<String>) -> Vec<LiveTrayItem> {
+    let mut join_set = tokio::task::JoinSet::new();
+    for (index, id) in ids.into_iter().take(MAX_LIVE_TRAY_ITEMS).enumerate() {
+        let svc = Arc::clone(service);
+        join_set.spawn(async move {
+            if let Ok(item) = svc.item(&id) {
+                if let Ok(Ok(info)) = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info()).await {
+                    if is_passive_status(&info) {
+                        return (index, None);
+                    }
+                    return (index, Some(tray_item_from_info(id, info)));
                 }
-                out.push(tray_item_from_info(id, info));
-                continue;
             }
-        }
-        out.push(LiveTrayItem {
-            id: id.clone(),
-            title: id.clone(),
-            icon_name: id.clone(),
-            icon_theme_path: String::new(),
-            icon_rgba: None,
-            attention_icon_rgba: None,
-            overlay_icon_rgba: None,
-            tooltip: id,
-            has_menu: true,
-            item_is_menu: false,
-            attention: false,
+            (index, Some(fallback_tray_item(id)))
         });
     }
-    out
+    let mut results = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((index, Some(item))) = res {
+            results.push((index, item));
+        }
+    }
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, item)| item).collect()
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn clear(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+
+    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.clear();
+        self.0 = Some(handle);
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 struct TrayMenuOpenRequest<'a> {
@@ -890,6 +925,7 @@ struct TrayMenuOpenRequest<'a> {
     y: i32,
     local_anchor_rect: Option<(i32, i32, i32, i32)>,
     serial: Option<u32>,
+    prefetched_menu: Option<OwnedObjectPath>,
 }
 
 async fn open_tray_dbus_menu(
@@ -899,15 +935,19 @@ async fn open_tray_dbus_menu(
     req: TrayMenuOpenRequest<'_>,
 ) -> Option<(String, String, i32, i32, OwnedObjectPath)> {
     let item = service.item(req.id).ok()?;
-    let info = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info())
-        .await
-        .ok()?
-        .ok()?;
-    let menu_path = info.menu?;
+    let menu_path = match req.prefetched_menu {
+        Some(path) => path,
+        None => {
+            let info = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info())
+                .await
+                .ok()?
+                .ok()?;
+            info.menu?
+        }
+    };
     let path_str = menu_path.as_str().to_owned();
     let menu = item.menu(menu_path.clone());
     let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.opened(0, 0)).await;
-    let _ = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.about_to_show(0)).await;
     let (_, root) = tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.layout_with_retry(0, 4))
         .await
         .ok()?
@@ -1062,17 +1102,18 @@ async fn handle_tray_command(
     service_cmd: &Arc<TrayService>,
     cmd_sender: &Sender<LiveBackendEvent>,
     cmd_wake: Option<&Arc<OwnedFd>>,
-    menu_watch: &mut Option<tokio::task::JoinHandle<()>>,
+    menu_watch: &mut AbortOnDrop,
     command: LiveTrayCommand,
 ) {
     match command {
         LiveTrayCommand::Activate { id, x, y } => {
             if let Ok(item) = service_cmd.item(&id) {
-                let is_menu = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info())
+                let info = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info())
                     .await
                     .ok()
-                    .and_then(Result::ok)
-                    .is_some_and(|info| info.item_is_menu);
+                    .and_then(Result::ok);
+                let is_menu = info.as_ref().is_some_and(|info| info.item_is_menu);
+                let prefetched_menu = info.and_then(|info| info.menu);
                 if is_menu
                     || !matches!(
                         tokio::time::timeout(TRAY_RPC_TIMEOUT, item.activate(x, y)).await,
@@ -1089,14 +1130,12 @@ async fn handle_tray_command(
                             y,
                             local_anchor_rect: None,
                             serial: None,
+                            prefetched_menu,
                         },
                     )
                     .await
                     {
-                        if let Some(prev) = menu_watch.take() {
-                            prev.abort();
-                        }
-                        *menu_watch = Some(spawn_tray_menu_watch(
+                        menu_watch.replace(spawn_tray_menu_watch(
                             service_cmd,
                             cmd_sender,
                             cmd_wake,
@@ -1135,9 +1174,7 @@ async fn handle_tray_command(
             local_anchor_rect,
             serial,
         } => {
-            if let Some(prev) = menu_watch.take() {
-                prev.abort();
-            }
+            menu_watch.clear();
             if let Some((mid, pstr, ax, ay, mpath)) = open_tray_dbus_menu(
                 service_cmd,
                 cmd_sender,
@@ -1148,11 +1185,12 @@ async fn handle_tray_command(
                     y,
                     local_anchor_rect,
                     serial,
+                    prefetched_menu: None,
                 },
             )
             .await
             {
-                *menu_watch = Some(spawn_tray_menu_watch(
+                menu_watch.replace(spawn_tray_menu_watch(
                     service_cmd,
                     cmd_sender,
                     cmd_wake,
@@ -1167,9 +1205,7 @@ async fn handle_tray_command(
             }
         }
         LiveTrayCommand::CloseMenu { item_id, menu_path } => {
-            if let Some(prev) = menu_watch.take() {
-                prev.abort();
-            }
+            menu_watch.clear();
             if let (Ok(item), Ok(path)) = (
                 service_cmd.item(&item_id),
                 OwnedObjectPath::try_from(menu_path),
@@ -1306,8 +1342,10 @@ async fn run_dbus_connected(
     let item_watchers = Arc::new(Mutex::new(HashMap::new()));
     let watcher_notify = Arc::new(tokio::sync::Notify::new());
     let mut tray_watcher_pump: Option<tokio::task::JoinHandle<()>> = None;
-    let mut menu_watch: Option<tokio::task::JoinHandle<()>> = None;
-    let mut had_tray_items = false;
+    let mut tray_refresh_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut tray_cmd_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut tray_cmd_tx: Option<tokio::sync::mpsc::Sender<LiveTrayCommand>> = None;
+    let had_tray_items = Arc::new(AtomicBool::new(false));
 
     let tray_service = match TrayService::start_on(conn).await {
         Ok(service) => {
@@ -1326,20 +1364,77 @@ async fn run_dbus_connected(
                     }
                 }));
             }
-            if let Ok(items) = service.registered_items().await {
-                if let Ok(mut watchers) = item_watchers.lock() {
-                    sync_tray_item_watchers(&service, &items, &mut watchers, &watcher_notify);
+            let refresh_service = Arc::clone(&service);
+            let refresh_watchers = Arc::clone(&item_watchers);
+            let refresh_notify = Arc::clone(&watcher_notify);
+            let refresh_sender = sender.clone();
+            let refresh_wake = wake_write.clone();
+            let refresh_had_items = Arc::clone(&had_tray_items);
+            tray_refresh_task = Some(tokio::spawn(async move {
+                if let Ok(Ok(items)) =
+                    tokio::time::timeout(TRAY_RPC_TIMEOUT, refresh_service.registered_items()).await
+                {
+                    if let Ok(mut watchers) = refresh_watchers.lock() {
+                        sync_tray_item_watchers(
+                            &refresh_service,
+                            &items,
+                            &mut watchers,
+                            &refresh_notify,
+                        );
+                    }
+                    if !items.is_empty() {
+                        refresh_had_items.store(true, Ordering::Release);
+                        let rich = fetch_tray_items(&refresh_service, items).await;
+                        signal(
+                            &refresh_sender,
+                            refresh_wake.as_ref(),
+                            LiveBackendEvent::TrayItemsChanged(rich),
+                        );
+                    }
                 }
-                if !items.is_empty() {
-                    had_tray_items = true;
-                    let rich = fetch_tray_items(&service, items).await;
+                loop {
+                    refresh_notify.notified().await;
+                    let Ok(Ok(items)) =
+                        tokio::time::timeout(TRAY_RPC_TIMEOUT, refresh_service.registered_items())
+                            .await
+                    else {
+                        continue;
+                    };
+                    if let Ok(mut watchers) = refresh_watchers.lock() {
+                        sync_tray_item_watchers(
+                            &refresh_service,
+                            &items,
+                            &mut watchers,
+                            &refresh_notify,
+                        );
+                    }
+                    refresh_had_items.store(!items.is_empty(), Ordering::Release);
+                    let rich = fetch_tray_items(&refresh_service, items).await;
                     signal(
-                        sender,
-                        wake_write.as_ref(),
+                        &refresh_sender,
+                        refresh_wake.as_ref(),
                         LiveBackendEvent::TrayItemsChanged(rich),
                     );
                 }
-            }
+            }));
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
+            let cmd_service = Arc::clone(&service);
+            let cmd_sender = sender.clone();
+            let cmd_wake = wake_write.clone();
+            tray_cmd_task = Some(tokio::spawn(async move {
+                let mut menu_watch = AbortOnDrop(None);
+                while let Some(cmd) = cmd_rx.recv().await {
+                    handle_tray_command(
+                        &cmd_service,
+                        &cmd_sender,
+                        cmd_wake.as_ref(),
+                        &mut menu_watch,
+                        cmd,
+                    )
+                    .await;
+                }
+            }));
+            tray_cmd_tx = Some(cmd_tx);
             Some(service)
         }
         Err(_) => None,
@@ -1493,21 +1588,6 @@ async fn run_dbus_connected(
                     }
                 }
             }
-            _ = watcher_notify.notified(), if tray_watcher_pump.is_some() => {
-                if let Some(ref service) = tray_service {
-                    let items = service.registered_items().await.unwrap_or_default();
-                    if let Ok(mut watchers) = item_watchers.lock() {
-                        sync_tray_item_watchers(service, &items, &mut watchers, &watcher_notify);
-                    }
-                    had_tray_items = !items.is_empty();
-                    let rich = fetch_tray_items(service, items).await;
-                    signal(
-                        sender,
-                        wake_write.as_ref(),
-                        LiveBackendEvent::TrayItemsChanged(rich),
-                    );
-                }
-            }
             cmd = notif_cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
                     exit = DbusSessionExit::Shutdown;
@@ -1557,22 +1637,19 @@ async fn run_dbus_connected(
                     exit = DbusSessionExit::Shutdown;
                     break;
                 };
-                if let Some(ref service) = tray_service {
-                    handle_tray_command(
-                        service,
-                        sender,
-                        wake_write.as_ref(),
-                        &mut menu_watch,
-                        cmd,
-                    )
-                    .await;
+                if let Some(ref tx) = tray_cmd_tx {
+                    let _ = tx.try_send(cmd);
                 }
             }
         }
     }
 
-    if let Some(prev) = menu_watch.take() {
-        prev.abort();
+    drop(tray_cmd_tx);
+    if let Some(task) = tray_cmd_task.take() {
+        task.abort();
+    }
+    if let Some(task) = tray_refresh_task.take() {
+        task.abort();
     }
     if let Some(pump) = tray_watcher_pump.take() {
         pump.abort();
@@ -1594,7 +1671,7 @@ async fn run_dbus_connected(
                 LiveBackendEvent::NotificationClosed(*id),
             );
         }
-        if had_tray_items {
+        if had_tray_items.load(Ordering::Acquire) {
             signal(
                 sender,
                 wake_write.as_ref(),
@@ -1885,6 +1962,285 @@ mod tests {
 
         drop(notif_tx);
         drop(tray_tx);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hung_sni_items_do_not_starve_notifications_and_activate_fallback_watches_menu(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use crate::live_runtime::BusRetryPolicy;
+        use kaze_dbus::{notification, zbus, Properties};
+        use std::sync::atomic::AtomicBool;
+        use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+
+        let mut bus_daemon = RestartablePrivateBus::new_stopped()?;
+        bus_daemon.start()?;
+
+        let policy = BusRetryPolicy {
+            initial: Duration::from_millis(25),
+            max: Duration::from_millis(75),
+        };
+        let buses = SharedBuses::with_addresses(Some(bus_daemon.address()), None, policy);
+        let (event_tx, events) = mpsc::channel();
+        let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_dbus(buses, event_tx, notif_rx, tray_rx, None));
+
+        let client = {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if let Ok(conn) = bus_daemon.builder()?.build().await {
+                    let daemon = zbus::fdo::DBusProxy::new(&conn).await?;
+                    let has_notif = daemon
+                        .name_has_owner(notification::NAME.try_into()?)
+                        .await
+                        .unwrap_or(false);
+                    let has_watcher = daemon
+                        .name_has_owner("org.kde.StatusNotifierWatcher".try_into()?)
+                        .await
+                        .unwrap_or(false);
+                    if has_notif && has_watcher {
+                        break conn;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for NotificationService and StatusNotifierWatcher"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+
+        let mut hung_conns = Vec::new();
+        for idx in 0..3 {
+            let conn = bus_daemon.builder()?.build().await?;
+            let watcher = zbus::Proxy::new(
+                &conn,
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+            )
+            .await?;
+            watcher
+                .call::<_, _, ()>("RegisterStatusNotifierItem", &(format!("/Hung{idx}"),))
+                .await?;
+            hung_conns.push(conn);
+        }
+
+        let updated = Arc::new(AtomicBool::new(false));
+        let healthy_conn = bus_daemon.builder()?.build().await?;
+        let healthy_unique = healthy_conn
+            .unique_name()
+            .ok_or("missing healthy unique name")?
+            .as_str()
+            .to_owned();
+        let healthy_id = format!("{healthy_unique}/HealthyItem");
+        let healthy_task_conn = healthy_conn.clone();
+        let healthy_updated = Arc::clone(&updated);
+        let healthy_task = tokio::spawn(async move {
+            use kaze_dbus::zbus::export::futures_core::Stream;
+            use std::future::poll_fn;
+            let stream = zbus::MessageStream::from(&healthy_task_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                let path = msg
+                    .header()
+                    .path()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default();
+                match (path.as_str(), member.as_str()) {
+                    ("/HealthyItem", "GetAll") => {
+                        let mut props: Properties = HashMap::new();
+                        props.insert(
+                            "Title".into(),
+                            OwnedValue::try_from(Value::from("Healthy App")).expect("title"),
+                        );
+                        props.insert(
+                            "Status".into(),
+                            OwnedValue::try_from(Value::from("Active")).expect("status"),
+                        );
+                        props.insert("ItemIsMenu".into(), OwnedValue::from(true));
+                        props.insert(
+                            "Menu".into(),
+                            OwnedValue::from(ObjectPath::try_from("/MenuBar").expect("menu path")),
+                        );
+                        let _ = healthy_task_conn.reply(&msg.header(), &props).await;
+                    }
+                    ("/MenuBar", "AboutToShow") => {
+                        let _ = healthy_task_conn.reply(&msg.header(), &(false,)).await;
+                    }
+                    ("/MenuBar", "Event") => {
+                        let _ = healthy_task_conn.reply(&msg.header(), &()).await;
+                    }
+                    ("/MenuBar", "GetLayout") => {
+                        let is_updated = healthy_updated.load(Ordering::Acquire);
+                        let label = if is_updated {
+                            "Updated Label"
+                        } else {
+                            "Initial Label"
+                        };
+                        let child = (
+                            1i32,
+                            HashMap::from([(
+                                "label".to_owned(),
+                                OwnedValue::try_from(Value::from(label)).expect("label"),
+                            )]),
+                            Vec::<OwnedValue>::new(),
+                        );
+                        let child_val =
+                            OwnedValue::try_from(Value::from(child)).expect("child tuple");
+                        let rev = if is_updated { 2u32 } else { 1u32 };
+                        let layout = (
+                            rev,
+                            (0i32, HashMap::<String, OwnedValue>::new(), vec![child_val]),
+                        );
+                        let _ = healthy_task_conn.reply(&msg.header(), &layout).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let healthy_watcher = zbus::Proxy::new(
+            &healthy_conn,
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        )
+        .await?;
+        let tray_start = Instant::now();
+        healthy_watcher
+            .call::<_, _, ()>("RegisterStatusNotifierItem", &("/HealthyItem",))
+            .await?;
+
+        let notif_proxy = zbus::Proxy::new(
+            &client,
+            notification::NAME,
+            notification::PATH,
+            notification::NAME,
+        )
+        .await?;
+        let notif_start = Instant::now();
+        let notif_id: u32 = notif_proxy
+            .call(
+                "Notify",
+                &(
+                    "test-app",
+                    0u32,
+                    "",
+                    "Fast Notification",
+                    "Must not block on hung SNI",
+                    Vec::<String>::new(),
+                    Properties::new(),
+                    -1i32,
+                ),
+            )
+            .await?;
+
+        let mut saw_notif = false;
+        let mut saw_healthy_tray = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while (!saw_notif || !saw_healthy_tray) && Instant::now() < deadline {
+            while let Ok(ev) = events.try_recv() {
+                match ev {
+                    LiveBackendEvent::NotificationAdded { id, summary, .. }
+                        if id == notif_id && summary == "Fast Notification" =>
+                    {
+                        assert!(
+                            notif_start.elapsed() < Duration::from_millis(600),
+                            "notification starved by hung SNI refresh: {:?}",
+                            notif_start.elapsed()
+                        );
+                        saw_notif = true;
+                    }
+                    LiveBackendEvent::TrayItemsChanged(items)
+                        if items.iter().any(|item| item.title == "Healthy App") =>
+                    {
+                        assert!(
+                            tray_start.elapsed() < Duration::from_millis(5000),
+                            "tray fetch ran sequentially instead of concurrently: {:?}",
+                            tray_start.elapsed()
+                        );
+                        saw_healthy_tray = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_notif, "notification event missing");
+        assert!(saw_healthy_tray, "healthy tray item missing");
+
+        tray_tx.send(LiveTrayCommand::Activate {
+            id: healthy_id.clone(),
+            x: 10,
+            y: 20,
+        })?;
+        let mut saw_initial_menu = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_initial_menu && Instant::now() < deadline {
+            while let Ok(ev) = events.try_recv() {
+                if let LiveBackendEvent::TrayMenuLoaded { item_id, items, .. } = ev {
+                    if item_id == healthy_id
+                        && items.iter().any(|entry| {
+                            matches!(entry, TrayMenuItem::Entry { label, .. } if label == "Initial Label")
+                        })
+                    {
+                        saw_initial_menu = true;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_initial_menu, "Activate fallback menu did not open");
+
+        updated.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        healthy_conn
+            .emit_signal(
+                None::<zbus::names::BusName<'_>>,
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+                "LayoutUpdated",
+                &(2u32, 0i32),
+            )
+            .await?;
+
+        let mut saw_updated_menu = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_updated_menu && Instant::now() < deadline {
+            while let Ok(ev) = events.try_recv() {
+                if let LiveBackendEvent::TrayMenuLoaded { item_id, items, .. } = ev {
+                    if item_id == healthy_id
+                        && items.iter().any(|entry| {
+                            matches!(entry, TrayMenuItem::Entry { label, .. } if label == "Updated Label")
+                        })
+                    {
+                        saw_updated_menu = true;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_updated_menu,
+            "Activate fallback did not wire spawn_tray_menu_watch"
+        );
+
+        healthy_task.abort();
+        drop(notif_tx);
+        drop(tray_tx);
+        drop(hung_conns);
+        drop(healthy_conn);
         tokio::time::timeout(Duration::from_secs(2), task).await??;
         Ok(())
     }

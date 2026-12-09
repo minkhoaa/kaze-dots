@@ -90,6 +90,7 @@ impl Interface {
 pub struct IwdSecretAgent {
     connection: Connection,
     owner: OwnedUniqueName,
+    cancellation: watch::Sender<()>,
 }
 
 impl IwdSecretAgent {
@@ -102,28 +103,65 @@ impl IwdSecretAgent {
             .get_name_owner(NAME.try_into()?)
             .await?;
         let (requests, receiver) = mpsc::channel(4);
+        let cancellation = watch::channel(()).0;
         let interface = Interface {
             owner: owner.clone(),
             requests,
             pending: Semaphore::new(1),
-            cancellation: watch::channel(()).0,
+            cancellation: cancellation.clone(),
         };
+        let _ = connection
+            .object_server()
+            .remove::<Interface, _>(AGENT)
+            .await;
         connection.object_server().at(AGENT, interface).await?;
-        call::<_, ()>(
-            &proxy(&connection, owner.as_str(), PATH, MANAGER).await?,
-            "RegisterAgent",
-            &(ObjectPath::try_from(AGENT)?,),
-        )
-        .await?;
-        Ok((Self { connection, owner }, receiver))
+        let manager = match proxy(&connection, owner.as_str(), PATH, MANAGER).await {
+            Ok(manager) => manager,
+            Err(error) => {
+                let _ = connection
+                    .object_server()
+                    .remove::<Interface, _>(AGENT)
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            call::<_, ()>(&manager, "RegisterAgent", &(ObjectPath::try_from(AGENT)?,)).await
+        {
+            let _ = connection
+                .object_server()
+                .remove::<Interface, _>(AGENT)
+                .await;
+            return Err(error);
+        }
+        Ok((
+            Self {
+                connection,
+                owner,
+                cancellation,
+            },
+            receiver,
+        ))
     }
 
     pub async fn stop(self) -> zbus::Result<()> {
-        call(
-            &proxy(&self.connection, self.owner.as_str(), PATH, MANAGER).await?,
-            "UnregisterAgent",
-            &(ObjectPath::try_from(AGENT)?,),
-        )
-        .await
+        self.cancellation.send_replace(());
+        let result = match proxy(&self.connection, self.owner.as_str(), PATH, MANAGER).await {
+            Ok(manager) => {
+                call(
+                    &manager,
+                    "UnregisterAgent",
+                    &(ObjectPath::try_from(AGENT)?,),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<Interface, _>(AGENT)
+            .await;
+        result
     }
 }

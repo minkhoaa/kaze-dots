@@ -140,7 +140,7 @@ static struct volume parse_volume(const struct spa_pod *pod) {
 }
 
 static void emit_route(struct binding *b, bool device, bool current, const struct spa_pod *pod) {
-    if (!pod || !spa_pod_is_object(pod)) return;
+    if (!b || !b->media || !pod || !spa_pod_is_object(pod)) return;
     struct route route = { .index = -1, .device = -1, .direction = UINT32_MAX };
     const struct spa_pod_prop *prop;
     SPA_POD_OBJECT_FOREACH((const struct spa_pod_object *)pod, prop) {
@@ -161,7 +161,7 @@ static void emit_route(struct binding *b, bool device, bool current, const struc
 
 static void node_info(void *data, const struct pw_node_info *info) {
     struct binding *b = data;
-    if (!b || !info) return;
+    if (!b || !b->media || !info) return;
     if (info->change_mask & (PW_NODE_CHANGE_MASK_PROPS | PW_NODE_CHANGE_MASK_STATE))
         b->media->events->info(b->media->user, b->id,
             info->change_mask & PW_NODE_CHANGE_MASK_PROPS ? info->props : NULL, info->state);
@@ -181,7 +181,7 @@ static void node_info(void *data, const struct pw_node_info *info) {
 static void node_param(void *data, int seq, uint32_t id, uint32_t index, uint32_t next, const struct spa_pod *pod) {
     (void)seq; (void)index; (void)next;
     struct binding *b = data;
-    if (!b) return;
+    if (!b || !b->media) return;
     if (id == SPA_PARAM_Props && pod) {
         const struct volume props = parse_volume(pod);
         b->media->events->volume(b->media->user, b->id, &props);
@@ -194,7 +194,7 @@ static const struct pw_node_events node_events = {
 
 static void device_info(void *data, const struct pw_device_info *info) {
     struct binding *b = data;
-    if (!b || !info || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)) return;
+    if (!b || !b->media || !info || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)) return;
     if (info->n_params > 0 && !info->params) return;
     for (uint32_t i = 0; i < info->n_params; ++i) {
         const struct spa_param_info *p = &info->params[i];
@@ -218,7 +218,7 @@ static const struct pw_device_events device_events = {
 
 static void client_info(void *data, const struct pw_client_info *info) {
     struct binding *b = data;
-    if (!b || !info) return;
+    if (!b || !b->media || !info) return;
     if (info->change_mask & PW_CLIENT_CHANGE_MASK_PROPS)
         b->media->events->info(b->media->user, b->id, info->props, 0);
 }
@@ -228,6 +228,7 @@ static const struct pw_client_events client_events = { .version = PW_VERSION_CLI
 static int property(void *data, uint32_t subject, const char *key, const char *type, const char *val) {
     (void)type;
     struct binding *b = data;
+    if (!b || !b->media) return 0;
     b->media->events->property(b->media->user, subject, key, val);
     return 0;
 }
@@ -302,6 +303,7 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
 
 static void removed(void *data, uint32_t id) {
     struct media *m = data;
+    if (!m) return;
     struct binding *b = binding(m, id);
     if (b) unbind(b);
     m->events->removed(m->user, id);
@@ -313,7 +315,7 @@ static const struct pw_registry_events registry_events = {
 
 static void core_done(void *data, uint32_t id, int seq) {
     struct media *m = data;
-    if (id != PW_ID_CORE || seq != m->sync || m->synced) return;
+    if (!m || id != PW_ID_CORE || seq != m->sync || m->synced) return;
     if (m->enumerate) {
         m->enumerate = false;
         m->sync = pw_core_sync(m->core, PW_ID_CORE, 0);
@@ -326,6 +328,7 @@ static void core_done(void *data, uint32_t id, int seq) {
 static void core_error(void *data, uint32_t id, int seq, int result, const char *message) {
     (void)seq;
     struct media *m = data;
+    if (!m) return;
     m->events->error(m->user, id, result, message);
 }
 
@@ -448,17 +451,19 @@ struct media_stream {
 static void stream_state(void *data, enum pw_stream_state before, enum pw_stream_state now, const char *error) {
     (void)before; (void)error;
     struct media_stream *s = data;
+    if (!s || !s->events.state) return;
     s->events.state(s->user, now);
 }
 
 static void stream_drained(void *data) {
     struct media_stream *s = data;
+    if (!s || !s->events.drained) return;
     s->events.drained(s->user);
 }
 
 static void stream_format(void *data, uint32_t id, const struct spa_pod *param) {
     struct media_stream *s = data;
-    if (!s->input || id != SPA_PARAM_Format) return;
+    if (!s || !s->input || id != SPA_PARAM_Format) return;
     struct spa_audio_info_raw format = {0};
     if (!param || spa_format_audio_raw_parse(param, &format) < 0 || format.format != SPA_AUDIO_FORMAT_F32 ||
         format.rate == 0 || format.channels > SPA_AUDIO_MAX_CHANNELS) {
@@ -472,19 +477,23 @@ static void stream_format(void *data, uint32_t id, const struct spa_pod *param) 
 
 static void stream_process(void *data) {
     struct media_stream *s = data;
+    if (!s || !s->stream) return;
     struct pw_buffer *b;
     bool drain = false;
     while ((b = pw_stream_dequeue_buffer(s->stream))) {
         struct spa_data *d = b->buffer && b->buffer->n_datas ? b->buffer->datas : NULL;
-        if (d && d->data && d->chunk && d->maxsize) {
-            if (s->input) {
+        if (s->input) {
+            if (d && d->data && d->chunk && d->maxsize && s->events.capture) {
                 uint32_t offset = d->chunk->offset % d->maxsize;
                 uint32_t size = SPA_MIN(d->chunk->size, d->maxsize - offset);
                 const uint8_t *ptr = (const uint8_t *)d->data + offset;
                 if (s->channels && s->rate && ((uintptr_t)ptr % sizeof(float)) == 0 && size >= sizeof(float))
                     s->events.capture(s->user, (const float *)ptr, size / sizeof(float), s->channels, s->rate);
-            } else if (s->channels > 0 && s->channels <= SPA_AUDIO_MAX_CHANNELS &&
-                       ((uintptr_t)d->data % sizeof(float)) == 0) {
+            }
+        } else {
+            if (d && d->data && d->chunk && d->maxsize && s->events.play &&
+                s->channels > 0 && s->channels <= SPA_AUDIO_MAX_CHANNELS &&
+                ((uintptr_t)d->data % sizeof(float)) == 0) {
                 uint32_t frames = d->maxsize / (s->channels * sizeof(float));
                 if (b->requested) frames = SPA_MIN(frames, b->requested);
                 uint32_t max_samples = frames * s->channels;
@@ -496,6 +505,12 @@ static void stream_process(void *data) {
                 d->chunk->size = samples * sizeof(float);
                 b->size = samples / s->channels;
                 if (!s->ended && samples < max_samples) drain = s->ended = true;
+            } else {
+                if (d && d->chunk) {
+                    d->chunk->offset = 0;
+                    d->chunk->size = 0;
+                }
+                b->size = 0;
             }
         }
         pw_stream_queue_buffer(s->stream, b);
@@ -580,6 +595,7 @@ static const char mixer_key[] = "kaze-mixer-pointer";
 
 static void mixer_disconnected(WpCore *core, struct mixer *m) {
     (void)core;
+    if (!m) return;
     m->flags |= 4;
 }
 
@@ -645,8 +661,11 @@ void nt_mixer_free(struct mixer *m) {
         wp_core_disconnect(m->core);
         g_object_unref(m->core);
     }
-    if (m->context) {
+    if (m->context && g_main_context_acquire(m->context)) {
+        g_main_context_push_thread_default(m->context);
         for (int i = 0; i < 64 && g_main_context_iteration(m->context, FALSE); ++i) {}
+        g_main_context_pop_thread_default(m->context);
+        g_main_context_release(m->context);
     }
     if (m->cancel) g_object_unref(m->cancel);
     if (m->context) g_main_context_unref(m->context);

@@ -1,6 +1,6 @@
 use crate::{all_properties, call, get, property, proxy, Properties};
 use futures_util::{pin_mut, Stream, StreamExt};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 use zbus::{
     connection::Builder,
@@ -42,6 +42,15 @@ async fn owner(connection: &Connection, name: &str) -> fdo::Result<String> {
         .to_string())
 }
 
+async fn probe_item(connection: &Connection, name: &str, path: &str) -> bool {
+    let Ok(target) = proxy(connection, name, path, ITEM).await else {
+        return false;
+    };
+    tokio::time::timeout(Duration::from_secs(2), all_properties(&target))
+        .await
+        .is_ok_and(|res| res.is_ok_and(|properties| !properties.is_empty()))
+}
+
 fn sender<'a>(header: &'a Header<'_>) -> fdo::Result<&'a str> {
     header
         .sender()
@@ -80,16 +89,16 @@ impl Watcher {
         let paths = if service.starts_with('/') || service.contains('/') {
             paths
         } else {
+            let (primary, ayatana) = tokio::join!(
+                probe_item(emitter.connection(), name, ITEM_PATH),
+                probe_item(emitter.connection(), name, AYATANA_ITEM_PATH),
+            );
             let mut candidates = Vec::new();
-            for path in paths {
-                if let Ok(target) = proxy(emitter.connection(), name, path, ITEM).await {
-                    if all_properties(&target)
-                        .await
-                        .is_ok_and(|properties| !properties.is_empty())
-                    {
-                        candidates.push(path);
-                    }
-                }
+            if primary {
+                candidates.push(ITEM_PATH);
+            }
+            if ayatana {
+                candidates.push(AYATANA_ITEM_PATH);
             }
             candidates
         };

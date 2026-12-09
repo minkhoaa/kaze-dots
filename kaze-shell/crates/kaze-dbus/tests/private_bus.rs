@@ -1294,3 +1294,313 @@ async fn screensaver_and_tray_enforce_caps_and_secret_agent_preserves_eap_identi
     nm_conn.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn agents_recover_on_cancel_and_stop_and_hung_tray_register_times_out(
+) -> Result<(), Box<dyn Error>> {
+    use kaze_dbus::{
+        bluetooth::bluetooth_agent::{BluetoothAgent, PairingEvent},
+        network::{
+            network_secret_agent::NetworkSecretAgent, network_secret_keyring::Secrets, Settings,
+        },
+        polkit::{
+            polkit_agent::{PolkitAgent, UserResponse},
+            polkit_session_support::AgentSubject,
+        },
+        tray::TrayService,
+        SessionBus,
+    };
+    use kaze_security::SecureBuffer;
+    use std::collections::HashMap;
+    use std::time::Instant;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    let bus = PrivateBus::start()?;
+
+    struct MockNm;
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.AgentManager")]
+    impl MockNm {
+        fn register_with_capabilities(&self, _id: &str, _caps: u32) {}
+        fn unregister(&self) {}
+    }
+    let nm_conn = bus
+        .builder()?
+        .serve_at("/org/freedesktop/NetworkManager/AgentManager", MockNm)?
+        .name("org.freedesktop.NetworkManager")?
+        .build()
+        .await?;
+    let nm_agent_conn = bus.connect().await?;
+    let nm_agent_unique = nm_agent_conn
+        .unique_name()
+        .ok_or("missing unique name")?
+        .as_str()
+        .to_owned();
+    let (nm_agent, mut nm_rx) = NetworkSecretAgent::start_on(
+        nm_agent_conn,
+        SessionBus::from_connection(bus.connect().await?),
+    )
+    .await?;
+    let nm_proxy = Proxy::new(
+        &nm_conn,
+        nm_agent_unique.clone(),
+        "/org/freedesktop/NetworkManager/SecretAgent",
+        "org.freedesktop.NetworkManager.SecretAgent",
+    )
+    .await?;
+
+    let mut settings: Settings = HashMap::new();
+    settings.insert(
+        "connection".into(),
+        HashMap::from([
+            ("uuid".into(), OwnedValue::try_from(Value::from("wifi-1"))?),
+            ("id".into(), OwnedValue::try_from(Value::from("HomeWiFi"))?),
+        ]),
+    );
+    let conn_path = OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/2")?;
+
+    let nm_proxy_first = nm_proxy.clone();
+    let settings_first = settings.clone();
+    let path_first = conn_path.clone();
+    let first_call = tokio::spawn(async move {
+        nm_proxy_first
+            .call::<_, _, Settings>(
+                "GetSecrets",
+                &(
+                    settings_first,
+                    path_first,
+                    "802-11-wireless-security",
+                    Vec::<String>::new(),
+                    1u32,
+                ),
+            )
+            .await
+    });
+    let req1 = tokio::time::timeout(Duration::from_secs(3), nm_rx.recv())
+        .await?
+        .ok_or("missing first secret request")?;
+    nm_proxy
+        .call::<_, _, ()>(
+            "CancelGetSecrets",
+            &(conn_path.clone(), "802-11-wireless-security"),
+        )
+        .await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), req1.closed)
+            .await
+            .is_ok(),
+        "CancelGetSecrets must close SecretRequest.closed"
+    );
+    assert!(tokio::time::timeout(Duration::from_secs(2), first_call)
+        .await??
+        .is_err());
+
+    let responder = tokio::spawn(async move {
+        let req2 = nm_rx.recv().await.ok_or("missing second secret request")?;
+        let mut secrets = Secrets::new();
+        secrets.insert("psk".into(), SecureBuffer::from_bytes(b"hunter22"));
+        let _ = req2.response.send(Some(secrets));
+        Ok::<(), &'static str>(())
+    });
+    let second_reply: Settings = tokio::time::timeout(
+        Duration::from_secs(3),
+        nm_proxy.call(
+            "GetSecrets",
+            &(
+                settings,
+                conn_path,
+                "802-11-wireless-security",
+                Vec::<String>::new(),
+                1u32,
+            ),
+        ),
+    )
+    .await??;
+    responder.await??;
+    assert_eq!(
+        second_reply
+            .get("802-11-wireless-security")
+            .and_then(|s| s.get("psk"))
+            .and_then(|v| <&str>::try_from(v).ok()),
+        Some("hunter22")
+    );
+    nm_agent.stop().await?;
+    nm_conn.close().await?;
+
+    struct MockPk;
+    #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl MockPk {
+        fn register_authentication_agent(
+            &self,
+            _subject: (String, HashMap<String, OwnedValue>),
+            _locale: &str,
+            _object_path: &str,
+        ) {
+        }
+        fn unregister_authentication_agent(
+            &self,
+            _subject: (String, HashMap<String, OwnedValue>),
+            _object_path: &str,
+        ) {
+        }
+    }
+    let pk_conn = bus
+        .builder()?
+        .serve_at("/org/freedesktop/PolicyKit1/Authority", MockPk)?
+        .name("org.freedesktop.PolicyKit1")?
+        .build()
+        .await?;
+    let pk_agent_conn = bus.connect().await?;
+    let pk_agent_unique = pk_agent_conn
+        .unique_name()
+        .ok_or("missing unique name")?
+        .as_str()
+        .to_owned();
+    let (pk_agent, mut pk_rx) =
+        PolkitAgent::start_on(pk_agent_conn, AgentSubject::User(1000), "en_US.UTF-8").await?;
+    let pk_proxy = Proxy::new(
+        &pk_conn,
+        pk_agent_unique.clone(),
+        "/org/kaze_shell/PolkitAuthenticationAgent",
+        "org.freedesktop.PolicyKit1.AuthenticationAgent",
+    )
+    .await?;
+
+    let identities = vec![(
+        "unix-user".to_owned(),
+        HashMap::from([("uid".to_owned(), OwnedValue::from(1000u32))]),
+    )];
+    let pk_proxy_first = pk_proxy.clone();
+    let ids_first = identities.clone();
+    let pk_first = tokio::spawn(async move {
+        pk_proxy_first
+            .call::<_, _, ()>(
+                "BeginAuthentication",
+                &(
+                    "org.example.action",
+                    "Auth required",
+                    "dialog-password",
+                    HashMap::<String, String>::new(),
+                    "cookie-1",
+                    ids_first,
+                ),
+            )
+            .await
+    });
+    let pk_req1 = tokio::time::timeout(Duration::from_secs(3), pk_rx.recv())
+        .await?
+        .ok_or("missing first polkit request")?;
+    pk_proxy
+        .call::<_, _, ()>("CancelAuthentication", &("cookie-1",))
+        .await?;
+    assert!(!tokio::time::timeout(Duration::from_secs(2), pk_req1.closed).await??);
+    assert!(tokio::time::timeout(Duration::from_secs(2), pk_first)
+        .await??
+        .is_err());
+
+    let pk_second = tokio::spawn(async move {
+        pk_proxy
+            .call::<_, _, ()>(
+                "BeginAuthentication",
+                &(
+                    "org.example.action",
+                    "Auth required 2",
+                    "dialog-password",
+                    HashMap::<String, String>::new(),
+                    "cookie-2",
+                    identities,
+                ),
+            )
+            .await
+    });
+    let pk_req2 = tokio::time::timeout(Duration::from_secs(3), pk_rx.recv())
+        .await?
+        .ok_or("missing second polkit request after cancel")?;
+    let _ = pk_req2.response.send(UserResponse::Cancel).await;
+    assert!(tokio::time::timeout(Duration::from_secs(2), pk_second)
+        .await??
+        .is_err());
+    pk_agent.stop().await?;
+    pk_conn.close().await?;
+
+    struct MockBt;
+    #[zbus::interface(name = "org.bluez.AgentManager1")]
+    impl MockBt {
+        fn register_agent(&self, _path: zbus::zvariant::ObjectPath<'_>, _cap: &str) {}
+        fn request_default_agent(&self, _path: zbus::zvariant::ObjectPath<'_>) {}
+        fn unregister_agent(&self, _path: zbus::zvariant::ObjectPath<'_>) {}
+    }
+    let bt_conn = bus
+        .builder()?
+        .serve_at("/org/bluez", MockBt)?
+        .name("org.bluez")?
+        .build()
+        .await?;
+    let bt_agent_conn = bus.connect().await?;
+    let bt_agent_unique = bt_agent_conn
+        .unique_name()
+        .ok_or("missing unique name")?
+        .as_str()
+        .to_owned();
+    let (bt_agent, mut bt_rx) = BluetoothAgent::start_on(bt_agent_conn, false).await?;
+    let bt_proxy = Proxy::new(
+        &bt_conn,
+        bt_agent_unique.clone(),
+        "/org/kaze_shell/BluetoothAgent",
+        "org.bluez.Agent1",
+    )
+    .await?;
+    let bt_call = tokio::spawn(async move {
+        let dev = OwnedObjectPath::try_from("/org/bluez/hci0/dev_11_22_33_44_55_66")?;
+        bt_proxy
+            .call::<_, _, ()>("RequestConfirmation", &(dev, 123456u32))
+            .await
+    });
+    let ev = tokio::time::timeout(Duration::from_secs(3), bt_rx.recv())
+        .await?
+        .ok_or("missing bluetooth pairing prompt")?;
+    assert!(matches!(ev, PairingEvent::Prompt { .. }));
+    let stop_start = Instant::now();
+    bt_agent.stop().await?;
+    let bt_res = tokio::time::timeout(Duration::from_secs(2), bt_call).await??;
+    assert!(bt_res.is_err());
+    assert!(stop_start.elapsed() < Duration::from_secs(2));
+    bt_conn.close().await?;
+
+    let tray = TrayService::start(bus.builder()?).await?;
+    let hung_peer = bus
+        .builder()?
+        .name("org.example.HungTrayItem")?
+        .build()
+        .await?;
+    struct HungItem;
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl HungItem {
+        #[zbus(property)]
+        async fn title(&self) -> String {
+            std::future::pending::<()>().await;
+            String::new()
+        }
+    }
+    hung_peer
+        .object_server()
+        .at("/StatusNotifierItem", HungItem)
+        .await?;
+    let watcher_proxy = Proxy::new(
+        &hung_peer,
+        "org.kde.StatusNotifierWatcher",
+        "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher",
+    )
+    .await?;
+    let reg_start = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        watcher_proxy
+            .call::<_, _, ()>("RegisterStatusNotifierItem", &("org.example.HungTrayItem",)),
+    )
+    .await??;
+    assert!(reg_start.elapsed() < Duration::from_secs(4));
+    drop(tray);
+    hung_peer.close().await?;
+    Ok(())
+}

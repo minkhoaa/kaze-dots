@@ -2579,6 +2579,7 @@ impl LiveFeatures {
     pub fn request_media_art_download(&mut self, url: &str) {
         if url.is_empty()
             || url.len() > 2048
+            || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
             || !(url.starts_with("http://") || url.starts_with("https://"))
             || self.http_in_flight.contains_key(url)
             || self.http_in_flight.len() >= 16
@@ -2592,15 +2593,22 @@ impl LiveFeatures {
                 let uid = unsafe { libc::geteuid() };
                 PathBuf::from(format!("/tmp/kaze-shell-{uid}"))
             });
-        let _ = kaze_core::util::file_utils::create_private_directories(&dir);
+        if !ensure_private_art_dir(&dir) {
+            return;
+        }
         let mut hash = 5381u64;
         for b in url.as_bytes() {
             hash = hash.wrapping_mul(33).wrapping_add(u64::from(*b));
         }
         let dest = dir.join(format!("mpris-art-{hash:x}"));
-        if dest.is_file() {
-            self.media_art_downloaded = Some((url.to_owned(), dest));
-            return;
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.file_type().is_file() => {
+                self.media_art_downloaded = Some((url.to_owned(), dest));
+                return;
+            }
+            Ok(_) => return,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return,
+            Err(_) => {}
         }
         let client = self
             .http_client
@@ -5365,6 +5373,28 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
     None
 }
 
+fn ensure_private_art_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if kaze_core::util::file_utils::create_private_directories(dir).is_err() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == euid
+        && (meta.mode() & 0o077) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::LiveFeatures;
@@ -6020,13 +6050,34 @@ mod tests {
 
     #[test]
     fn request_media_art_download_rejects_non_http_and_oversized_urls() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
         let mut features = super::LiveFeatures::new_headless();
         features.request_media_art_download("");
         features.request_media_art_download("file:///etc/passwd");
         features.request_media_art_download("javascript:alert(1)");
+        features.request_media_art_download("https://example.com/a\r\nb");
+        features.request_media_art_download("https://example.com/with space.png");
         let huge = format!("https://example.com/{}", "a".repeat(2050));
         features.request_media_art_download(&huge);
         assert!(features.http_in_flight.is_empty());
         assert!(features.media_art_downloaded.is_none());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let good = tmp.path().join("owned");
+        assert!(super::ensure_private_art_dir(&good));
+
+        let target = tmp.path().join("real");
+        std::fs::create_dir(&target).expect("create target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        let link = tmp.path().join("link");
+        symlink(&target, &link).expect("symlink");
+        assert!(!super::ensure_private_art_dir(&link));
+
+        let wide = tmp.path().join("wide");
+        std::fs::create_dir(&wide).expect("create wide");
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(!super::ensure_private_art_dir(&wide));
     }
 }

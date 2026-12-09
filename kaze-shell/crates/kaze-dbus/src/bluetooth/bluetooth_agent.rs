@@ -54,6 +54,14 @@ impl fmt::Debug for PairingResponse {
     }
 }
 
+impl Drop for PairingResponse {
+    fn drop(&mut self) {
+        if let Self::Pin(pin) = self {
+            SecureBuffer::zeroize_string(pin);
+        }
+    }
+}
+
 pub enum PairingEvent {
     Prompt {
         device: OwnedObjectPath,
@@ -113,7 +121,11 @@ impl Agent {
             result = tokio::time::timeout(Duration::from_secs(90), answered) => match result {
                 Ok(Ok(PairingResponse::Reject)) => Err(AgentError::Rejected("User rejected pairing".into())),
                 Ok(Ok(response)) => Ok(response),
-                _ => Err(AgentError::Canceled("No pairing response".into())),
+                Err(_) => {
+                    let _ = self.events.try_send(PairingEvent::Cancelled);
+                    Err(AgentError::Canceled("No pairing response".into()))
+                }
+                Ok(Err(_)) => Err(AgentError::Canceled("No pairing response".into())),
             }
         }
     }
@@ -154,12 +166,11 @@ impl Agent {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String, AgentError> {
         match self.prompt(device, PairingKind::PinCode, &header).await? {
-            PairingResponse::Pin(mut pin) => {
+            PairingResponse::Pin(ref mut pin) => {
                 if (1..=16).contains(&pin.len()) && pin.bytes().all(|byte| byte.is_ascii_graphic())
                 {
-                    Ok(pin)
+                    Ok(std::mem::take(pin))
                 } else {
-                    SecureBuffer::zeroize_string(&mut pin);
                     Err(AgentError::Rejected("Invalid PIN".into()))
                 }
             }
@@ -235,6 +246,7 @@ impl Agent {
 pub struct BluetoothAgent {
     connection: Connection,
     owner: OwnedUniqueName,
+    cancel: watch::Sender<()>,
 }
 
 impl BluetoothAgent {
@@ -254,11 +266,12 @@ impl BluetoothAgent {
             .get_name_owner(NAME.try_into()?)
             .await?;
         let (events, receiver) = mpsc::channel(16);
+        let cancel = watch::channel(()).0;
         let agent = Agent {
             owner: owner.clone(),
             events,
             active: Semaphore::new(1),
-            cancel: watch::channel(()).0,
+            cancel: cancel.clone(),
         };
         let _ = connection.object_server().remove::<Agent, _>(PATH).await;
         connection.object_server().at(PATH, agent).await?;
@@ -283,10 +296,18 @@ impl BluetoothAgent {
                 return Err(error);
             }
         }
-        Ok((Self { connection, owner }, receiver))
+        Ok((
+            Self {
+                connection,
+                owner,
+                cancel,
+            },
+            receiver,
+        ))
     }
 
     pub async fn stop(self) -> zbus::Result<()> {
+        self.cancel.send_replace(());
         let result = match proxy(&self.connection, self.owner.as_str(), "/org/bluez", MANAGER).await
         {
             Ok(manager) => call(&manager, "UnregisterAgent", &(ObjectPath::try_from(PATH)?,)).await,

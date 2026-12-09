@@ -211,10 +211,14 @@ impl Player<'_> {
         let flag = |name| get(&properties, name).unwrap_or(false);
         Ok(PlayerState {
             name: self.name.into(),
-            identity: get::<&str>(&root, "Identity").unwrap_or(self.name).into(),
-            desktop_entry: get::<&str>(&root, "DesktopEntry")
-                .unwrap_or_default()
-                .into(),
+            identity: cap_str(
+                get::<&str>(&root, "Identity").unwrap_or(self.name),
+                MAX_ARTIST_BYTES,
+            ),
+            desktop_entry: cap_str(
+                get::<&str>(&root, "DesktopEntry").unwrap_or_default(),
+                MAX_ARTIST_BYTES,
+            ),
             status: match get::<&str>(&properties, "PlaybackStatus") {
                 Some("Playing") => PlaybackStatus::Playing,
                 Some("Paused") => PlaybackStatus::Paused,
@@ -232,7 +236,8 @@ impl Player<'_> {
                 .filter(|n| n.is_finite() && *n != 0.0)
                 .unwrap_or(1.0),
             shuffle: get(&properties, "Shuffle"),
-            loop_status: get::<&str>(&properties, "LoopStatus").map(str::to_owned),
+            loop_status: get::<&str>(&properties, "LoopStatus")
+                .map(|v| cap_str(v, MAX_ARTIST_BYTES)),
             position_us: get::<i64>(&properties, "Position").filter(|position| *position >= 0),
             sampled_at,
         })

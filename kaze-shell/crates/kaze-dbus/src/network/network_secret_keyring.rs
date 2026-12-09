@@ -287,6 +287,9 @@ pub(crate) async fn remember(
             SecureBuffer::zeroize_string(secret);
         }
     }
+    for mut secret in secrets.into_values() {
+        SecureBuffer::zeroize_string(&mut secret);
+    }
 }
 
 async fn apply(

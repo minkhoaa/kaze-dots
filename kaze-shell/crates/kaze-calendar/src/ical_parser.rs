@@ -575,6 +575,7 @@ pub fn parse_ical_events(
         }
     }
     let mut events = Vec::new();
+    let mut rrule_us: u128 = 0;
     for component in components {
         control.consume()?;
         if value(component, c"STATUS") == "CANCELLED" {
@@ -670,9 +671,15 @@ pub fn parse_ical_events(
             data.add(start, None, None);
         }
         for prop in rrules {
-            let Some(iter) =
-                NonNull::new(unsafe { kaze_ical_recur(prop, start, lower) }).map(Recurrence)
-            else {
+            let recur_start = Instant::now();
+            let iter = NonNull::new(unsafe { kaze_ical_recur(prop, start, lower) }).map(Recurrence);
+            rrule_us = rrule_us.saturating_add(recur_start.elapsed().as_micros());
+            if rrule_us >= 1_000 {
+                let ms = (rrule_us / 1_000) as usize;
+                rrule_us %= 1_000;
+                control.consume_units(ms.saturating_mul(500))?;
+            }
+            let Some(iter) = iter else {
                 continue;
             };
             let mut prev_stamp: Option<(c_int, c_int, c_int, c_int, c_int, c_int)> = None;
@@ -680,10 +687,11 @@ pub fn parse_ical_events(
                 control.consume()?;
                 let step_start = Instant::now();
                 let occurrence = unsafe { icalrecur_iterator_next(iter.0.as_ptr()) };
-                let elapsed_ms = step_start.elapsed().as_millis();
-                if elapsed_ms >= 5 {
-                    let penalty = (elapsed_ms as usize).saturating_mul(2_000).min(100_000);
-                    control.consume_units(penalty)?;
+                rrule_us = rrule_us.saturating_add(step_start.elapsed().as_micros());
+                if rrule_us >= 1_000 {
+                    let ms = (rrule_us / 1_000) as usize;
+                    rrule_us %= 1_000;
+                    control.consume_units(ms.saturating_mul(500))?;
                 }
                 let Some(when) = occurrence.unix() else {
                     break;
@@ -718,7 +726,7 @@ pub fn parse_ical_events(
                     .end
                     .valid()
                     .then(|| resolve_zone(rdate.period.end, root, prop));
-                data.add(time, end, Some(rdate.period.duration.seconds()));
+                data.add(time, end, Some(rdate.period.duration.seconds().max(0)));
             }
         }
         for (start, end) in data.instances {
@@ -728,6 +736,9 @@ pub fn parse_ical_events(
                 ..event.clone()
             });
         }
+    }
+    if rrule_us >= 250 {
+        control.consume_units((rrule_us / 2) as usize)?;
     }
     if events.is_empty() && unsafe { icalcomponent_count_errors(root) } > 0 {
         return Err(ParseError::InvalidCalendar);

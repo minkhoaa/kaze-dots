@@ -198,6 +198,7 @@ struct SessionGuard {
     session: Object,
     handlers: Vec<c_ulong>,
     state: *mut CallbackState,
+    initiated: bool,
 }
 
 impl Drop for SessionGuard {
@@ -206,7 +207,7 @@ impl Drop for SessionGuard {
             for &handler in &self.handlers {
                 (self.api.g_signal_handler_disconnect)(self.session.0, handler);
             }
-            if (*self.state).completed.is_none() {
+            if self.initiated && (*self.state).completed.is_none() {
                 (self.api.polkit_agent_session_cancel)(self.session.0);
             }
             drop(Box::from_raw(self.state));
@@ -242,6 +243,7 @@ fn run(
         session: Object(session, api),
         handlers: Vec::with_capacity(4),
         state: state_ptr,
+        initiated: false,
     };
     let data = state_ptr.cast();
     unsafe {
@@ -288,6 +290,7 @@ fn run(
             guard.handlers.push(id);
         }
         (api.polkit_agent_session_initiate)(guard.session.0);
+        guard.initiated = true;
     }
     let mut pending_answer: Option<SecureBuffer> = None;
     loop {

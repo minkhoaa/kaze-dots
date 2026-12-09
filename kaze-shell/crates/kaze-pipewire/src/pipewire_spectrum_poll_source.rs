@@ -22,9 +22,9 @@ impl StreamData for Capture {
     }
 
     fn capture(&mut self, samples: &[f32], channels: usize, rate: u32) {
-        self.analyzer
-            .borrow_mut()
-            .feed_interleaved(samples, channels, rate);
+        if let Ok(mut analyzer) = self.analyzer.try_borrow_mut() {
+            analyzer.feed_interleaved(samples, channels, rate);
+        }
     }
 
     fn play(&mut self, _: &mut [f32]) -> usize {
@@ -190,5 +190,17 @@ mod tests {
         assert!(!source.has_listeners());
         assert!(source.levels(1).is_none());
         assert!(source.deadline(now).is_none());
+    }
+
+    #[test]
+    fn capture_callback_does_not_panic_when_analyzer_is_borrowed() {
+        let analyzer = Rc::new(RefCell::new(PipeWireSpectrum::default()));
+        let mut capture = Capture {
+            analyzer: Rc::clone(&analyzer),
+            failed: false,
+            started: false,
+        };
+        let _guard = analyzer.borrow_mut();
+        capture.capture(&[0.25, -0.25, 0.5, -0.5], 2, 48_000);
     }
 }

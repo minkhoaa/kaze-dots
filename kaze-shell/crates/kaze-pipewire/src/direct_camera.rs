@@ -220,13 +220,11 @@ impl CameraWatch {
         let mut result = None;
         if let Some(scan) = self.scan.take_if(|_| scan_ready) {
             let _ = scan.read.recv(&mut [0]);
-            let apps = scan
-                .worker
-                .join()
-                .map_err(|_| io::Error::other("camera scan failed"))?;
+            let apps = scan.worker.join();
             if std::mem::take(&mut self.rescan) {
                 self.schedule(now + SETTLE);
             }
+            let apps = apps.map_err(|_| io::Error::other("camera scan failed"))?;
             let mut confirmed = BTreeSet::new();
             let mut pending = BTreeMap::new();
             for app in apps {
@@ -297,6 +295,33 @@ mod tests {
         let mut buf = [0u8; 1];
         assert_eq!(read.recv(&mut buf)?, 1);
         assert_eq!(buf[0], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_preserves_pending_rescan_when_worker_panics() -> io::Result<()> {
+        let (read, write) = UnixDatagram::pair()?;
+        read.set_nonblocking(true)?;
+        let worker = thread::spawn(move || {
+            let _notify = NotifyOnDrop(write);
+            panic!("simulated camera scan panic");
+        });
+        let mut watch = CameraWatch {
+            inotify: Inotify::new()?,
+            root: None,
+            watches: BTreeMap::new(),
+            due: None,
+            scan: Some(Scan { read, worker }),
+            confirmed: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            rescan: true,
+        };
+        let now = Instant::now();
+        let res = watch.dispatch(now, true);
+        assert!(res.is_err());
+        assert!(!watch.rescan);
+        assert_eq!(watch.due, Some(now + SETTLE));
+        assert!(watch.scan.is_none());
         Ok(())
     }
 }

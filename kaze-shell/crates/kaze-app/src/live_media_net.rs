@@ -31,7 +31,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -368,8 +368,12 @@ fn emit(sender: &Sender<LiveMediaNetEvent>, wake: Option<&Arc<OwnedFd>>, event: 
 }
 
 const MPRIS_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const SYSTEM_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MPRIS_PLAYERS: usize = 64;
 const MAX_PENDING_PROMPTS: usize = 32;
+const MAX_ACCESS_POINTS: usize = 256;
+const MAX_VPNS: usize = 128;
+const MAX_BLUETOOTH_DEVICES: usize = 256;
 
 fn decode_file_art_url(url: &str) -> Option<String> {
     if !url.starts_with("file://") {
@@ -394,29 +398,50 @@ fn bt_device_glyph(icon: &str) -> String {
     }
 }
 
-async fn refresh_mpris(
-    mpris: &MprisService,
+async fn fetch_mpris(
+    session: &SessionBus,
     preferred: Option<&str>,
-    snapshot: &mut LiveMediaNetSnapshot,
-) -> Option<String> {
+) -> (Vec<String>, Option<PlayerState>) {
+    let mpris = MprisService::new(session.clone());
     let mut names = tokio::time::timeout(MPRIS_RPC_TIMEOUT, mpris.players())
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
     names.truncate(MAX_MPRIS_PLAYERS);
-    snapshot.media_players = names.clone();
-    let mut states: Vec<PlayerState> = Vec::with_capacity(names.len());
-    for name in &names {
-        if let Some(player) = mpris.player(name) {
-            if let Ok(Ok(state)) = tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.snapshot()).await
-            {
-                states.push(state);
-            }
+    let mut join_set = tokio::task::JoinSet::new();
+    for (index, name) in names.iter().cloned().enumerate() {
+        let session_clone = session.clone();
+        join_set.spawn(async move {
+            let svc = MprisService::new(session_clone);
+            let player = svc.player(&name)?;
+            let state = tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.snapshot())
+                .await
+                .ok()?
+                .ok()?;
+            Some((index, state))
+        });
+    }
+    let mut indexed: Vec<(usize, PlayerState)> = Vec::with_capacity(names.len());
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(item)) = res {
+            indexed.push(item);
         }
     }
+    indexed.sort_by_key(|(index, _)| *index);
+    let states: Vec<PlayerState> = indexed.into_iter().map(|(_, state)| state).collect();
     let pref_slice: Vec<String> = preferred.into_iter().map(str::to_owned).collect();
-    if let Some(active) = select_player(&states, &pref_slice) {
+    let active = select_player(&states, &pref_slice).cloned();
+    (names, active)
+}
+
+fn apply_mpris_snapshot(
+    snapshot: &mut LiveMediaNetSnapshot,
+    players: Vec<String>,
+    active: Option<&PlayerState>,
+) -> Option<String> {
+    snapshot.media_players = players;
+    if let Some(active) = active {
         snapshot.media_player = active.name.clone();
         snapshot.media_title = active.track.title.clone();
         snapshot.media_artist = active.track.artists.join(", ");
@@ -451,12 +476,120 @@ async fn refresh_mpris(
     }
 }
 
+fn spawn_mpris_refresh_task(
+    session: SessionBus,
+    generation: u64,
+    preferred: Arc<Mutex<Option<String>>>,
+    notify: Arc<tokio::sync::Notify>,
+    result_tx: tokio_mpsc::UnboundedSender<(u64, Vec<String>, Option<PlayerState>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let pref = preferred.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (players, active) = fetch_mpris(&session, pref.as_deref()).await;
+            if result_tx.send((generation, players, active)).is_err() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+}
+
+enum MprisAction {
+    Control {
+        player: String,
+        control: Control,
+    },
+    Seek {
+        player: String,
+        offset_us: i64,
+    },
+    SetPosition {
+        player: String,
+        track_id: Option<String>,
+        target_us: i64,
+        current_us: i64,
+    },
+    SetShuffle {
+        player: String,
+        shuffle: bool,
+    },
+    SetLoop {
+        player: String,
+        status: LoopStatus,
+    },
+}
+
+fn spawn_mpris_cmd_task(
+    session: SessionBus,
+) -> (tokio_mpsc::Sender<MprisAction>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = tokio_mpsc::channel(16);
+    let handle = tokio::spawn(async move {
+        let mpris = MprisService::new(session);
+        while let Some(action) = rx.recv().await {
+            match action {
+                MprisAction::Control { player, control } => {
+                    if let Some(p) = mpris.player(&player) {
+                        let _ = tokio::time::timeout(MPRIS_RPC_TIMEOUT, p.control(control)).await;
+                    }
+                }
+                MprisAction::Seek { player, offset_us } => {
+                    if let Some(p) = mpris.player(&player) {
+                        let _ = tokio::time::timeout(MPRIS_RPC_TIMEOUT, p.seek(offset_us)).await;
+                    }
+                }
+                MprisAction::SetPosition {
+                    player,
+                    track_id,
+                    target_us,
+                    current_us,
+                } => {
+                    if let Some(p) = mpris.player(&player) {
+                        let mut used_set_pos = false;
+                        if let Some(tid) = track_id.as_deref() {
+                            if let Ok(obj) = ObjectPath::try_from(tid) {
+                                if matches!(
+                                    tokio::time::timeout(
+                                        MPRIS_RPC_TIMEOUT,
+                                        p.set_position(&obj, target_us),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
+                                    used_set_pos = true;
+                                }
+                            }
+                        }
+                        if !used_set_pos {
+                            let delta = target_us.saturating_sub(current_us);
+                            let _ = tokio::time::timeout(MPRIS_RPC_TIMEOUT, p.seek(delta)).await;
+                        }
+                    }
+                }
+                MprisAction::SetShuffle { player, shuffle } => {
+                    if let Some(p) = mpris.player(&player) {
+                        let _ =
+                            tokio::time::timeout(MPRIS_RPC_TIMEOUT, p.set_shuffle(shuffle)).await;
+                    }
+                }
+                MprisAction::SetLoop { player, status } => {
+                    if let Some(p) = mpris.player(&player) {
+                        let _ = tokio::time::timeout(MPRIS_RPC_TIMEOUT, p.set_loop_status(status))
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+    (tx, handle)
+}
+
 async fn refresh_network(
     network: &NetworkManagerService,
     snapshot: &mut LiveMediaNetSnapshot,
     raw_aps: &mut HashMap<String, AccessPoint>,
 ) {
-    if let Ok(net) = network.snapshot().await {
+    if let Ok(Ok(net)) = tokio::time::timeout(SYSTEM_RPC_TIMEOUT, network.snapshot()).await {
         snapshot.wifi_enabled = net.state.wireless_enabled;
         snapshot.network_connected = net.state.connected;
         snapshot.network_kind = match net.state.kind {
@@ -516,7 +649,11 @@ async fn refresh_network(
         if let Some(device) = active_wifi_device.or(first_wifi_device) {
             snapshot.wifi_device_path = Some(device);
         }
-        let saved_ssids = network.saved_wifi_ssids().await.unwrap_or_default();
+        let saved_ssids = tokio::time::timeout(SYSTEM_RPC_TIMEOUT, network.saved_wifi_ssids())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let mut aps: Vec<AccessPoint> = by_ssid.into_values().collect();
         aps.sort_by(|a, b| {
             let a_saved = saved_ssids.contains(&a.ssid);
@@ -527,6 +664,7 @@ async fn refresh_network(
                 .then_with(|| b.strength.cmp(&a.strength))
                 .then_with(|| a.label().cmp(&b.label()))
         });
+        aps.truncate(MAX_ACCESS_POINTS);
         snapshot.access_points = aps
             .into_iter()
             .map(|ap| {
@@ -548,8 +686,9 @@ async fn refresh_network(
             })
             .collect();
     }
-    if let Ok(vpns) = network.vpn_connections().await {
-        snapshot.vpns = vpns
+    if let Ok(Ok(vpns)) = tokio::time::timeout(SYSTEM_RPC_TIMEOUT, network.vpn_connections()).await
+    {
+        let mut vpns: Vec<LiveVpn> = vpns
             .into_iter()
             .map(|vpn| LiveVpn {
                 path: vpn.path.to_string(),
@@ -557,11 +696,14 @@ async fn refresh_network(
                 active: vpn.active,
             })
             .collect();
+        vpns.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+        vpns.truncate(MAX_VPNS);
+        snapshot.vpns = vpns;
     }
 }
 
 async fn refresh_modems(modems: &ModemManagerService, snapshot: &mut LiveMediaNetSnapshot) {
-    if let Ok(list) = modems.modems().await {
+    if let Ok(Ok(list)) = tokio::time::timeout(SYSTEM_RPC_TIMEOUT, modems.modems()).await {
         snapshot.modems = list
             .into_iter()
             .map(|m| {
@@ -585,7 +727,7 @@ async fn refresh_modems(modems: &ModemManagerService, snapshot: &mut LiveMediaNe
 }
 
 async fn refresh_bluetooth(bluetooth: &BluetoothService, snapshot: &mut LiveMediaNetSnapshot) {
-    if let Ok(bt) = bluetooth.snapshot().await {
+    if let Ok(Ok(bt)) = tokio::time::timeout(SYSTEM_RPC_TIMEOUT, bluetooth.snapshot()).await {
         let active_adapter = bt
             .adapters
             .iter()
@@ -616,6 +758,7 @@ async fn refresh_bluetooth(bluetooth: &BluetoothService, snapshot: &mut LiveMedi
                 .then_with(|| b.paired.cmp(&a.paired))
                 .then_with(|| a.name.cmp(&b.name))
         });
+        devices.truncate(MAX_BLUETOOTH_DEVICES);
         snapshot.bluetooth_devices = devices;
     }
 }
@@ -673,7 +816,7 @@ fn sync_mpris_watchers(
     session_opt: Option<&SessionBus>,
     players: &[String],
     watchers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
-    tx: &tokio_mpsc::UnboundedSender<()>,
+    refresh_notify: &Arc<tokio::sync::Notify>,
 ) {
     let Some(session_bus) = session_opt else {
         for (_, handle) in watchers.drain() {
@@ -695,15 +838,17 @@ fn sync_mpris_watchers(
             continue;
         }
         let mpris_clone = MprisService::new(session_bus.clone());
-        let tx = tx.clone();
+        let notify = Arc::clone(refresh_notify);
         let name_owned = name.clone();
         let mpris_bus_name = name_owned.clone();
         let handle = tokio::spawn(async move {
             if let Some(player) = mpris_clone.player(&mpris_bus_name) {
-                if let Ok(stream) = player.changes().await {
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.changes()).await
+                {
                     let mut stream = std::pin::pin!(stream);
                     while poll_fn(|cx| stream.as_mut().poll_next(cx)).await.is_some() {
-                        let _ = tx.send(());
+                        notify.notify_one();
                     }
                 }
             }
@@ -761,14 +906,20 @@ async fn spawn_system_owner_watchers(
     tasks
 }
 
+struct PendingNetworkSecret {
+    response: oneshot::Sender<Option<Secrets>>,
+    prompt: kaze_dbus::network::vpn_auth_dialog::Prompt,
+    setting: String,
+}
+
 async fn cancel_pending_network_secrets(
-    pending_net_secrets: &mut HashMap<String, (SecretRequest, String)>,
+    pending_net_secrets: &mut HashMap<String, PendingNetworkSecret>,
     sender: &Sender<LiveMediaNetEvent>,
     fd: Option<&Arc<OwnedFd>>,
 ) {
     let had = !pending_net_secrets.is_empty();
-    for (_, (req, _)) in pending_net_secrets.drain() {
-        let _ = req.response.send(None);
+    for (_, entry) in pending_net_secrets.drain() {
+        let _ = entry.response.send(None);
     }
     if had {
         emit(sender, fd, LiveMediaNetEvent::NetworkSecretCancelled);
@@ -781,7 +932,7 @@ async fn cancel_pending_polkit(
     fd: Option<&Arc<OwnedFd>>,
 ) {
     for (cookie, response) in pending.drain() {
-        let _ = response.send(UserResponse::Cancel).await;
+        let _ = response.try_send(UserResponse::Cancel);
         emit(
             sender,
             fd,
@@ -819,20 +970,23 @@ async fn run_async(
     let mut system: Option<SystemBus> = None;
     let mut system_gen: u64 = 0;
 
-    let mut mpris: Option<MprisService> = None;
     let mut network: Option<NetworkManagerService> = None;
     let mut modem_mgr: Option<ModemManagerService> = None;
     let mut bluetooth: Option<BluetoothService> = None;
 
     let mut snapshot = LiveMediaNetSnapshot::default();
     let mut raw_aps: HashMap<String, AccessPoint> = HashMap::new();
-    let mut preferred_player: Option<String> = None;
+    let preferred_player = Arc::new(Mutex::new(None::<String>));
     let mut active_player_name: Option<String> = None;
 
-    let (mpris_tx, mut mpris_rx) = tokio_mpsc::unbounded_channel::<()>();
     let mut mpris_watchers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let player_notify = Arc::new(tokio::sync::Notify::new());
+    let mpris_refresh_notify = Arc::new(tokio::sync::Notify::new());
+    let (mpris_result_tx, mut mpris_result_rx) =
+        tokio_mpsc::unbounded_channel::<(u64, Vec<String>, Option<PlayerState>)>();
     let mut player_change_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut mpris_refresh_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut mpris_cmd_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut mpris_cmd_tx: Option<tokio_mpsc::Sender<MprisAction>> = None;
 
     let network_notify = Arc::new(tokio::sync::Notify::new());
     let mut network_change_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -842,7 +996,9 @@ async fn run_async(
 
     let mut network_agent: Option<(NetworkSecretAgent, tokio_mpsc::Receiver<SecretRequest>)> = None;
     let mut bluetooth_agent: Option<(BluetoothAgent, tokio_mpsc::Receiver<PairingEvent>)> = None;
-    let mut pending_net_secrets: HashMap<String, (SecretRequest, String)> = HashMap::new();
+    let mut pending_net_secrets: HashMap<String, PendingNetworkSecret> = HashMap::new();
+    let (net_secret_closed_tx, mut net_secret_closed_rx) =
+        tokio_mpsc::unbounded_channel::<String>();
     let mut pending_bt_pair: Option<(String, PairingKind, oneshot::Sender<PairingResponse>)> = None;
     let mut secret_seq = 0u64;
     let mut pair_seq = 0u64;
@@ -863,15 +1019,17 @@ async fn run_async(
         session_gen = lease.generation;
         session = Some(lease.bus.clone());
         let svc = MprisService::new(lease.bus.clone());
-        player_change_task = spawn_player_changes_watcher(&svc, &player_notify).await;
-        active_player_name = refresh_mpris(&svc, preferred_player.as_deref(), &mut snapshot).await;
-        sync_mpris_watchers(
-            session.as_ref(),
-            &snapshot.media_players,
-            &mut mpris_watchers,
-            &mpris_tx,
-        );
-        mpris = Some(svc);
+        player_change_task = spawn_player_changes_watcher(&svc, &mpris_refresh_notify).await;
+        mpris_refresh_task = Some(spawn_mpris_refresh_task(
+            lease.bus.clone(),
+            session_gen,
+            Arc::clone(&preferred_player),
+            Arc::clone(&mpris_refresh_notify),
+            mpris_result_tx.clone(),
+        ));
+        let (tx, handle) = spawn_mpris_cmd_task(lease.bus);
+        mpris_cmd_tx = Some(tx);
+        mpris_cmd_task = Some(handle);
     }
 
     let initial_system: Option<BusLease<SystemBus>> = system_rx.borrow_and_update().clone();
@@ -882,11 +1040,6 @@ async fn run_async(
         let mod_svc = ModemManagerService::new(lease.bus.clone());
         let bt_svc = BluetoothService::new(lease.bus.clone());
         system_owner_tasks = spawn_system_owner_watchers(&lease.bus, &owner_tx).await;
-        network_change_task = spawn_network_watcher(&net_svc, &network_notify).await;
-        bluetooth_change_task = spawn_bluetooth_watcher(&bt_svc, &bluetooth_notify).await;
-        refresh_network(&net_svc, &mut snapshot, &mut raw_aps).await;
-        refresh_modems(&mod_svc, &mut snapshot).await;
-        refresh_bluetooth(&bt_svc, &mut snapshot).await;
         if let Some(session_bus) = &session {
             network_agent = start_network_secret_agent(&lease.bus, session_bus).await;
         }
@@ -894,6 +1047,11 @@ async fn run_async(
         if polkit_enabled {
             authentication = polkit(&lease.bus).await;
         }
+        network_change_task = spawn_network_watcher(&net_svc, &network_notify).await;
+        bluetooth_change_task = spawn_bluetooth_watcher(&bt_svc, &bluetooth_notify).await;
+        refresh_network(&net_svc, &mut snapshot, &mut raw_aps).await;
+        refresh_modems(&mod_svc, &mut snapshot).await;
+        refresh_bluetooth(&bt_svc, &mut snapshot).await;
         network = Some(net_svc);
         modem_mgr = Some(mod_svc);
         bluetooth = Some(bt_svc);
@@ -915,11 +1073,17 @@ async fn run_async(
                 if let Some(task) = player_change_task.take() {
                     task.abort();
                 }
+                if let Some(task) = mpris_refresh_task.take() {
+                    task.abort();
+                }
+                mpris_cmd_tx = None;
+                if let Some(task) = mpris_cmd_task.take() {
+                    task.abort();
+                }
                 for (_, handle) in mpris_watchers.drain() {
                     handle.abort();
                 }
-                while mpris_rx.try_recv().is_ok() {}
-                mpris = None;
+                while mpris_result_rx.try_recv().is_ok() {}
                 active_player_name = None;
                 clear_media_snapshot(&mut snapshot);
                 cancel_pending_network_secrets(&mut pending_net_secrets, &sender, fd).await;
@@ -932,15 +1096,18 @@ async fn run_async(
                     session_gen = lease.generation;
                     session = Some(lease.bus.clone());
                     let svc = MprisService::new(lease.bus.clone());
-                    player_change_task = spawn_player_changes_watcher(&svc, &player_notify).await;
-                    active_player_name = refresh_mpris(&svc, preferred_player.as_deref(), &mut snapshot).await;
-                    sync_mpris_watchers(
-                        session.as_ref(),
-                        &snapshot.media_players,
-                        &mut mpris_watchers,
-                        &mpris_tx,
-                    );
-                    mpris = Some(svc);
+                    player_change_task =
+                        spawn_player_changes_watcher(&svc, &mpris_refresh_notify).await;
+                    mpris_refresh_task = Some(spawn_mpris_refresh_task(
+                        lease.bus.clone(),
+                        session_gen,
+                        Arc::clone(&preferred_player),
+                        Arc::clone(&mpris_refresh_notify),
+                        mpris_result_tx.clone(),
+                    ));
+                    let (tx, handle) = spawn_mpris_cmd_task(lease.bus.clone());
+                    mpris_cmd_tx = Some(tx);
+                    mpris_cmd_task = Some(handle);
                     if let Some(system_bus) = &system {
                         network_agent = start_network_secret_agent(system_bus, &lease.bus).await;
                     }
@@ -994,11 +1161,6 @@ async fn run_async(
                     let mod_svc = ModemManagerService::new(lease.bus.clone());
                     let bt_svc = BluetoothService::new(lease.bus.clone());
                     system_owner_tasks = spawn_system_owner_watchers(&lease.bus, &owner_tx).await;
-                    network_change_task = spawn_network_watcher(&net_svc, &network_notify).await;
-                    bluetooth_change_task = spawn_bluetooth_watcher(&bt_svc, &bluetooth_notify).await;
-                    refresh_network(&net_svc, &mut snapshot, &mut raw_aps).await;
-                    refresh_modems(&mod_svc, &mut snapshot).await;
-                    refresh_bluetooth(&bt_svc, &mut snapshot).await;
                     if let Some(session_bus) = &session {
                         network_agent = start_network_secret_agent(&lease.bus, session_bus).await;
                     }
@@ -1006,6 +1168,11 @@ async fn run_async(
                     if polkit_enabled {
                         authentication = polkit(&lease.bus).await;
                     }
+                    network_change_task = spawn_network_watcher(&net_svc, &network_notify).await;
+                    bluetooth_change_task = spawn_bluetooth_watcher(&bt_svc, &bluetooth_notify).await;
+                    refresh_network(&net_svc, &mut snapshot, &mut raw_aps).await;
+                    refresh_modems(&mod_svc, &mut snapshot).await;
+                    refresh_bluetooth(&bt_svc, &mut snapshot).await;
                     network = Some(net_svc);
                     modem_mgr = Some(mod_svc);
                     bluetooth = Some(bt_svc);
@@ -1026,7 +1193,7 @@ async fn run_async(
                     | LiveMediaNetCommand::MediaStop
                     | LiveMediaNetCommand::MediaNext
                     | LiveMediaNetCommand::MediaPrev => {
-                        if let Some(mpris) = &mpris {
+                        if let Some(tx) = &mpris_cmd_tx {
                             let control = match command {
                                 LiveMediaNetCommand::MediaPlay => Control::Play,
                                 LiveMediaNetCommand::MediaPause => Control::Pause,
@@ -1038,113 +1205,77 @@ async fn run_async(
                             let target = active_player_name
                                 .clone()
                                 .or_else(|| snapshot.media_players.first().cloned());
-                            if let Some(name) = target {
-                                if let Some(player) = mpris.player(&name) {
-                                    let _ = tokio::time::timeout(
-                                        MPRIS_RPC_TIMEOUT,
-                                        player.control(control),
-                                    )
-                                    .await;
-                                }
+                            if let Some(player) = target {
+                                let _ = tx.try_send(MprisAction::Control { player, control });
                             }
                         }
                     }
                     LiveMediaNetCommand::MediaSelectPlayer(name) => {
-                        preferred_player = Some(name);
-                        if let Some(mpris) = &mpris {
-                            active_player_name = refresh_mpris(mpris, preferred_player.as_deref(), &mut snapshot).await;
-                            sync_mpris_watchers(session.as_ref(), &snapshot.media_players, &mut mpris_watchers, &mpris_tx);
-                            emit(&sender, fd, LiveMediaNetEvent::Snapshot(snapshot.clone()));
+                        *preferred_player.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+                        if mpris_refresh_task.is_some() {
+                            mpris_refresh_notify.notify_one();
                         }
                     }
                     LiveMediaNetCommand::MediaPlayerControl { player, action } => {
-                        if let Some(mpris) = &mpris {
+                        if let Some(tx) = &mpris_cmd_tx {
                             let target = player
                                 .or_else(|| active_player_name.clone())
                                 .or_else(|| snapshot.media_players.first().cloned());
-                            if let Some(name) = target {
-                                if let Some(p) = mpris.player(&name) {
-                                    let ctrl = match action.as_str() {
-                                        "play" => Some(Control::Play),
-                                        "pause" => Some(Control::Pause),
-                                        "play-pause" | "toggle" => Some(Control::PlayPause),
-                                        "stop" => Some(Control::Stop),
-                                        "next" => Some(Control::Next),
-                                        "prev" | "previous" => Some(Control::Previous),
-                                        _ => None,
-                                    };
-                                    if let Some(c) = ctrl {
-                                        let _ = tokio::time::timeout(
-                                            MPRIS_RPC_TIMEOUT,
-                                            p.control(c),
-                                        )
-                                        .await;
-                                    }
+                            if let Some(player) = target {
+                                let ctrl = match action.as_str() {
+                                    "play" => Some(Control::Play),
+                                    "pause" => Some(Control::Pause),
+                                    "play-pause" | "toggle" => Some(Control::PlayPause),
+                                    "stop" => Some(Control::Stop),
+                                    "next" => Some(Control::Next),
+                                    "prev" | "previous" => Some(Control::Previous),
+                                    _ => None,
+                                };
+                                if let Some(control) = ctrl {
+                                    let _ = tx.try_send(MprisAction::Control { player, control });
                                 }
                             }
                         }
                     }
                     LiveMediaNetCommand::MediaSeekUs(offset_us) => {
-                        if let (Some(mpris), Some(name)) = (&mpris, active_player_name.as_deref()) {
-                            if let Some(player) = mpris.player(name) {
-                                let _ =
-                                    tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.seek(offset_us))
-                                        .await;
-                            }
+                        if let (Some(tx), Some(player)) =
+                            (&mpris_cmd_tx, active_player_name.clone())
+                        {
+                            let _ = tx.try_send(MprisAction::Seek { player, offset_us });
                         }
                     }
                     LiveMediaNetCommand::MediaSetPositionUs(target_us) => {
-                        if let (Some(mpris), Some(name)) = (&mpris, active_player_name.as_deref()) {
-                            if let Some(player) = mpris.player(name) {
-                                let mut used_set_pos = false;
-                                if let Some(tid) = snapshot.media_track_id.as_deref() {
-                                    if let Ok(obj) = ObjectPath::try_from(tid) {
-                                        if matches!(
-                                            tokio::time::timeout(
-                                                MPRIS_RPC_TIMEOUT,
-                                                player.set_position(&obj, target_us),
-                                            )
-                                            .await,
-                                            Ok(Ok(()))
-                                        ) {
-                                            used_set_pos = true;
-                                        }
-                                    }
-                                }
-                                if !used_set_pos {
-                                    let delta = target_us.saturating_sub(snapshot.media_position_us);
-                                    let _ =
-                                        tokio::time::timeout(MPRIS_RPC_TIMEOUT, player.seek(delta))
-                                            .await;
-                                }
-                            }
+                        if let (Some(tx), Some(player)) =
+                            (&mpris_cmd_tx, active_player_name.clone())
+                        {
+                            let _ = tx.try_send(MprisAction::SetPosition {
+                                player,
+                                track_id: snapshot.media_track_id.clone(),
+                                target_us,
+                                current_us: snapshot.media_position_us,
+                            });
                         }
                     }
                     LiveMediaNetCommand::MediaToggleShuffle => {
-                        if let (Some(mpris), Some(name)) = (&mpris, active_player_name.as_deref()) {
-                            if let Some(player) = mpris.player(name) {
-                                let _ = tokio::time::timeout(
-                                    MPRIS_RPC_TIMEOUT,
-                                    player.set_shuffle(!snapshot.media_shuffle),
-                                )
-                                .await;
-                            }
+                        if let (Some(tx), Some(player)) =
+                            (&mpris_cmd_tx, active_player_name.clone())
+                        {
+                            let _ = tx.try_send(MprisAction::SetShuffle {
+                                player,
+                                shuffle: !snapshot.media_shuffle,
+                            });
                         }
                     }
                     LiveMediaNetCommand::MediaCycleLoop => {
-                        if let (Some(mpris), Some(name)) = (&mpris, active_player_name.as_deref()) {
-                            if let Some(player) = mpris.player(name) {
-                                let next = match snapshot.media_loop.as_str() {
-                                    "None" => LoopStatus::Playlist,
-                                    "Playlist" => LoopStatus::Track,
-                                    _ => LoopStatus::None,
-                                };
-                                let _ = tokio::time::timeout(
-                                    MPRIS_RPC_TIMEOUT,
-                                    player.set_loop_status(next),
-                                )
-                                .await;
-                            }
+                        if let (Some(tx), Some(player)) =
+                            (&mpris_cmd_tx, active_player_name.clone())
+                        {
+                            let status = match snapshot.media_loop.as_str() {
+                                "None" => LoopStatus::Playlist,
+                                "Playlist" => LoopStatus::Track,
+                                _ => LoopStatus::None,
+                            };
+                            let _ = tx.try_send(MprisAction::SetLoop { player, status });
                         }
                     }
                     LiveMediaNetCommand::SetWifiEnabled(value) => {
@@ -1367,10 +1498,10 @@ async fn run_async(
                         username,
                         password,
                     } => {
-                        if let Some((req, setting)) = pending_net_secrets.remove(&id) {
+                        if let Some(entry) = pending_net_secrets.remove(&id) {
                             if let Some(pass) = password {
                                 let mut secrets = Secrets::new();
-                                if setting == "802-1x" {
+                                if entry.setting == "802-1x" {
                                     if !username.is_empty() {
                                         secrets.insert(
                                             "identity".to_owned(),
@@ -1378,8 +1509,8 @@ async fn run_async(
                                         );
                                     }
                                     secrets.insert("password".to_owned(), pass);
-                                } else if setting == "vpn" {
-                                    let key = req
+                                } else if entry.setting == "vpn" {
+                                    let key = entry
                                         .prompt
                                         .fields
                                         .first()
@@ -1389,9 +1520,9 @@ async fn run_async(
                                 } else {
                                     secrets.insert("psk".to_owned(), pass);
                                 }
-                                let _ = req.response.send(Some(secrets));
+                                let _ = entry.response.send(Some(secrets));
                             } else {
-                                let _ = req.response.send(None);
+                                let _ = entry.response.send(None);
                             }
                         }
                     }
@@ -1407,7 +1538,7 @@ async fn run_async(
                     LiveMediaNetCommand::RespondBluetoothPairing {
                         id,
                         accepted,
-                        response,
+                        mut response,
                     } => {
                         if pending_bt_pair
                             .as_ref()
@@ -1415,21 +1546,31 @@ async fn run_async(
                         {
                             if let Some((_, kind, tx)) = pending_bt_pair.take() {
                                 let reply = if !accepted {
+                                    SecureBuffer::zeroize_string(&mut response);
                                     PairingResponse::Reject
                                 } else {
                                     match kind {
                                         PairingKind::PinCode => PairingResponse::Pin(response),
-                                        PairingKind::Passkey => match response.trim().parse::<u32>() {
-                                            Ok(passkey) if passkey <= 999_999 => {
-                                                PairingResponse::Passkey(passkey)
+                                        PairingKind::Passkey => {
+                                            let parsed = response.trim().parse::<u32>();
+                                            SecureBuffer::zeroize_string(&mut response);
+                                            match parsed {
+                                                Ok(passkey) if passkey <= 999_999 => {
+                                                    PairingResponse::Passkey(passkey)
+                                                }
+                                                _ => PairingResponse::Reject,
                                             }
-                                            _ => PairingResponse::Reject,
-                                        },
-                                        _ => PairingResponse::Accept,
+                                        }
+                                        _ => {
+                                            SecureBuffer::zeroize_string(&mut response);
+                                            PairingResponse::Accept
+                                        }
                                     }
                                 };
                                 let _ = tx.send(reply);
                             }
+                        } else {
+                            SecureBuffer::zeroize_string(&mut response);
                         }
                     }
                     LiveMediaNetCommand::RefreshBluetoothAfterResume => {
@@ -1443,14 +1584,12 @@ async fn run_async(
                         if let Some(response) = pending.get(&cookie).cloned() {
                             let (events, mut event_rx) = tokio_mpsc::channel(16);
                             let (answers, answer_rx) = tokio_mpsc::channel(2);
-                            let _ = answers.send(password).await;
-                            let _ = response
-                                .send(UserResponse::Authenticate {
-                                    uid,
-                                    events,
-                                    answers: answer_rx,
-                                })
-                                .await;
+                            let _ = answers.try_send(password);
+                            let _ = response.try_send(UserResponse::Authenticate {
+                                uid,
+                                events,
+                                answers: answer_rx,
+                            });
                             let sender_clone = sender.clone();
                             let cookie_clone = cookie.clone();
                             let wake_clone = wake.clone();
@@ -1499,7 +1638,7 @@ async fn run_async(
                     }
                     LiveMediaNetCommand::CancelPolkit { cookie } => {
                         if let Some(response) = pending.remove(&cookie) {
-                            let _ = response.send(UserResponse::Cancel).await;
+                            let _ = response.try_send(UserResponse::Cancel);
                         }
                     }
                     LiveMediaNetCommand::SetPolkitEnabled(enabled) => {
@@ -1522,20 +1661,24 @@ async fn run_async(
                     }
                 }
             }
-            _ = player_notify.notified(), if player_change_task.is_some() => {
-                if let Some(mpris) = &mpris {
-                    active_player_name = refresh_mpris(mpris, preferred_player.as_deref(), &mut snapshot).await;
-                    sync_mpris_watchers(session.as_ref(), &snapshot.media_players, &mut mpris_watchers, &mpris_tx);
-                    emit(&sender, fd, LiveMediaNetEvent::Snapshot(snapshot.clone()));
+            mpris_res = mpris_result_rx.recv() => {
+                if let Some((gen, players, active)) = mpris_res {
+                    if gen == session_gen {
+                        active_player_name = apply_mpris_snapshot(&mut snapshot, players, active.as_ref());
+                        sync_mpris_watchers(
+                            session.as_ref(),
+                            &snapshot.media_players,
+                            &mut mpris_watchers,
+                            &mpris_refresh_notify,
+                        );
+                        emit(&sender, fd, LiveMediaNetEvent::Snapshot(snapshot.clone()));
+                    }
                 }
             }
-            ev = mpris_rx.recv() => {
-                if ev.is_some() {
-                    while mpris_rx.try_recv().is_ok() {}
-                    if let Some(mpris) = &mpris {
-                        active_player_name = refresh_mpris(mpris, preferred_player.as_deref(), &mut snapshot).await;
-                        sync_mpris_watchers(session.as_ref(), &snapshot.media_players, &mut mpris_watchers, &mpris_tx);
-                        emit(&sender, fd, LiveMediaNetEvent::Snapshot(snapshot.clone()));
+            closed_id = net_secret_closed_rx.recv() => {
+                if let Some(id) = closed_id {
+                    if pending_net_secrets.remove(&id).is_some() {
+                        emit(&sender, fd, LiveMediaNetEvent::NetworkSecretCancelled);
                     }
                 }
             }
@@ -1548,7 +1691,7 @@ async fn run_async(
             req = async { match network_agent.as_mut() { Some((_, rx)) => rx.recv().await, None => std::future::pending().await } } => {
                 match req {
                     Some(req) => {
-                        pending_net_secrets.retain(|_, (entry, _)| !entry.response.is_closed());
+                        pending_net_secrets.retain(|_, entry| !entry.response.is_closed());
                         if pending_net_secrets.len() >= MAX_PENDING_PROMPTS {
                             let _ = req.response.send(None);
                             continue;
@@ -1563,7 +1706,21 @@ async fn run_async(
                         let is_enterprise = req.setting == "802-1x";
                         let subtitle = req.setting.clone();
                         let setting = req.setting.clone();
-                        pending_net_secrets.insert(id.clone(), (req, setting));
+                        let closed = req.closed;
+                        pending_net_secrets.insert(
+                            id.clone(),
+                            PendingNetworkSecret {
+                                response: req.response,
+                                prompt: req.prompt,
+                                setting,
+                            },
+                        );
+                        let closed_tx_clone = net_secret_closed_tx.clone();
+                        let closed_id = id.clone();
+                        tokio::spawn(async move {
+                            let _ = closed.await;
+                            let _ = closed_tx_clone.send(closed_id);
+                        });
                         emit(
                             &sender,
                             fd,
@@ -1801,6 +1958,13 @@ async fn run_async(
         }
     }
     if let Some(task) = player_change_task {
+        task.abort();
+    }
+    if let Some(task) = mpris_refresh_task {
+        task.abort();
+    }
+    drop(mpris_cmd_tx);
+    if let Some(task) = mpris_cmd_task {
         task.abort();
     }
     if let Some(task) = network_change_task {
@@ -2717,6 +2881,376 @@ mod tests {
             "stale pairing ID must not reject active prompt: {result:?}"
         );
         bluez_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hung_mpris_does_not_starve_polkit_and_nm_cancel_emits_network_secret_cancelled(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use crate::live_runtime::BusRetryPolicy;
+        use kaze_dbus::zbus;
+        use std::time::Instant;
+        use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+        let mut bus_daemon = RestartablePrivateBus::new_stopped()?;
+        bus_daemon.start()?;
+
+        let hung1 = bus_daemon
+            .builder()?
+            .name("org.mpris.MediaPlayer2.hung1")?
+            .build()
+            .await?;
+        let hung2 = bus_daemon
+            .builder()?
+            .name("org.mpris.MediaPlayer2.hung2")?
+            .build()
+            .await?;
+        let good = bus_daemon
+            .builder()?
+            .name("org.mpris.MediaPlayer2.good")?
+            .build()
+            .await?;
+        let good_conn = good.clone();
+        let good_task = tokio::spawn(async move {
+            let stream = zbus::MessageStream::from(&good_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                if member == "GetAll" {
+                    let iface = msg.body().deserialize::<String>().unwrap_or_default();
+                    let mut props: HashMap<String, OwnedValue> = HashMap::new();
+                    if iface == "org.mpris.MediaPlayer2" {
+                        props.insert(
+                            "Identity".into(),
+                            OwnedValue::try_from(Value::from("GoodPlayer")).expect("identity"),
+                        );
+                    } else if iface == "org.mpris.MediaPlayer2.Player" {
+                        props.insert(
+                            "PlaybackStatus".into(),
+                            OwnedValue::try_from(Value::from("Playing")).expect("status"),
+                        );
+                        let meta: HashMap<String, OwnedValue> = HashMap::from([(
+                            "xesam:title".to_owned(),
+                            OwnedValue::try_from(Value::from("Good Track")).expect("title"),
+                        )]);
+                        props.insert("Metadata".into(), OwnedValue::from(meta));
+                    }
+                    let _ = good_conn.reply(&msg.header(), &props).await;
+                }
+            }
+        });
+
+        let logind_conn = bus_daemon
+            .builder()?
+            .name("org.freedesktop.login1")?
+            .build()
+            .await?;
+        let logind_loop_conn = logind_conn.clone();
+        let logind_task = tokio::spawn(async move {
+            let stream = zbus::MessageStream::from(&logind_loop_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                if member == "GetSessionByPID" {
+                    let _ = logind_loop_conn
+                        .reply_error(
+                            &msg.header(),
+                            "org.freedesktop.login1.NoSessionForPID",
+                            &"No session",
+                        )
+                        .await;
+                } else if member == "GetUser" {
+                    let _ = logind_loop_conn
+                        .reply_error(
+                            &msg.header(),
+                            "org.freedesktop.login1.NoSuchUser",
+                            &"No user",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let pk_agent_sender: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let pk_sender_task = Arc::clone(&pk_agent_sender);
+        let pk_conn = bus_daemon
+            .builder()?
+            .name("org.freedesktop.PolicyKit1")?
+            .build()
+            .await?;
+        let pk_loop_conn = pk_conn.clone();
+        let pk_task = tokio::spawn(async move {
+            let stream = zbus::MessageStream::from(&pk_loop_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                match member.as_str() {
+                    "RegisterAuthenticationAgent" => {
+                        if let Some(sender) = msg.header().sender() {
+                            if let Ok(mut guard) = pk_sender_task.lock() {
+                                *guard = Some(sender.as_str().to_owned());
+                            }
+                        }
+                        let _ = pk_loop_conn.reply(&msg.header(), &()).await;
+                    }
+                    "UnregisterAuthenticationAgent" => {
+                        let _ = pk_loop_conn.reply(&msg.header(), &()).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let nm_agent_sender: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let nm_sender_task = Arc::clone(&nm_agent_sender);
+        let nm_conn = bus_daemon
+            .builder()?
+            .name("org.freedesktop.NetworkManager")?
+            .build()
+            .await?;
+        let nm_loop_conn = nm_conn.clone();
+        let nm_task = tokio::spawn(async move {
+            let stream = zbus::MessageStream::from(&nm_loop_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                match member.as_str() {
+                    "RegisterWithCapabilities" => {
+                        if let Some(sender) = msg.header().sender() {
+                            if let Ok(mut guard) = nm_sender_task.lock() {
+                                *guard = Some(sender.as_str().to_owned());
+                            }
+                        }
+                        let _ = nm_loop_conn.reply(&msg.header(), &()).await;
+                    }
+                    "Unregister" => {
+                        let _ = nm_loop_conn.reply(&msg.header(), &()).await;
+                    }
+                    _ => {
+                        let _ = nm_loop_conn
+                            .reply_error(
+                                &msg.header(),
+                                "org.freedesktop.DBus.Error.NotSupported",
+                                &"mock",
+                            )
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let policy = BusRetryPolicy {
+            initial: Duration::from_millis(25),
+            max: Duration::from_millis(75),
+        };
+        let buses = SharedBuses::with_addresses(
+            Some(bus_daemon.address()),
+            Some(bus_daemon.address()),
+            policy,
+        );
+        let rt = LiveRuntime::new().map_err(std::io::Error::other)?;
+        let start = Instant::now();
+        let mut media_net = LiveMediaNet::new_with_buses_and_runtime(&rt, buses);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let (pk_dest, nm_dest) = loop {
+            let _ = media_net.drain_events();
+            let pk = pk_agent_sender.lock().ok().and_then(|g| g.clone());
+            let nm = nm_agent_sender.lock().ok().and_then(|g| g.clone());
+            if let (Some(pk), Some(nm)) = (pk, nm) {
+                break (pk, nm);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PolkitAgent and NetworkSecretAgent did not register while MPRIS hung"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let pk_call_conn = pk_conn.clone();
+        let pk_dest_clone = pk_dest.clone();
+        let pk_auth_start = Instant::now();
+        let pk_call = tokio::spawn(async move {
+            let proxy = zbus::Proxy::new(
+                &pk_call_conn,
+                pk_dest_clone,
+                "/org/kaze_shell/PolkitAuthenticationAgent",
+                "org.freedesktop.PolicyKit1.AuthenticationAgent",
+            )
+            .await?;
+            let ids = vec![(
+                "unix-user".to_owned(),
+                HashMap::from([("uid".to_owned(), OwnedValue::from(1000u32))]),
+            )];
+            proxy
+                .call::<_, _, ()>(
+                    "BeginAuthentication",
+                    &(
+                        "org.example.hungmpris",
+                        "Prompt during hung MPRIS",
+                        "dialog-password",
+                        HashMap::<String, String>::new(),
+                        "pk-cookie",
+                        ids,
+                    ),
+                )
+                .await
+        });
+
+        let mut saw_polkit = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_polkit && Instant::now() < deadline {
+            for ev in media_net.drain_events() {
+                if matches!(ev, LiveMediaNetEvent::PolkitRequested { .. }) {
+                    assert!(
+                        pk_auth_start.elapsed() < Duration::from_secs(1),
+                        "Polkit prompt starved by hung MPRIS: {:?}",
+                        pk_auth_start.elapsed()
+                    );
+                    saw_polkit = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_polkit, "PolkitRequested not received");
+
+        let pk_cancel_proxy = zbus::Proxy::new(
+            &pk_conn,
+            pk_dest,
+            "/org/kaze_shell/PolkitAuthenticationAgent",
+            "org.freedesktop.PolicyKit1.AuthenticationAgent",
+        )
+        .await?;
+        pk_cancel_proxy
+            .call::<_, _, ()>("CancelAuthentication", &("pk-cookie",))
+            .await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), pk_call).await?;
+
+        let nm_call_conn = nm_conn.clone();
+        let nm_dest_clone = nm_dest.clone();
+        let nm_path = OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/9")?;
+        let nm_path_call = nm_path.clone();
+        let nm_call = tokio::spawn(async move {
+            let proxy = zbus::Proxy::new(
+                &nm_call_conn,
+                nm_dest_clone,
+                "/org/freedesktop/NetworkManager/SecretAgent",
+                "org.freedesktop.NetworkManager.SecretAgent",
+            )
+            .await?;
+            let settings: kaze_dbus::network::Settings = HashMap::from([(
+                "connection".into(),
+                HashMap::from([
+                    ("uuid".into(), OwnedValue::try_from(Value::from("u-9"))?),
+                    ("id".into(), OwnedValue::try_from(Value::from("CafeWiFi"))?),
+                ]),
+            )]);
+            proxy
+                .call::<_, _, kaze_dbus::network::Settings>(
+                    "GetSecrets",
+                    &(
+                        settings,
+                        nm_path_call,
+                        "802-11-wireless-security",
+                        Vec::<String>::new(),
+                        1u32,
+                    ),
+                )
+                .await
+        });
+
+        let mut saw_net_req = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_net_req && Instant::now() < deadline {
+            for ev in media_net.drain_events() {
+                if matches!(ev, LiveMediaNetEvent::NetworkSecretRequested { .. }) {
+                    saw_net_req = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_net_req, "NetworkSecretRequested not received");
+
+        let nm_cancel_proxy = zbus::Proxy::new(
+            &nm_conn,
+            nm_dest,
+            "/org/freedesktop/NetworkManager/SecretAgent",
+            "org.freedesktop.NetworkManager.SecretAgent",
+        )
+        .await?;
+        nm_cancel_proxy
+            .call::<_, _, ()>("CancelGetSecrets", &(nm_path, "802-11-wireless-security"))
+            .await?;
+
+        let mut saw_net_cancel = false;
+        let mut saw_good_track = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while (!saw_net_cancel || !saw_good_track) && Instant::now() < deadline {
+            for ev in media_net.drain_events() {
+                match ev {
+                    LiveMediaNetEvent::NetworkSecretCancelled => {
+                        saw_net_cancel = true;
+                    }
+                    LiveMediaNetEvent::Snapshot(snap) if snap.media_title == "Good Track" => {
+                        assert!(
+                            start.elapsed() < Duration::from_millis(3800),
+                            "MPRIS refresh took too long: {:?}",
+                            start.elapsed()
+                        );
+                        saw_good_track = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_net_cancel,
+            "CancelGetSecrets must emit NetworkSecretCancelled"
+        );
+        assert!(
+            saw_good_track,
+            "healthy MPRIS player snapshot must succeed concurrently alongside hung players"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), nm_call).await?;
+
+        good_task.abort();
+        logind_task.abort();
+        pk_task.abort();
+        nm_task.abort();
+        drop(logind_conn);
+        drop(hung1);
+        drop(hung2);
+        drop(good);
         Ok(())
     }
 }

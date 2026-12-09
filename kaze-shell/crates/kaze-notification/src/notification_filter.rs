@@ -34,6 +34,7 @@ extern "C" {
     fn pcre2_match_context_create_8(context: *mut c_void) -> *mut c_void;
     fn pcre2_match_context_free_8(context: *mut c_void);
     fn pcre2_set_match_limit_8(context: *mut c_void, limit: u32) -> c_int;
+    fn pcre2_set_depth_limit_8(context: *mut c_void, limit: u32) -> c_int;
 }
 
 struct Pattern(NonNull<c_void>);
@@ -64,15 +65,9 @@ impl Pattern {
                 false
             } else {
                 pcre2_set_match_limit_8(context, 20_000);
-                pcre2_match_8(
-                    self.0.as_ptr(),
-                    subject.as_ptr(),
-                    subject.len().min(4096),
-                    0,
-                    0,
-                    data,
-                    context,
-                ) >= 0
+                pcre2_set_depth_limit_8(context, 100);
+                let len = subject.floor_char_boundary(4096);
+                pcre2_match_8(self.0.as_ptr(), subject.as_ptr(), len, 0, 0, data, context) >= 0
             };
             pcre2_match_context_free_8(context);
             pcre2_match_data_free_8(data);
@@ -249,5 +244,25 @@ impl NotificationFilters {
                     .is_some_and(|p| p.matches(&request.summary) || p.matches(&request.body)))
             .then_some(rule)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_enforces_depth_limit_and_utf8_subject_boundary() {
+        let recursive = Pattern::compile(r"^(a(?1)?b)$").expect("valid recursive regex");
+        let deep = format!("{}{}", "a".repeat(200), "b".repeat(200));
+        assert!(!recursive.matches(&deep));
+        assert!(recursive.matches("aabb"));
+
+        let needle = Pattern::compile(r"needle").expect("valid regex");
+        let mut long_utf8 = "a".repeat(4095);
+        long_utf8.push('\u{00E9}');
+        long_utf8.push_str("needle");
+        assert!(!needle.matches(&long_utf8));
+        assert!(needle.matches(&format!("{}needle", "\u{00E9}".repeat(100))));
     }
 }

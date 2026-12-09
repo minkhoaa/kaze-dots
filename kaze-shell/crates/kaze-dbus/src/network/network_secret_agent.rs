@@ -40,6 +40,7 @@ pub struct SecretRequest {
     pub hints: Vec<String>,
     pub prompt: vpn_auth_dialog::Prompt,
     pub response: oneshot::Sender<Option<Secrets>>,
+    pub closed: oneshot::Receiver<()>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -162,6 +163,7 @@ impl Interface {
             .is_none_or(|prompt| !prompt.fields.is_empty())
         {
             let (response, answered) = oneshot::channel();
+            let (closed_tx, closed) = oneshot::channel();
             let ssid = settings
                 .get_mut("802-11-wireless")
                 .and_then(|props| take(props, "ssid"))
@@ -175,12 +177,14 @@ impl Interface {
                     hints,
                     prompt: prompt.unwrap_or_default(),
                     response,
+                    closed,
                 })
                 .map_err(|_| Error::NoSecrets("Secret prompt unavailable".into()))?;
             let answer = answered
                 .await
                 .map_err(|_| Error::NoSecrets("Secret prompt unavailable".into()))?
                 .ok_or_else(|| Error::UserCanceled("User canceled the prompt".into()))?;
+            drop(closed_tx);
             stored.extend(answer);
         }
         if setting == EAP {
