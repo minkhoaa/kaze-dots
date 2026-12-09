@@ -427,6 +427,13 @@ while IFS= read -r -d '' unit; do
     backup_and_install_file "$unit" "$CONFIG_HOME/systemd/user/${unit#"$UNIT_SRC"/}" 0644
 done < <(find "$UNIT_SRC" -type f -print0)
 
+DBUS_SVC_SRC="$REPO_DIR/config/dbus-1/services/org.freedesktop.secrets.service"
+if [ -f "$DBUS_SVC_SRC" ] && [ "${KAZE_INSTALL_KEYRING_DBUS_SERVICE:-auto}" != "0" ]; then
+    if [ "${KAZE_INSTALL_KEYRING_DBUS_SERVICE:-auto}" = "1" ] || [ -x /usr/bin/gnome-keyring-daemon ]; then
+        backup_and_install_file "$DBUS_SVC_SRC" "$DATA_HOME/dbus-1/services/org.freedesktop.secrets.service" 0644
+    fi
+fi
+
 for bin_file in "$REPO_DIR"/bin/kaze-*; do
     backup_and_install_file "$bin_file" "$BIN_HOME/$(basename "$bin_file")" 0755
 done
@@ -585,6 +592,10 @@ if [ -f "$BACKUP_DIR/system-changes.env" ]; then
         if [ -n "${GREETD_BACKUP:-}" ] && [ -n "${GREETD_CONFIG:-}" ] && [ -e "$GREETD_BACKUP" ]; then
             sudo cp -a -- "$GREETD_BACKUP" "$GREETD_CONFIG"
             echo "Restored $GREETD_CONFIG from $GREETD_BACKUP"
+        fi
+        if [ -n "${GREETD_PAM_BACKUP:-}" ] && [ -n "${GREETD_PAM_FILE:-}" ] && [ -e "$GREETD_PAM_BACKUP" ]; then
+            sudo cp -a -- "$GREETD_PAM_BACKUP" "$GREETD_PAM_FILE"
+            echo "Restored $GREETD_PAM_FILE from $GREETD_PAM_BACKUP"
         fi
         if [ -n "${GREETD_HYPR_CONFIG:-}" ] && [ -f "$GREETD_HYPR_CONFIG" ]; then
             sudo rm -f -- "$GREETD_HYPR_CONFIG"

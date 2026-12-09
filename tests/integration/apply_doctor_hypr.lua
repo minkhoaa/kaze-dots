@@ -2107,6 +2107,47 @@ return {
       assert_eq(parsed.portals.count, 0, "portals.count must be 0")
     end)
   end)
+
+  test("bb.apply.keyring_dbus_service_override_and_rollback", function()
+    with_sandbox({}, function(sb)
+      local svc_dest = sb.data .. "/dbus-1/services/org.freedesktop.secrets.service"
+
+      local r_skip = run_apply(sb, { "--yes" }, { env = { KAZE_INSTALL_KEYRING_DBUS_SERVICE = "0" } })
+      assert_eq(r_skip.rc, 0, "apply with KAZE_INSTALL_KEYRING_DBUS_SERVICE=0 must exit 0: " .. r_skip.combined)
+      assert_true(not lexists(svc_dest), "org.freedesktop.secrets.service must not be installed when disabled")
+
+      local r_inst = run_apply(sb, { "--yes" }, { env = { KAZE_INSTALL_KEYRING_DBUS_SERVICE = "1" } })
+      assert_eq(r_inst.rc, 0, "apply with KAZE_INSTALL_KEYRING_DBUS_SERVICE=1 must exit 0: " .. r_inst.combined)
+      assert_true(is_regular_non_symlink(svc_dest), "org.freedesktop.secrets.service must be a regular file")
+      local deployed = read_file(svc_dest) or ""
+      assert_contains(deployed, "Name=org.freedesktop.secrets", "service file must declare org.freedesktop.secrets")
+      assert_contains(deployed, "SystemdService=gnome-keyring-daemon.service", "service file must route activation through systemd")
+
+      local last_backup = (read_file(sb.config .. "/kaze/last-backup") or ""):gsub("%s+$", "")
+      local r_rb = run_cmd(sb, { last_backup .. "/rollback.sh", "--yes" })
+      assert_eq(r_rb.rc, 0, "rollback must exit 0: " .. r_rb.combined)
+      assert_true(not lexists(svc_dest), "rollback must remove freshly installed org.freedesktop.secrets.service")
+    end)
+
+    with_sandbox({}, function(sb)
+      local svc_dest = sb.data .. "/dbus-1/services/org.freedesktop.secrets.service"
+      local orig_content = "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/usr/bin/custom-secrets\n"
+      write_file(svc_dest, orig_content)
+
+      local r1 = run_apply(sb, { "--yes" }, { env = { KAZE_INSTALL_KEYRING_DBUS_SERVICE = "1" } })
+      assert_eq(r1.rc, 0, "first apply over existing dbus service must exit 0: " .. r1.combined)
+      assert_contains(read_file(svc_dest) or "", "SystemdService=gnome-keyring-daemon.service", "first apply replaces dbus service")
+
+      local r2 = run_apply(sb, { "--yes" }, { env = { KAZE_INSTALL_KEYRING_DBUS_SERVICE = "1" } })
+      assert_eq(r2.rc, 0, "reapply must exit 0: " .. r2.combined)
+      assert_contains(read_file(svc_dest) or "", "SystemdService=gnome-keyring-daemon.service", "reapply keeps dbus service")
+
+      local last_backup = (read_file(sb.config .. "/kaze/last-backup") or ""):gsub("%s+$", "")
+      local r_rb = run_cmd(sb, { last_backup .. "/rollback.sh", "--yes" })
+      assert_eq(r_rb.rc, 0, "rollback after reapply must exit 0: " .. r_rb.combined)
+      assert_eq(read_file(svc_dest), orig_content, "rollback must restore pre-existing org.freedesktop.secrets.service")
+    end)
+  end)
 end
 
 return run_suite
