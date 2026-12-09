@@ -2,6 +2,7 @@ use super::{network_types::take, owned, Settings};
 use crate::{all_properties, call, get, property, proxy, Properties, SessionBus};
 use kaze_security::SecureBuffer;
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 use zbus::{
     fdo::DBusProxy,
     names::{BusName, OwnedUniqueName},
@@ -16,6 +17,8 @@ const ITEM: &str = "org.freedesktop.Secret.Item";
 const COLLECTION: &str = "org.freedesktop.Secret.Collection";
 const SESSION: &str = "org.freedesktop.Secret.Session";
 const PROMPT: &str = "org.freedesktop.Secret.Prompt";
+const OP_TIMEOUT: Duration = Duration::from_millis(2400);
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) const WIFI: &str = "802-11-wireless-security";
 pub(crate) const EAP: &str = "802-1x";
 pub(crate) const VPN: &str = "vpn";
@@ -88,18 +91,34 @@ impl NetworkSecretKeyring {
     }
 
     async fn close(&self, owner: &OwnedUniqueName, session: &OwnedObjectPath) {
-        if let Ok(target) = self.target(owner, session.as_str(), SESSION).await {
-            let _result = call::<_, ()>(&target, "Close", &()).await;
-        }
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            if let Ok(target) = self.target(owner, session.as_str(), SESSION).await {
+                let _result = call::<_, ()>(&target, "Close", &()).await;
+            }
+        })
+        .await;
+    }
+
+    async fn open_with_deadline(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> zbus::Result<(OwnedUniqueName, OwnedObjectPath)> {
+        tokio::time::timeout_at(deadline, async {
+            let owner = self.owner().await?;
+            let session = self.open(&owner).await?;
+            Ok((owner, session))
+        })
+        .await
+        .map_err(|_| zbus::Error::Failure("Secret Service request timed out".into()))?
     }
 
     pub async fn lookup(&self, uuid: &str, setting: &str) -> zbus::Result<Secrets> {
         if uuid.is_empty() {
             return Ok(Secrets::new());
         }
-        let owner = self.owner().await?;
-        let session = self.open(&owner).await?;
-        let result = async {
+        let deadline = tokio::time::Instant::now() + OP_TIMEOUT;
+        let (owner, session) = self.open_with_deadline(deadline).await?;
+        let result = tokio::time::timeout_at(deadline, async {
             let paths = self
                 .search(&owner, attributes(uuid, Some(setting), None))
                 .await?;
@@ -120,8 +139,13 @@ impl NetworkSecretKeyring {
                 }
             }
             Ok(secrets)
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(zbus::Error::Failure(
+                "Secret Service request timed out".into(),
+            ))
+        });
         self.close(&owner, &session).await;
         result
     }
@@ -137,9 +161,9 @@ impl NetworkSecretKeyring {
         if uuid.is_empty() || secret.is_empty() {
             return Ok(());
         }
-        let owner = self.owner().await?;
-        let session = self.open(&owner).await?;
-        let result = async {
+        let deadline = tokio::time::Instant::now() + OP_TIMEOUT;
+        let (owner, session) = self.open_with_deadline(deadline).await?;
+        let result = tokio::time::timeout_at(deadline, async {
             let service = self.target(&owner, PATH, SERVICE).await?;
             let path: OwnedObjectPath = call(&service, "ReadAlias", &("default",)).await?;
             if path.as_str().is_empty() || path.as_str() == "/" {
@@ -174,8 +198,13 @@ impl NetworkSecretKeyring {
             )
             .await?;
             self.no_prompt(&owner, &prompt).await
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(zbus::Error::Failure(
+                "Secret Service request timed out".into(),
+            ))
+        });
         self.close(&owner, &session).await;
         result
     }
@@ -204,9 +233,9 @@ impl NetworkSecretKeyring {
         if uuid.is_empty() {
             return Ok(());
         }
-        let owner = self.owner().await?;
-        let session = self.open(&owner).await?;
-        let result = async {
+        let deadline = tokio::time::Instant::now() + OP_TIMEOUT;
+        let (owner, session) = self.open_with_deadline(deadline).await?;
+        let result = tokio::time::timeout_at(deadline, async {
             for path in self.search(&owner, attributes(uuid, setting, key)).await? {
                 if path.as_str().is_empty() || path.as_str() == "/" {
                     continue;
@@ -220,8 +249,13 @@ impl NetworkSecretKeyring {
                 self.no_prompt(&owner, &prompt).await?;
             }
             Ok(())
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(zbus::Error::Failure(
+                "Secret Service request timed out".into(),
+            ))
+        });
         self.close(&owner, &session).await;
         result
     }

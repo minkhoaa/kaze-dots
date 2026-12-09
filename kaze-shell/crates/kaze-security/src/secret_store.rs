@@ -585,18 +585,27 @@ impl SecretToolBackend {
     }
 }
 
+fn is_no_reply_disconnect(detail: Option<&str>) -> bool {
+    detail.is_none_or(|msg| msg.to_ascii_lowercase().contains("disconnected"))
+}
+
 fn is_bus_service_unavailable(error: &zbus::Error) -> bool {
     match error {
-        zbus::Error::MethodError(name, _, _) => matches!(
-            name.as_str(),
+        zbus::Error::MethodError(name, detail, _) => match name.as_str() {
             "org.freedesktop.DBus.Error.NameHasNoOwner"
-                | "org.freedesktop.DBus.Error.ServiceUnknown"
-                | "org.freedesktop.DBus.Error.Spawn.ServiceNotFound"
-        ),
-        zbus::Error::FDO(fdo) => matches!(
-            fdo.as_ref(),
-            zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::ServiceUnknown(_)
-        ),
+            | "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.Spawn.ServiceNotFound"
+            | "org.freedesktop.DBus.Error.Disconnected" => true,
+            "org.freedesktop.DBus.Error.NoReply" => is_no_reply_disconnect(detail.as_deref()),
+            _ => false,
+        },
+        zbus::Error::FDO(fdo) => match fdo.as_ref() {
+            zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::Disconnected(_) => true,
+            zbus::fdo::Error::NoReply(msg) => is_no_reply_disconnect(Some(msg.as_str())),
+            _ => false,
+        },
         zbus::Error::InputOutput(_) | zbus::Error::Address(_) => true,
         _ => false,
     }
@@ -628,55 +637,86 @@ where
 }
 
 async fn probe_default_collection_unlocked(address: &str) -> Result<(), SecretStoreBackendResult> {
+    let deadline = tokio::time::Instant::now() + PASSIVE_GUARD_TIMEOUT;
     let builder = zbus::connection::Builder::address(address)
         .map_err(|_| SecretStoreBackendResult::unavailable())?;
-    let connection = builder
-        .build()
+    let connection = tokio::time::timeout_at(deadline, builder.build())
         .await
+        .map_err(|_| SecretStoreBackendResult::unavailable())?
         .map_err(|_| SecretStoreBackendResult::unavailable())?;
 
     let result = async {
-        let dbus = zbus::fdo::DBusProxy::new(&connection)
-            .await
-            .map_err(|_| SecretStoreBackendResult::unavailable())?;
-        let service_name: zbus::names::BusName<'_> = SECRET_SERVICE_NAME
-            .try_into()
-            .map_err(|_| SecretStoreBackendResult::unavailable())?;
-        let has_owner = dbus
-            .name_has_owner(service_name.clone())
-            .await
-            .map_err(|_| SecretStoreBackendResult::unavailable())?;
-        if !has_owner {
-            return Err(SecretStoreBackendResult::unavailable());
-        }
-        let owner = dbus
-            .get_name_owner(service_name)
-            .await
-            .map_err(|_| SecretStoreBackendResult::unavailable())?;
+        let owner = tokio::time::timeout_at(deadline, async {
+            let dbus = zbus::fdo::DBusProxy::new(&connection)
+                .await
+                .map_err(|_| SecretStoreBackendResult::unavailable())?;
+            let service_name: zbus::names::BusName<'_> = SECRET_SERVICE_NAME
+                .try_into()
+                .map_err(|_| SecretStoreBackendResult::unavailable())?;
+            let has_owner = dbus
+                .name_has_owner(service_name.clone())
+                .await
+                .map_err(|_| SecretStoreBackendResult::unavailable())?;
+            if !has_owner {
+                return Err(SecretStoreBackendResult::unavailable());
+            }
+            dbus.get_name_owner(service_name)
+                .await
+                .map_err(|_| SecretStoreBackendResult::unavailable())
+        })
+        .await
+        .map_err(|_| SecretStoreBackendResult::unavailable())??;
 
-        let _ = dbus_call_no_autostart::<
-            _,
-            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-        >(
-            &connection,
-            owner.as_str(),
-            SECRET_SERVICE_PATH,
-            DBUS_PROPERTIES_INTERFACE,
-            "GetAll",
-            &(SECRET_SERVICE_INTERFACE,),
-        )
-        .await;
-
-        let (_, session): (zbus::zvariant::OwnedValue, zbus::zvariant::OwnedObjectPath) =
-            dbus_call_no_autostart(
+        let barrier = tokio::time::timeout_at(
+            deadline,
+            dbus_call_no_autostart::<
+                _,
+                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            >(
                 &connection,
                 owner.as_str(),
                 SECRET_SERVICE_PATH,
-                SECRET_SERVICE_INTERFACE,
-                "OpenSession",
-                &("plain", zbus::zvariant::Value::from("")),
+                DBUS_PROPERTIES_INTERFACE,
+                "GetAll",
+                &(SECRET_SERVICE_INTERFACE,),
+            ),
+        )
+        .await;
+        match barrier {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) if is_bus_service_unavailable(&err) => {
+                return Err(SecretStoreBackendResult::unavailable());
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                return Err(SecretStoreBackendResult {
+                    status: SecretStoreStatus::DeniedOrLocked,
+                    error_category: SecretStoreErrorCategory::Locked,
+                    default_collection_state: SecretStoreCollectionState::Locked,
+                    value: SecureBuffer::default(),
+                });
+            }
+        }
+
+        let (_, session): (zbus::zvariant::OwnedValue, zbus::zvariant::OwnedObjectPath) =
+            tokio::time::timeout_at(
+                deadline,
+                dbus_call_no_autostart(
+                    &connection,
+                    owner.as_str(),
+                    SECRET_SERVICE_PATH,
+                    SECRET_SERVICE_INTERFACE,
+                    "OpenSession",
+                    &("plain", zbus::zvariant::Value::from("")),
+                ),
             )
             .await
+            .map_err(|_| SecretStoreBackendResult {
+                status: SecretStoreStatus::DeniedOrLocked,
+                error_category: SecretStoreErrorCategory::Locked,
+                default_collection_state: SecretStoreCollectionState::Locked,
+                value: SecureBuffer::default(),
+            })?
             .map_err(|err| {
                 if is_bus_service_unavailable(&err) {
                     SecretStoreBackendResult::unavailable()
@@ -699,7 +739,7 @@ async fn probe_default_collection_unlocked(address: &str) -> Result<(), SecretSt
             });
         }
 
-        let check = async {
+        let check = tokio::time::timeout_at(deadline, async {
             let collection_path: zbus::zvariant::OwnedObjectPath = dbus_call_no_autostart(
                 &connection,
                 owner.as_str(),
@@ -763,8 +803,16 @@ async fn probe_default_collection_unlocked(address: &str) -> Result<(), SecretSt
                 });
             }
             Ok(())
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(SecretStoreBackendResult {
+                status: SecretStoreStatus::DeniedOrLocked,
+                error_category: SecretStoreErrorCategory::Locked,
+                default_collection_state: SecretStoreCollectionState::Locked,
+                value: SecureBuffer::default(),
+            })
+        });
 
         let _ = tokio::time::timeout(
             SESSION_CLOSE_TIMEOUT,
@@ -783,7 +831,7 @@ async fn probe_default_collection_unlocked(address: &str) -> Result<(), SecretSt
     }
     .await;
 
-    let _ = connection.close().await;
+    let _ = tokio::time::timeout(SESSION_CLOSE_TIMEOUT, connection.close()).await;
     result
 }
 
@@ -814,18 +862,7 @@ fn passive_default_collection_guard_blocking(
         tokio::select! {
             biased;
             _ = notify.notified() => Err(SecretStoreBackendResult::cancelled()),
-            res = tokio::time::timeout(
-                PASSIVE_GUARD_TIMEOUT,
-                probe_default_collection_unlocked(address),
-            ) => match res {
-                Ok(inner) => inner,
-                Err(_) => Err(SecretStoreBackendResult {
-                    status: SecretStoreStatus::DeniedOrLocked,
-                    error_category: SecretStoreErrorCategory::Locked,
-                    default_collection_state: SecretStoreCollectionState::Locked,
-                    value: SecureBuffer::default(),
-                }),
-            },
+            res = probe_default_collection_unlocked(address) => res,
         }
     });
     cancellation.clear_cancel_callback();
@@ -1985,6 +2022,8 @@ mod tests {
         default_alias: String,
         locked: bool,
         stall_open_session: bool,
+        reject_service_get_all: bool,
+        drop_on_read_alias: bool,
         warmed_senders: std::collections::HashSet<String>,
         active_sessions: std::collections::HashMap<String, String>,
         opened_sessions: usize,
@@ -2043,14 +2082,29 @@ mod tests {
                                 continue;
                             }
                         };
-                        let props = {
+                        let reject = {
                             let mut guard = state.lock().expect("mock lock");
                             if iface_arg == "org.freedesktop.Secret.Service" {
                                 guard.warmed_senders.insert(sender);
                             }
-                            std::collections::HashMap::<String, zbus::zvariant::OwnedValue>::new()
+                            guard.reject_service_get_all
                         };
-                        let _ = conn.reply(&header, &(props,)).await;
+                        if reject {
+                            let unknown: zbus::names::ErrorName<'static> =
+                                zbus::names::ErrorName::from_static_str(
+                                    "org.freedesktop.DBus.Error.UnknownMethod",
+                                )
+                                .expect("unknown method error name");
+                            let _ = conn
+                                .reply_error(&header, unknown, &"GetAll unsupported")
+                                .await;
+                        } else {
+                            let props = std::collections::HashMap::<
+                                String,
+                                zbus::zvariant::OwnedValue,
+                            >::new();
+                            let _ = conn.reply(&header, &(props,)).await;
+                        }
                     }
                     (
                         "/org/freedesktop/secrets",
@@ -2099,6 +2153,10 @@ mod tests {
                         }
                     }
                     ("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias") => {
+                        if state.lock().expect("mock lock").drop_on_read_alias {
+                            let _ = conn.close().await;
+                            return;
+                        }
                         let alias: String = match msg.body().deserialize() {
                             Ok(v) => v,
                             Err(e) => {
@@ -2363,6 +2421,23 @@ mod tests {
 
         state.lock().expect("mock lock").stall_open_session = false;
         stall_release.notify_waiters();
+
+        {
+            let mut guard = state.lock().expect("mock lock");
+            guard.default_alias = "/org/freedesktop/secrets/collection/login".to_owned();
+            guard.locked = false;
+            guard.reject_service_get_all = true;
+        }
+        assert!(passive_default_collection_guard_at(&bus.address, &cancel).is_ok());
+        {
+            let mut guard = state.lock().expect("mock lock");
+            assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+            assert_eq!(guard.opened_sessions, 5);
+            assert_eq!(guard.closed_sessions, 5);
+            assert!(guard.active_sessions.is_empty());
+            guard.reject_service_get_all = false;
+        }
+
         rt.block_on(async {
             let rogue = zbus::connection::Builder::address(bus.address.as_str())
                 .expect("builder")
@@ -2386,9 +2461,36 @@ mod tests {
             "strict mock must catch Properties.Get before OpenSession"
         );
 
+        state.lock().expect("mock lock").drop_on_read_alias = true;
+        let mid_drop = passive_default_collection_guard_at(&bus.address, &cancel)
+            .expect_err("mid-call disconnect must fail guard");
+        assert_eq!(mid_drop.status, SecretStoreStatus::Unavailable);
+        assert_eq!(
+            mid_drop.error_category,
+            SecretStoreErrorCategory::ProviderUnavailable
+        );
+
         server_task.abort();
         rt.block_on(async {
             let _ = server_conn.close().await;
         });
+
+        let hung_dir = tempfile::tempdir().expect("hung bus tempdir");
+        let hung_sock = hung_dir.path().join("hung-bus");
+        let listener = std::os::unix::net::UnixListener::bind(&hung_sock).expect("bind hung sock");
+        let acceptor = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let hung_addr = format!("unix:path={}", hung_sock.display());
+        let hung_err = passive_default_collection_guard_at(&hung_addr, &cancel)
+            .expect_err("hung bus socket must time out as unavailable");
+        assert_eq!(hung_err.status, SecretStoreStatus::Unavailable);
+        assert_eq!(
+            hung_err.error_category,
+            SecretStoreErrorCategory::ProviderUnavailable
+        );
+        let _ = acceptor.join();
     }
 }

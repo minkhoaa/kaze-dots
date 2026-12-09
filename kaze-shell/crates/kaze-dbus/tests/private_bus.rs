@@ -1645,6 +1645,8 @@ impl PrivateBus {
 struct StrictSecretState {
     default_alias: String,
     locked: bool,
+    reject_service_get_all: bool,
+    stall_member: Option<(String, Duration)>,
     warmed_senders: std::collections::HashSet<String>,
     active_sessions: std::collections::HashMap<String, String>,
     opened_sessions: usize,
@@ -1703,6 +1705,25 @@ fn spawn_strict_secret_server(
                 zbus::names::ErrorName::from_static_str("org.freedesktop.DBus.Error.Failed")
                     .expect("valid error name");
 
+            let stall = {
+                let guard = state.lock().expect("strict secret lock");
+                guard
+                    .stall_member
+                    .as_ref()
+                    .and_then(|(m, d)| (m == &member).then_some(*d))
+            };
+            if let Some(delay) = stall {
+                let conn_clone = conn.clone();
+                let err_clone = err_name.clone();
+                let msg_owned = msg.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let hdr = msg_owned.header();
+                    let _ = conn_clone.reply_error(&hdr, err_clone, &"stalled").await;
+                });
+                continue;
+            }
+
             match (path.as_str(), iface.as_str(), member.as_str()) {
                 ("/org/freedesktop/secrets", "org.freedesktop.DBus.Properties", "GetAll") => {
                     let iface_arg: String = match msg.body().deserialize() {
@@ -1712,10 +1733,27 @@ fn spawn_strict_secret_server(
                             continue;
                         }
                     };
-                    let props = {
+                    let reject = {
                         let mut guard = state.lock().expect("strict secret lock");
                         if iface_arg == "org.freedesktop.Secret.Service" {
                             guard.warmed_senders.insert(sender);
+                        }
+                        guard.reject_service_get_all
+                    };
+                    if reject {
+                        let unknown: zbus::names::ErrorName<'static> =
+                            zbus::names::ErrorName::from_static_str(
+                                "org.freedesktop.DBus.Error.UnknownMethod",
+                            )
+                            .expect("valid unknown method error");
+                        let _ = conn
+                            .reply_error(&header, unknown, &"GetAll unsupported")
+                            .await;
+                        continue;
+                    }
+                    let props = {
+                        let guard = state.lock().expect("strict secret lock");
+                        if iface_arg == "org.freedesktop.Secret.Service" {
                             let cols: Vec<zbus::zvariant::OwnedObjectPath> =
                                 if guard.default_alias == "/" {
                                     Vec::new()
@@ -2237,12 +2275,139 @@ async fn secret_collection_probe_and_network_keyring_enforce_session_protocol_an
         .await
         .is_err());
     {
-        let guard = state.lock().expect("strict secret lock");
+        let mut guard = state.lock().expect("strict secret lock");
         assert!(guard.violations.is_empty(), "{:?}", guard.violations);
         assert_eq!(guard.opened_sessions, 9);
         assert_eq!(guard.closed_sessions, 9);
         assert!(guard.active_sessions.is_empty());
         assert_eq!(guard.collection_locked_gets, gets_before_missing);
+        guard.default_alias = "/org/freedesktop/secrets/collection/login".to_owned();
+        guard.locked = false;
+    }
+
+    let fresh_store_conn = bus.connect().await?;
+    NetworkSecretKeyring::new(SessionBus::from_connection(fresh_store_conn.clone()))
+        .store(
+            "uuid-fresh",
+            "FreshWiFi",
+            "802-11-wireless-security",
+            "psk",
+            &SecureBuffer::from_bytes(b"fresh-psk"),
+        )
+        .await?;
+    fresh_store_conn.close().await?;
+
+    let fresh_lookup_conn = bus.connect().await?;
+    let fresh_found =
+        NetworkSecretKeyring::new(SessionBus::from_connection(fresh_lookup_conn.clone()))
+            .lookup("uuid-fresh", "802-11-wireless-security")
+            .await?;
+    assert_eq!(
+        fresh_found.get("psk").map(|b| b.bytes()),
+        Some(b"fresh-psk".as_slice())
+    );
+    fresh_lookup_conn.close().await?;
+
+    let fresh_delete_conn = bus.connect().await?;
+    NetworkSecretKeyring::new(SessionBus::from_connection(fresh_delete_conn.clone()))
+        .delete("uuid-fresh", Some("802-11-wireless-security"), Some("psk"))
+        .await?;
+    fresh_delete_conn.close().await?;
+
+    {
+        let mut guard = state.lock().expect("strict secret lock");
+        assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+        assert_eq!(guard.opened_sessions, 12);
+        assert_eq!(guard.closed_sessions, 12);
+        assert!(guard.active_sessions.is_empty());
+        guard.default_alias = "/org/freedesktop/secrets/collection/login".to_owned();
+        guard.locked = false;
+        guard.reject_service_get_all = true;
+    }
+
+    let compat_conn = bus.connect().await?;
+    let compat_bus = SessionBus::from_connection(compat_conn.clone());
+    assert!(
+        SecretCollectionProbe::new(compat_bus.clone())
+            .unlocked()
+            .await
+    );
+    let compat_kr = NetworkSecretKeyring::new(compat_bus);
+    compat_kr
+        .store(
+            "uuid-compat",
+            "CompatWiFi",
+            "802-11-wireless-security",
+            "psk",
+            &SecureBuffer::from_bytes(b"compat-psk"),
+        )
+        .await?;
+    assert_eq!(
+        compat_kr
+            .lookup("uuid-compat", "802-11-wireless-security")
+            .await?
+            .get("psk")
+            .map(|b| b.bytes()),
+        Some(b"compat-psk".as_slice())
+    );
+    compat_kr
+        .delete("uuid-compat", Some("802-11-wireless-security"), Some("psk"))
+        .await?;
+    compat_conn.close().await?;
+    {
+        let mut guard = state.lock().expect("strict secret lock");
+        assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+        assert_eq!(guard.opened_sessions, 16);
+        assert_eq!(guard.closed_sessions, 16);
+        assert!(guard.active_sessions.is_empty());
+        guard.reject_service_get_all = false;
+        guard.stall_member = Some(("ReadAlias".to_owned(), Duration::from_secs(4)));
+    }
+
+    let stall_probe_start = std::time::Instant::now();
+    assert!(!probe.unlocked().await);
+    assert!(stall_probe_start.elapsed() < Duration::from_millis(3200));
+
+    let stall_store_start = std::time::Instant::now();
+    assert!(keyring
+        .store(
+            "uuid-stall",
+            "StallWiFi",
+            "802-11-wireless-security",
+            "psk",
+            &SecureBuffer::from_bytes(b"stall-psk"),
+        )
+        .await
+        .is_err());
+    assert!(stall_store_start.elapsed() < Duration::from_millis(3200));
+
+    state.lock().expect("strict secret lock").stall_member =
+        Some(("SearchItems".to_owned(), Duration::from_secs(4)));
+    let stall_lookup_start = std::time::Instant::now();
+    let lookup_under_outer = tokio::time::timeout(
+        Duration::from_secs(3),
+        keyring.lookup("uuid-stall", "802-11-wireless-security"),
+    )
+    .await;
+    assert!(lookup_under_outer.is_ok());
+    assert!(lookup_under_outer
+        .expect("inner timeout must fire first")
+        .is_err());
+    assert!(stall_lookup_start.elapsed() < Duration::from_millis(3200));
+
+    let stall_delete_start = std::time::Instant::now();
+    assert!(keyring.delete("uuid-stall", None, None).await.is_err());
+    assert!(stall_delete_start.elapsed() < Duration::from_millis(3200));
+    {
+        let mut guard = state.lock().expect("strict secret lock");
+        assert!(guard.violations.is_empty(), "{:?}", guard.violations);
+        assert_eq!(guard.opened_sessions, 20);
+        assert_eq!(guard.closed_sessions, 20);
+        assert!(
+            guard.active_sessions.is_empty(),
+            "timed-out operations must close their sessions on the shared bus"
+        );
+        guard.stall_member = None;
     }
 
     let rogue_conn = bus.connect().await?;
@@ -2275,7 +2440,7 @@ async fn secret_collection_probe_and_network_keyring_enforce_session_protocol_an
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn real_gnome_keyring_daemon_isolated_verification() -> Result<(), Box<dyn Error>> {
     use kaze_dbus::{
@@ -2287,6 +2452,7 @@ async fn real_gnome_keyring_daemon_isolated_verification() -> Result<(), Box<dyn
         SecretStoreCancellation, SecretStoreCollectionState, SecretStoreStatus, SecretToolBackend,
         SecureBuffer,
     };
+    use std::ffi::OsString;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Mutex};
@@ -2296,6 +2462,34 @@ async fn real_gnome_keyring_daemon_isolated_verification() -> Result<(), Box<dyn
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
+        }
+    }
+
+    struct EnvGuard {
+        dbus: Option<OsString>,
+        gkd_ctrl: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(address: &str) -> Self {
+            let dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+            let gkd_ctrl = std::env::var_os("GNOME_KEYRING_CONTROL");
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address);
+            std::env::remove_var("GNOME_KEYRING_CONTROL");
+            Self { dbus, gkd_ctrl }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.dbus {
+                Some(val) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", val),
+                None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+            }
+            match &self.gkd_ctrl {
+                Some(val) => std::env::set_var("GNOME_KEYRING_CONTROL", val),
+                None => std::env::remove_var("GNOME_KEYRING_CONTROL"),
+            }
         }
     }
 
@@ -2329,8 +2523,7 @@ async fn real_gnome_keyring_daemon_isolated_verification() -> Result<(), Box<dyn
     )?;
 
     let bus = PrivateBus::start_with_servicedir(&svc_dir)?;
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address);
-    std::env::remove_var("GNOME_KEYRING_CONTROL");
+    let _env_guard = EnvGuard::set(&bus.address);
 
     let client_conn = bus.connect().await?;
     let session_bus = SessionBus::from_connection(client_conn);
@@ -2473,6 +2666,46 @@ async fn real_gnome_keyring_daemon_isolated_verification() -> Result<(), Box<dyn
         .lookup("gkd-uuid-1", "802-11-wireless-security")
         .await?
         .is_empty());
+
+    let mut keyring_tasks = Vec::new();
+    for worker in 0..16usize {
+        let addr = bus.address.clone();
+        keyring_tasks.push(tokio::spawn(async move {
+            for iter in 0..15usize {
+                let conn = Builder::address(addr.as_str())
+                    .expect("builder")
+                    .build()
+                    .await
+                    .expect("connect");
+                let kr = NetworkSecretKeyring::new(SessionBus::from_connection(conn.clone()));
+                let uuid = format!("gkd-stress-{worker}-{iter}");
+                kr.store(
+                    &uuid,
+                    "StressWiFi",
+                    "802-11-wireless-security",
+                    "psk",
+                    &SecureBuffer::from_bytes(b"stress-secret"),
+                )
+                .await
+                .expect("stress store");
+                let found = kr
+                    .lookup(&uuid, "802-11-wireless-security")
+                    .await
+                    .expect("stress lookup");
+                assert_eq!(
+                    found.get("psk").map(|b| b.bytes()),
+                    Some(b"stress-secret".as_slice())
+                );
+                kr.delete(&uuid, Some("802-11-wireless-security"), Some("psk"))
+                    .await
+                    .expect("stress delete");
+                let _ = conn.close().await;
+            }
+        }));
+    }
+    for task in keyring_tasks {
+        task.await?;
+    }
 
     let storage_id = SecretId {
         scope: "storage".to_owned(),

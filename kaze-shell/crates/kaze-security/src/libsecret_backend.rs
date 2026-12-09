@@ -17,9 +17,7 @@ type Hash = unsafe extern "C" fn(*const c_void) -> c_uint;
 type Equal = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
 
 const OPEN_SESSION: c_int = 1 << 1;
-const LOAD_COLLECTIONS: c_int = 1 << 2;
 const SEARCH_ALL: c_int = 1 << 1;
-const SEARCH_UNLOCK: c_int = 1 << 2;
 const DEFAULT_COLLECTION: &CStr = c"default";
 const IO_PERMISSION_DENIED: c_int = 14;
 const IO_CANCELLED: c_int = 19;
@@ -49,8 +47,6 @@ native_api!(Api {
     g_object_unref: Destroy<c_void>,
     g_error_free: Destroy<GError>,
     g_free: Destroy<c_void>,
-    g_list_prepend: unsafe extern "C" fn(*mut GList, Handle) -> *mut GList,
-    g_list_free: Destroy<GList>,
     g_list_free_full: unsafe extern "C" fn(*mut GList, Destroy<c_void>),
     g_hash_table_new: unsafe extern "C" fn(Hash, Equal) -> Handle,
     g_hash_table_insert: unsafe extern "C" fn(Handle, *const c_void, *const c_void) -> c_int,
@@ -65,7 +61,6 @@ native_api!(Api {
     secret_schema_unref: Destroy<c_void>,
     secret_service_get_sync: unsafe extern "C" fn(c_int, Handle, ErrorOut) -> Handle,
     secret_service_search_sync: unsafe extern "C" fn(Handle, Handle, Handle, c_int, Handle, ErrorOut) -> *mut GList,
-    secret_service_unlock_sync: unsafe extern "C" fn(Handle, *mut GList, Handle, *mut *mut GList, ErrorOut) -> c_int,
     secret_collection_for_alias_sync: unsafe extern "C" fn(Handle, *const c_char, c_int, Handle, ErrorOut) -> Handle,
     secret_collection_get_locked: unsafe extern "C" fn(Handle) -> c_int,
     secret_item_load_secret_sync: unsafe extern "C" fn(Handle, Handle, ErrorOut) -> c_int,
@@ -229,11 +224,12 @@ impl Api {
         Ok(Owned::new(collection, self.g_object_unref))
     }
 
-    fn inspect_default_collection(&self, cancel: Handle) -> SecretStoreCollectionState {
-        let Ok(service) = self.service(OPEN_SESSION | LOAD_COLLECTIONS, cancel) else {
-            return SecretStoreCollectionState::Unknown;
-        };
-        match self.default_collection(service.ptr(), cancel) {
+    fn inspect_default_collection_on(
+        &self,
+        service: Handle,
+        cancel: Handle,
+    ) -> SecretStoreCollectionState {
+        match self.default_collection(service, cancel) {
             Ok(Some(collection)) => {
                 if unsafe { (self.secret_collection_get_locked)(collection.ptr()) } != 0 {
                     SecretStoreCollectionState::Locked
@@ -246,51 +242,26 @@ impl Api {
         }
     }
 
+    fn inspect_default_collection(&self, cancel: Handle) -> SecretStoreCollectionState {
+        let Ok(service) = self.service(OPEN_SESSION, cancel) else {
+            return SecretStoreCollectionState::Unknown;
+        };
+        self.inspect_default_collection_on(service.ptr(), cancel)
+    }
+
     fn with_collection_state(
         &self,
         mut result: SecretStoreBackendResult,
         cancel: Handle,
     ) -> SecretStoreBackendResult {
+        if matches!(
+            result.status,
+            SecretStoreStatus::Unavailable | SecretStoreStatus::Cancelled
+        ) {
+            return result;
+        }
         result.default_collection_state = self.inspect_default_collection(cancel);
         result
-    }
-
-    fn unlock_default_collection(&self, cancel: Handle) -> Result<(), SecretStoreBackendResult> {
-        let service = self.service(OPEN_SESSION | LOAD_COLLECTIONS, cancel)?;
-        let collection = self
-            .default_collection(service.ptr(), cancel)?
-            .ok_or_else(locked)?;
-        let mut unlocked = null_mut();
-        let mut error = null_mut();
-        let Some(objects) = Owned::new(
-            unsafe { (self.g_list_prepend)(null_mut(), collection.ptr()) },
-            self.g_list_free,
-        ) else {
-            return Err(SecretStoreBackendResult::default());
-        };
-        let count = unsafe {
-            (self.secret_service_unlock_sync)(
-                service.ptr(),
-                objects.ptr(),
-                cancel,
-                &mut unlocked,
-                &mut error,
-            )
-        };
-        let _unlocked = Items {
-            api: self,
-            head: unlocked,
-        };
-        let error = Owned::new(error, self.g_error_free);
-        match count {
-            0 => Err(locked()),
-            ..=-1 => Err(error
-                .as_ref()
-                .map_or_else(SecretStoreBackendResult::default, |err| {
-                    self.result_from_error(err)
-                })),
-            _ => Ok(()),
-        }
     }
 
     fn search(
@@ -435,39 +406,23 @@ impl Api {
             Err(err) => return err,
             Ok(None) => {}
         }
+        let collection = self.inspect_default_collection_on(service.ptr(), cancel);
         if items.head.is_null() {
-            let collection = self.inspect_default_collection(cancel);
-            if collection != SecretStoreCollectionState::Locked {
+            if collection == SecretStoreCollectionState::Locked {
                 return SecretStoreBackendResult {
                     default_collection_state: collection,
-                    ..SecretStoreBackendResult::not_found()
+                    ..locked()
                 };
             }
-            if let Err(err) = self.unlock_default_collection(cancel) {
-                if err.status == SecretStoreStatus::Cancelled {
-                    return err;
-                }
-                return self.with_collection_state(err, cancel);
-            }
+            return SecretStoreBackendResult {
+                default_collection_state: collection,
+                ..SecretStoreBackendResult::not_found()
+            };
         }
-        drop(items);
-        let result = match self.search(
-            service.ptr(),
-            schema,
-            table,
-            SEARCH_ALL | SEARCH_UNLOCK,
-            cancel,
-        ) {
-            Ok(items) => match self.first_unlocked(&items, cancel) {
-                Ok(Some(value)) => return SecretStoreBackendResult::success_with_value(value),
-                Err(err) => return err,
-                Ok(None) if items.head.is_null() => SecretStoreBackendResult::not_found(),
-                Ok(None) => locked(),
-            },
-            Err(err) if err.status == SecretStoreStatus::Cancelled => locked(),
-            Err(err) => err,
-        };
-        self.with_collection_state(result, cancel)
+        SecretStoreBackendResult {
+            default_collection_state: collection,
+            ..locked()
+        }
     }
 }
 
