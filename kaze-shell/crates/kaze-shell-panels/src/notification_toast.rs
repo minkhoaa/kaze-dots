@@ -110,7 +110,7 @@ impl NotificationToast {
     ) -> bool {
         let sent = manager.invoke_reply(id, text, token, close);
         if sent && close {
-            self.items.retain(|item| item.id != id);
+            self.dismiss(id);
         }
         sent
     }
@@ -225,6 +225,9 @@ impl NotificationToast {
         ))
     }
     pub fn handle_toast_click(&mut self, x: f32, y: f32) -> Option<NotificationAction> {
+        if self.dnd {
+            return None;
+        }
         let action = self
             .toast_hit_targets
             .iter()
@@ -242,14 +245,25 @@ impl NotificationToast {
     }
     pub fn dismiss(&mut self, id: u32) -> NotificationAction {
         self.items.retain(|item| item.id != id);
+        self.toast_hit_targets.retain(|(_, action)| {
+            !matches!(
+                action,
+                NotificationAction::Dismiss(target) | NotificationAction::Invoke(target, _)
+                    if *target == id
+            )
+        });
         NotificationAction::Dismiss(id)
     }
     pub fn clear_all(&mut self) -> NotificationAction {
         self.items.clear();
+        self.toast_hit_targets.clear();
         NotificationAction::ClearAll
     }
     pub fn toggle_dnd(&mut self) -> NotificationAction {
         self.dnd = !self.dnd;
+        if self.dnd {
+            self.toast_hit_targets.clear();
+        }
         NotificationAction::ToggleDnd(self.dnd)
     }
     pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> bool {
@@ -259,7 +273,16 @@ impl NotificationToast {
         };
         let x = position.x;
         let y = position.y;
-        if self.items.is_empty() {
+        if self.items.is_empty()
+            || !(bounds.x.is_finite()
+                && bounds.y.is_finite()
+                && bounds.width.is_finite()
+                && bounds.height.is_finite()
+                && x >= bounds.x
+                && x < bounds.x + bounds.width
+                && y >= bounds.y
+                && y < bounds.y + bounds.height)
+        {
             return false;
         }
         if x >= bounds.x + bounds.width - 100.0 && y >= bounds.y + 8.0 && y < bounds.y + 40.0 {
@@ -442,5 +465,67 @@ mod tests {
             Some(NotificationAction::Dismiss(7))
         );
         assert!(toast.items.is_empty());
+    }
+
+    #[test]
+    fn stale_toast_targets_are_pruned_and_oob_pointer_clicks_ignored() {
+        let mut toast = NotificationToast::default();
+        toast.push(notification());
+        assert!(toast.paint_floating_stack(&style(), 300.0, 3).is_some());
+        assert_eq!(
+            toast.handle_toast_click(280.0, 12.0),
+            Some(NotificationAction::Dismiss(7))
+        );
+        assert_eq!(toast.handle_toast_click(280.0, 12.0), None);
+
+        toast.push(notification());
+        assert!(toast.paint_floating_stack(&style(), 300.0, 3).is_some());
+        toast.dnd = true;
+        assert_eq!(toast.handle_toast_click(280.0, 12.0), None);
+        toast.dnd = false;
+        assert_eq!(toast.toggle_dnd(), NotificationAction::ToggleDnd(true));
+        assert_eq!(toast.handle_toast_click(280.0, 12.0), None);
+        assert_eq!(toast.toggle_dnd(), NotificationAction::ToggleDnd(false));
+        assert!(toast.paint_floating_stack(&style(), 300.0, 3).is_some());
+        assert_eq!(toast.clear_all(), NotificationAction::ClearAll);
+        assert_eq!(toast.handle_toast_click(280.0, 12.0), None);
+
+        let mut manager = kaze_notification::notification_manager::NotificationManager::default();
+        let req = NotificationRequest {
+            summary: "Chat".into(),
+            actions: vec!["inline-reply".into(), "Reply".into()],
+            ..NotificationRequest::default()
+        };
+        let reply_id = manager.add_or_replace(req, std::time::Instant::now(), 0);
+        let mut reply_toast = NotificationToast::from_manager(&manager);
+        assert!(reply_toast
+            .paint_floating_stack(&style(), 300.0, 3)
+            .is_some());
+        assert!(reply_toast.apply_reply(&mut manager, reply_id, "hi", "", true));
+        assert_eq!(reply_toast.handle_toast_click(280.0, 12.0), None);
+
+        toast.push(notification());
+
+        let bounds = kaze_ui::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        assert!(!toast.handle_pointer(
+            kaze_ui::input::InputEvent::Press {
+                position: kaze_ui::geometry::Point { x: 350.0, y: 20.0 },
+                button: 1,
+            },
+            bounds,
+        ));
+        assert!(!toast.handle_pointer(
+            kaze_ui::input::InputEvent::Press {
+                position: kaze_ui::geometry::Point { x: 280.0, y: 250.0 },
+                button: 1,
+            },
+            bounds,
+        ));
+        assert_eq!(toast.items.len(), 1);
     }
 }

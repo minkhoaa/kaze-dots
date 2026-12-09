@@ -276,15 +276,21 @@ impl SearchPicker {
     }
     pub fn move_selection(&mut self, delta: isize) {
         let count = self.filtered().len();
-        if count > 0 {
-            self.selected = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
+        if count == 0 {
+            self.selected = 0;
+        } else {
+            let cur = self.selected.min(count - 1) as i128;
+            self.selected = (cur + delta as i128).rem_euclid(count as i128) as usize;
         }
     }
     pub fn accept(&mut self) -> Option<String> {
-        let value = self
-            .filtered()
-            .get(self.selected)
-            .map(|item| item.value.clone());
+        let (idx, value) = {
+            let filtered = self.filtered();
+            let idx = self.selected.min(filtered.len().saturating_sub(1));
+            let value = filtered.get(idx).map(|item| item.value.clone());
+            (idx, value)
+        };
+        self.selected = idx;
         self.open = false;
         value
     }
@@ -643,5 +649,41 @@ mod tests {
             ),
             Some(ConfirmAction::Cancel)
         );
+    }
+
+    #[test]
+    fn search_picker_clamps_stale_selection_and_avoids_move_overflow() {
+        let mut picker = SearchPicker {
+            items: vec![
+                SearchItem {
+                    label: "Alpha".to_owned(),
+                    value: "a".to_owned(),
+                },
+                SearchItem {
+                    label: "Beta".to_owned(),
+                    value: "b".to_owned(),
+                },
+                SearchItem {
+                    label: "Gamma".to_owned(),
+                    value: "g".to_owned(),
+                },
+            ],
+            open: true,
+            ..SearchPicker::default()
+        };
+        picker.move_selection(2);
+        picker.move_selection(isize::MAX);
+        picker.move_selection(isize::MIN);
+        picker.selected = 2;
+        picker.query = "Alpha".to_owned();
+        assert_eq!(picker.accept(), Some("a".to_owned()));
+        assert_eq!(picker.selected, 0);
+        assert!(!picker.open);
+
+        picker.query = "nomatch".to_owned();
+        picker.selected = 5;
+        picker.move_selection(1);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.accept(), None);
     }
 }

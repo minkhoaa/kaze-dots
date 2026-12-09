@@ -6,10 +6,10 @@ pub struct FocusManager {
 
 impl FocusManager {
     pub fn set_order(&mut self, order: Vec<u64>) {
+        let focused = self.focused();
         self.order = order;
-        if self.current.is_some_and(|index| index >= self.order.len()) {
-            self.current = None;
-        }
+        self.current =
+            focused.and_then(|id| self.order.iter().position(|candidate| *candidate == id));
     }
     pub fn focused(&self) -> Option<u64> {
         self.current

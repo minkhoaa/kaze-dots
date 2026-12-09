@@ -306,7 +306,14 @@ impl Widget {
             WidgetKind::Slider {
                 value, min, max, ..
             } => {
-                let fraction = ((*value - *min) / (*max - *min).max(f32::EPSILON)).clamp(0.0, 1.0);
+                let fraction =
+                    if value.is_finite() && min.is_finite() && max.is_finite() && *max > *min {
+                        ((f64::from(*value) - f64::from(*min))
+                            / (f64::from(*max) - f64::from(*min)))
+                        .clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
                 let center_y = self.rect.y + self.rect.height * 0.5;
                 let track = Rect {
                     y: center_y - 2.0,
@@ -337,14 +344,21 @@ impl Widget {
                     radius: 6.0,
                 });
             }
-            WidgetKind::Progress(value) => list.push(DrawCommand::FillRect {
-                rect: Rect {
-                    width: self.rect.width * value.clamp(0.0, 1.0),
-                    ..self.rect
-                },
-                color: style.primary,
-                radius: style.radius,
-            }),
+            WidgetKind::Progress(value) => {
+                let progress = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                list.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        width: self.rect.width * progress,
+                        ..self.rect
+                    },
+                    color: style.primary,
+                    radius: style.radius,
+                });
+            }
             WidgetKind::TextInput(value) => {
                 list.push(DrawCommand::FillRect {
                     rect: self.rect,

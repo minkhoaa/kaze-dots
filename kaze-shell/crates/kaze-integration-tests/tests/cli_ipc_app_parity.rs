@@ -11,6 +11,19 @@ use kaze_cli::schema::{validate_command, Command, Flag, Positional};
 use kaze_cli::schema_root::root_command;
 use kaze_ipc::IpcClient;
 
+struct ShutdownGuard {
+    socket: std::path::PathBuf,
+    sent: bool,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = IpcClient::send_to(&self.socket, "session shutdown", Duration::from_secs(3));
+        }
+    }
+}
+
 #[test]
 fn cli_schemas_help_completions_and_argument_parsing_are_consistent() {
     let root = root_command();
@@ -83,19 +96,28 @@ fn cli_dispatch_and_real_ipc_server_share_command_behavior() -> Result<(), Box<d
         .map_err(std::io::Error::other)?;
     let client_socket = socket.clone();
     let client = std::thread::spawn(move || -> Result<Vec<String>, String> {
-        [
+        let mut guard = ShutdownGuard {
+            socket: client_socket.clone(),
+            sent: false,
+        };
+        let mut responses = Vec::new();
+        for command in [
             "status",
             "notification-dnd-status",
             "notification-dnd-toggle",
             "notification-dnd-status",
-            "session shutdown",
-        ]
-        .into_iter()
-        .map(|command| {
-            IpcClient::send_to(&client_socket, command, Duration::from_secs(3))
-                .map_err(|error| error.to_string())
-        })
-        .collect()
+        ] {
+            responses.push(
+                IpcClient::send_to(&client_socket, command, Duration::from_secs(3))
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let shutdown =
+            IpcClient::send_to(&client_socket, "session shutdown", Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+        guard.sent = true;
+        responses.push(shutdown);
+        Ok(responses)
     });
     application.run()?;
     let responses = client
@@ -107,5 +129,27 @@ fn cli_dispatch_and_real_ipc_server_share_command_behavior() -> Result<(), Box<d
     assert_eq!(responses[2], "ok\n");
     assert_eq!(responses[3], "on\n");
     assert_eq!(responses[4], "ok\n");
+    Ok(())
+}
+
+#[test]
+fn ipc_shutdown_guard_unblocks_server_when_client_panics() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("panic-guard.sock");
+    let config_root = directory.path().join("config");
+    let mut application = Application::new();
+    application
+        .start_ipc_headless_at(&socket, &config_root)
+        .map_err(std::io::Error::other)?;
+    let client_socket = socket.clone();
+    let client = std::thread::spawn(move || {
+        let _guard = ShutdownGuard {
+            socket: client_socket,
+            sent: false,
+        };
+        panic!("simulated client failure");
+    });
+    application.run()?;
+    assert!(client.join().is_err());
     Ok(())
 }

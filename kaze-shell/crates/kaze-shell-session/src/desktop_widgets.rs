@@ -114,14 +114,15 @@ impl DesktopWidgetsHost {
         id
     }
     pub fn add_card(&mut self, kind: DesktopWidgetKind, rect: Rect) -> u64 {
-        let id = self
-            .cards
-            .last()
-            .map_or(1, |card| card.id.saturating_add(1));
+        let snapped = Self::snap_rect(rect);
+        let id = self.add(
+            Widget::new(WidgetKind::Label(kind.title().to_owned())),
+            snapped,
+        );
         self.cards.push(DesktopWidgetCard {
             id,
             kind,
-            rect: Self::snap_rect(rect),
+            rect: snapped,
         });
         id
     }
@@ -167,6 +168,15 @@ impl DesktopWidgetsHost {
                 }
             }
             InputEvent::Move(position) if self.editing => {
+                if !position.x.is_finite()
+                    || !position.y.is_finite()
+                    || !bounds.x.is_finite()
+                    || !bounds.y.is_finite()
+                    || !bounds.width.is_finite()
+                    || !bounds.height.is_finite()
+                {
+                    return false;
+                }
                 if let Some((id, offset_x, offset_y)) = self.dragging {
                     let mut updated_rect = None;
                     if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
@@ -174,14 +184,17 @@ impl DesktopWidgetsHost {
                             * DESKTOP_GRID_SIZE;
                         let y = ((position.y - offset_y) / DESKTOP_GRID_SIZE).round()
                             * DESKTOP_GRID_SIZE;
-                        card.rect.x = x.clamp(
-                            bounds.x,
-                            (bounds.x + bounds.width - card.rect.width).max(bounds.x),
-                        );
-                        card.rect.y = y.clamp(
-                            bounds.y,
-                            (bounds.y + bounds.height - card.rect.height).max(bounds.y),
-                        );
+                        let max_x = (bounds.x + bounds.width - card.rect.width).max(bounds.x);
+                        let max_y = (bounds.y + bounds.height - card.rect.height).max(bounds.y);
+                        if !x.is_finite()
+                            || !y.is_finite()
+                            || !max_x.is_finite()
+                            || !max_y.is_finite()
+                        {
+                            return false;
+                        }
+                        card.rect.x = x.clamp(bounds.x, max_x);
+                        card.rect.y = y.clamp(bounds.y, max_y);
                         updated_rect = Some(card.rect);
                     }
                     if let Some(new_rect) = updated_rect {
@@ -224,17 +237,33 @@ impl DesktopWidgetsHost {
         };
         let mut draw = DrawList::new();
         for card in &self.cards {
+            let card_w = if card.rect.width.is_finite() {
+                card.rect.width.max(0.0).min(bounds.width)
+            } else {
+                0.0
+            };
+            let card_h = if card.rect.height.is_finite() {
+                card.rect.height.max(0.0).min(bounds.height)
+            } else {
+                0.0
+            };
             let rect = Rect {
-                x: card
-                    .rect
-                    .x
-                    .clamp(bounds.x, (bounds.width - card.rect.width).max(0.0)),
-                y: card
-                    .rect
-                    .y
-                    .clamp(bounds.y, (bounds.height - card.rect.height).max(0.0)),
-                width: card.rect.width.min(bounds.width),
-                height: card.rect.height.min(bounds.height),
+                x: if card.rect.x.is_finite() {
+                    card.rect
+                        .x
+                        .clamp(bounds.x, (bounds.width - card_w).max(0.0))
+                } else {
+                    bounds.x
+                },
+                y: if card.rect.y.is_finite() {
+                    card.rect
+                        .y
+                        .clamp(bounds.y, (bounds.height - card_h).max(0.0))
+                } else {
+                    bounds.y
+                },
+                width: card_w,
+                height: card_h,
             };
             draw.push(DrawCommand::FillRect {
                 rect,
@@ -270,8 +299,18 @@ impl DesktopWidgetsHost {
                 card.kind,
                 DesktopWidgetKind::SystemMonitor | DesktopWidgetKind::SystemStats
             ) {
-                lines[1] = format!("CPU {:.0}%", snapshot.cpu_percent);
-                lines[2] = format!("RAM {:.0}%", snapshot.ram_percent);
+                let cpu = if snapshot.cpu_percent.is_finite() {
+                    snapshot.cpu_percent
+                } else {
+                    0.0
+                };
+                let ram = if snapshot.ram_percent.is_finite() {
+                    snapshot.ram_percent
+                } else {
+                    0.0
+                };
+                lines[1] = format!("CPU {cpu:.0}%");
+                lines[2] = format!("RAM {ram:.0}%");
             }
             for (index, text) in lines.iter().enumerate() {
                 draw.push(DrawCommand::Text {
@@ -334,7 +373,18 @@ impl DesktopWidgetsHost {
         self.root = UiRoot::new();
     }
     fn snap_rect(rect: Rect) -> Rect {
-        let snap = |value: f32| (value / DESKTOP_GRID_SIZE).round() * DESKTOP_GRID_SIZE;
+        let snap = |value: f32| {
+            if value.is_finite() {
+                let snapped = (value / DESKTOP_GRID_SIZE).round() * DESKTOP_GRID_SIZE;
+                if snapped.is_finite() {
+                    snapped
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        };
         Rect {
             x: snap(rect.x),
             y: snap(rect.y),
@@ -456,5 +506,80 @@ mod tests {
         let before = host.cards()[0].rect;
         assert!(!host.handle_pointer(&InputEvent::Move(Point { x: 200.0, y: 180.0 }), bounds));
         assert_eq!(host.cards()[0].rect, before);
+    }
+
+    #[test]
+    fn add_card_and_add_builtin_have_distinct_ids_and_reject_nan() {
+        let mut host = DesktopWidgetsHost::default();
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 400.0,
+        };
+        let id1 = host.add_card(
+            DesktopWidgetKind::Clock,
+            Rect {
+                x: 16.0,
+                y: 16.0,
+                width: 96.0,
+                height: 64.0,
+            },
+        );
+        let id2 = host.add_builtin(
+            DesktopWidgetKind::SystemStats,
+            "DP-1",
+            Rect {
+                x: 160.0,
+                y: 16.0,
+                width: 96.0,
+                height: 64.0,
+            },
+        );
+        assert_ne!(id1, id2);
+        let card1_before = host.cards()[0].rect;
+        host.set_edit_mode(true);
+        assert!(host.handle_pointer(
+            &InputEvent::Press {
+                position: Point { x: 180.0, y: 32.0 },
+                button: 1,
+            },
+            bounds
+        ));
+        assert!(!host.handle_pointer(
+            &InputEvent::Move(Point {
+                x: f32::NAN,
+                y: 64.0
+            }),
+            bounds
+        ));
+        assert!(host.cards()[1].rect.x.is_finite() && host.cards()[1].rect.y.is_finite());
+        assert!(host.handle_pointer(&InputEvent::Move(Point { x: 240.0, y: 96.0 }), bounds));
+        assert_eq!(host.cards()[0].rect, card1_before);
+        assert_ne!(host.cards()[1].rect.x, 160.0);
+
+        let _ = host.add_card(
+            DesktopWidgetKind::Notes,
+            Rect {
+                x: f32::NAN,
+                y: f32::INFINITY,
+                width: f32::NAN,
+                height: 32.0,
+            },
+        );
+        let draw = host.paint_styled(
+            &DesktopSnapshot {
+                cpu_percent: f32::NAN,
+                ram_percent: f32::INFINITY,
+                ..DesktopSnapshot::default()
+            },
+            &ThemeStyle::from(&UiPalette::default()),
+            500,
+            400,
+        );
+        let rendered = format!("{draw:?}");
+        assert!(!rendered.contains("NaN"));
+        assert!(rendered.contains("CPU 0%"));
+        assert!(rendered.contains("RAM 0%"));
     }
 }

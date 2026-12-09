@@ -664,45 +664,46 @@ impl ShellGuiState {
     }
 
     pub(super) fn bar_has_active_marquee(&self) -> bool {
-        let widget_title_scroll = |kind: &str| {
-            self.settings
-                .config
-                .widgets
-                .get(kind)
-                .map_or("none", |w| w.get_string("title_scroll", "none"))
-        };
-        let active_scroll = widget_title_scroll("active_window");
-        let media_scroll = widget_title_scroll("media");
-        if active_scroll == "none" && media_scroll == "none" {
-            return false;
-        }
         let has_active_text = !self.active_window_title.is_empty();
         let has_media_text = !self.media_title.is_empty() || !self.media_artist.is_empty();
+        if !has_active_text && !has_media_text {
+            return false;
+        }
         self.bar_caches.values().any(|entry| {
             if !entry.has_marquee_overflow {
                 return false;
             }
-            let has_widget = |kind: &str| {
-                entry.config.start_widgets.iter().any(|w| w == kind)
-                    || entry.config.center_widgets.iter().any(|w| w == kind)
-                    || entry.config.end_widgets.iter().any(|w| w == kind)
+            let title_scroll_for = |w: &dyn kaze_shell_bar::widget::BarWidget| {
+                entry
+                    .widget_configs
+                    .get(w.config_name())
+                    .or_else(|| self.settings.config.widgets.get(w.config_name()))
+                    .map_or("none", |cfg| cfg.get_string("title_scroll", "none"))
             };
-            let always_active =
-                (active_scroll == "always" && has_active_text && has_widget("active_window"))
-                    || (media_scroll == "always" && has_media_text && has_widget("media"));
+            let widget_has_text = |w: &dyn kaze_shell_bar::widget::BarWidget| match w.widget_type()
+            {
+                "active_window" | "active-window" => has_active_text,
+                "media" => has_media_text,
+                _ => false,
+            };
+            let always_active = entry
+                .bar
+                .start
+                .iter()
+                .chain(entry.bar.center.iter())
+                .chain(entry.bar.end.iter())
+                .any(|w| widget_has_text(w.as_ref()) && title_scroll_for(w.as_ref()) == "always");
             let hover_active = entry.hovered.as_ref().is_some_and(|(idx, _)| {
-                let kind = entry
-                    .config
-                    .start_widgets
+                entry
+                    .bar
+                    .start
                     .iter()
-                    .chain(entry.config.center_widgets.iter())
-                    .chain(entry.config.end_widgets.iter())
+                    .chain(entry.bar.center.iter())
+                    .chain(entry.bar.end.iter())
                     .nth(*idx)
-                    .map(String::as_str);
-                matches!(kind, Some("active_window"))
-                    && active_scroll == "on_hover"
-                    && has_active_text
-                    || matches!(kind, Some("media")) && media_scroll == "on_hover" && has_media_text
+                    .is_some_and(|w| {
+                        widget_has_text(w.as_ref()) && title_scroll_for(w.as_ref()) == "on_hover"
+                    })
             });
             always_active || hover_active
         })
@@ -741,25 +742,43 @@ impl ShellGuiState {
         }
     }
 
+    fn bar_auto_hide_policy_for_output(
+        &self,
+        out_opt: Option<&str>,
+        ow: u32,
+        oh: u32,
+    ) -> Option<(bool, bool)> {
+        let bars = self.matching_bars_for_output(out_opt, ow, oh);
+        if bars.is_empty() {
+            return None;
+        }
+        let smart_keep = self.output_smart_auto_hide_keep(out_opt);
+        let any_auto = bars
+            .iter()
+            .any(|(_, cfg)| cfg.auto_hide || cfg.smart_auto_hide);
+        let any_smart_keep = bars
+            .iter()
+            .any(|(_, cfg)| cfg.smart_auto_hide && smart_keep);
+        Some((any_auto, any_smart_keep))
+    }
+
     pub(super) fn has_bar_auto_hide_slide_animating(&self) -> bool {
         let now_ms = self.motion_elapsed_ms();
-        let panel_or_menu_open =
-            self.panel_manager.active().is_some() || self.active_tray_menu.is_some();
+        let panel_or_menu_open = self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+            || self.bar_peek_forced;
         self.bar_auto_hide_by_output.iter().any(|(out_key, ctrl)| {
             let out_opt = (out_key != "__primary__").then_some(out_key.as_str());
             let (ow, oh) = out_opt
                 .and_then(|n| self.output_sizes.get(n).copied())
                 .unwrap_or((self.monitor_w, self.monitor_h));
-            let smart_keep = self.output_smart_auto_hide_keep(out_opt);
-            self.matching_bars_for_output(out_opt, ow, oh)
-                .into_iter()
-                .any(|(_, cfg)| {
-                    let auto_hide = cfg.auto_hide || cfg.smart_auto_hide;
-                    let bar_smart_keep = cfg.smart_auto_hide && smart_keep;
-                    let target =
-                        ctrl.is_visible_at(now_ms, auto_hide, bar_smart_keep, panel_or_menu_open);
-                    auto_hide && ctrl.is_slide_animating(target)
-                })
+            let Some((auto_hide, bar_smart_keep)) =
+                self.bar_auto_hide_policy_for_output(out_opt, ow, oh)
+            else {
+                return false;
+            };
+            let target = ctrl.is_visible_at(now_ms, auto_hide, bar_smart_keep, panel_or_menu_open);
+            auto_hide && ctrl.is_slide_animating(target)
         })
     }
 
@@ -792,8 +811,9 @@ impl ShellGuiState {
             0.0
         };
         let now_ms = self.motion_elapsed_ms();
-        let panel_or_menu_open =
-            self.panel_manager.active().is_some() || self.active_tray_menu.is_some();
+        let panel_or_menu_open = self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+            || self.bar_peek_forced;
         let mut bar_keys: Vec<String> = self.bar_auto_hide_by_output.keys().cloned().collect();
         for out in self.output_sizes.keys() {
             if !bar_keys.contains(out) {
@@ -809,16 +829,14 @@ impl ShellGuiState {
             let (ow, oh) = out_opt
                 .and_then(|n| self.output_sizes.get(n).copied())
                 .unwrap_or((self.monitor_w, self.monitor_h));
-            let smart_keep = self.output_smart_auto_hide_keep(out_opt);
-            let bars = self.matching_bars_for_output(out_opt, ow, oh);
-            let Some((_, cfg)) = bars.into_iter().next() else {
+            let Some((auto_hide, bar_smart_keep)) =
+                self.bar_auto_hide_policy_for_output(out_opt, ow, oh)
+            else {
                 continue;
             };
-            let auto_hide = cfg.auto_hide || cfg.smart_auto_hide;
             if !auto_hide && !self.bar_auto_hide_by_output.contains_key(&out_key) {
                 continue;
             }
-            let bar_smart_keep = cfg.smart_auto_hide && smart_keep;
             let (ticked, animating) = {
                 let ctrl = self
                     .bar_auto_hide_by_output
@@ -828,7 +846,7 @@ impl ShellGuiState {
                     ctrl.is_visible_at(now_ms, auto_hide, bar_smart_keep, panel_or_menu_open);
                 (
                     ctrl.tick_slide(target, dt_ms, duration_ms),
-                    ctrl.is_slide_animating(target),
+                    auto_hide && ctrl.is_slide_animating(target),
                 )
             };
             if ticked {
@@ -1122,5 +1140,193 @@ impl ShellGuiState {
             dock.set_hover(position);
         }
         dock
+    }
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+    use kaze_config::config_types::{BarCapsuleGroupStyle, BarConfig, WidgetConfig};
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+
+    #[test]
+    fn multi_bar_auto_hide_settles_without_infinite_loop_and_bar_peek_slides_to_one() {
+        let mut state = ShellGuiState::new();
+        let bar0 = BarConfig {
+            name: "main".to_owned(),
+            enabled: true,
+            auto_hide: false,
+            smart_auto_hide: false,
+            ..BarConfig::default()
+        };
+        let bar1 = BarConfig {
+            name: "secondary".to_owned(),
+            enabled: true,
+            auto_hide: true,
+            smart_auto_hide: false,
+            ..BarConfig::default()
+        };
+        state.settings.config.bars = vec![bar0, bar1];
+        let mut ctrl = AutoHideController::new(true);
+        ctrl.on_leave(0, 0);
+        state
+            .bar_auto_hide_by_output
+            .insert("__primary__".to_owned(), ctrl);
+
+        let mut now = Instant::now();
+        for _ in 0..30 {
+            now += Duration::from_millis(20);
+            state.tick_auto_hide_slides(now);
+        }
+        assert!(
+            !state.has_bar_auto_hide_slide_animating(),
+            "multi-bar auto-hide must settle cleanly"
+        );
+        let progress = state
+            .bar_auto_hide_by_output
+            .get("__primary__")
+            .expect("primary auto-hide ctrl")
+            .slide_progress;
+        assert!(
+            progress <= 0.001,
+            "expected settled hidden bar, got {progress}"
+        );
+
+        assert!(state.handle_action("bar-peek on").is_ok());
+        assert!(state.bar_peek_forced);
+        assert!(state.has_bar_auto_hide_slide_animating());
+        for _ in 0..30 {
+            now += Duration::from_millis(20);
+            state.tick_auto_hide_slides(now);
+        }
+        assert!(!state.has_bar_auto_hide_slide_animating());
+        let peeked = state
+            .bar_auto_hide_by_output
+            .get("__primary__")
+            .expect("primary auto-hide ctrl")
+            .slide_progress;
+        assert!(
+            (peeked - 1.0).abs() <= 0.001,
+            "bar-peek on must slide hidden bar to 1.0, got {peeked}"
+        );
+
+        assert!(state.handle_action("bar-peek off").is_ok());
+        assert!(!state.bar_peek_forced);
+        assert!(state.has_bar_auto_hide_slide_animating());
+        for _ in 0..30 {
+            now += Duration::from_millis(20);
+            state.tick_auto_hide_slides(now);
+        }
+        assert!(!state.has_bar_auto_hide_slide_animating());
+        let unpeeked = state
+            .bar_auto_hide_by_output
+            .get("__primary__")
+            .expect("primary auto-hide ctrl")
+            .slide_progress;
+        assert!(
+            unpeeked <= 0.001,
+            "bar-peek off must slide bar back to 0.0, got {unpeeked}"
+        );
+    }
+
+    #[test]
+    fn bar_has_active_marquee_uses_built_widgets_with_disabled_and_grouped_prefixes() {
+        let mut state = ShellGuiState::new();
+        state.active_window_title = "A very long active window title for marquee test".to_owned();
+
+        let mut disabled_clock = WidgetConfig::default();
+        disabled_clock
+            .settings
+            .insert("enabled".to_owned(), WidgetSettingValue::Bool(false));
+        let mut active_win_cfg = WidgetConfig::default();
+        active_win_cfg.settings.insert(
+            "title_scroll".to_owned(),
+            WidgetSettingValue::String("on_hover".to_owned()),
+        );
+        let mut widgets = std::collections::BTreeMap::new();
+        widgets.insert("clock".to_owned(), disabled_clock);
+        widgets.insert("active_window".to_owned(), active_win_cfg);
+        state.settings.config.widgets = widgets.clone();
+
+        let bar_cfg = BarConfig {
+            widget_capsule_groups: vec![BarCapsuleGroupStyle {
+                id: "g1".to_owned(),
+                enabled: true,
+                members: vec!["workspaces".to_owned(), "battery".to_owned()],
+                ..BarCapsuleGroupStyle::default()
+            }],
+            start_widgets: vec![
+                "clock".to_owned(),
+                "group:g1".to_owned(),
+                "active_window".to_owned(),
+            ],
+            center_widgets: Vec::new(),
+            end_widgets: Vec::new(),
+            ..BarConfig::default()
+        };
+
+        let bar = build_configured_bar(&bar_cfg, &widgets, 1280, 38);
+        let built_idx = bar
+            .start
+            .iter()
+            .position(|w| w.widget_type() == "active_window" || w.widget_type() == "active-window")
+            .expect("built active_window widget");
+        assert_eq!(built_idx, 2);
+
+        state.bar_caches.insert(
+            "__primary__:0".to_owned(),
+            CachedBarEntry {
+                config: bar_cfg,
+                widget_configs: widgets,
+                size: (1280, 38),
+                bar,
+                layout_cache: None,
+                hits: Vec::new(),
+                hovered: Some((built_idx, None)),
+                has_marquee_overflow: true,
+            },
+        );
+        assert!(state.bar_has_active_marquee());
+
+        state
+            .bar_caches
+            .get_mut("__primary__:0")
+            .expect("bar cache")
+            .hovered = Some((0, None));
+        assert!(!state.bar_has_active_marquee());
+
+        let mut custom_media = WidgetConfig {
+            r#type: "media".to_owned(),
+            ..WidgetConfig::default()
+        };
+        custom_media.settings.insert(
+            "title_scroll".to_owned(),
+            WidgetSettingValue::String("always".to_owned()),
+        );
+        let mut custom_widgets = std::collections::BTreeMap::new();
+        custom_widgets.insert("my_media".to_owned(), custom_media);
+        let custom_bar_cfg = BarConfig {
+            start_widgets: vec!["my_media".to_owned()],
+            center_widgets: Vec::new(),
+            end_widgets: Vec::new(),
+            ..BarConfig::default()
+        };
+        let custom_bar = build_configured_bar(&custom_bar_cfg, &custom_widgets, 1280, 38);
+        state.media_title = "Long Media Title".to_owned();
+        state.bar_caches.clear();
+        state.bar_caches.insert(
+            "__primary__:0".to_owned(),
+            CachedBarEntry {
+                config: custom_bar_cfg,
+                widget_configs: custom_widgets,
+                size: (1280, 38),
+                bar: custom_bar,
+                layout_cache: None,
+                hits: Vec::new(),
+                hovered: None,
+                has_marquee_overflow: true,
+            },
+        );
+        assert!(state.bar_has_active_marquee());
     }
 }

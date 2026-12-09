@@ -32,11 +32,23 @@ impl Motion {
     }
 
     fn tick(&mut self, elapsed_ms: f32) -> (f32, bool) {
-        self.elapsed = (self.elapsed + elapsed_ms.max(0.0)).min(self.duration);
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            self.elapsed = 0.0;
+            return (self.to, true);
+        }
+        let dt = if elapsed_ms.is_finite() {
+            elapsed_ms.max(0.0)
+        } else {
+            0.0
+        };
+        if !self.elapsed.is_finite() {
+            self.elapsed = 0.0;
+        }
+        self.elapsed = (self.elapsed + dt).min(self.duration);
         let t = 1.0 - (1.0 - self.elapsed / self.duration).powi(3);
         (
             self.from + (self.to - self.from) * t,
-            self.elapsed == self.duration,
+            self.elapsed >= self.duration,
         )
     }
 }
@@ -87,10 +99,16 @@ impl ScrollState {
     }
 
     fn clamp_offset(&self, offset: f32) -> f32 {
+        if !offset.is_finite() {
+            return self.offset.max(0.0).min(self.max_offset());
+        }
         offset.max(0.0).min(self.max_offset())
     }
 
     pub fn set_offset(&mut self, offset: f32) -> bool {
+        if !offset.is_finite() {
+            return false;
+        }
         self.animation = None;
         let old = self.offset;
         self.offset = self.clamp_offset(offset);
@@ -98,6 +116,9 @@ impl ScrollState {
     }
 
     pub fn request_offset(&mut self, offset: f32) {
+        if !offset.is_finite() {
+            return;
+        }
         self.animation = None;
         self.pending_scroll = Some(ScrollRequest::Offset(offset));
     }
@@ -108,18 +129,32 @@ impl ScrollState {
     }
 
     pub fn request_scroll_into_view(&mut self, start: f32, extent: f32, margin: f32) {
+        if !start.is_finite() || !extent.is_finite() || !margin.is_finite() {
+            return;
+        }
         self.pending_reveal = Some((start, extent, margin));
     }
 
     pub fn set_extents(&mut self, viewport: f32, content: f32) {
         let was_at_bottom = self.offset >= self.max_offset() - STICK_TO_BOTTOM_SLOP;
-        self.viewport_extent = viewport.max(0.0);
-        self.content_extent = content.max(0.0);
+        self.viewport_extent = if viewport.is_finite() {
+            viewport.max(0.0)
+        } else {
+            0.0
+        };
+        self.content_extent = if content.is_finite() {
+            content.max(0.0)
+        } else {
+            0.0
+        };
         let limit = self.max_offset();
         self.offset = self.clamp_offset(self.offset);
         if let Some(motion) = self.animation.as_mut() {
-            motion.to = motion.to.min(limit);
-            motion.from = motion.from.min(limit);
+            motion.to = motion.to.clamp(0.0, limit);
+            motion.from = motion.from.clamp(0.0, limit);
+            if (motion.to - self.offset).abs() < OVERFLOW_TOLERANCE {
+                self.animation = None;
+            }
         }
         match self.pending_scroll.take() {
             Some(ScrollRequest::Offset(offset)) => {
@@ -139,12 +174,18 @@ impl ScrollState {
     }
 
     pub fn scroll_into_view(&mut self, position: f32, extent: f32, margin: f32) -> bool {
+        if !position.is_finite() || !extent.is_finite() || !margin.is_finite() {
+            return false;
+        }
         let viewport = self.viewport_extent;
         if viewport <= 0.0 {
             return false;
         }
         let start = (position - margin).max(0.0);
         let end = position + extent + margin;
+        if !start.is_finite() || !end.is_finite() {
+            return false;
+        }
         let desired = if end - start >= viewport || start < self.offset {
             start
         } else if end > self.offset + viewport {
@@ -156,6 +197,9 @@ impl ScrollState {
     }
 
     pub fn animate_to(&mut self, offset: f32, reduced_motion: bool) {
+        if !offset.is_finite() {
+            return;
+        }
         let offset = self.clamp_offset(offset);
         let distance = (offset - self.offset).abs();
         let duration =
@@ -164,7 +208,14 @@ impl ScrollState {
     }
 
     fn start_motion(&mut self, offset: f32, duration: f32, reduced_motion: bool) {
-        if reduced_motion || (offset - self.offset).abs() < OVERFLOW_TOLERANCE {
+        if !offset.is_finite() {
+            return;
+        }
+        if reduced_motion
+            || !duration.is_finite()
+            || duration <= 0.0
+            || (offset - self.offset).abs() < OVERFLOW_TOLERANCE
+        {
             self.set_offset(offset);
         } else {
             self.animation = Some(Motion::new(self.offset, offset, duration));
@@ -172,13 +223,18 @@ impl ScrollState {
     }
 
     pub fn scroll_by(&mut self, delta: f32, reduced_motion: bool) {
-        if delta != 0.0 {
-            self.animate_to(self.target_offset() + delta, reduced_motion);
+        if delta.is_finite() && delta != 0.0 {
+            let target = self.target_offset() + delta;
+            if target.is_finite() {
+                self.animate_to(target, reduced_motion);
+            }
         }
     }
 
     pub fn scroll_pixels(&mut self, delta: f32) -> bool {
-        delta.is_finite() && delta != 0.0 && self.set_offset(self.offset + delta)
+        delta.is_finite()
+            && delta != 0.0
+            && self.set_offset(apply_scroll_delta(self.offset, self.max_offset(), delta))
     }
 
     pub fn scroll_axis_wheel(
@@ -212,14 +268,26 @@ impl ScrollState {
         if self.max_offset() <= 0.0 {
             return false;
         }
+        let min_step = if min_step.is_finite() {
+            min_step.max(0.0)
+        } else {
+            Style::SCROLL_WHEEL_STEP
+        };
         let step = self.viewport_extent.powf(2.0 / 3.0).max(min_step);
-        let delta = if detents != 0.0 && !finger {
+        let delta = if finger {
+            pixels
+        } else if !detents.is_finite() {
+            return false;
+        } else if detents != 0.0 {
             detents * step
         } else {
             pixels
         };
+        if !delta.is_finite() {
+            return false;
+        }
         if finger {
-            self.set_offset(self.offset + delta);
+            self.set_offset(apply_scroll_delta(self.offset, self.max_offset(), delta));
         } else {
             self.scroll_by(delta, reduced_motion);
         }
@@ -244,7 +312,7 @@ impl ScrollState {
     }
 
     pub fn begin_drag(&mut self, position: f32) -> bool {
-        if self.max_offset() <= 0.0 {
+        if !position.is_finite() || self.max_offset() <= 0.0 {
             return false;
         }
         self.animation = None;
@@ -258,11 +326,17 @@ impl ScrollState {
     }
 
     pub fn drag_to(&mut self, position: f32, elapsed_ms: f32) -> bool {
+        if !position.is_finite() {
+            return false;
+        }
         let Some(drag) = self.drag.as_mut() else {
             return false;
         };
-        if elapsed_ms > 0.0 && elapsed_ms < MAX_DRAG_SAMPLE_MS {
-            drag.velocity = (position - drag.last_position) / elapsed_ms;
+        if elapsed_ms.is_finite() && elapsed_ms > 0.0 && elapsed_ms < MAX_DRAG_SAMPLE_MS {
+            let velocity = (position - drag.last_position) / elapsed_ms;
+            if velocity.is_finite() {
+                drag.velocity = velocity;
+            }
         }
         drag.last_position = position;
         let offset = drag.start_offset - (position - drag.start_position);
@@ -274,12 +348,15 @@ impl ScrollState {
             return;
         };
         let velocity = -drag.velocity;
-        if reduced_motion || velocity.abs() < MIN_FLING_VELOCITY {
+        if reduced_motion || !velocity.is_finite() || velocity.abs() < MIN_FLING_VELOCITY {
             return;
         }
         let distance = velocity * velocity.abs() / (2.0 * FLING_DECELERATION);
+        if !distance.is_finite() {
+            return;
+        }
         let target = self.clamp_offset(self.offset + distance);
-        if (target - self.offset).abs() < 1.0 {
+        if !target.is_finite() || (target - self.offset).abs() < 1.0 {
             return;
         }
         let duration =
@@ -320,15 +397,27 @@ pub struct OverlayScrollbar {
 
 impl OverlayScrollbar {
     pub fn set_track_inset(&mut self, inset: f32) {
-        self.track_inset = inset.max(0.0);
+        self.track_inset = if inset.is_finite() {
+            inset.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    fn finite_scale(scale: f32) -> f32 {
+        if scale.is_finite() {
+            scale.max(0.1)
+        } else {
+            1.0
+        }
     }
 
     pub fn reserved_thickness(scale: f32) -> f32 {
-        Style::SCROLLBAR_WIDTH * scale.max(0.1)
+        Style::SCROLLBAR_WIDTH * Self::finite_scale(scale)
     }
 
     pub fn gutter(scale: f32) -> f32 {
-        (Style::SCROLLBAR_WIDTH + Style::SCROLLBAR_GAP) * scale.max(0.1)
+        (Style::SCROLLBAR_WIDTH + Style::SCROLLBAR_GAP) * Self::finite_scale(scale)
     }
 
     pub fn set_hovered(&mut self, hovered: bool, reduced_motion: bool) {
@@ -398,12 +487,15 @@ impl OverlayScrollbar {
         rtl: bool,
         scale: f32,
     ) -> Option<ScrollbarGeometry> {
+        if !base.x.is_finite() || !base.y.is_finite() {
+            return None;
+        }
         let viewport = state.viewport_extent();
         let content = state.content_extent();
         if content <= viewport + OVERFLOW_TOLERANCE {
             return None;
         }
-        let scale = scale.max(0.1);
+        let scale = Self::finite_scale(scale);
         let thickness = (Style::SCROLLBAR_WIDTH
             + (Style::SCROLLBAR_HOVER_WIDTH - Style::SCROLLBAR_WIDTH) * self.expansion)
             * scale;
@@ -412,7 +504,7 @@ impl OverlayScrollbar {
         if length == 0.0 {
             return None;
         }
-        let thumb_length = (viewport * viewport / viewport.max(content))
+        let thumb_length = (viewport * (viewport / viewport.max(content)))
             .max((Style::SCROLLBAR_MIN_THUMB_HEIGHT * scale).max(thickness))
             .min(length);
         let travel = length - thumb_length;
@@ -463,6 +555,9 @@ impl OverlayScrollbar {
         state: &ScrollState,
         reduced_motion: bool,
     ) {
+        if !position.is_finite() || !geometry.travel.is_finite() || !state.offset().is_finite() {
+            return;
+        }
         let offset = if geometry.travel > 0.0 {
             state.offset()
         } else {
@@ -478,9 +573,17 @@ impl OverlayScrollbar {
         geometry: ScrollbarGeometry,
         state: &mut ScrollState,
     ) -> bool {
-        if let Some((start, offset)) = self.drag.filter(|_| geometry.travel > 0.0) {
-            return state
-                .set_offset(offset + (position - start) * (state.max_offset() / geometry.travel));
+        if !position.is_finite() || !geometry.travel.is_finite() || geometry.travel <= 0.0 {
+            return false;
+        }
+        if let Some((start, offset)) = self.drag {
+            if !start.is_finite() || !offset.is_finite() {
+                return false;
+            }
+            let next = offset + (position - start) * (state.max_offset() / geometry.travel);
+            if next.is_finite() {
+                return state.set_offset(next);
+            }
         }
         false
     }
@@ -491,7 +594,7 @@ impl OverlayScrollbar {
     }
 
     pub fn wheel(&self, state: &mut ScrollState, detents: f32, pixels: f32) -> bool {
-        if state.max_offset() <= OVERFLOW_TOLERANCE {
+        if state.max_offset() <= OVERFLOW_TOLERANCE || !detents.is_finite() {
             return false;
         }
         let delta = if detents == 0.0 {
@@ -499,7 +602,14 @@ impl OverlayScrollbar {
         } else {
             detents * Style::SCROLL_WHEEL_STEP
         };
-        state.set_offset(state.offset() + delta);
+        if !delta.is_finite() {
+            return false;
+        }
+        state.set_offset(apply_scroll_delta(
+            state.offset(),
+            state.max_offset(),
+            delta,
+        ));
         true
     }
 
@@ -512,6 +622,13 @@ impl OverlayScrollbar {
         rtl: bool,
         scale: f32,
     ) -> Option<ScrollbarGeometry> {
+        if !viewport.x.is_finite()
+            || !viewport.y.is_finite()
+            || !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+        {
+            return None;
+        }
         let mut state = ScrollState::default();
         let view_extent = match axis {
             Axis::Horizontal => viewport.width,
@@ -543,6 +660,9 @@ impl OverlayScrollbar {
         geometry: ScrollbarGeometry,
         reduced_motion: bool,
     ) {
+        if !position.is_finite() || !current_offset.is_finite() || !geometry.travel.is_finite() {
+            return;
+        }
         let offset = if geometry.travel > 0.0 {
             current_offset.max(0.0)
         } else {
@@ -558,10 +678,23 @@ impl OverlayScrollbar {
         max_offset: f32,
         geometry: ScrollbarGeometry,
     ) -> Option<f32> {
-        let (start, offset) = self
-            .drag
-            .filter(|_| geometry.travel > 0.0 && max_offset > 0.0)?;
-        Some((offset + (position - start) * (max_offset / geometry.travel)).clamp(0.0, max_offset))
+        if !position.is_finite()
+            || !max_offset.is_finite()
+            || !geometry.travel.is_finite()
+            || geometry.travel <= 0.0
+            || max_offset <= 0.0
+        {
+            return None;
+        }
+        let (start, offset) = self.drag?;
+        if !start.is_finite() || !offset.is_finite() {
+            return None;
+        }
+        let next = offset + (position - start) * (max_offset / geometry.travel);
+        if !next.is_finite() {
+            return None;
+        }
+        Some(next.clamp(0.0, max_offset))
     }
 
     pub fn offset_for_track_press(
@@ -570,15 +703,26 @@ impl OverlayScrollbar {
         max_offset: f32,
         axis: Axis,
     ) -> Option<f32> {
-        if geometry.travel <= 0.0 || max_offset <= 0.0 || !position.is_finite() {
+        if !geometry.travel.is_finite()
+            || geometry.travel <= 0.0
+            || !max_offset.is_finite()
+            || max_offset <= 0.0
+            || !position.is_finite()
+        {
             return None;
         }
         let (thumb_len, track_start) = match axis {
             Axis::Horizontal => (geometry.thumb.width, geometry.track.x),
             Axis::Vertical => (geometry.thumb.height, geometry.track.y),
         };
-        let fraction =
-            ((position - thumb_len * 0.5 - track_start) / geometry.travel).clamp(0.0, 1.0);
+        if !thumb_len.is_finite() || thumb_len < 0.0 || !track_start.is_finite() {
+            return None;
+        }
+        let raw = (position - thumb_len * 0.5 - track_start) / geometry.travel;
+        if raw.is_nan() {
+            return None;
+        }
+        let fraction = raw.clamp(0.0, 1.0);
         Some(fraction * max_offset)
     }
 }
@@ -590,8 +734,19 @@ pub fn continuous_scroll_delta(detents: f32, pixels: f32, continuous: bool, step
         } else {
             0.0
         }
-    } else if detents.is_finite() && detents != 0.0 {
-        detents * step_px
+    } else if !detents.is_finite() {
+        0.0
+    } else if detents != 0.0 {
+        if step_px.is_finite() {
+            let scaled = detents * step_px;
+            if scaled.is_finite() {
+                scaled
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
     } else if pixels.is_finite() {
         pixels
     } else {
@@ -600,11 +755,23 @@ pub fn continuous_scroll_delta(detents: f32, pixels: f32, continuous: bool, step
 }
 
 pub fn apply_scroll_delta(offset: f32, max_offset: f32, delta_px: f32) -> f32 {
-    let limit = max_offset.max(0.0);
-    if !delta_px.is_finite() {
-        offset.clamp(0.0, limit)
+    let limit = if max_offset.is_finite() {
+        max_offset.max(0.0)
     } else {
-        (offset + delta_px).clamp(0.0, limit)
+        0.0
+    };
+    let base = if offset.is_finite() { offset } else { 0.0 };
+    let next = if delta_px.is_finite() {
+        base + delta_px
+    } else {
+        base
+    };
+    if next.is_finite() {
+        next.clamp(0.0, limit)
+    } else if next.is_sign_positive() {
+        limit
+    } else {
+        0.0
     }
 }
 
@@ -687,8 +854,16 @@ impl ScrollView {
     }
 
     pub fn set_horizontal_overflow(&mut self, width: f32, offset: f32) {
-        self.horizontal_width = width.max(0.0);
-        self.horizontal_offset = offset.max(0.0);
+        self.horizontal_width = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+        self.horizontal_offset = if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn wheel(
@@ -738,11 +913,11 @@ impl ScrollView {
             LayoutConstraints::default().with_exact_width(content_w),
             ctx,
         );
-        let size = constraints.constrain(Size {
+        let mut size = constraints.constrain(Size {
             width,
             height: measured.height + 2.0 * inset_v + gutter,
         });
-        let available_h = (size.height - 2.0 * inset_v - gutter).max(0.0);
+        let mut available_h = (size.height - 2.0 * inset_v - gutter).max(0.0);
         let mut viewport_w = available_w;
         let mut content_dx = 0.0;
         let mut clip = Rect {
@@ -760,7 +935,7 @@ impl ScrollView {
                 gutter > 0.0,
             ),
             Axis::Vertical => {
-                let overflow = measured.height > available_h + OVERFLOW_TOLERANCE;
+                let mut overflow = measured.height > available_h + OVERFLOW_TOLERANCE;
                 if (self.show_scrollbar && overflow) || self.reserve_scrollbar_gutter {
                     gutter = base_gutter;
                 }
@@ -772,6 +947,13 @@ impl ScrollView {
                         LayoutConstraints::default().with_exact_width(content_w),
                         ctx,
                     );
+                    size = constraints.constrain(Size {
+                        width,
+                        height: measured.height + 2.0 * inset_v,
+                    });
+                    available_h = (size.height - 2.0 * inset_v).max(0.0);
+                    clip.height = (size.height - 2.0 * border).max(0.0);
+                    overflow = measured.height > available_h + OVERFLOW_TOLERANCE;
                 }
                 if self.horizontal_width > 0.0 {
                     if rtl {
@@ -1089,5 +1271,250 @@ mod tests {
             Point { x: delta, y: -5.0 },
         );
         assert_eq!(shifted, Point { x: 23.5, y: 15.0 });
+    }
+
+    #[test]
+    fn vertical_scroll_view_remeasure_updates_height_and_overflow_for_wrapping_child() {
+        struct WrappingChild;
+
+        impl LayoutNode for WrappingChild {
+            fn measure(
+                &mut self,
+                constraints: LayoutConstraints,
+                _ctx: &mut LayoutContext,
+            ) -> Size {
+                let w = constraints.exact_width().unwrap_or(constraints.max.width);
+                let h = if w < 245.0 { 150.0 } else { 100.0 };
+                constraints.constrain(Size {
+                    width: w,
+                    height: h,
+                })
+            }
+
+            fn arrange(&mut self, _rect: Rect, _ctx: &mut LayoutContext) {}
+        }
+
+        let mut view = ScrollView::new(WrappingChild);
+        view.reserve_scrollbar_gutter = true;
+        let mut ctx = LayoutContext::default();
+        let measured = view.measure(
+            LayoutConstraints::default().with_exact_width(258.0),
+            &mut ctx,
+        );
+        assert_eq!(measured.height, 166.0);
+
+        view.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 258.0,
+                height: 116.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(view.state.max_offset(), 50.0);
+        assert!(view.scrollbar_geometry().is_some());
+    }
+
+    #[test]
+    fn non_finite_scroll_inputs_and_clamped_extents_preserve_state_and_stop_animation() {
+        let mut motion = Motion::new(10.0, 50.0, f32::NAN);
+        assert_eq!(motion.tick(16.0), (50.0, true));
+        let mut zero_motion = Motion::new(10.0, 50.0, 0.0);
+        assert_eq!(zero_motion.tick(16.0), (50.0, true));
+        let mut finite_motion = Motion::new(0.0, 100.0, 100.0);
+        let (pos, done) = finite_motion.tick(f32::NAN);
+        assert_eq!(pos, 0.0);
+        assert!(!done);
+
+        let mut state = ScrollState::default();
+        state.set_extents(100.0, 500.0);
+        assert!(state.set_offset(120.0));
+        assert!(!state.set_offset(f32::NAN));
+        assert!(!state.set_offset(f32::INFINITY));
+        assert_eq!(state.offset(), 120.0);
+
+        state.request_offset(f32::NAN);
+        state.set_extents(100.0, 500.0);
+        assert_eq!(state.offset(), 120.0);
+
+        assert!(!state.scroll_into_view(f32::NAN, 20.0, 4.0));
+        assert!(!state.scroll_into_view(10.0, f32::INFINITY, 4.0));
+        assert_eq!(state.offset(), 120.0);
+
+        state.animate_to(f32::NAN, false);
+        assert!(!state.animating());
+        assert_eq!(state.offset(), 120.0);
+
+        state.scroll_by(f32::NAN, false);
+        state.scroll_by(f32::INFINITY, false);
+        assert!(!state.animating());
+        assert_eq!(state.offset(), 120.0);
+
+        assert!(!state.wheel(f32::NAN, 0.0, false, false));
+        assert!(!state.wheel(f32::INFINITY, 0.0, false, false));
+        assert!(!state.wheel(0.0, f32::NAN, true, false));
+        assert_eq!(state.offset(), 120.0);
+        assert!(!state.animating());
+
+        assert!(!state.begin_drag(f32::NAN));
+        assert!(state.begin_drag(100.0));
+        assert!(!state.drag_to(f32::NAN, 16.0));
+        assert_eq!(state.offset(), 120.0);
+        state.end_drag(false);
+        assert!(!state.animating());
+        assert_eq!(state.offset(), 120.0);
+
+        assert!(state.begin_drag(100.0));
+        let _ = state.drag_to(100.0 - 1.0e30, 1.0e-30);
+        state.end_drag(false);
+        assert!(!state.animating());
+
+        state.set_offset(50.0);
+        state.animate_to(250.0, false);
+        assert!(state.animating());
+        state.set_extents(100.0, 150.0);
+        assert_eq!(state.offset(), 50.0);
+        assert!(!state.animating());
+
+        state.set_extents(100.0, 500.0);
+        state.set_offset(120.0);
+        let mut bar = OverlayScrollbar::default();
+        let geom = bar
+            .geometry(&state, Axis::Vertical, Point::default(), false, 1.0)
+            .expect("scrollbar geometry");
+        bar.press_thumb(f32::NAN, geom, &state, true);
+        assert!(!bar.is_dragging());
+        bar.press_thumb(10.0, geom, &state, true);
+        assert!(!bar.drag_thumb(f32::NAN, geom, &mut state));
+        assert_eq!(state.offset(), 120.0);
+        assert!(!bar.wheel(&mut state, f32::NAN, 0.0));
+        assert!(!bar.wheel(&mut state, 0.0, f32::NAN));
+        assert_eq!(state.offset(), 120.0);
+        bar.release_thumb(true);
+
+        bar.press_thumb_at(f32::NAN, 120.0, geom, true);
+        assert!(!bar.is_dragging());
+        bar.press_thumb_at(10.0, f32::NAN, geom, true);
+        assert!(!bar.is_dragging());
+        bar.press_thumb_at(10.0, 120.0, geom, true);
+        assert_eq!(bar.drag_thumb_to(f32::NAN, 400.0, geom), None);
+        assert_eq!(bar.drag_thumb_to(12.0, f32::INFINITY, geom), None);
+        let mut bad_geom = geom;
+        bad_geom.travel = f32::NAN;
+        assert_eq!(bar.drag_thumb_to(12.0, 400.0, bad_geom), None);
+
+        assert_eq!(apply_scroll_delta(f32::NAN, 400.0, 10.0), 10.0);
+        assert_eq!(apply_scroll_delta(f32::NAN, 400.0, f32::NAN), 0.0);
+        assert_eq!(apply_scroll_delta(50.0, f32::NAN, 10.0), 0.0);
+        assert_eq!(apply_scroll_delta(50.0, f32::INFINITY, 10.0), 0.0);
+        assert_eq!(apply_scroll_delta(50.0, 400.0, f32::NAN), 50.0);
+
+        assert_eq!(continuous_scroll_delta(f32::NAN, 12.0, false, 56.0), 0.0);
+        assert_eq!(
+            continuous_scroll_delta(f32::INFINITY, 12.0, false, 56.0),
+            0.0
+        );
+        assert_eq!(continuous_scroll_delta(1.0, 12.0, false, f32::NAN), 0.0);
+        assert_eq!(continuous_scroll_delta(0.0, 12.0, false, 56.0), 12.0);
+
+        assert_eq!(
+            bar.geometry(
+                &state,
+                Axis::Vertical,
+                Point {
+                    x: f32::NAN,
+                    y: 0.0
+                },
+                false,
+                1.0
+            ),
+            None
+        );
+        let inf_scale_geom = bar
+            .geometry(
+                &state,
+                Axis::Vertical,
+                Point::default(),
+                false,
+                f32::INFINITY,
+            )
+            .expect("finite fallback scale");
+        assert!(inf_scale_geom.track.x.is_finite());
+        assert!(inf_scale_geom.track.width.is_finite());
+        assert!(inf_scale_geom.travel.is_finite());
+        assert_eq!(
+            bar.track_and_thumb_rects(
+                Rect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0
+                },
+                500.0,
+                0.0,
+                Axis::Vertical,
+                false,
+                1.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn vertical_scroll_view_rtl_border_and_horizontal_overflow_remeasure_cleanly() {
+        struct ResponsiveWrap;
+
+        impl LayoutNode for ResponsiveWrap {
+            fn measure(
+                &mut self,
+                constraints: LayoutConstraints,
+                _ctx: &mut LayoutContext,
+            ) -> Size {
+                let w = constraints.exact_width().unwrap_or(constraints.max.width);
+                let h = if w < 245.0 { 160.0 } else { 110.0 };
+                constraints.constrain(Size {
+                    width: w,
+                    height: h,
+                })
+            }
+
+            fn arrange(&mut self, _rect: Rect, _ctx: &mut LayoutContext) {}
+        }
+
+        let mut view = ScrollView::new(ResponsiveWrap);
+        view.chrome.border = Some((super::super::tokens::ColorRole::OutlineVariant.into(), 2.0));
+        view.reserve_scrollbar_gutter = false;
+        view.set_horizontal_overflow(f32::INFINITY, f32::INFINITY);
+        let mut ctx = LayoutContext::default();
+        ctx.style.rtl = true;
+        view.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 262.0,
+                height: 120.0,
+            },
+            &mut ctx,
+        );
+        assert!(view.content_rect().x.is_finite());
+        assert!(view.content_rect().width.is_finite());
+        assert_eq!(view.state.max_offset(), 60.0);
+        assert!(view.scrollbar_geometry().is_some());
+
+        view.set_horizontal_overflow(240.0, 2.0);
+        view.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 262.0,
+                height: 120.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(view.content_rect().width, 240.0);
+        assert_eq!(view.state.max_offset(), 60.0);
+        assert_eq!(view.clip_rect().height, 116.0);
+        assert!(view.scrollbar_geometry().is_some());
     }
 }

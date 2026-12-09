@@ -39,6 +39,14 @@ pub struct LayoutChild {
     pub cross: Sizing,
 }
 
+fn non_negative_finite(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl LayoutNode {
     pub fn row(children: Vec<LayoutChild>, gap: f32) -> Self {
         Self::Flex {
@@ -61,12 +69,34 @@ impl LayoutNode {
     pub fn layout(&self, bounds: Rect) -> Vec<Rect> {
         match self {
             Self::Leaf { .. } | Self::Spacer { .. } => vec![bounds],
-            Self::Padding { insets, child } => child.layout(Rect {
-                x: bounds.x + insets.left,
-                y: bounds.y + insets.top,
-                width: (bounds.width - insets.left - insets.right).max(0.0),
-                height: (bounds.height - insets.top - insets.bottom).max(0.0),
-            }),
+            Self::Padding { insets, child } => {
+                let left = if insets.left.is_finite() {
+                    insets.left
+                } else {
+                    0.0
+                };
+                let right = if insets.right.is_finite() {
+                    insets.right
+                } else {
+                    0.0
+                };
+                let top = if insets.top.is_finite() {
+                    insets.top
+                } else {
+                    0.0
+                };
+                let bottom = if insets.bottom.is_finite() {
+                    insets.bottom
+                } else {
+                    0.0
+                };
+                child.layout(Rect {
+                    x: bounds.x + left,
+                    y: bounds.y + top,
+                    width: (bounds.width - left - right).max(0.0),
+                    height: (bounds.height - top - bottom).max(0.0),
+                })
+            }
             Self::Stack { children } => children
                 .iter()
                 .flat_map(|child| child.node.layout(bounds))
@@ -78,28 +108,29 @@ impl LayoutNode {
                 cross,
                 main,
             } => {
-                let main_extent = if *axis == Axis::Horizontal {
+                let main_extent = non_negative_finite(if *axis == Axis::Horizontal {
                     bounds.width
                 } else {
                     bounds.height
-                };
-                let cross_extent = if *axis == Axis::Horizontal {
+                });
+                let cross_extent = non_negative_finite(if *axis == Axis::Horizontal {
                     bounds.height
                 } else {
                     bounds.width
-                };
-                let gaps = *gap * children.len().saturating_sub(1) as f32;
+                });
+                let gap = non_negative_finite(*gap);
+                let gaps = gap * children.len().saturating_sub(1) as f32;
                 let fixed: f32 = children
                     .iter()
                     .map(|child| match child.main {
-                        Sizing::Fixed(value) => value,
+                        Sizing::Fixed(value) => non_negative_finite(value),
                         Sizing::Content => match child.node {
                             LayoutNode::Leaf { size } => {
-                                if *axis == Axis::Horizontal {
+                                non_negative_finite(if *axis == Axis::Horizontal {
                                     size.width
                                 } else {
                                     size.height
-                                }
+                                })
                             }
                             _ => 0.0,
                         },
@@ -109,48 +140,52 @@ impl LayoutNode {
                 let weight: f32 = children
                     .iter()
                     .map(|child| match child.main {
-                        Sizing::Flex(weight) => weight.max(0.0),
+                        Sizing::Flex(weight) => non_negative_finite(weight),
                         Sizing::Fill => 1.0,
                         _ => 0.0,
                     })
                     .sum();
+                let valid_weight = weight.is_finite() && weight > 0.0;
                 let free = (main_extent - gaps - fixed).max(0.0);
                 let start = if *axis == Axis::Horizontal {
                     bounds.x
                 } else {
                     bounds.y
                 };
-                let occupied = children
-                    .iter()
-                    .map(|child| match child.main {
-                        Sizing::Fixed(value) => value,
-                        Sizing::Content => match child.node {
-                            LayoutNode::Leaf { size } => {
-                                if *axis == Axis::Horizontal {
-                                    size.width
-                                } else {
-                                    size.height
-                                }
-                            }
-                            _ => 0.0,
-                        },
-                        Sizing::Fill => {
-                            if weight > 0.0 {
-                                free / weight
+                let child_main_size = |child: &LayoutChild| match child.main {
+                    Sizing::Fixed(value) => non_negative_finite(value),
+                    Sizing::Content => match child.node {
+                        LayoutNode::Leaf { size } => {
+                            non_negative_finite(if *axis == Axis::Horizontal {
+                                size.width
                             } else {
-                                0.0
-                            }
+                                size.height
+                            })
                         }
-                        Sizing::Flex(value) => {
-                            if weight > 0.0 {
-                                free * value.max(0.0) / weight
+                        _ => 0.0,
+                    },
+                    Sizing::Fill => {
+                        if valid_weight {
+                            free / weight
+                        } else {
+                            0.0
+                        }
+                    }
+                    Sizing::Flex(value) => {
+                        let w = non_negative_finite(value);
+                        if valid_weight && w > 0.0 {
+                            let scaled = free * w / weight;
+                            if scaled.is_finite() {
+                                scaled
                             } else {
-                                0.0
+                                free * (w / weight)
                             }
+                        } else {
+                            0.0
                         }
-                    })
-                    .sum::<f32>()
-                    + gaps;
+                    }
+                };
+                let occupied = children.iter().map(&child_main_size).sum::<f32>() + gaps;
                 let leftover = (main_extent - occupied).max(0.0);
                 let extra_gap = match main {
                     Alignment::Center => 0.0,
@@ -172,35 +207,9 @@ impl LayoutNode {
                     };
                 let mut output = Vec::new();
                 for child in children {
-                    let child_main = match child.main {
-                        Sizing::Fixed(value) => value,
-                        Sizing::Content => match child.node {
-                            LayoutNode::Leaf { size } => {
-                                if *axis == Axis::Horizontal {
-                                    size.width
-                                } else {
-                                    size.height
-                                }
-                            }
-                            _ => 0.0,
-                        },
-                        Sizing::Fill => {
-                            if weight > 0.0 {
-                                free / weight
-                            } else {
-                                0.0
-                            }
-                        }
-                        Sizing::Flex(value) => {
-                            if weight > 0.0 {
-                                free * value.max(0.0) / weight
-                            } else {
-                                0.0
-                            }
-                        }
-                    };
+                    let child_main = child_main_size(child);
                     let child_cross = match child.cross {
-                        Sizing::Fixed(value) => value.min(cross_extent),
+                        Sizing::Fixed(value) => non_negative_finite(value).min(cross_extent),
                         _ => cross_extent,
                     };
                     let offset = if *cross == Alignment::Center {

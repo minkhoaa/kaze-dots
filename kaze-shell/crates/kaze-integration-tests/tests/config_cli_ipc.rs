@@ -43,20 +43,41 @@ fn config_set_get_and_idle_inhibition_round_trip_over_live_ipc() -> Result<(), B
         .start_ipc_headless_at(&socket, &config_root)
         .map_err(std::io::Error::other)?;
     let client_socket = socket.clone();
+    struct ShutdownGuard {
+        socket: std::path::PathBuf,
+        sent: bool,
+    }
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            if !self.sent {
+                let _ =
+                    IpcClient::send_to(&self.socket, "session shutdown", Duration::from_secs(3));
+            }
+        }
+    }
     let client = std::thread::spawn(move || -> Result<Vec<String>, String> {
-        [
+        let mut guard = ShutdownGuard {
+            socket: client_socket.clone(),
+            sent: false,
+        };
+        let mut responses = Vec::new();
+        for command in [
             "config-set theme.mode 'light'",
             "config-get theme.mode",
             "caffeine-toggle",
             "caffeine-toggle",
-            "session shutdown",
-        ]
-        .into_iter()
-        .map(|command| {
-            IpcClient::send_to(&client_socket, command, Duration::from_secs(3))
-                .map_err(|error| error.to_string())
-        })
-        .collect()
+        ] {
+            responses.push(
+                IpcClient::send_to(&client_socket, command, Duration::from_secs(3))
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let shutdown =
+            IpcClient::send_to(&client_socket, "session shutdown", Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+        guard.sent = true;
+        responses.push(shutdown);
+        Ok(responses)
     });
     application.run()?;
     let responses = client

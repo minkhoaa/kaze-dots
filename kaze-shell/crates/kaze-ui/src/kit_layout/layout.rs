@@ -213,7 +213,7 @@ impl SizePolicy {
     fn known(self, exact: Option<f32>, max: f32) -> Option<f32> {
         exact.or(match self {
             Self::Fill if max.is_finite() => Some(max),
-            Self::Explicit(value) if value > 0.0 => Some(value),
+            Self::Explicit(value) if value.is_finite() && value > 0.0 => Some(value),
             _ => None,
         })
     }
@@ -390,16 +390,20 @@ impl FlexLayout {
                 index,
                 main: 0.0,
                 cross: 0.0,
-                grow: child
-                    .grow
-                    .unwrap_or_else(|| child.node.flex_grow())
-                    .max(0.0),
+                grow: {
+                    let raw = child.grow.unwrap_or_else(|| child.node.flex_grow());
+                    if raw.is_finite() {
+                        raw.max(0.0)
+                    } else {
+                        0.0
+                    }
+                },
                 gap_excluded: child.gap_excluded,
             })
             .collect();
         let wrapping = self.wrap && main_known && !items.is_empty();
         let total_grow: f32 = items.iter().map(|item| item.grow).sum();
-        let distribute = !wrapping && main_known && total_grow > 0.0;
+        let distribute = !wrapping && main_known && total_grow.is_finite() && total_grow > 0.0;
         let mut measure_item = |item: &mut FlexItem, main: Option<f32>| {
             let child_constraints = LayoutConstraints::new(
                 size_from_axes(
@@ -434,13 +438,19 @@ impl FlexLayout {
                 measure_item(item, None);
             }
         }
-        let total_gap = self.gap * eligible_gaps(&items) as f32;
+        let base_gap = if self.gap.is_finite() {
+            self.gap.max(0.0)
+        } else {
+            0.0
+        };
+        let total_gap = base_gap * eligible_gaps(&items) as f32;
         if distribute {
             let fixed: f32 = items.iter().map(|item| item.main).sum();
             let remaining = (container_main - (main_start + main_end + total_gap + fixed)).max(0.0);
             for item in &mut items {
                 if item.grow > 0.0 {
-                    measure_item(item, Some(remaining * (item.grow / total_grow)));
+                    let share = remaining * (item.grow / total_grow);
+                    measure_item(item, Some(if share.is_finite() { share } else { 0.0 }));
                 }
             }
         }
@@ -451,7 +461,7 @@ impl FlexLayout {
         let mut band: f32 = 0.0;
         for (index, item) in items.iter().enumerate() {
             let gap = if index > start && !items[index - 1].gap_excluded && !item.gap_excluded {
-                self.gap
+                base_gap
             } else {
                 0.0
             };
@@ -471,7 +481,7 @@ impl FlexLayout {
             main_start + items.iter().map(|item| item.main).sum::<f32>() + total_gap + main_end;
         let natural_cross = cross_start
             + lines.iter().map(|(_, band)| band).sum::<f32>()
-            + self.gap * (lines.len() - 1) as f32
+            + base_gap * (lines.len() - 1) as f32
             + cross_end;
         let size = constrain(size_from_axes(
             axis,
@@ -507,9 +517,9 @@ impl FlexLayout {
                 let gaps = eligible_gaps(line);
                 let items_main: f32 = line.iter().map(|item| item.main).sum();
                 let gap = if self.justify == Alignment::SpaceBetween && gaps > 0 {
-                    self.gap.max((final_inner_main - items_main) / gaps as f32)
+                    base_gap.max((final_inner_main - items_main) / gaps as f32)
                 } else {
-                    self.gap
+                    base_gap
                 };
                 let slack = (final_inner_main - (items_main + gap * gaps as f32)).max(0.0);
                 let mut cursor = main_start + align_offset(self.justify, slack);
@@ -537,7 +547,7 @@ impl FlexLayout {
                     );
                     cursor += item.main;
                 }
-                band_start += band + self.gap;
+                band_start += band + base_gap;
             }
         }
         size
@@ -618,6 +628,7 @@ impl Default for GridLayout {
 }
 
 fn track_extent(tracks: &[f32], gap: f32) -> f32 {
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
     tracks.iter().sum::<f32>() + tracks.len().saturating_sub(1) as f32 * gap
 }
 
@@ -654,7 +665,7 @@ impl GridLayout {
             .children
             .iter_mut()
             .enumerate()
-            .filter(|(_, child)| child.visible)
+            .filter(|(_, child)| child.visible && child.participates)
             .map(|(index, child)| (index, child.node.measure(LayoutConstraints::default(), ctx)))
             .collect();
         let count = measured.len();
@@ -664,10 +675,15 @@ impl GridLayout {
                 height: fixed_h.unwrap_or_default().max(pad_h),
             }
         } else {
+            let base_gap = if self.gap.is_finite() {
+                self.gap.max(0.0)
+            } else {
+                0.0
+            };
             let columns = self.columns.clamp(1, count);
             let rows = count.div_ceil(columns);
             let slot = |extent: f32, padding: f32, count: usize| {
-                (extent - padding - self.gap * (count - 1) as f32).max(0.0) / count as f32
+                (extent - padding - base_gap * (count - 1) as f32).max(0.0) / count as f32
             };
             let slot_w = fixed_w.map(|w| slot(w, pad_w, columns));
             let slot_h = fixed_h.map(|h| slot(h, pad_h, rows));
@@ -720,7 +736,7 @@ impl GridLayout {
                     widths.fill(width.max(min_w));
                 } else if last_span > 1 {
                     let span = &mut widths[last_col..];
-                    let extra = (measured[count - 1].1.width - track_extent(span, self.gap))
+                    let extra = (measured[count - 1].1.width - track_extent(span, base_gap))
                         .max(0.0)
                         / last_span as f32;
                     for width in span {
@@ -728,8 +744,8 @@ impl GridLayout {
                     }
                 }
             }
-            let content_w = track_extent(&widths, self.gap);
-            let content_h = track_extent(&heights, self.gap);
+            let content_w = track_extent(&widths, base_gap);
+            let content_h = track_extent(&heights, base_gap);
             if let Some(frame) = frame {
                 let mut y = self.padding.top;
                 if let Some(h) = fixed_h.filter(|_| tight_square) {
@@ -741,7 +757,7 @@ impl GridLayout {
                     let row = i / columns;
                     let span = if i + 1 == count { last_span } else { 1 };
                     let width = if self.uniform_cell_size || stretch_width.is_some() || span > 1 {
-                        track_extent(&widths[col..col + span], self.gap)
+                        track_extent(&widths[col..col + span], base_gap)
                     } else {
                         natural.width
                     };
@@ -759,10 +775,10 @@ impl GridLayout {
                         },
                         ctx,
                     );
-                    x += widths[col] + self.gap;
+                    x += widths[col] + base_gap;
                     if col + 1 == columns {
                         x = self.padding.left;
-                        y += heights[row] + self.gap;
+                        y += heights[row] + base_gap;
                     }
                 }
             }
@@ -1083,5 +1099,127 @@ mod tests {
                 height: 6.0
             }
         );
+    }
+
+    #[test]
+    fn non_finite_size_policy_and_grow_are_ignored_and_grid_respects_participates() {
+        let mut ctx = LayoutContext::default();
+        let mut flex = FlexLayout {
+            width_policy: SizePolicy::Explicit(f32::INFINITY),
+            ..FlexLayout::row()
+        };
+        let (a, a_log) = probe(20.0, 10.0);
+        let (b, b_log) = probe(30.0, 10.0);
+        flex.push(a).grow = Some(f32::INFINITY);
+        flex.push(b).grow = Some(f32::NAN);
+        let measured = flex.measure(LayoutConstraints::default(), &mut ctx);
+        assert!(measured.width.is_finite() && measured.height.is_finite());
+        assert_eq!(measured.width, 54.0);
+        assert!(a_log.borrow().measured[0].exact_width().is_none());
+        assert!(b_log.borrow().measured[0].exact_width().is_none());
+
+        let mut overflow_flex = FlexLayout::row();
+        let (c, c_log) = probe(10.0, 10.0);
+        let (d, d_log) = probe(15.0, 10.0);
+        overflow_flex.push(c).grow = Some(f32::MAX);
+        overflow_flex.push(d).grow = Some(f32::MAX);
+        overflow_flex.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 20.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(c_log.borrow().arranged[0].width, 10.0);
+        assert_eq!(d_log.borrow().arranged[0].width, 15.0);
+
+        let mut grid = GridLayout {
+            columns: 2,
+            gap: 4.0,
+            ..GridLayout::default()
+        };
+        let (visible, visible_log) = probe(20.0, 10.0);
+        let (excluded, excluded_log) = probe(80.0, 80.0);
+        grid.push(visible);
+        grid.push(excluded).participates = false;
+        let size = grid.measure(LayoutConstraints::default(), &mut ctx);
+        assert_eq!(
+            size,
+            Size {
+                width: 20.0,
+                height: 10.0
+            }
+        );
+        assert!(excluded_log.borrow().measured.is_empty());
+        grid.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 10.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(visible_log.borrow().arranged.len(), 1);
+        assert!(excluded_log.borrow().arranged.is_empty());
+
+        let mut nan_gap_flex = FlexLayout {
+            gap: f32::NAN,
+            ..FlexLayout::row()
+        };
+        let (f1, f1_log) = probe(12.0, 10.0);
+        let (f2, f2_log) = probe(18.0, 10.0);
+        nan_gap_flex.push(f1);
+        nan_gap_flex.push(f2);
+        let flex_size = nan_gap_flex.measure(LayoutConstraints::default(), &mut ctx);
+        assert_eq!(
+            flex_size,
+            Size {
+                width: 30.0,
+                height: 10.0
+            }
+        );
+        nan_gap_flex.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 30.0,
+                height: 10.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(f1_log.borrow().arranged[0].x, 0.0);
+        assert_eq!(f2_log.borrow().arranged[0].x, 12.0);
+
+        let mut nan_gap_grid = GridLayout {
+            columns: 2,
+            gap: f32::NAN,
+            ..GridLayout::default()
+        };
+        let (g1, g1_log) = probe(16.0, 10.0);
+        let (g2, g2_log) = probe(16.0, 10.0);
+        nan_gap_grid.push(g1);
+        nan_gap_grid.push(g2);
+        let grid_size = nan_gap_grid.measure(LayoutConstraints::default(), &mut ctx);
+        assert_eq!(
+            grid_size,
+            Size {
+                width: 32.0,
+                height: 10.0
+            }
+        );
+        nan_gap_grid.arrange(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 10.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(g1_log.borrow().arranged[0].x, 0.0);
+        assert_eq!(g2_log.borrow().arranged[0].x, 16.0);
     }
 }

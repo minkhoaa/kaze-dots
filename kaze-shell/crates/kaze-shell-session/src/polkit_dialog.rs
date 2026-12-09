@@ -48,8 +48,13 @@ impl PolkitDialog {
             false
         }
     }
+    fn clamped_selected(&self) -> Option<usize> {
+        (!self.identities.is_empty()).then(|| self.selected.min(self.identities.len() - 1))
+    }
     pub fn selected_identity(&self) -> Option<&str> {
-        self.identities.get(self.selected).map(String::as_str)
+        self.clamped_selected()
+            .and_then(|idx| self.identities.get(idx))
+            .map(String::as_str)
     }
     pub fn set_password(&mut self, value: &str) {
         self.password.set(value);
@@ -60,19 +65,14 @@ impl PolkitDialog {
     pub fn key(&mut self, key: &str) -> Option<PolkitAction> {
         match key {
             "Escape" => Some(self.cancel()),
-            "Tab" if !self.identities.is_empty() => {
-                self.selected = (self.selected + 1) % self.identities.len();
+            "Tab" | "ArrowDown" | "Down" if !self.identities.is_empty() => {
+                let cur = self.selected.min(self.identities.len() - 1);
+                self.selected = (cur + 1) % self.identities.len();
                 None
             }
-            "ArrowDown" | "Down" if !self.identities.is_empty() => {
-                self.selected = (self.selected + 1) % self.identities.len();
-                None
-            }
-            "ArrowUp" | "Up" if !self.identities.is_empty() => {
-                self.selected = self
-                    .selected
-                    .checked_sub(1)
-                    .unwrap_or(self.identities.len() - 1);
+            "ISO_Left_Tab" | "ArrowUp" | "Up" if !self.identities.is_empty() => {
+                let cur = self.selected.min(self.identities.len() - 1);
+                self.selected = cur.checked_sub(1).unwrap_or(self.identities.len() - 1);
                 None
             }
             "Enter" | "Return" | "KP_Enter" => self.authenticate(),
@@ -101,7 +101,14 @@ impl PolkitDialog {
                 self.push_text(text);
                 None
             }
-            InputEvent::KeyPress { key, .. } => self.key(key),
+            InputEvent::KeyPress { key, modifiers } => match key.as_str() {
+                "u" | "U" if modifiers.control => {
+                    self.password.clear();
+                    None
+                }
+                "Tab" if modifiers.shift => self.key("ISO_Left_Tab"),
+                _ => self.key(key),
+            },
             InputEvent::Press { position, button } if *button == 1 || *button == 0x110 => {
                 let (_, identity, cancel, authenticate) = button_rects(bounds);
                 self.pressed_hit = if identity.contains(*position) {
@@ -121,7 +128,8 @@ impl PolkitDialog {
                 match pressed {
                     Some(PolkitHit::Identity) if identity.contains(*position) => {
                         if !self.identities.is_empty() {
-                            self.selected = (self.selected + 1) % self.identities.len();
+                            let cur = self.selected.min(self.identities.len() - 1);
+                            self.selected = (cur + 1) % self.identities.len();
                         }
                         None
                     }
@@ -144,7 +152,12 @@ impl PolkitDialog {
         if self.password.is_empty() {
             return None;
         }
-        let identity = self.selected_identity()?.to_owned();
+        let Some(idx) = self.clamped_selected() else {
+            self.password.clear();
+            return None;
+        };
+        self.selected = idx;
+        let identity = self.identities[idx].clone();
         let password = self.password.take();
         Some(PolkitAction::Authenticate { identity, password })
     }
@@ -477,6 +490,85 @@ mod tests {
         let cap = dialog.password.capacity();
         assert_eq!(dialog.cancel(), PolkitAction::Cancel);
         assert_eq!(dialog.password.capacity(), cap);
+        dialog.password.assert_spare_capacity_zeroed();
+    }
+
+    #[test]
+    fn polkit_clamps_shrunk_identities_and_supports_ctrl_u_and_shift_tab() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut dialog = PolkitDialog {
+            identities: vec!["alice".to_owned(), "bob".to_owned(), "root".to_owned()],
+            ..PolkitDialog::default()
+        };
+        assert!(dialog.select_identity(2));
+        assert_eq!(dialog.selected_identity(), Some("root"));
+
+        dialog.identities = vec!["root".to_owned()];
+        assert_eq!(dialog.selected_identity(), Some("root"));
+        assert_eq!(dialog.key("ArrowUp"), None);
+        assert_eq!(dialog.selected_identity(), Some("root"));
+
+        let (_, identity, _, _) = button_rects(bounds);
+        let id_pt = Point {
+            x: identity.x + 2.0,
+            y: identity.y + 2.0,
+        };
+        dialog.selected = 99;
+        let _ = dialog.handle_input(
+            &InputEvent::Press {
+                position: id_pt,
+                button: 1,
+            },
+            bounds,
+        );
+        let _ = dialog.handle_input(
+            &InputEvent::Release {
+                position: id_pt,
+                button: 1,
+            },
+            bounds,
+        );
+        assert_eq!(dialog.selected_identity(), Some("root"));
+
+        dialog.identities = vec!["alice".to_owned(), "bob".to_owned(), "root".to_owned()];
+        assert!(dialog.select_identity(0));
+        let _ = dialog.handle_input(
+            &InputEvent::KeyPress {
+                key: "Tab".to_owned(),
+                modifiers: kaze_ui::input::Modifiers {
+                    shift: true,
+                    ..kaze_ui::input::Modifiers::default()
+                },
+            },
+            bounds,
+        );
+        assert_eq!(dialog.selected_identity(), Some("root"));
+        assert_eq!(dialog.key("ISO_Left_Tab"), None);
+        assert_eq!(dialog.selected_identity(), Some("bob"));
+
+        dialog.set_password("secret-to-clear");
+        let _ = dialog.handle_input(
+            &InputEvent::KeyPress {
+                key: "u".to_owned(),
+                modifiers: kaze_ui::input::Modifiers {
+                    control: true,
+                    ..kaze_ui::input::Modifiers::default()
+                },
+            },
+            bounds,
+        );
+        assert_eq!(dialog.password_mask(), "");
+        dialog.password.assert_spare_capacity_zeroed();
+
+        dialog.identities.clear();
+        dialog.set_password("orphan-polkit-secret");
+        assert_eq!(dialog.authenticate(), None);
+        assert_eq!(dialog.password_mask(), "");
         dialog.password.assert_spare_capacity_zeroed();
     }
 }

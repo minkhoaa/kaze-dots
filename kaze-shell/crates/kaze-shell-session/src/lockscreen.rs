@@ -155,6 +155,7 @@ impl LockScreenView {
                         && !self.authenticating =>
                 {
                     let password = self.password.take();
+                    self.password_revealed = false;
                     self.auth_state = AuthState::Authenticating;
                     self.authenticating = true;
                     self.error_text.clear();
@@ -176,18 +177,22 @@ impl LockScreenView {
                             && !self.authenticating =>
                     {
                         let password = self.password.take();
+                        self.password_revealed = false;
                         self.auth_state = AuthState::Authenticating;
                         self.authenticating = true;
                         self.error_text.clear();
                         Some(LockScreenAction::SubmitPassword(password))
                     }
                     (Some(LockScreenHit::Suspend), Some(LockScreenHit::Suspend)) => {
+                        self.clear_password();
                         Some(LockScreenAction::Suspend)
                     }
                     (Some(LockScreenHit::Reboot), Some(LockScreenHit::Reboot)) => {
+                        self.clear_password();
                         Some(LockScreenAction::Reboot)
                     }
                     (Some(LockScreenHit::Shutdown), Some(LockScreenHit::Shutdown)) => {
+                        self.clear_password();
                         Some(LockScreenAction::Shutdown)
                     }
                     _ => None,
@@ -227,8 +232,12 @@ impl LockScreenView {
         self.fingerprint_error = false;
     }
     pub fn current_keyboard_layout(&self) -> Option<&str> {
+        if self.keyboard_layouts.is_empty() {
+            return None;
+        }
+        let idx = self.keyboard_layout_index % self.keyboard_layouts.len();
         self.keyboard_layouts
-            .get(self.keyboard_layout_index)
+            .get(idx)
             .map(String::as_str)
             .filter(|layout| !layout.is_empty())
     }
@@ -239,7 +248,8 @@ impl LockScreenView {
         if self.keyboard_layouts.len() <= 1 {
             return None;
         }
-        self.keyboard_layout_index = (self.keyboard_layout_index + 1) % self.keyboard_layouts.len();
+        self.keyboard_layout_index = (self.keyboard_layout_index % self.keyboard_layouts.len() + 1)
+            % self.keyboard_layouts.len();
         self.current_keyboard_layout()
     }
     pub fn handle_keyboard_layout_press(&mut self, position: Point, bounds: Rect) -> Option<&str> {
@@ -271,6 +281,7 @@ impl LockScreenView {
             return None;
         }
         let password = self.password.take();
+        self.password_revealed = false;
         self.auth_state = AuthState::Authenticating;
         self.authenticating = true;
         self.error_text.clear();
@@ -280,10 +291,12 @@ impl LockScreenView {
         self.auth_state = AuthState::Failed;
         self.authenticating = false;
         self.error_shake_offset = 8.0;
+        self.error_text.clear();
         self.clear_password();
     }
     pub fn clear_password(&mut self) {
         self.password.clear();
+        self.password_revealed = false;
     }
     pub fn media_action(&self, action: &str) -> Option<LockAction> {
         self.media_controls
@@ -598,6 +611,9 @@ impl LockScreenView {
 }
 
 fn lockscreen_hit_at(position: Point, bounds: Rect) -> Option<LockScreenHit> {
+    if !bounds.contains(position) {
+        return None;
+    }
     if unlock_rect(bounds).contains(position) {
         Some(LockScreenHit::Unlock)
     } else if position.y >= bounds.y + bounds.height - 64.0 {
@@ -855,5 +871,168 @@ mod tests {
         view.clear_password();
         assert_eq!(view.password.capacity(), cap);
         view.password.assert_spare_capacity_zeroed();
+    }
+
+    #[test]
+    fn password_reveal_error_power_bounds_and_layout_index_are_hardened() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+        let mut view = LockScreenView::default();
+
+        view.set_password("pw1");
+        view.password_revealed = true;
+        assert_eq!(
+            view.handle_input(
+                &InputEvent::KeyPress {
+                    key: "Enter".to_owned(),
+                    modifiers: kaze_ui::input::Modifiers::default(),
+                },
+                bounds
+            ),
+            Some(LockScreenAction::SubmitPassword("pw1".to_owned()))
+        );
+        assert!(!view.password_revealed);
+
+        view.set_auth_failed("Invalid password");
+        assert_eq!(view.error_text(), "Invalid password");
+        view.password_revealed = true;
+        view.authentication_failed();
+        assert!(!view.password_revealed);
+        assert!(view.error_text().is_empty());
+
+        view.set_password("pw2");
+        view.password_revealed = true;
+        let unlock = unlock_rect(bounds);
+        let unlock_pt = Point {
+            x: unlock.x + 10.0,
+            y: unlock.y + 10.0,
+        };
+        let _ = view.handle_input(
+            &InputEvent::Press {
+                position: unlock_pt,
+                button: 1,
+            },
+            bounds,
+        );
+        assert_eq!(
+            view.handle_input(
+                &InputEvent::Release {
+                    position: unlock_pt,
+                    button: 1,
+                },
+                bounds
+            ),
+            Some(LockScreenAction::SubmitPassword("pw2".to_owned()))
+        );
+        assert!(!view.password_revealed);
+
+        view.reset_for_lock();
+        view.set_password("pw3");
+        view.password_revealed = true;
+        assert_eq!(
+            view.submit(),
+            Some(LockAction::SubmitPassword("pw3".to_owned()))
+        );
+        assert!(!view.password_revealed);
+
+        view.reset_for_lock();
+        view.set_password("pw4");
+        view.password_revealed = true;
+        let _ = view.handle_input(
+            &InputEvent::KeyPress {
+                key: "Escape".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            bounds,
+        );
+        assert!(!view.password_revealed);
+        assert!(view.password_text().is_empty());
+
+        view.set_password("pw5");
+        view.password_revealed = true;
+        let _ = view.handle_input(
+            &InputEvent::KeyPress {
+                key: "u".to_owned(),
+                modifiers: kaze_ui::input::Modifiers {
+                    control: true,
+                    ..kaze_ui::input::Modifiers::default()
+                },
+            },
+            bounds,
+        );
+        assert!(!view.password_revealed);
+        assert!(view.password_text().is_empty());
+
+        for (offset, expected) in [
+            (-64.0, LockScreenAction::Suspend),
+            (0.0, LockScreenAction::Reboot),
+            (64.0, LockScreenAction::Shutdown),
+        ] {
+            view.set_password("secret-before-power");
+            view.password_revealed = true;
+            let pt = Point {
+                x: bounds.width * 0.5 + offset,
+                y: bounds.height - 20.0,
+            };
+            let _ = view.handle_input(
+                &InputEvent::Press {
+                    position: pt,
+                    button: 1,
+                },
+                bounds,
+            );
+            assert_eq!(
+                view.handle_input(
+                    &InputEvent::Release {
+                        position: pt,
+                        button: 1,
+                    },
+                    bounds
+                ),
+                Some(expected)
+            );
+            assert!(!view.password_revealed);
+            assert!(view.password_text().is_empty());
+            view.password.assert_spare_capacity_zeroed();
+        }
+
+        let below_bounds = Point {
+            x: bounds.width * 0.5,
+            y: bounds.height + 200.0,
+        };
+        assert_eq!(lockscreen_hit_at(below_bounds, bounds), None);
+        assert_eq!(
+            lockscreen_hit_at(Point { x: 0.0, y: 0.0 }, Rect::default()),
+            None
+        );
+        let short_bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 100.0,
+        };
+        let short_unlock = unlock_rect(short_bounds);
+        assert_eq!(
+            lockscreen_hit_at(
+                Point {
+                    x: short_unlock.x + 10.0,
+                    y: short_unlock.y + 10.0,
+                },
+                short_bounds,
+            ),
+            None
+        );
+
+        view.keyboard_layouts = vec!["US".to_owned(), "DE".to_owned(), "FR".to_owned()];
+        view.keyboard_layout_index = usize::MAX;
+        assert!(view.current_keyboard_layout().is_some());
+        assert!(view.cycle_keyboard_layout().is_some());
+        view.keyboard_layouts.truncate(1);
+        view.keyboard_layout_index = 5;
+        assert_eq!(view.current_keyboard_layout(), Some("US"));
     }
 }

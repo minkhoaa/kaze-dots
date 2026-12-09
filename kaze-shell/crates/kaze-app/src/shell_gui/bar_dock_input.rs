@@ -34,8 +34,16 @@ impl ShellGuiState {
         active_menu: &ActiveTrayMenu,
         menu_item_id: i32,
     ) {
+        if self.locked {
+            return;
+        }
         if let Some(app_id) = active_menu.item_id.strip_prefix("__dock_menu__:") {
-            let idx = (menu_item_id - 1).max(0) as usize;
+            let Some(idx) = menu_item_id
+                .checked_sub(1)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return;
+            };
             let Some((_, entries)) = self.dock_context_menu.take() else {
                 return;
             };
@@ -57,7 +65,9 @@ impl ShellGuiState {
                 kaze_shell_bar::dock::DockMenuEntryId::DesktopAction(action_idx) => {
                     if let Some(de) = find_desktop() {
                         if let Some(act) = de.actions.get(action_idx) {
-                            let _ = crate::live_features::spawn_detached_shell_command(&act.exec);
+                            if !act.id.is_empty() {
+                                let _ = spawn_desktop_entry(de, &act.id);
+                            }
                         }
                     }
                 }
@@ -137,7 +147,12 @@ impl ShellGuiState {
             return;
         }
         if active_menu.item_id == "__tray_drawer__" {
-            let idx = (menu_item_id - 1).max(0) as usize;
+            let Some(idx) = menu_item_id
+                .checked_sub(1)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return;
+            };
             let drawer_items = self.tray_drawer_items();
             if let Some(item) = drawer_items.get(idx) {
                 self.pending_tray_commands.push(LiveTrayCommand::Activate {
@@ -255,6 +270,9 @@ impl ShellGuiState {
         screen_anchor: (f32, f32),
         popup_rect: Rect,
     ) {
+        if self.locked {
+            return;
+        }
         match action {
             WidgetAction::Ipc { verb, args } => {
                 self.last_bar_exec_anchor = None;
@@ -278,6 +296,9 @@ impl ShellGuiState {
                     };
                     let entries = taskbar_context_menu_entries(&snap, &args, pinned);
                     if !entries.is_empty() {
+                        if self.active_tray_menu.is_some() {
+                            self.close_tray_menu();
+                        }
                         if self.panel_manager.active().is_some() {
                             self.close_active_panel_with_cleanup();
                         }
@@ -316,12 +337,14 @@ impl ShellGuiState {
                             (p, (!r.is_empty()).then_some(r))
                         },
                     );
+                    let prev_panel = self.panel_manager.active().cloned();
                     self.open_or_toggle_panel(
                         verb == "panel-toggle",
                         panel,
                         page,
                         Some(screen_anchor),
                     );
+                    self.cleanup_departing_panel_state(prev_panel.as_ref());
                     self.mark_panel_dirty();
                     return;
                 }
@@ -342,7 +365,9 @@ impl ShellGuiState {
                     let page = (matches!(verb.as_str(), "launcher" | "launcher-open")
                         && !args.is_empty())
                     .then_some(args.as_str());
+                    let prev_panel = self.panel_manager.active().cloned();
                     self.open_or_toggle_panel(toggle, target, page, Some(screen_anchor));
+                    self.cleanup_departing_panel_state(prev_panel.as_ref());
                     self.mark_panel_dirty();
                     return;
                 }
@@ -441,6 +466,13 @@ impl ShellGuiState {
         event: BarEvent,
         clicked_rect: Option<Rect>,
     ) {
+        if self.locked {
+            return;
+        }
+        let prev_menu_id = self
+            .active_tray_menu
+            .as_ref()
+            .map(|menu| menu.item_id.clone());
         if !matches!(
             event,
             BarEvent::TrayContextMenu { .. } | BarEvent::ScreenshotMenu { .. }
@@ -580,11 +612,13 @@ impl ShellGuiState {
             }
             BarEvent::TrayActivate(id) => {
                 self.last_bar_exec_anchor = None;
-                self.close_tray_menu();
                 let local_cx = clicked_rect.map_or(0.0, |r| r.x + r.width * 0.5);
                 let local_cy = clicked_rect.map_or(0.0, |r| r.y + r.height * 0.5);
                 let (ax, ay) = adjust_bar_anchor(local_cx, local_cy);
                 if id == "__tray_drawer__" {
+                    if prev_menu_id.as_deref() == Some("__tray_drawer__") {
+                        return;
+                    }
                     let items: Vec<TrayMenuItem> = self
                         .tray_drawer_items()
                         .into_iter()
@@ -603,6 +637,9 @@ impl ShellGuiState {
                         })
                         .collect();
                     if !items.is_empty() {
+                        if self.panel_manager.active().is_some() {
+                            self.close_active_panel_with_cleanup();
+                        }
                         let output = output_name
                             .filter(|n| !n.is_empty())
                             .map(str::to_owned)
@@ -633,13 +670,58 @@ impl ShellGuiState {
             }
             BarEvent::TrayContextMenu { id, x, y } => {
                 self.last_bar_exec_anchor = None;
-                if self
-                    .active_tray_menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.item_id == id)
-                {
+                if prev_menu_id.as_deref() == Some(id.as_str()) {
                     self.close_tray_menu();
+                } else if id == "__tray_drawer__" {
+                    if self.active_tray_menu.is_some() {
+                        self.close_tray_menu();
+                    }
+                    let items: Vec<TrayMenuItem> = self
+                        .tray_drawer_items()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            let icon = (!item.icon_name.is_empty()).then_some(item.icon_name);
+                            TrayMenuItem::toggle_entry(
+                                (i + 1) as i32,
+                                item.title,
+                                true,
+                                MenuToggleKind::None,
+                                MenuToggleState::Off,
+                                icon,
+                                Vec::new(),
+                            )
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        if self.panel_manager.active().is_some() {
+                            self.close_active_panel_with_cleanup();
+                        }
+                        let (ax, ay) = adjust_bar_anchor(x, y);
+                        let rect = popup_anchor_rect(x, y);
+                        let output = output_name
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| self.tooltip_output.clone())
+                            .or_else(|| self.focused_output.clone())
+                            .or_else(|| Some(self.default_output_name()));
+                        self.active_tray_menu = Some(ActiveTrayMenu {
+                            item_id: "__tray_drawer__".to_owned(),
+                            menu_path: String::new(),
+                            anchor_x: ax.round() as i32,
+                            anchor_y: ay.round() as i32,
+                            local_anchor_rect: Some(rect),
+                            output,
+                            serial: self.last_input_serial.take(),
+                            from_dock: false,
+                            view: TrayMenuView { items },
+                        });
+                        self.mark_tray_dirty();
+                    }
                 } else {
+                    if self.active_tray_menu.is_some() {
+                        self.close_tray_menu();
+                    }
                     if self.panel_manager.active().is_some() {
                         self.close_active_panel_with_cleanup();
                     }
@@ -662,6 +744,13 @@ impl ShellGuiState {
             BarEvent::ScreenshotMenu { x, y } => {
                 use kaze_shell_bar::tray_menu::TrayMenuItem;
                 self.last_bar_exec_anchor = None;
+                if prev_menu_id.as_deref() == Some("__screenshot__") {
+                    self.close_tray_menu();
+                    return;
+                }
+                if self.active_tray_menu.is_some() {
+                    self.close_tray_menu();
+                }
                 if self.panel_manager.active().is_some() {
                     self.close_active_panel_with_cleanup();
                 }
@@ -717,5 +806,379 @@ impl ShellGuiState {
                 self.mark_tray_dirty();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cycle5c_tests {
+    use super::*;
+    use kaze_config::config_types::{BarConfig, WidgetConfig};
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+    use kaze_shell_bar::dock::{DockContextMenuEntry, DockMenuEntryId};
+    use kaze_system::desktop_entry::DesktopAction;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn dock_desktop_action_uses_argv_launch_without_shell_injection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let probe = dir.path().join("probe.sh");
+        let argv_out = dir.path().join("argv.txt");
+        let pwned = dir.path().join("pwned");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            argv_out.display()
+        );
+        fs::write(&probe, script).expect("write probe");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+
+        let mut state = ShellGuiState::new();
+        state.desktop_entries = vec![DesktopEntry {
+            id: "org.example.safe".to_owned(),
+            name: "Safe".to_owned(),
+            exec: "true".to_owned(),
+            path: dir.path().join("safe.desktop"),
+            actions: vec![DesktopAction {
+                id: "inject".to_owned(),
+                name: "Inject".to_owned(),
+                exec: format!("{} $(touch {}) %U", probe.display(), pwned.display()),
+                icon: String::new(),
+                name_lower: "inject".to_owned(),
+                exec_lower: String::new(),
+            }],
+            ..DesktopEntry::default()
+        }];
+        state.dock_context_menu = Some((
+            "org.example.safe".to_owned(),
+            vec![DockContextMenuEntry {
+                id: DockMenuEntryId::DesktopAction(0),
+                label: "Inject".to_owned(),
+                icon: None,
+                enabled: true,
+            }],
+        ));
+        let active_menu = ActiveTrayMenu {
+            item_id: "__dock_menu__:org.example.safe".to_owned(),
+            menu_path: String::new(),
+            anchor_x: 0,
+            anchor_y: 0,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: true,
+            view: TrayMenuView { items: Vec::new() },
+        };
+        state.dispatch_tray_menu_item(&active_menu, 1);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !argv_out.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(argv_out.exists(), "desktop action should launch probe");
+        assert!(!pwned.exists(), "shell command substitution must not run");
+        let recorded = fs::read_to_string(&argv_out).expect("read argv");
+        assert!(recorded.contains("$(touch"));
+        assert!(!recorded.contains("%U"));
+    }
+
+    #[test]
+    fn dispatch_tray_menu_item_rejects_non_positive_and_min_i32_ids() {
+        let mut state = ShellGuiState::new();
+        state.tray_meta = vec![LiveTrayItem {
+            id: "app-1".to_owned(),
+            title: "App 1".to_owned(),
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            tooltip: String::new(),
+            has_menu: true,
+            item_is_menu: false,
+            attention: false,
+            icon_rgba: None,
+            attention_icon_rgba: None,
+            overlay_icon_rgba: None,
+        }];
+        let mut tray_cfg = WidgetConfig::default();
+        tray_cfg
+            .settings
+            .insert("drawer".to_owned(), WidgetSettingValue::Bool(true));
+        state
+            .settings
+            .config
+            .widgets
+            .insert("tray".to_owned(), tray_cfg);
+
+        let drawer_menu = ActiveTrayMenu {
+            item_id: "__tray_drawer__".to_owned(),
+            menu_path: String::new(),
+            anchor_x: 10,
+            anchor_y: 10,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView { items: Vec::new() },
+        };
+        for bad_id in [0, -1, i32::MIN] {
+            state.dispatch_tray_menu_item(&drawer_menu, bad_id);
+        }
+        assert!(state.pending_tray_commands.is_empty());
+
+        state.dock_context_menu = Some((
+            "app:foot".to_owned(),
+            vec![DockContextMenuEntry {
+                id: DockMenuEntryId::CloseWindow("w1".to_owned()),
+                label: "Close".to_owned(),
+                icon: None,
+                enabled: true,
+            }],
+        ));
+        let dock_menu = ActiveTrayMenu {
+            item_id: "__dock_menu__:app:foot".to_owned(),
+            menu_path: String::new(),
+            anchor_x: 0,
+            anchor_y: 0,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: true,
+            view: TrayMenuView { items: Vec::new() },
+        };
+        for bad_id in [0, -1, i32::MIN] {
+            state.dispatch_tray_menu_item(&dock_menu, bad_id);
+        }
+        assert!(state.pending_close_window.is_none());
+        assert!(state.dock_context_menu.is_some());
+    }
+
+    #[test]
+    fn tray_drawer_screenshot_and_context_menu_toggle_mutual_exclusion_and_close_menu() {
+        let mut state = ShellGuiState::new();
+        let bar_cfg = BarConfig::default();
+        state.tray_meta = vec![LiveTrayItem {
+            id: "drawer-app".to_owned(),
+            title: "Drawer App".to_owned(),
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            tooltip: String::new(),
+            has_menu: true,
+            item_is_menu: false,
+            attention: false,
+            icon_rgba: None,
+            attention_icon_rgba: None,
+            overlay_icon_rgba: None,
+        }];
+        let mut tray_cfg = WidgetConfig::default();
+        tray_cfg
+            .settings
+            .insert("drawer".to_owned(), WidgetSettingValue::Bool(true));
+        state
+            .settings
+            .config
+            .widgets
+            .insert("tray".to_owned(), tray_cfg);
+
+        assert!(state.handle_action("panel-open launcher").is_ok());
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::TrayActivate("__tray_drawer__".to_owned()),
+            None,
+        );
+        assert!(state.panel_manager.active().is_none());
+        assert_eq!(
+            state.active_tray_menu.as_ref().map(|m| m.item_id.as_str()),
+            Some("__tray_drawer__")
+        );
+
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::TrayActivate("__tray_drawer__".to_owned()),
+            None,
+        );
+        assert!(state.active_tray_menu.is_none());
+
+        state.active_tray_menu = Some(ActiveTrayMenu {
+            item_id: ":1.50/ItemA".to_owned(),
+            menu_path: "/MenuA".to_owned(),
+            anchor_x: 10,
+            anchor_y: 10,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView { items: Vec::new() },
+        });
+        state.pending_tray_commands.clear();
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::TrayContextMenu {
+                id: ":1.60/ItemB".to_owned(),
+                x: 20.0,
+                y: 20.0,
+            },
+            None,
+        );
+        assert!(matches!(
+            state.pending_tray_commands.first(),
+            Some(LiveTrayCommand::CloseMenu { item_id, .. }) if item_id == ":1.50/ItemA"
+        ));
+        assert!(matches!(
+            state.pending_tray_commands.get(1),
+            Some(LiveTrayCommand::OpenMenu { id, .. }) if id == ":1.60/ItemB"
+        ));
+
+        state.active_tray_menu = Some(ActiveTrayMenu {
+            item_id: ":1.60/ItemB".to_owned(),
+            menu_path: "/MenuB".to_owned(),
+            anchor_x: 10,
+            anchor_y: 10,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView { items: Vec::new() },
+        });
+        state.pending_tray_commands.clear();
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::ScreenshotMenu { x: 30.0, y: 10.0 },
+            None,
+        );
+        assert!(matches!(
+            state.pending_tray_commands.first(),
+            Some(LiveTrayCommand::CloseMenu { item_id, .. }) if item_id == ":1.60/ItemB"
+        ));
+        assert_eq!(
+            state.active_tray_menu.as_ref().map(|m| m.item_id.as_str()),
+            Some("__screenshot__")
+        );
+
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::ScreenshotMenu { x: 30.0, y: 10.0 },
+            None,
+        );
+        assert!(state.active_tray_menu.is_none());
+
+        state.active_tray_menu = Some(ActiveTrayMenu {
+            item_id: ":1.70/ItemC".to_owned(),
+            menu_path: "/MenuC".to_owned(),
+            anchor_x: 10,
+            anchor_y: 10,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView { items: Vec::new() },
+        });
+        state.pending_tray_commands.clear();
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::TrayContextMenu {
+                id: "__tray_drawer__".to_owned(),
+                x: 24.0,
+                y: 12.0,
+            },
+            None,
+        );
+        assert!(matches!(
+            state.pending_tray_commands.as_slice(),
+            [LiveTrayCommand::CloseMenu { item_id, .. }] if item_id == ":1.70/ItemC"
+        ));
+        assert_eq!(
+            state.active_tray_menu.as_ref().map(|m| m.item_id.as_str()),
+            Some("__tray_drawer__")
+        );
+
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::TrayContextMenu {
+                id: "__tray_drawer__".to_owned(),
+                x: 24.0,
+                y: 12.0,
+            },
+            None,
+        );
+        assert!(state.active_tray_menu.is_none());
+    }
+
+    #[test]
+    fn bar_widget_panel_switch_cleans_departing_settings_and_wallpaper_state() {
+        let mut state = ShellGuiState::new();
+        let bar_cfg = BarConfig::default();
+        assert!(state.handle_action("settings-open").is_ok());
+        state.settings_scrollbar_drag.active_id = Some("settings-scrollbar".to_owned());
+        state.settings_menu_open = true;
+        state.settings_text_input = Some(("theme.mode".to_owned(), TextInput::new("dark")));
+
+        state.apply_bar_widget_action(
+            &bar_cfg,
+            None,
+            "launcher",
+            WidgetAction::Ipc {
+                verb: "panel-open".to_owned(),
+                args: "launcher".to_owned(),
+            },
+            (12.0, 12.0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+        );
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+        assert!(state.settings_scrollbar_drag.active_id.is_none());
+        assert!(!state.settings_menu_open);
+        assert!(state.settings_text_input.is_none());
+    }
+
+    #[test]
+    fn bar_and_tray_dispatch_helpers_noop_while_locked() {
+        let mut state = ShellGuiState::new();
+        let bar_cfg = BarConfig::default();
+        assert!(state.begin_lock(false));
+
+        state.apply_bar_event_for(&bar_cfg, None, BarEvent::SwitchWorkspace(3), None);
+        assert!(state.pending_workspace_switch.is_none());
+
+        state.apply_bar_widget_action(
+            &bar_cfg,
+            None,
+            "launcher",
+            WidgetAction::Ipc {
+                verb: "panel-open".to_owned(),
+                args: "launcher".to_owned(),
+            },
+            (10.0, 10.0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+        );
+        assert!(state.panel_manager.active().is_none());
+
+        let screenshot_menu = ActiveTrayMenu {
+            item_id: "__screenshot__".to_owned(),
+            menu_path: String::new(),
+            anchor_x: 0,
+            anchor_y: 0,
+            local_anchor_rect: None,
+            output: None,
+            serial: None,
+            from_dock: false,
+            view: TrayMenuView { items: Vec::new() },
+        };
+        state.dispatch_tray_menu_item(&screenshot_menu, 2);
+        assert!(state.pending_screenshot.is_none());
     }
 }

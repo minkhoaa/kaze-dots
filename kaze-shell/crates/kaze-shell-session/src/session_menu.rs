@@ -122,6 +122,7 @@ pub fn resolve_session_action_rows(
                     "lock"
                         | "logout"
                         | "suspend"
+                        | "hibernate"
                         | "lock_and_suspend"
                         | "reboot"
                         | "reboot_uefi"
@@ -135,7 +136,10 @@ pub fn resolve_session_action_rows(
                 continue;
             }
             for key in ["label", "glyph"] {
-                if row.get(key).is_some_and(|value| !value.is_string()) {
+                if row
+                    .get(key)
+                    .is_some_and(|value| !value.is_null() && !value.is_string())
+                {
                     return Err(format!("{key} must be string"));
                 }
             }
@@ -261,6 +265,8 @@ impl SessionMenu {
             self.pending_confirm = Some(action);
             None
         } else {
+            self.confirming = false;
+            self.pending_confirm = None;
             Some(action)
         }
     }
@@ -540,5 +546,61 @@ mod tests {
             bounds,
         );
         assert_eq!(action, Some(SessionAction::Logout));
+    }
+
+    #[test]
+    fn non_confirmed_activation_clears_armed_confirmation_and_rows_preserve_hibernate_and_null() {
+        let mut menu = SessionMenu {
+            require_confirmation: true,
+            ..SessionMenu::default()
+        };
+        assert_eq!(menu.key("r"), None);
+        assert!(menu.confirming());
+        assert_eq!(menu.pending_confirm, Some(SessionAction::Reboot));
+
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 900.0,
+            height: 600.0,
+        };
+        let (_, cards) = card_rects(bounds);
+        let lock_pt = Point {
+            x: cards[0].x + 2.0,
+            y: cards[0].y + 2.0,
+        };
+        assert_eq!(
+            menu.handle_pointer(
+                InputEvent::Press {
+                    position: lock_pt,
+                    button: 1,
+                },
+                bounds,
+            ),
+            None
+        );
+        assert_eq!(
+            menu.handle_pointer(
+                InputEvent::Release {
+                    position: lock_pt,
+                    button: 1,
+                },
+                bounds,
+            ),
+            Some(SessionAction::Lock)
+        );
+        assert!(!menu.confirming());
+        assert_eq!(menu.pending_confirm, None);
+        assert_eq!(menu.key("Enter"), Some(SessionAction::Lock));
+
+        let rows = vec![
+            json!({ "action": "hibernate", "enabled": true }),
+            json!({ "action": "reboot", "enabled": true, "label": Value::Null, "glyph": Value::Null }),
+        ];
+        let resolved = resolve_session_action_rows(&rows, &[]).expect("resolved rows");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0]["action"], "hibernate");
+        let second = resolve_session_action_rows(&resolved, &[]).expect("idempotent rows");
+        assert_eq!(second, resolved);
     }
 }

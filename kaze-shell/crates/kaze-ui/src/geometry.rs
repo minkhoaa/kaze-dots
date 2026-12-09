@@ -52,11 +52,22 @@ pub struct Constraints {
     pub max: Size,
 }
 
+fn constrain_axis(value: f32, min: f32, max: f32) -> f32 {
+    let lo = if min.is_finite() { min.max(0.0) } else { 0.0 };
+    let hi = if max.is_nan() {
+        f32::INFINITY
+    } else {
+        max.max(lo)
+    };
+    let v = if value.is_nan() { lo } else { value };
+    v.min(hi).max(lo)
+}
+
 impl Constraints {
     pub fn constrain(self, size: Size) -> Size {
         Size {
-            width: size.width.clamp(self.min.width, self.max.width),
-            height: size.height.clamp(self.min.height, self.max.height),
+            width: constrain_axis(size.width, self.min.width, self.max.width),
+            height: constrain_axis(size.height, self.min.height, self.max.height),
         }
     }
 }

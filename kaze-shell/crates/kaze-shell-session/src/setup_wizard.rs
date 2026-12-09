@@ -153,10 +153,12 @@ impl SetupWizard {
                 while !self.completed {
                     self.next();
                 }
+                self.file_dialog.open = false;
                 self.open = false;
                 SetupWizardAction::Finish
             }
             "cancel" | "close" => {
+                self.file_dialog.open = false;
                 self.open = false;
                 SetupWizardAction::Cancel
             }
@@ -224,5 +226,28 @@ mod tests {
         );
         assert_eq!(wizard.color_scheme, chosen);
         assert!(!wizard.use_wallpaper_colors);
+    }
+
+    #[test]
+    fn cancel_and_apply_close_child_file_dialog() {
+        let mut wizard = SetupWizard::default();
+        assert_eq!(
+            wizard.handle_hit("browse"),
+            SetupWizardAction::OpenFileDialog
+        );
+        assert!(wizard.file_dialog.open);
+        assert_eq!(wizard.handle_hit("cancel"), SetupWizardAction::Cancel);
+        assert!(!wizard.open);
+        assert!(!wizard.file_dialog.open);
+
+        let mut wizard2 = SetupWizard::default();
+        assert_eq!(
+            wizard2.handle_hit("browse"),
+            SetupWizardAction::OpenFileDialog
+        );
+        assert!(wizard2.file_dialog.open);
+        assert_eq!(wizard2.handle_hit("apply"), SetupWizardAction::Finish);
+        assert!(!wizard2.open);
+        assert!(!wizard2.file_dialog.open);
     }
 }

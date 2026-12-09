@@ -149,6 +149,7 @@ impl ControlCenter {
     pub fn select_tab(&mut self, tab: ControlCenterTab) {
         self.active_tab = tab;
         self.focused_hit = None;
+        self.dragging_slider = None;
     }
 
     pub fn is_roving_target(id: &str) -> bool {
@@ -184,7 +185,7 @@ impl ControlCenter {
         overdrive: bool,
     ) -> ControlCenterAction {
         let max = if overdrive { 1.5 } else { 1.0 };
-        self.volume = value.clamp(0.0, max);
+        self.volume = clamp_finite(value, 0.0, max);
         ControlCenterAction::Volume(self.volume)
     }
 
@@ -202,12 +203,12 @@ impl ControlCenter {
     }
 
     pub fn set_volume(&mut self, value: f32) -> ControlCenterAction {
-        self.volume = value.clamp(0.0, 1.0);
+        self.volume = clamp_finite(value, 0.0, 1.0);
         ControlCenterAction::Volume(self.volume)
     }
 
     pub fn set_brightness(&mut self, value: f32) -> ControlCenterAction {
-        self.brightness = value.clamp(0.0, 1.0);
+        self.brightness = clamp_finite(value, 0.0, 1.0);
         ControlCenterAction::Brightness(self.brightness)
     }
 
@@ -250,16 +251,37 @@ impl ControlCenter {
             InputEvent::Release { position, button } if button == 1 || button == 0x110 => {
                 (position.x, position.y, false, true)
             }
+            InputEvent::Leave => {
+                self.dragging_slider = None;
+                return None;
+            }
             _ => return None,
         };
         if released {
             let slider = self.dragging_slider.take();
+            if !x.is_finite() || !bounds.x.is_finite() || !bounds.width.is_finite() {
+                return None;
+            }
             return slider.map(|name| self.slider_value(name, x, bounds));
         }
         if let Some(slider) = self.dragging_slider {
+            if !x.is_finite() || !bounds.x.is_finite() || !bounds.width.is_finite() {
+                return None;
+            }
             return Some(self.slider_value(slider, x, bounds));
         }
         if !pressed {
+            return None;
+        }
+        if !(bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && x >= bounds.x
+            && x < bounds.x + bounds.width
+            && y >= bounds.y
+            && y < bounds.y + bounds.height)
+        {
             return None;
         }
         if y >= bounds.y + 7.0 && y < bounds.y + 35.0 {
@@ -285,9 +307,10 @@ impl ControlCenter {
                 ControlCenterTab::Weather,
                 ControlCenterTab::ScreenTime,
             ];
-            let idx = ((x - bounds.x) / (bounds.width / 12.0).max(1.0)) as usize;
+            let idx =
+                (((x - bounds.x) / (bounds.width / 12.0).max(1.0)) as usize).min(labels.len() - 1);
             if let Some(tab) = labels.get(idx).copied() {
-                self.active_tab = tab;
+                self.select_tab(tab);
                 return Some(ControlCenterAction::SwitchTab(tab));
             }
             return None;
@@ -297,7 +320,7 @@ impl ControlCenter {
             && (80.0..104.0).contains(&local_y)
             && x < bounds.x + 88.0
         {
-            self.active_tab = ControlCenterTab::Home;
+            self.select_tab(ControlCenterTab::Home);
             return Some(ControlCenterAction::SwitchTab(ControlCenterTab::Home));
         }
         match self.active_tab {
@@ -401,7 +424,11 @@ impl ControlCenter {
     }
 
     fn slider_value(&mut self, slider: &'static str, x: f32, bounds: Rect) -> ControlCenterAction {
-        let value = ((x - bounds.x - 46.0) / (bounds.width - 92.0).max(1.0)).clamp(0.0, 1.0);
+        let value = clamp_finite(
+            (x - bounds.x - 46.0) / (bounds.width - 92.0).max(1.0),
+            0.0,
+            1.0,
+        );
         match slider {
             "volume" => self.set_volume(value),
             "mic" => {
@@ -898,7 +925,16 @@ fn button(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, label: &str, id: &str
     );
 }
 
+fn clamp_finite(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        min
+    }
+}
+
 fn draw_slider(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, id: &str, value: f32, p: Palette) {
+    let clamped = clamp_finite(value, 0.0, 1.0);
     let rect = Rect {
         x: bounds.x + 10.0,
         y: bounds.y + y,
@@ -931,7 +967,7 @@ fn draw_slider(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, id: &str, value:
     d.push_pill(track, 2.0, Palette::with_alpha(p.on_surface, 0.12), None);
     d.push_pill(
         Rect {
-            width: track.width * value.clamp(0.0, 1.0),
+            width: track.width * clamped,
             ..track
         },
         2.0,
@@ -940,7 +976,7 @@ fn draw_slider(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, id: &str, value:
     );
     d.push_pill(
         Rect {
-            x: track.x + track.width * value.clamp(0.0, 1.0) - 6.0,
+            x: track.x + track.width * clamped - 6.0,
             y: track.y - 4.0,
             width: 12.0,
             height: 12.0,
@@ -953,20 +989,15 @@ fn draw_slider(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, id: &str, value:
         d,
         rect.x + rect.width - 38.0,
         centered(rect.y, rect.height, 11.0),
-        &format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0),
+        &format!("{:.0}%", clamped * 100.0),
         p.on_surface,
         11.0,
     );
 }
 
 fn draw_stat(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, label: &str, value: f32, p: Palette) {
-    section(
-        d,
-        bounds,
-        y,
-        &format!("{} {:.0}%", label, value.clamp(0.0, 100.0)),
-        p,
-    );
+    let clamped = clamp_finite(value, 0.0, 100.0);
+    section(d, bounds, y, &format!("{label} {clamped:.0}%"), p);
     let rect = Rect {
         x: bounds.x + 18.0,
         y: bounds.y + y + 34.0,
@@ -976,7 +1007,7 @@ fn draw_stat(d: &mut kaze_ui::DrawList, bounds: Rect, y: f32, label: &str, value
     d.push_pill(rect, 4.0, p.surface_container_high, None);
     d.push_pill(
         Rect {
-            width: rect.width * (value / 100.0).clamp(0.0, 1.0),
+            width: rect.width * clamp_finite(clamped / 100.0, 0.0, 1.0),
             ..rect
         },
         4.0,
@@ -1143,5 +1174,88 @@ mod tests {
         assert_eq!(second.as_deref(), Some("toggle:1"));
         let wrapped = ControlCenter::roving_focus_step(&hits, first.as_deref(), false);
         assert_eq!(wrapped.as_deref(), Some("toggle:1"));
+    }
+
+    #[test]
+    fn leave_cancels_drag_nan_and_oob_are_sanitized() {
+        let mut center = ControlCenter::default();
+        let b = bounds();
+        assert!(matches!(
+            center.click(190.0, 280.0, b),
+            Some(ControlCenterAction::Volume(_))
+        ));
+        assert_eq!(center.dragging_slider, Some("volume"));
+        let before = center.volume;
+        assert_eq!(
+            center.handle_pointer(
+                InputEvent::Move(Point {
+                    x: f32::NAN,
+                    y: 280.0,
+                }),
+                b,
+            ),
+            None
+        );
+        assert_eq!(center.volume, before);
+        assert_eq!(
+            center.handle_pointer(
+                InputEvent::Move(Point { x: 100.0, y: 280.0 }),
+                Rect { x: f32::NAN, ..b },
+            ),
+            None
+        );
+        assert_eq!(center.volume, before);
+
+        assert_eq!(center.handle_pointer(InputEvent::Leave, b), None);
+        assert_eq!(center.dragging_slider, None);
+        assert_eq!(
+            center.handle_pointer(InputEvent::Move(Point { x: 100.0, y: 280.0 }), b),
+            None
+        );
+
+        assert_eq!(center.click(-20.0, 55.0, b), None);
+        assert_eq!(center.click(b.width + 10.0, 55.0, b), None);
+        assert_eq!(center.click(50.0, b.height + 10.0, b), None);
+        assert_eq!(
+            center.click(
+                50.0,
+                55.0,
+                Rect {
+                    width: f32::INFINITY,
+                    ..b
+                },
+            ),
+            None
+        );
+
+        center.focused_hit = Some("toggle:0".into());
+        assert_eq!(
+            center.click(b.width - 0.001, 55.0, b),
+            Some(ControlCenterAction::SwitchTab(ControlCenterTab::ScreenTime))
+        );
+        assert_eq!(center.focused_hit, None);
+
+        assert_eq!(
+            center.set_volume(f32::NAN),
+            ControlCenterAction::Volume(0.0)
+        );
+        assert_eq!(
+            center.set_volume_with_overdrive(f32::NAN, true),
+            ControlCenterAction::Volume(0.0)
+        );
+        assert_eq!(
+            center.set_brightness(f32::NAN),
+            ControlCenterAction::Brightness(0.0)
+        );
+        center.volume = f32::NAN;
+        center.brightness = f32::NAN;
+        center.cpu_percent = f32::NAN;
+        center.ram_percent = f32::INFINITY;
+        center.active_tab = ControlCenterTab::Home;
+        let (_, home_draw) = center.render(&kaze_ui::style::ThemeStyle::dark_default(), b);
+        assert!(!format!("{home_draw:?}").contains("NaN"));
+        center.active_tab = ControlCenterTab::System;
+        let (_, sys_draw) = center.render(&kaze_ui::style::ThemeStyle::dark_default(), b);
+        assert!(!format!("{sys_draw:?}").contains("NaN"));
     }
 }

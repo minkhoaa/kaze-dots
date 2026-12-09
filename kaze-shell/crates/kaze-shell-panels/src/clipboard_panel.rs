@@ -85,16 +85,23 @@ impl ClipboardPanel {
     pub fn navigate(&mut self, key: &str) -> Option<ClipboardAction> {
         let indices = self.filtered_indices();
         match key {
-            "ArrowDown" | "Down" if !indices.is_empty() => {
-                self.selected = (self.selected + 1).min(indices.len() - 1);
-                Some(ClipboardAction::Select(indices[self.selected]))
+            "ArrowDown" | "Down" => {
+                if indices.is_empty() {
+                    self.selected = 0;
+                    None
+                } else {
+                    self.selected = self.selected.saturating_add(1).min(indices.len() - 1);
+                    Some(ClipboardAction::Select(indices[self.selected]))
+                }
             }
             "ArrowUp" | "Up" => {
-                self.selected = self.selected.saturating_sub(1);
-                indices
-                    .get(self.selected)
-                    .copied()
-                    .map(ClipboardAction::Select)
+                if indices.is_empty() {
+                    self.selected = 0;
+                    None
+                } else {
+                    self.selected = self.selected.min(indices.len() - 1).saturating_sub(1);
+                    Some(ClipboardAction::Select(indices[self.selected]))
+                }
             }
             "Enter" if !indices.is_empty() => indices
                 .get(self.selected)
@@ -268,13 +275,20 @@ impl ClipboardPanel {
                 "BackSpace" | "Backspace" => None,
                 "ArrowDown" | "Down" => {
                     let indices = self.filtered_indices();
-                    if !indices.is_empty() {
-                        self.selected = (self.selected + 1).min(indices.len() - 1);
+                    if indices.is_empty() {
+                        self.selected = 0;
+                    } else {
+                        self.selected = self.selected.saturating_add(1).min(indices.len() - 1);
                     }
                     None
                 }
                 "ArrowUp" | "Up" => {
-                    self.selected = self.selected.saturating_sub(1);
+                    let indices = self.filtered_indices();
+                    if indices.is_empty() {
+                        self.selected = 0;
+                    } else {
+                        self.selected = self.selected.min(indices.len() - 1).saturating_sub(1);
+                    }
                     None
                 }
                 "Enter" | "Return" | "KP_Enter" => self.navigate("Enter"),
@@ -302,7 +316,11 @@ impl ClipboardPanel {
             }
             InputEvent::Leave => None,
             InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
-                if position.y < 40.0 && position.x >= 300.0 {
+                if position.y >= 0.0
+                    && position.y < 40.0
+                    && position.x.is_finite()
+                    && position.x >= 300.0
+                {
                     return Some(self.clear());
                 }
                 let index = self.hit_entry(position)?;
@@ -315,6 +333,9 @@ impl ClipboardPanel {
                 if position.x >= 0.0 && row_y >= 0.0 {
                     if position.x >= 370.0 {
                         self.entries.remove(index);
+                        self.selected = self
+                            .selected
+                            .min(self.filtered_indices().len().saturating_sub(1));
                         return Some(ClipboardAction::Delete(index));
                     }
                     if position.x >= 300.0 {
@@ -330,7 +351,7 @@ impl ClipboardPanel {
         }
     }
     fn hit_entry(&self, point: Point) -> Option<usize> {
-        if point.y < 48.0 {
+        if !point.x.is_finite() || !point.y.is_finite() || point.x < 0.0 || point.y < 48.0 {
             return None;
         }
         let row = ((point.y - 48.0) / 48.0).floor() as usize;
@@ -472,5 +493,80 @@ mod tests {
             100,
         );
         assert_eq!(ed.display_query(), "hi");
+    }
+
+    #[test]
+    fn pointer_delete_clamps_selected_and_rejects_nan_or_negative_coords() {
+        let mut p = panel();
+        assert_eq!(
+            p.handle_input(InputEvent::Press {
+                position: Point { x: 380.0, y: -5.0 },
+                button: 1,
+            }),
+            None
+        );
+        assert_eq!(
+            p.handle_input(InputEvent::Press {
+                position: Point { x: -50.0, y: 60.0 },
+                button: 1,
+            }),
+            None
+        );
+        assert_eq!(
+            p.handle_input(InputEvent::Press {
+                position: Point {
+                    x: 10.0,
+                    y: f32::NAN,
+                },
+                button: 1,
+            }),
+            None
+        );
+        assert_eq!(
+            p.handle_input(InputEvent::Press {
+                position: Point { x: 380.0, y: 100.0 },
+                button: 1,
+            }),
+            Some(ClipboardAction::Delete(1))
+        );
+        assert_eq!(p.selected, 0);
+
+        p.selected = usize::MAX;
+        assert_eq!(p.navigate("ArrowDown"), Some(ClipboardAction::Select(0)));
+        p.selected = usize::MAX;
+        assert_eq!(p.navigate("ArrowUp"), Some(ClipboardAction::Select(0)));
+
+        p.selected = usize::MAX;
+        assert_eq!(
+            p.handle_input(InputEvent::KeyPress {
+                key: "ArrowDown".into(),
+                modifiers: Default::default(),
+            }),
+            None
+        );
+        assert_eq!(p.selected, 0);
+        p.selected = usize::MAX;
+        assert_eq!(
+            p.handle_input(InputEvent::KeyPress {
+                key: "ArrowUp".into(),
+                modifiers: Default::default(),
+            }),
+            None
+        );
+        assert_eq!(p.selected, 0);
+
+        p.entries.clear();
+        p.selected = 5;
+        assert_eq!(p.navigate("ArrowDown"), None);
+        assert_eq!(p.selected, 0);
+        p.selected = 5;
+        assert_eq!(
+            p.handle_input(InputEvent::KeyPress {
+                key: "ArrowDown".into(),
+                modifiers: Default::default(),
+            }),
+            None
+        );
+        assert_eq!(p.selected, 0);
     }
 }

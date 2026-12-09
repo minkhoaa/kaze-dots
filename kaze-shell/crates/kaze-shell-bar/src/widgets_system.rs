@@ -204,6 +204,57 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
     out
 }
 
+fn strftime_needs_seconds(format: &str) -> bool {
+    let mut chars = format.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'n') {
+            chars.next();
+            continue;
+        }
+        if ch == '%' {
+            if chars.peek() == Some(&'-') {
+                chars.next();
+            }
+            if let Some(spec) = chars.next() {
+                if matches!(spec, 'S' | 'T') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn clock_format_needs_seconds(format: &str) -> bool {
+    if !format.contains('{') {
+        return strftime_needs_seconds(format);
+    }
+    let mut rest = format;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix("{{") {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("}}") {
+            rest = tail;
+        } else if let Some(field) = rest.strip_prefix('{') {
+            if let Some((inner, after)) = field.split_once('}') {
+                if let Some((_, spec)) = inner.split_once(':') {
+                    if strftime_needs_seconds(spec) {
+                        return true;
+                    }
+                    rest = after;
+                    continue;
+                }
+            }
+            rest = field;
+        } else if let Some(ch) = rest.chars().next() {
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 fn format_net_rate_pair(rx_kbps: f32, tx_kbps: f32) -> String {
     let rx = rx_kbps.max(0.0);
     let tx = tx_kbps.max(0.0);
@@ -290,7 +341,11 @@ impl BarWidget for SystemWidget {
                         label: String::new(),
                         tooltip: String::new(),
                         kind: WidgetSubItemKind::ProgressBar {
-                            fraction: osd.value.clamp(0.0, 1.0),
+                            fraction: if osd.value.is_finite() {
+                                osd.value.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
                             muted: osd.muted,
                         },
                     });
@@ -353,10 +408,9 @@ impl BarWidget for SystemWidget {
                         (_, None) => base_tip,
                     };
                     v.wants_second_ticks = self.setting.show_seconds
-                        || self.setting.format.contains("%S")
-                        || self.setting.format.contains("%T")
-                        || self.setting.vertical_format.contains("%S")
-                        || self.setting.vertical_format.contains("%T");
+                        || (s.timer_active && !s.timer_paused)
+                        || clock_format_needs_seconds(&self.setting.format)
+                        || clock_format_needs_seconds(&self.setting.vertical_format);
                 }
             }
             "sysmon" => {
@@ -1057,5 +1111,65 @@ mod tests {
         let view = vclock.view(&busy_snap);
         assert_eq!(view.label.as_deref(), Some("09:09"));
         assert!(view.tooltip.contains("Deep Focus Session"));
+    }
+
+    #[test]
+    fn clock_wants_second_ticks_handles_escapes_braces_timers_and_nan_osd() {
+        use crate::widget::AbsorbedOsdSnapshot;
+
+        let snap = BarSnapshot::default();
+        for (fmt, expected) in [
+            ("%%S", false),
+            ("%%T", false),
+            ("%%%S", true),
+            ("%-S", true),
+            ("%-T", true),
+            ("{{:%S}}", false),
+            ("literal %S {:%H:%M}", false),
+            ("literal {:%H:%-S}", true),
+            ("{:%H:%M} {:%T}", true),
+        ] {
+            let clock = widget(
+                "clock",
+                Some(&config(&[(
+                    "format",
+                    WidgetSettingValue::String(fmt.into()),
+                )])),
+            );
+            assert_eq!(clock.view(&snap).wants_second_ticks, expected, "fmt={fmt}");
+        }
+
+        let plain_clock = widget("clock", None);
+        let running_timer = BarSnapshot {
+            timer_active: true,
+            timer_paused: false,
+            timer_remaining_secs: 45,
+            ..BarSnapshot::default()
+        };
+        assert!(plain_clock.view(&running_timer).wants_second_ticks);
+
+        let paused_timer = BarSnapshot {
+            timer_active: true,
+            timer_paused: true,
+            timer_remaining_secs: 45,
+            ..BarSnapshot::default()
+        };
+        assert!(!plain_clock.view(&paused_timer).wants_second_ticks);
+
+        let nan_osd = BarSnapshot {
+            absorbed_osd: Some(AbsorbedOsdSnapshot {
+                kind: "volume".into(),
+                icon: "volume".into(),
+                label: "Vol".into(),
+                value: f32::NAN,
+                muted: false,
+            }),
+            ..BarSnapshot::default()
+        };
+        let osd_view = plain_clock.view(&nan_osd);
+        assert!(matches!(
+            osd_view.sub_items.first().map(|item| &item.kind),
+            Some(WidgetSubItemKind::ProgressBar { fraction, .. }) if *fraction == 0.0
+        ));
     }
 }

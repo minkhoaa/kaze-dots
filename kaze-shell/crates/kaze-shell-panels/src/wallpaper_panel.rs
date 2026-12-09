@@ -147,6 +147,7 @@ impl WallpaperPanel {
             .selected
             .min(self.filtered_indices().len().saturating_sub(1));
         self.scroll_offset = 0;
+        self.hovered = None;
     }
 
     pub fn set_active(&mut self, path: &str) {
@@ -161,8 +162,8 @@ impl WallpaperPanel {
         let sel_row = self.selected / COLS;
         if sel_row < self.scroll_offset {
             self.scroll_offset = sel_row;
-        } else if sel_row >= self.scroll_offset + VISIBLE_ROWS {
-            self.scroll_offset = sel_row + 1 - VISIBLE_ROWS;
+        } else if sel_row >= self.scroll_offset.saturating_add(VISIBLE_ROWS) {
+            self.scroll_offset = sel_row.saturating_add(1).saturating_sub(VISIBLE_ROWS);
         }
     }
 
@@ -181,7 +182,12 @@ impl WallpaperPanel {
     }
 
     pub fn paint_styled(&mut self, style: &ThemeStyle, width: f32) -> DrawList {
-        self.last_width = width.max(120.0);
+        let width = if width.is_finite() {
+            width.max(120.0)
+        } else {
+            120.0
+        };
+        self.last_width = width;
         let mut draw = DrawList::default();
         let indices = self.filtered_indices();
         let card_width = ((width - 32.0) / 3.0).max(1.0);
@@ -238,7 +244,8 @@ impl WallpaperPanel {
                 height: 36.0,
             },
         );
-        for (visible, index) in indices.iter().skip(self.scroll_offset).enumerate() {
+        let start = self.scroll_offset.saturating_mul(3);
+        for (visible, index) in indices.iter().skip(start).enumerate() {
             let column = visible % 3;
             let row = visible / 3;
             let rect = Rect {
@@ -247,7 +254,7 @@ impl WallpaperPanel {
                 width: card_width - 8.0,
                 height: 100.0,
             };
-            let filtered_pos = self.scroll_offset + visible;
+            let filtered_pos = start.saturating_add(visible);
             if filtered_pos == self.selected || self.hovered == Some(*index) {
                 draw.push(DrawCommand::FillRect {
                     rect,
@@ -299,6 +306,7 @@ impl WallpaperPanel {
                 None
             }
             InputEvent::TextInput(TextEvent::DeleteSurrounding { before_bytes, .. }) => {
+                self.preedit.clear();
                 let mut start = self.query.len().saturating_sub(before_bytes);
                 while start > 0 && !self.query.is_char_boundary(start) {
                     start -= 1;
@@ -306,6 +314,7 @@ impl WallpaperPanel {
                 self.query.truncate(start);
                 self.selected = 0;
                 self.scroll_offset = 0;
+                self.hovered = None;
                 None
             }
             InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
@@ -313,45 +322,64 @@ impl WallpaperPanel {
                 self.query.push_str(&text);
                 self.selected = 0;
                 self.scroll_offset = 0;
+                self.hovered = None;
                 None
             }
             InputEvent::KeyPress { key, modifiers } => match key.as_str() {
                 "u" | "U" if modifiers.control => {
+                    self.preedit.clear();
                     self.query.clear();
                     self.selected = 0;
                     self.scroll_offset = 0;
+                    self.hovered = None;
                     None
                 }
                 "BackSpace" | "Backspace" => {
+                    self.preedit.clear();
                     self.query.pop();
                     self.selected = 0;
                     self.scroll_offset = 0;
+                    self.hovered = None;
                     None
                 }
                 "Escape" => Some(WallpaperPanelAction::Close),
                 "ArrowUp" | "Up" => {
-                    self.selected = self.selected.saturating_sub(5);
+                    let count = self.filtered_indices().len();
+                    if count == 0 {
+                        self.selected = 0;
+                    } else {
+                        self.selected = self.selected.min(count - 1).saturating_sub(5);
+                    }
                     self.sync_scroll_to_selection();
                     None
                 }
                 "ArrowDown" | "Down" => {
                     let count = self.filtered_indices().len();
                     if count > 0 {
-                        self.selected = (self.selected + 5).min(count - 1);
+                        self.selected = self.selected.saturating_add(5).min(count - 1);
                         self.sync_scroll_to_selection();
+                    } else {
+                        self.selected = 0;
                     }
                     None
                 }
                 "ArrowLeft" | "Left" => {
-                    self.selected = self.selected.saturating_sub(1);
+                    let count = self.filtered_indices().len();
+                    if count == 0 {
+                        self.selected = 0;
+                    } else {
+                        self.selected = self.selected.min(count - 1).saturating_sub(1);
+                    }
                     self.sync_scroll_to_selection();
                     None
                 }
                 "ArrowRight" | "Right" => {
                     let count = self.filtered_indices().len();
                     if count > 0 {
-                        self.selected = (self.selected + 1).min(count - 1);
+                        self.selected = self.selected.saturating_add(1).min(count - 1);
                         self.sync_scroll_to_selection();
+                    } else {
+                        self.selected = 0;
                     }
                     None
                 }
@@ -371,10 +399,18 @@ impl WallpaperPanel {
                 None
             }
             InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
-                if position.y < 40.0 && position.x > 260.0 {
+                if position.y >= 0.0
+                    && position.y < 40.0
+                    && position.x >= (self.last_width - 140.0).max(0.0)
+                    && position.x < self.last_width
+                {
                     return Some(WallpaperPanelAction::Shuffle);
                 }
-                if position.y >= 44.0 && position.y < 80.0 && position.x < 120.0 {
+                if position.y >= 44.0
+                    && position.y < 80.0
+                    && position.x >= 0.0
+                    && position.x < 120.0
+                {
                     let current = match self.fill_mode.as_str() {
                         "fill" | "Fill" => FILL_MODES[0],
                         "tile" => "repeat",
@@ -402,7 +438,7 @@ impl WallpaperPanel {
     }
 
     fn hit_card(&self, point: Point) -> Option<usize> {
-        if point.y < 88.0 {
+        if !point.x.is_finite() || !point.y.is_finite() || point.x < 8.0 || point.y < 88.0 {
             return None;
         }
         let column =
@@ -411,9 +447,12 @@ impl WallpaperPanel {
             return None;
         }
         let row = ((point.y - 88.0) / 112.0).floor() as usize;
-        self.filtered_indices()
-            .get(self.scroll_offset + row * 3 + column)
-            .copied()
+        let idx = self
+            .scroll_offset
+            .saturating_mul(3)
+            .saturating_add(row.saturating_mul(3))
+            .saturating_add(column);
+        self.filtered_indices().get(idx).copied()
     }
 }
 
@@ -533,5 +572,116 @@ mod tests {
             parse_solid_color_hex("color:#123456"),
             Some((0x12, 0x34, 0x56))
         );
+    }
+
+    #[test]
+    fn row_scroll_offset_hit_card_highlight_hovered_and_preedit_stay_synced() {
+        let mut panel = WallpaperPanel::new();
+        panel.set_items(
+            (0..6)
+                .map(|i| WallpaperEntry {
+                    path: format!("/{i}.jpg"),
+                    name: format!("W{i}"),
+                    active: false,
+                })
+                .collect(),
+        );
+        panel.scroll_offset = 1;
+        panel.selected = 3;
+        let draw = panel.paint_styled(&style(), 400.0);
+        let first_hit = draw
+            .hit_regions
+            .iter()
+            .find(|h| h.id.starts_with("wallpaper:"))
+            .expect("first visible wallpaper hit");
+        assert_eq!(first_hit.id, "wallpaper:3");
+        let highlighted_first_card = draw.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                DrawCommand::FillRect { rect, .. }
+                    if (rect.x - first_hit.rect.x).abs() < 0.01
+                        && (rect.y - first_hit.rect.y).abs() < 0.01
+                        && (rect.height - 100.0).abs() < 0.01
+            )
+        });
+        assert!(highlighted_first_card);
+        assert_eq!(
+            panel.handle_input(InputEvent::Press {
+                position: Point { x: 20.0, y: 100.0 },
+                button: 1,
+            }),
+            Some(WallpaperPanelAction::Select("/3.jpg".into()))
+        );
+        assert_eq!(
+            panel.handle_input(InputEvent::Press {
+                position: Point { x: -50.0, y: 100.0 },
+                button: 1,
+            }),
+            None
+        );
+        assert_eq!(
+            panel.handle_input(InputEvent::Press {
+                position: Point {
+                    x: 10.0,
+                    y: f32::INFINITY,
+                },
+                button: 1,
+            }),
+            None
+        );
+
+        panel.hovered = Some(3);
+        panel.set_items(Vec::new());
+        assert_eq!(panel.hovered, None);
+
+        panel.preedit = "abc".into();
+        let _ = panel.handle_input(InputEvent::KeyPress {
+            key: "u".into(),
+            modifiers: kaze_ui::input::Modifiers {
+                control: true,
+                ..kaze_ui::input::Modifiers::default()
+            },
+        });
+        assert!(panel.preedit.is_empty());
+
+        panel.preedit = "def".into();
+        let _ = panel.handle_input(InputEvent::TextInput(TextEvent::DeleteSurrounding {
+            before_bytes: 1,
+            after_bytes: 0,
+        }));
+        assert!(panel.preedit.is_empty());
+
+        let _ = panel.paint_styled(&style(), 100.0);
+        assert_eq!(
+            panel.handle_input(InputEvent::Press {
+                position: Point { x: -10.0, y: 10.0 },
+                button: 1,
+            }),
+            None
+        );
+        let _ = panel.paint_styled(&style(), f32::INFINITY);
+        assert!(panel.last_width.is_finite());
+
+        panel.set_items(
+            (0..2)
+                .map(|i| WallpaperEntry {
+                    path: format!("/{i}.jpg"),
+                    name: format!("W{i}"),
+                    active: false,
+                })
+                .collect(),
+        );
+        panel.selected = 50;
+        let _ = panel.handle_input(InputEvent::KeyPress {
+            key: "ArrowUp".into(),
+            modifiers: Default::default(),
+        });
+        assert_eq!(panel.selected, 0);
+        panel.selected = 50;
+        let _ = panel.handle_input(InputEvent::KeyPress {
+            key: "ArrowLeft".into(),
+            modifiers: Default::default(),
+        });
+        assert_eq!(panel.selected, 0);
     }
 }

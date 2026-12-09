@@ -156,7 +156,7 @@ impl Bar {
         if self.state.floating_islands && !vertical {
             return self.paint_floating_islands(&palette, width, height);
         }
-        if self.state.background_opacity > 0.01 {
+        if self.state.background_opacity.is_finite() && self.state.background_opacity > 0.01 {
             let radius = if self.state.floating_islands {
                 (height * 0.5).min(18.0)
             } else {
@@ -474,10 +474,12 @@ impl Bar {
         self.hits.clear();
         let pill_h = height.max(32.0);
         let radius = pill_h * 0.5;
-        let fill = Palette::with_alpha(
-            palette.surface_container_low,
-            self.state.background_opacity.clamp(0.86, 0.96),
-        );
+        let opacity = if self.state.background_opacity.is_finite() {
+            self.state.background_opacity.clamp(0.86, 0.96)
+        } else {
+            0.92
+        };
+        let fill = Palette::with_alpha(palette.surface_container_low, opacity);
         let icon_size = 16.0_f32;
         let text_y = (pill_h - FONT_SIZE_CAPTION) * 0.5 - 1.0;
 
@@ -757,5 +759,36 @@ fn truncate(text: &str, max: usize) -> String {
         format!("{}...", value)
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_islands_guards_non_finite_background_opacity() {
+        let style = ThemeStyle::dark_default();
+        for opacity in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bar = Bar::new(
+                800,
+                36,
+                BarPosition::Top,
+                BarState {
+                    floating_islands: true,
+                    background_opacity: opacity,
+                    clock: "12:00".into(),
+                    ..BarState::default()
+                },
+                &style,
+            );
+            let list = bar.draw_list(&style);
+            assert!(!list.commands.is_empty());
+            for cmd in &list.commands {
+                if let DrawCommand::FillRect { color, .. } = cmd {
+                    assert!(color.a.is_finite() && (0.0..=1.0).contains(&color.a));
+                }
+            }
+        }
     }
 }

@@ -254,9 +254,10 @@ impl<'a> ControlCanvas<'a> {
         color: ColorF,
         radians: f32,
     ) {
-        if valid(rect) && !name.is_empty() && size > 0.0 && color.a > 0.0 {
+        if valid(rect) && !name.is_empty() && size.is_finite() && size > 0.0 && color.a > 0.0 {
             let (x, y) = center(rect);
-            let transform = Mat3::rotate_about(x, y, radians);
+            let angle = if radians.is_finite() { radians } else { 0.0 };
+            let transform = Mat3::rotate_about(x, y, angle);
             self.ops.push(PaintOp::Glyph {
                 rect: render_rect(rect),
                 payload: GlyphPayload {
@@ -281,7 +282,7 @@ impl<'a> ControlCanvas<'a> {
     }
 
     pub fn ring(&mut self, rect: Rect, style: RingStyle) {
-        if valid(rect) && style.thickness > 0.0 {
+        if valid(rect) && style.thickness.is_finite() && style.thickness > 0.0 {
             self.ops.push(PaintOp::Ring {
                 rect: render_rect(rect),
                 style,
@@ -291,12 +292,13 @@ impl<'a> ControlCanvas<'a> {
     }
 
     pub fn spinner(&mut self, rect: Rect, style: SpinnerStyle, radians: f32) {
-        if valid(rect) && style.thickness > 0.0 {
+        if valid(rect) && style.thickness.is_finite() && style.thickness > 0.0 {
             let (x, y) = center(rect);
+            let angle = if radians.is_finite() { radians } else { 0.0 };
             self.ops.push(PaintOp::Spinner {
                 rect: render_rect(rect),
                 style,
-                transform: Mat3::rotate_about(x, y, radians),
+                transform: Mat3::rotate_about(x, y, angle),
             });
         }
     }

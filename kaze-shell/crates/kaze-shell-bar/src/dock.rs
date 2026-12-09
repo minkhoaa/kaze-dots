@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use kaze_config::config_types::{DockConfig, DockEdge, DockLauncherPosition};
-use kaze_ui::input::InputEvent;
 use kaze_ui::paint::DrawCommand;
 use kaze_ui::palette::Palette;
 use kaze_ui::widget::Widget;
@@ -122,24 +121,112 @@ impl Default for DockLayoutConfig {
     }
 }
 
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn non_negative_finite(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        fallback
+    }
+}
+
+impl DockLayoutConfig {
+    fn sanitized(self) -> Self {
+        let defaults = Self::default();
+        Self {
+            position: self.position,
+            icon_size: if self.icon_size.is_finite() {
+                self.icon_size.max(16.0)
+            } else {
+                defaults.icon_size
+            },
+            main_axis_padding: non_negative_finite(
+                self.main_axis_padding,
+                defaults.main_axis_padding,
+            ),
+            cross_axis_padding: non_negative_finite(
+                self.cross_axis_padding,
+                defaults.cross_axis_padding,
+            ),
+            item_spacing: non_negative_finite(self.item_spacing, defaults.item_spacing),
+            background_opacity: clamp_finite(
+                self.background_opacity,
+                0.0,
+                1.0,
+                defaults.background_opacity,
+            ),
+            border_width: non_negative_finite(self.border_width, defaults.border_width),
+            radius: non_negative_finite(self.radius, defaults.radius),
+            shadow: self.shadow,
+            magnification: self.magnification,
+            magnification_scale: clamp_finite(
+                self.magnification_scale,
+                1.0,
+                2.5,
+                defaults.magnification_scale,
+            ),
+            active_scale: clamp_finite(self.active_scale, 0.5, 1.5, defaults.active_scale),
+            inactive_scale: clamp_finite(self.inactive_scale, 0.5, 1.5, defaults.inactive_scale),
+            active_opacity: clamp_finite(self.active_opacity, 0.0, 1.0, defaults.active_opacity),
+            inactive_opacity: clamp_finite(
+                self.inactive_opacity,
+                0.0,
+                1.0,
+                defaults.inactive_opacity,
+            ),
+            show_dots: self.show_dots,
+            show_instance_count: self.show_instance_count,
+            launcher_position: self.launcher_position,
+            launcher_icon: if self.launcher_icon.is_empty() {
+                defaults.launcher_icon
+            } else {
+                self.launcher_icon
+            },
+        }
+    }
+}
+
 impl From<&DockConfig> for DockLayoutConfig {
     fn from(cfg: &DockConfig) -> Self {
+        let defaults = Self::default();
         Self {
             position: cfg.position,
             icon_size: cfg.icon_size.max(16) as f32,
             main_axis_padding: cfg.main_axis_padding.max(0) as f32,
             cross_axis_padding: cfg.cross_axis_padding.max(0) as f32,
             item_spacing: cfg.item_spacing.max(0) as f32,
-            background_opacity: cfg.background_opacity.clamp(0.0, 1.0),
-            border_width: cfg.border_width.max(0.0),
+            background_opacity: clamp_finite(
+                cfg.background_opacity,
+                0.0,
+                1.0,
+                defaults.background_opacity,
+            ),
+            border_width: non_negative_finite(cfg.border_width, defaults.border_width),
             radius: cfg.radius.max(0) as f32,
             shadow: cfg.shadow,
             magnification: cfg.magnification,
-            magnification_scale: cfg.magnification_scale.clamp(1.0, 2.5),
-            active_scale: cfg.active_scale.clamp(0.5, 1.5),
-            inactive_scale: cfg.inactive_scale.clamp(0.5, 1.5),
-            active_opacity: cfg.active_opacity.clamp(0.0, 1.0),
-            inactive_opacity: cfg.inactive_opacity.clamp(0.0, 1.0),
+            magnification_scale: clamp_finite(
+                cfg.magnification_scale,
+                1.0,
+                2.5,
+                defaults.magnification_scale,
+            ),
+            active_scale: clamp_finite(cfg.active_scale, 0.5, 1.5, defaults.active_scale),
+            inactive_scale: clamp_finite(cfg.inactive_scale, 0.5, 1.5, defaults.inactive_scale),
+            active_opacity: clamp_finite(cfg.active_opacity, 0.0, 1.0, defaults.active_opacity),
+            inactive_opacity: clamp_finite(
+                cfg.inactive_opacity,
+                0.0,
+                1.0,
+                defaults.inactive_opacity,
+            ),
             show_dots: cfg.show_dots,
             show_instance_count: cfg.show_instance_count,
             launcher_position: cfg.launcher_position,
@@ -183,7 +270,13 @@ pub struct DockDragState {
 
 impl DockDragState {
     pub fn visual_offset(&self) -> f32 {
-        self.pointer_main - self.start_main
+        if self.pointer_main.is_finite() && self.start_main.is_finite() {
+            let offset = self.pointer_main - self.start_main;
+            if offset.is_finite() {
+                return offset;
+            }
+        }
+        0.0
     }
 }
 
@@ -223,12 +316,21 @@ pub fn dock_magnification_scale(
     pitch: f32,
     max_scale: f32,
 ) -> f32 {
-    if max_scale <= 1.0 || pitch <= 0.0 {
+    if !pointer_main.is_finite()
+        || !item_center_main.is_finite()
+        || !pitch.is_finite()
+        || !max_scale.is_finite()
+        || max_scale <= 1.0
+        || pitch <= 0.0
+    {
         return 1.0;
     }
     let influence = pitch * HOVER_FALLOFF_INFLUENCE;
+    if !influence.is_finite() || influence <= 0.0 {
+        return 1.0;
+    }
     let distance = (pointer_main - item_center_main).abs();
-    if distance >= influence {
+    if !distance.is_finite() || distance >= influence {
         return 1.0;
     }
     let t = distance / influence;
@@ -307,7 +409,7 @@ impl Dock {
     }
 
     pub fn with_layout_config(mut self, layout: DockLayoutConfig) -> Self {
-        self.layout = layout;
+        self.layout = layout.sanitized();
         self
     }
 
@@ -332,6 +434,7 @@ impl Dock {
     }
 
     pub fn set_pointer_pos(&mut self, point: Option<Point>) -> bool {
+        let point = point.filter(|p| p.x.is_finite() && p.y.is_finite());
         let pos_changed = self.pointer_pos != point;
         self.pointer_pos = point;
         let hover_changed = match point {
@@ -355,7 +458,7 @@ impl Dock {
     }
 
     pub fn set_drag_state(&mut self, drag: Option<DockDragState>) {
-        self.drag = drag;
+        self.drag = drag.filter(|d| d.start_main.is_finite() && d.pointer_main.is_finite());
     }
 
     pub fn drag_active_index(&self) -> Option<usize> {
@@ -557,6 +660,9 @@ impl Dock {
     }
 
     pub fn begin_drag(&mut self, index: usize, pointer: Point) -> bool {
+        if !pointer.x.is_finite() || !pointer.y.is_finite() {
+            return false;
+        }
         let pinned_count = self.pinned_count();
         if index >= pinned_count || !self.state.apps.get(index).is_some_and(|a| a.pinned) {
             return false;
@@ -581,13 +687,16 @@ impl Dock {
             return None;
         }
         let vertical = self.is_vertical();
+        let main = if vertical { pointer.y } else { pointer.x };
+        if !main.is_finite() {
+            return None;
+        }
         let slot_count = self.slots().len();
         let (_, first_center) = self.rest_layout_geometry(slot_count);
         let pitch = self.item_pitch();
         let launcher_offset =
             usize::from(self.layout.launcher_position == DockLauncherPosition::Start);
         let drag = self.drag.as_mut()?;
-        let main = if vertical { pointer.y } else { pointer.x };
         drag.pointer_main = main;
         let mut best_idx = drag.target_index.min(pinned_count - 1);
         let mut best_dist = f32::INFINITY;
@@ -647,6 +756,17 @@ impl Dock {
             }
         }
         self.state.apps = apps;
+        self.hits.clear();
+        self.targets.clear();
+        self.state.hovered = None;
+        let pinned_count = self.pinned_count();
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.origin_index >= pinned_count || d.target_index >= pinned_count)
+        {
+            self.drag = None;
+        }
     }
 
     pub fn resolve_primary_click(&self, app_id: &str) -> Option<DockClickOutcome> {
@@ -846,7 +966,7 @@ impl Dock {
         let next = self
             .hits
             .iter()
-            .position(|(rect, _)| contains(*rect, point));
+            .rposition(|(rect, _)| contains(*rect, point));
         if next != self.state.hovered {
             self.state.hovered = next;
             true
@@ -915,23 +1035,29 @@ impl Dock {
     }
 
     pub fn right_click(&mut self, point: Point) -> Option<DockAction> {
-        if let Some(action) = self.click_button(point, 3) {
-            return Some(action);
+        if !self.hits.is_empty() {
+            return self.click_button(point, 3);
         }
-        self.root.dispatch_input(InputEvent::Press {
-            position: point,
-            button: 3,
-        });
-        let target = self.root.actions.last()?.target;
+        let target = self.root.hit_test(point)?;
         self.targets
             .iter()
-            .find(|(id, _)| id.0 == target)
+            .find(|(id, _)| *id == target)
+            .filter(|(_, app)| self.state.apps.iter().any(|existing| existing.id == *app))
             .map(|(_, app)| DockAction::ContextMenu(app.clone()))
     }
 
     pub fn draw_list(&mut self, style: &ThemeStyle) -> DrawList {
         let palette = Palette::from_theme_style(style);
         let mut list = DrawList::new();
+        let had_hits = !self.hits.is_empty();
+        let prev_hovered = self.state.hovered.and_then(|idx| {
+            let (_, hovered_id) = self.hits.get(idx)?;
+            let occurrence = self.hits[..idx]
+                .iter()
+                .filter(|(_, id)| id == hovered_id)
+                .count();
+            Some((hovered_id.clone(), occurrence))
+        });
         self.hits.clear();
 
         let slots = self.slots();
@@ -994,7 +1120,9 @@ impl Dock {
             }
         }
 
-        for slot_idx in order {
+        let mut next_hovered = None;
+        let mut seen_hovered_matches = 0usize;
+        for (hit_idx, slot_idx) in order.into_iter().enumerate() {
             let slot = &slots[slot_idx];
             let mut rest_center = first_center + slot_idx as f32 * pitch + spread_offsets[slot_idx];
             if let Some(app_idx) = slot.app_index {
@@ -1034,8 +1162,23 @@ impl Dock {
                 height: tile_len,
             };
 
-            let hovered = self.state.hovered == Some(slot_idx);
-            if hovered {
+            let hovered = if had_hits {
+                if let Some((prev_id, target_occurrence)) = &prev_hovered {
+                    if prev_id.as_str() == slot.id.as_str() {
+                        let matched = seen_hovered_matches == *target_occurrence;
+                        seen_hovered_matches += 1;
+                        matched
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                self.state.hovered == Some(hit_idx)
+            };
+            if hovered && next_hovered.is_none() {
+                next_hovered = Some(hit_idx);
                 list.push_pill(tile, 10.0, palette.hover, None);
             }
 
@@ -1183,6 +1326,7 @@ impl Dock {
             list.push_hit(slot.id.clone(), tile);
             self.hits.push((tile, slot.id.clone()));
         }
+        self.state.hovered = next_hovered;
         list
     }
 
@@ -1339,5 +1483,323 @@ mod tests {
         assert!(dock.slot_drag_offset(1) < 0.0);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dock_hover_topmost_reordered_draw_reconcile_and_right_click_stay_consistent() {
+        let mut dock = Dock::new(
+            260,
+            60,
+            DockState {
+                apps: vec![
+                    DockApp {
+                        id: "app.a".into(),
+                        title: "Alpha".into(),
+                        running: true,
+                        pinned: true,
+                    },
+                    DockApp {
+                        id: "app.b".into(),
+                        title: "Beta".into(),
+                        running: true,
+                        pinned: true,
+                    },
+                    DockApp {
+                        id: "app.c".into(),
+                        title: "Gamma".into(),
+                        running: true,
+                        pinned: false,
+                    },
+                ],
+                ..DockState::default()
+            },
+            &style(),
+        );
+
+        let before_draw_pt = Point { x: 80.0, y: 30.0 };
+        assert!(dock.right_click(before_draw_pt).is_some());
+
+        let _ = dock.draw_list(&style());
+        let a_rect = dock.hits[0].0;
+        let b_rect = dock.hits[1].0;
+        let a_center = Point {
+            x: a_rect.x + a_rect.width * 0.5,
+            y: a_rect.y + a_rect.height * 0.5,
+        };
+        let b_center = Point {
+            x: b_rect.x + b_rect.width * 0.5,
+            y: b_rect.y + b_rect.height * 0.5,
+        };
+
+        assert!(dock.begin_drag(0, a_center));
+        dock.set_drag_state(Some(DockDragState {
+            origin_index: 0,
+            target_index: 0,
+            start_main: a_center.x,
+            pointer_main: b_center.x,
+        }));
+        let _ = dock.draw_list(&style());
+        assert_eq!(dock.hits.last().map(|(_, id)| id.as_str()), Some("app.a"));
+
+        assert!(dock.set_hover(b_center));
+        assert_eq!(dock.hovered_title(), Some("Alpha"));
+        assert_eq!(
+            dock.click(b_center),
+            Some(DockAction::Focus("app.a".into()))
+        );
+
+        let palette = Palette::from_theme_style(&style());
+        let list = dock.draw_list(&style());
+        assert_eq!(dock.hovered_title(), Some("Alpha"));
+        let hover_rects: Vec<Rect> = list
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::FillRect { rect, color, .. } if *color == palette.hover => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hover_rects.len(), 1);
+        assert_eq!(hover_rects[0], dock.hits[2].0);
+
+        dock.root.actions.push(kaze_ui::input::Action {
+            target: dock.targets[0].0 .0,
+            name: "activate".into(),
+        });
+        assert_eq!(dock.right_click(Point { x: 1.0, y: 1.0 }), None);
+        assert_eq!(
+            dock.right_click(b_center),
+            Some(DockAction::ContextMenu("app.a".into()))
+        );
+
+        dock.state.apps[0].pinned = false;
+        dock.state.apps[1].pinned = false;
+        dock.reconcile_apps(&[]);
+        assert!(dock.hits.is_empty());
+        assert_eq!(dock.state.hovered, None);
+        assert!(dock.drag_state().is_none());
+        assert_eq!(dock.right_click(before_draw_pt), None);
+
+        let mut dup_dock = Dock::new(
+            260,
+            60,
+            DockState {
+                apps: vec![
+                    DockApp {
+                        id: "dup.app".into(),
+                        title: "First".into(),
+                        running: true,
+                        pinned: true,
+                    },
+                    DockApp {
+                        id: "dup.app".into(),
+                        title: "Second".into(),
+                        running: true,
+                        pinned: true,
+                    },
+                ],
+                ..DockState::default()
+            },
+            &style(),
+        )
+        .with_layout_config(DockLayoutConfig {
+            launcher_position: DockLauncherPosition::Start,
+            ..DockLayoutConfig::default()
+        });
+        let _ = dup_dock.draw_list(&style());
+        let first_dup_rect = dup_dock.hits[1].0;
+        let first_dup_center = Point {
+            x: first_dup_rect.x + first_dup_rect.width * 0.5,
+            y: first_dup_rect.y + first_dup_rect.height * 0.5,
+        };
+        assert!(dup_dock.set_hover(first_dup_center));
+        assert_eq!(dup_dock.state.hovered, Some(1));
+        let dup_list = dup_dock.draw_list(&style());
+        assert_eq!(dup_dock.state.hovered, Some(1));
+        let dup_hovers = dup_list
+            .commands
+            .iter()
+            .filter(
+                |cmd| matches!(cmd, DrawCommand::FillRect { color, .. } if *color == palette.hover),
+            )
+            .count();
+        assert_eq!(dup_hovers, 1);
+
+        let second_dup_rect = dup_dock.hits[2].0;
+        let second_dup_center = Point {
+            x: second_dup_rect.x + second_dup_rect.width * 0.5,
+            y: second_dup_rect.y + second_dup_rect.height * 0.5,
+        };
+        assert!(dup_dock.begin_drag(0, first_dup_center));
+        assert_eq!(dup_dock.update_drag(second_dup_center), Some(1));
+        let _ = dup_dock.draw_list(&style());
+        dup_dock.reconcile_apps(&[DockApp {
+            id: "extra.app".into(),
+            title: "Extra".into(),
+            running: true,
+            pinned: false,
+        }]);
+        assert!(dup_dock.drag_state().is_some());
+        let _ = dup_dock.draw_list(&style());
+        assert_eq!(
+            dup_dock.hits.last().map(|(_, id)| id.as_str()),
+            Some("dup.app")
+        );
+        assert_eq!(
+            dup_dock.commit_drag(),
+            Some(vec!["dup.app".into(), "dup.app".into()])
+        );
+    }
+
+    #[test]
+    fn dock_sanitizes_non_finite_config_magnification_pointer_and_drag_inputs() {
+        assert_eq!(dock_magnification_scale(f32::NAN, 50.0, 40.0, 1.5), 1.0);
+        assert_eq!(
+            dock_magnification_scale(50.0, f32::INFINITY, 40.0, 1.5),
+            1.0
+        );
+        assert_eq!(dock_magnification_scale(50.0, 50.0, f32::NAN, 1.5), 1.0);
+        assert_eq!(dock_magnification_scale(50.0, 50.0, 40.0, f32::NAN), 1.0);
+        assert_eq!(
+            dock_magnification_scale(50.0, 50.0, 40.0, f32::INFINITY),
+            1.0
+        );
+
+        let cfg = DockConfig {
+            background_opacity: f32::NAN,
+            border_width: f32::INFINITY,
+            magnification_scale: f32::NAN,
+            active_scale: f32::INFINITY,
+            inactive_scale: f32::NAN,
+            active_opacity: f32::NAN,
+            inactive_opacity: f32::NEG_INFINITY,
+            ..DockConfig::default()
+        };
+        let layout = DockLayoutConfig::from(&cfg);
+        assert!(layout.background_opacity.is_finite());
+        assert!(layout.border_width.is_finite() && layout.border_width >= 0.0);
+        assert!(layout.magnification_scale.is_finite() && layout.magnification_scale >= 1.0);
+        assert!(layout.active_scale.is_finite() && (0.5..=1.5).contains(&layout.active_scale));
+        assert!(layout.inactive_scale.is_finite() && (0.5..=1.5).contains(&layout.inactive_scale));
+        assert!(layout.active_opacity.is_finite() && (0.0..=1.0).contains(&layout.active_opacity));
+        assert!(
+            layout.inactive_opacity.is_finite() && (0.0..=1.0).contains(&layout.inactive_opacity)
+        );
+
+        let bad_drag = DockDragState {
+            origin_index: 0,
+            target_index: 0,
+            start_main: f32::NAN,
+            pointer_main: 10.0,
+        };
+        assert_eq!(bad_drag.visual_offset(), 0.0);
+
+        let mut dock = Dock::new(
+            240,
+            60,
+            DockState {
+                apps: vec![
+                    DockApp {
+                        id: "app.one".into(),
+                        title: "One".into(),
+                        running: true,
+                        pinned: true,
+                    },
+                    DockApp {
+                        id: "app.two".into(),
+                        title: "Two".into(),
+                        running: true,
+                        pinned: true,
+                    },
+                ],
+                ..DockState::default()
+            },
+            &style(),
+        );
+        let _ = dock.draw_list(&style());
+
+        assert!(!dock.set_pointer_pos(Some(Point {
+            x: f32::NAN,
+            y: 30.0,
+        })));
+        assert!(dock.pointer_pos.is_none());
+
+        dock.set_drag_state(Some(bad_drag));
+        assert!(dock.drag_state().is_none());
+
+        assert!(!dock.begin_drag(
+            0,
+            Point {
+                x: f32::NAN,
+                y: 30.0
+            }
+        ));
+        assert!(dock.begin_drag(0, Point { x: 100.0, y: 30.0 }));
+        assert_eq!(
+            dock.update_drag(Point {
+                x: f32::NAN,
+                y: 30.0
+            }),
+            None
+        );
+        assert_eq!(dock.drag_state().expect("drag").pointer_main, 100.0);
+        assert_eq!(
+            dock.update_drag(Point {
+                x: f32::INFINITY,
+                y: 30.0
+            }),
+            None
+        );
+        assert_eq!(dock.drag_state().expect("drag").pointer_main, 100.0);
+
+        let direct_nan_dock = Dock::new(
+            240,
+            60,
+            DockState {
+                apps: vec![DockApp {
+                    id: "app.nan".into(),
+                    title: "NaN".into(),
+                    running: true,
+                    pinned: true,
+                }],
+                ..DockState::default()
+            },
+            &style(),
+        )
+        .with_layout_config(DockLayoutConfig {
+            icon_size: f32::NAN,
+            main_axis_padding: f32::INFINITY,
+            cross_axis_padding: f32::NAN,
+            item_spacing: f32::NAN,
+            background_opacity: f32::NAN,
+            border_width: f32::INFINITY,
+            radius: f32::NAN,
+            magnification: true,
+            magnification_scale: f32::NAN,
+            active_scale: f32::NAN,
+            inactive_scale: f32::INFINITY,
+            active_opacity: f32::NAN,
+            inactive_opacity: f32::INFINITY,
+            ..DockLayoutConfig::default()
+        });
+        let mut direct_nan_dock = direct_nan_dock;
+        assert!(direct_nan_dock
+            .item_scales()
+            .iter()
+            .all(|s| s.is_finite() && *s > 0.0));
+        let nan_list = direct_nan_dock.draw_list(&style());
+        for cmd in &nan_list.commands {
+            if let DrawCommand::FillRect {
+                rect,
+                color,
+                radius,
+            } = cmd
+            {
+                assert!(rect.x.is_finite() && rect.y.is_finite());
+                assert!(rect.width.is_finite() && rect.height.is_finite());
+                assert!(color.a.is_finite() && (0.0..=1.0).contains(&color.a));
+                assert!(radius.is_finite());
+            }
+        }
     }
 }

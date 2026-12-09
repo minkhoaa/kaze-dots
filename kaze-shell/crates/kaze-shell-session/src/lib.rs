@@ -40,10 +40,6 @@ impl SecretString {
         push_secret_str(&mut self.0, value);
     }
 
-    pub(crate) fn push_str(&mut self, value: &str) {
-        push_secret_str(&mut self.0, value);
-    }
-
     pub(crate) fn push_filtered(&mut self, value: &str) {
         push_secret_filtered(&mut self.0, value);
     }
@@ -103,29 +99,53 @@ pub(crate) fn zeroize_string_capacity(text: &mut String) {
     zeroize_spare_capacity(text);
 }
 
+pub(crate) const MAX_SECRET_BYTES: usize = 64 * 1024;
+
 pub(crate) fn push_secret_str(target: &mut String, value: &str) {
-    if value.is_empty() {
+    let remaining = MAX_SECRET_BYTES.saturating_sub(target.len());
+    if value.is_empty() || remaining == 0 {
         return;
     }
-    let needed = target.len().saturating_add(value.len());
+    let mut take_len = 0;
+    for ch in value.chars() {
+        let len = ch.len_utf8();
+        if take_len + len > remaining {
+            break;
+        }
+        take_len += len;
+    }
+    if take_len == 0 {
+        return;
+    }
+    let slice = &value[..take_len];
+    let needed = target.len().saturating_add(slice.len());
     if needed > target.capacity() {
         let next_cap = needed.next_power_of_two().max(64);
         let mut next = String::with_capacity(next_cap);
         next.push_str(target);
-        next.push_str(value);
+        next.push_str(slice);
         zeroize_string_capacity(target);
         *target = next;
     } else {
-        target.push_str(value);
+        target.push_str(slice);
     }
 }
 
 pub(crate) fn push_secret_filtered(target: &mut String, value: &str) {
-    let extra_len: usize = value
-        .chars()
-        .filter(|ch| !ch.is_ascii_control())
-        .map(char::len_utf8)
-        .sum();
+    let remaining = MAX_SECRET_BYTES.saturating_sub(target.len());
+    if value.is_empty() || remaining == 0 {
+        return;
+    }
+    let mut extra_len = 0;
+    let mut count = 0;
+    for ch in value.chars().filter(|ch| !ch.is_ascii_control()) {
+        let len = ch.len_utf8();
+        if extra_len + len > remaining {
+            break;
+        }
+        extra_len += len;
+        count += 1;
+    }
     if extra_len == 0 {
         return;
     }
@@ -134,14 +154,52 @@ pub(crate) fn push_secret_filtered(target: &mut String, value: &str) {
         let next_cap = needed.next_power_of_two().max(64);
         let mut next = String::with_capacity(next_cap);
         next.push_str(target);
-        for ch in value.chars().filter(|ch| !ch.is_ascii_control()) {
+        for ch in value
+            .chars()
+            .filter(|ch| !ch.is_ascii_control())
+            .take(count)
+        {
             next.push(ch);
         }
         zeroize_string_capacity(target);
         *target = next;
     } else {
-        for ch in value.chars().filter(|ch| !ch.is_ascii_control()) {
+        for ch in value
+            .chars()
+            .filter(|ch| !ch.is_ascii_control())
+            .take(count)
+        {
             target.push(ch);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_string_caps_at_max_secret_bytes_on_utf8_boundary() {
+        let mut secret = SecretString::default();
+        let mut payload = "a".repeat(MAX_SECRET_BYTES - 2);
+        payload.push_str("\u{00e9}\u{20ac}");
+        secret.set(&payload);
+        assert_eq!(secret.len(), MAX_SECRET_BYTES);
+        assert!(secret.as_str().ends_with('\u{00e9}'));
+        push_secret_str(&mut secret.0, "overflow");
+        assert_eq!(secret.len(), MAX_SECRET_BYTES);
+        secret.clear();
+        assert!(secret.is_empty());
+        secret.assert_spare_capacity_zeroed();
+
+        let mut filtered = SecretString::default();
+        filtered.push_filtered(&"b".repeat(MAX_SECRET_BYTES - 1));
+        filtered.push_filtered("\n\r\0\u{00e9}z");
+        assert_eq!(filtered.len(), MAX_SECRET_BYTES - 1);
+        filtered.push_filtered("\x1bz");
+        assert_eq!(filtered.len(), MAX_SECRET_BYTES);
+        assert!(filtered.as_str().ends_with('z'));
+        filtered.clear();
+        filtered.assert_spare_capacity_zeroed();
     }
 }

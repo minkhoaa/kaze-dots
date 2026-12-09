@@ -27,15 +27,18 @@ pub struct Switcher {
 }
 impl Switcher {
     pub fn cycle(&mut self, forward: bool) {
-        if !self.windows.is_empty() {
-            self.selected = if forward {
-                (self.selected + 1) % self.windows.len()
-            } else {
-                self.selected
-                    .checked_sub(1)
-                    .unwrap_or(self.windows.len() - 1)
-            };
+        if self.windows.is_empty() {
+            self.selected = 0;
+            return;
         }
+        self.selected = self.selected.min(self.windows.len() - 1);
+        self.selected = if forward {
+            (self.selected + 1) % self.windows.len()
+        } else {
+            self.selected
+                .checked_sub(1)
+                .unwrap_or(self.windows.len() - 1)
+        };
     }
     pub fn filter_membership(&mut self, visible_ids: &[String]) {
         let old_windows = std::mem::take(&mut self.windows);
@@ -90,14 +93,41 @@ impl Switcher {
         let cols = self.grid_columns();
         let vis = visible_rows.max(1);
         let max_rows = count.div_ceil(cols);
+        *grid_first_row = (*grid_first_row).min(max_rows.saturating_sub(vis));
         let sync_row = |selected: usize, first_row: &mut usize| {
             let sel_row = selected / cols;
             if sel_row < *first_row {
                 *first_row = sel_row;
-            } else if sel_row >= *first_row + vis {
-                *first_row = sel_row + 1 - vis;
+            } else if sel_row >= first_row.saturating_add(vis) {
+                *first_row = sel_row.saturating_add(1).saturating_sub(vis);
             }
             *first_row = (*first_row).min(max_rows.saturating_sub(vis));
+        };
+        let grid_hit = |point: Point, first_row: usize| -> Option<usize> {
+            if !(bounds.x.is_finite()
+                && bounds.y.is_finite()
+                && bounds.width.is_finite()
+                && bounds.height.is_finite()
+                && bounds.width > 0.0
+                && bounds.height > 0.0
+                && point.x >= bounds.x
+                && point.y >= bounds.y
+                && point.x < bounds.x + bounds.width
+                && point.y < bounds.y + bounds.height)
+            {
+                return None;
+            }
+            let clamped_first = first_row.min(max_rows.saturating_sub(vis));
+            let displayed_rows = max_rows.saturating_sub(clamped_first).min(vis).max(1);
+            let col =
+                (((point.x - bounds.x) / (bounds.width / cols as f32)) as usize).min(cols - 1);
+            let row = (((point.y - bounds.y) / (bounds.height / displayed_rows as f32)) as usize)
+                .min(displayed_rows - 1);
+            let index = clamped_first
+                .saturating_add(row)
+                .saturating_mul(cols)
+                .saturating_add(col);
+            (index < count).then_some(index)
         };
         match event {
             InputEvent::KeyPress { key, modifiers } => match key.as_str() {
@@ -109,7 +139,7 @@ impl Switcher {
                     None
                 }
                 "ArrowDown" | "Down" => {
-                    if self.selected + cols < count {
+                    if self.selected.saturating_add(cols) < count {
                         self.selected += cols;
                     } else {
                         self.selected = count - 1;
@@ -148,7 +178,20 @@ impl Switcher {
                 sync_row(self.selected, grid_first_row);
                 None
             }
-            _ => self.handle_input(event, bounds),
+            InputEvent::Move(position) => {
+                if let Some(index) = grid_hit(*position, *grid_first_row) {
+                    self.selected = index;
+                }
+                None
+            }
+            InputEvent::Press { position, button } if *button == 1 || *button == 0x110 => {
+                let index = grid_hit(*position, *grid_first_row)?;
+                self.selected = index;
+                self.windows
+                    .get(index)
+                    .map(|(id, _)| SwitcherAction::Focus(id.clone()))
+            }
+            _ => None,
         }
     }
     pub fn handle_input(&mut self, event: &InputEvent, bounds: Rect) -> Option<SwitcherAction> {
@@ -237,7 +280,7 @@ impl Switcher {
         );
         let count = self.windows.len().max(1);
         let columns = if mode == SwitcherStyle::Grid {
-            (count as f32).sqrt().ceil() as usize
+            self.grid_columns()
         } else {
             count
         };
@@ -622,5 +665,75 @@ mod tests {
             bounds,
         );
         assert_eq!(switcher.selected, 6);
+    }
+
+    #[test]
+    fn cycle_clamps_oob_and_grid_pointer_aligns_with_render() {
+        let mut small = Switcher {
+            windows: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+            selected: 5,
+        };
+        small.cycle(false);
+        assert_eq!(small.selected, 0);
+
+        let mut grid = Switcher {
+            windows: (0..10)
+                .map(|i| (format!("w-{i}"), format!("App {i}")))
+                .collect(),
+            selected: 0,
+        };
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 200.0,
+        };
+        let (_, draw) = grid.render_with_metadata(&style(), bounds, SwitcherStyle::Grid, &[]);
+        let w5_hit = draw
+            .hit_regions
+            .iter()
+            .find(|h| h.id == "window:5")
+            .expect("window:5 grid hit");
+        let pt = Point {
+            x: w5_hit.rect.x + w5_hit.rect.width * 0.5,
+            y: w5_hit.rect.y + w5_hit.rect.height * 0.5,
+        };
+        let mut first_row = 0;
+        assert_eq!(
+            grid.handle_grid_input(
+                &InputEvent::Press {
+                    position: pt,
+                    button: 1,
+                },
+                bounds,
+                &mut first_row,
+                3,
+            ),
+            Some(SwitcherAction::Focus("w-5".into()))
+        );
+        assert_eq!(grid.selected, 5);
+
+        let mut stale_row = 99;
+        assert_eq!(
+            grid.handle_grid_input(
+                &InputEvent::Press {
+                    position: Point { x: 10.0, y: 10.0 },
+                    button: 1,
+                },
+                Rect {
+                    width: f32::INFINITY,
+                    ..bounds
+                },
+                &mut stale_row,
+                3,
+            ),
+            None
+        );
+        assert_eq!(stale_row, 0);
+
+        small.windows.clear();
+        small.selected = 5;
+        small.cycle(false);
+        assert_eq!(small.selected, 0);
     }
 }

@@ -182,13 +182,10 @@ impl ConfiguredBar {
         };
         list.push(DrawCommand::FillRect {
             rect: outer,
-            color: Palette::with_alpha(
-                palette.surface,
-                self.config.background_opacity.clamp(0.0, 1.0),
-            ),
+            color: Palette::with_alpha(palette.surface, unit_f32(self.config.background_opacity)),
             radius: self.config.radius as f32,
         });
-        if self.config.border_width > 0.0 {
+        if self.config.border_width.is_finite() && self.config.border_width > 0.0 {
             list.push(DrawCommand::StrokeRect {
                 rect: outer,
                 color: palette.outline_variant,
@@ -233,7 +230,10 @@ impl ConfiguredBar {
                 } else if view.expands_in_lane {
                     1.0
                 } else {
-                    view.min_length.unwrap_or(content_length.max(24.0))
+                    view.min_length
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.max(0.0))
+                        .unwrap_or_else(|| content_length.max(24.0))
                 };
                 visible_flags.push(view.visible && length > 0.0);
                 lengths.push(length);
@@ -260,7 +260,10 @@ impl ConfiguredBar {
             let available = (main - 2.0 * self.config.padding as f32 - gaps).max(0.0);
             let expand_count = indices
                 .iter()
-                .filter(|i| widgets[**i].view(snapshot).expands_in_lane)
+                .filter(|i| {
+                    let view = widgets[**i].view(snapshot);
+                    view.visible && view.expands_in_lane
+                })
                 .count();
             let unit = if expand_count == 0 {
                 0.0
@@ -360,19 +363,29 @@ impl ConfiguredBar {
                     if painted_groups.insert((group_id.to_owned(), first)) {
                         let group_start = records[first].1;
                         let group_end = records[last].1 + records[last].2;
+                        let group_padding = if group_config.padding.is_finite() {
+                            group_config.padding.max(0.0)
+                        } else {
+                            0.0
+                        };
                         let group_rect = along_rect(
                             vertical,
                             cross,
-                            group_start - group_config.padding,
-                            group_end - group_start + group_config.padding * 2.0,
+                            group_start - group_padding,
+                            group_end - group_start + group_padding * 2.0,
                         );
                         let fill = Palette::with_alpha(
                             palette.surface_container,
-                            group_config.opacity.clamp(0.0, 1.0),
+                            unit_f32(group_config.opacity),
                         );
+                        let group_radius = group_config
+                            .radius
+                            .filter(|r| r.is_finite())
+                            .map(|r| r.max(0.0))
+                            .unwrap_or(style.radius);
                         list.push_pill(
                             group_rect,
-                            group_config.radius.unwrap_or(style.radius),
+                            group_radius,
                             fill,
                             Some(palette.outline_variant),
                         );
@@ -381,13 +394,13 @@ impl ConfiguredBar {
             }
             if group.is_none() && capsule.enabled {
                 let fill =
-                    Palette::with_alpha(palette.surface_container, capsule.opacity.clamp(0.0, 1.0));
-                list.push_pill(
-                    rect,
-                    capsule.radius.unwrap_or(style.radius),
-                    fill,
-                    Some(palette.outline_variant),
-                );
+                    Palette::with_alpha(palette.surface_container, unit_f32(capsule.opacity));
+                let capsule_radius = capsule
+                    .radius
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.max(0.0))
+                    .unwrap_or(style.radius);
+                list.push_pill(rect, capsule_radius, fill, Some(palette.outline_variant));
             }
             let highlighted = self.config.hover_highlight
                 && view.wants_hover_highlight
@@ -555,7 +568,7 @@ impl ConfiguredBar {
                         subrect.width
                     } else {
                         subrect.height
-                    }) * level.clamp(0.0, 1.0);
+                    }) * unit_f32(*level);
                     let bar = if vertical {
                         Rect {
                             x: subrect.x,
@@ -590,7 +603,7 @@ impl ConfiguredBar {
                         color: palette.surface_container_highest,
                         radius: track_h * 0.5,
                     });
-                    let fill_w = (track.width * fraction.clamp(0.0, 1.0)).max(0.0);
+                    let fill_w = (track.width * unit_f32(*fraction)).max(0.0);
                     if fill_w > 0.5 {
                         list.push(DrawCommand::FillRect {
                             rect: Rect {
@@ -771,6 +784,14 @@ fn along_rect(vertical: bool, cross: f32, start: f32, length: f32) -> Rect {
     }
 }
 
+fn unit_f32(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn contains(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
 }
@@ -942,5 +963,146 @@ mod tests {
         );
         let scene = bar.scene(&snapshot, &style());
         assert!(SoftwareRenderer::new(1.0).render(&scene, None).is_ok());
+    }
+
+    #[test]
+    fn draw_list_ignores_invisible_expanders_and_sanitizes_min_length_opacity_and_spectrum() {
+        use crate::widget::{CommonWidgetOptions, WidgetView};
+
+        struct FakeWidget {
+            name: String,
+            options: CommonWidgetOptions,
+            bindings: WidgetActionBindings,
+            view: WidgetView,
+        }
+
+        impl BarWidget for FakeWidget {
+            fn config_name(&self) -> &str {
+                &self.name
+            }
+            fn widget_type(&self) -> &str {
+                "fake"
+            }
+            fn options(&self) -> &CommonWidgetOptions {
+                &self.options
+            }
+            fn bindings(&self) -> &WidgetActionBindings {
+                &self.bindings
+            }
+            fn view(&self, _snapshot: &BarSnapshot) -> WidgetView {
+                self.view.clone()
+            }
+        }
+
+        let mut capsule_opts = CommonWidgetOptions::default();
+        capsule_opts.capsule.enabled = true;
+        capsule_opts.capsule.opacity = f32::NAN;
+        capsule_opts.capsule.radius = Some(f32::NAN);
+
+        let hidden_expander = Box::new(FakeWidget {
+            name: "hidden-exp".into(),
+            options: CommonWidgetOptions::default(),
+            bindings: WidgetActionBindings::default(),
+            view: WidgetView {
+                visible: false,
+                expands_in_lane: true,
+                ..WidgetView::default()
+            },
+        });
+        let visible_expander = Box::new(FakeWidget {
+            name: "vis-exp".into(),
+            options: capsule_opts.clone(),
+            bindings: WidgetActionBindings::default(),
+            view: WidgetView {
+                visible: true,
+                expands_in_lane: true,
+                label: Some("Fill".into()),
+                ..WidgetView::default()
+            },
+        });
+        let negative_len = Box::new(FakeWidget {
+            name: "neg".into(),
+            options: CommonWidgetOptions::default(),
+            bindings: WidgetActionBindings::default(),
+            view: WidgetView {
+                visible: true,
+                min_length: Some(-40.0),
+                label: Some("Neg".into()),
+                ..WidgetView::default()
+            },
+        });
+        let nan_len_and_spectrum = Box::new(FakeWidget {
+            name: "spec".into(),
+            options: capsule_opts,
+            bindings: WidgetActionBindings::default(),
+            view: WidgetView {
+                visible: true,
+                min_length: Some(f32::NAN),
+                sub_items: vec![WidgetSubItem {
+                    id: "0".into(),
+                    icon: None,
+                    label: String::new(),
+                    tooltip: String::new(),
+                    kind: WidgetSubItemKind::SpectrumBar { level: f32::NAN },
+                }],
+                ..WidgetView::default()
+            },
+        });
+
+        let config = BarConfig {
+            padding: 10,
+            widget_spacing: 4,
+            background_opacity: f32::NAN,
+            widget_capsule_groups: vec![BarCapsuleGroupStyle {
+                id: "g".into(),
+                members: vec!["spec".into()],
+                opacity: f32::NAN,
+                padding: f32::NAN,
+                radius: Some(f32::NAN),
+                ..Default::default()
+            }],
+            ..BarConfig::default()
+        };
+        let mut bar = ConfiguredBar::new(
+            config,
+            220,
+            40,
+            vec![hidden_expander, visible_expander],
+            vec![negative_len, nan_len_and_spectrum],
+            Vec::new(),
+        );
+        let list = bar.draw_list(&BarSnapshot::default(), &style());
+        let exp_hit = bar
+            .hits()
+            .iter()
+            .find(|h| h.widget == 1 && h.sub_item.is_none())
+            .expect("visible expander hit");
+        assert_eq!(exp_hit.rect.width, 200.0);
+        assert!(bar.hits().iter().all(|h| h.widget != 2));
+        for cmd in &list.commands {
+            match cmd {
+                DrawCommand::FillRect {
+                    rect,
+                    color,
+                    radius,
+                } => {
+                    assert!(
+                        rect.x.is_finite()
+                            && rect.y.is_finite()
+                            && rect.width.is_finite()
+                            && rect.width >= 0.0
+                            && rect.height.is_finite()
+                            && rect.height >= 0.0
+                    );
+                    assert!(color.a.is_finite() && (0.0..=1.0).contains(&color.a));
+                    assert!(radius.is_finite() && *radius >= 0.0);
+                }
+                DrawCommand::StrokeRect { rect, color, .. } => {
+                    assert!(rect.width.is_finite() && rect.height.is_finite());
+                    assert!(color.a.is_finite());
+                }
+                _ => {}
+            }
+        }
     }
 }
