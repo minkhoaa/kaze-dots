@@ -1846,7 +1846,25 @@ impl ShellGuiState {
                                         }
                                     }
                                 }
-                                WallpaperPanelAction::CycleFillMode(_) => {}
+                                WallpaperPanelAction::CycleFillMode(mode) => {
+                                    let normalized = match mode.as_str() {
+                                        "fill" | "Fill" => "crop",
+                                        "tile" => "repeat",
+                                        other => other,
+                                    };
+                                    self.wallpaper_panel.fill_mode = normalized.to_owned();
+                                    if self
+                                        .pending_settings_patches
+                                        .last()
+                                        .is_none_or(|p| p.path != "wallpaper.fill_mode")
+                                    {
+                                        self.pending_settings_patches.push(SettingsPatch {
+                                            path: "wallpaper.fill_mode".to_owned(),
+                                            value: serde_json::Value::String(normalized.to_owned()),
+                                        });
+                                    }
+                                    self.mark_wallpaper_dirty();
+                                }
                                 WallpaperPanelAction::Close => {
                                     self.panel_manager.close();
                                 }

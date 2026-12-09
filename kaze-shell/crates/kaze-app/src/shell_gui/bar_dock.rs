@@ -441,7 +441,7 @@ impl ShellGuiState {
             nightlight_forced: self.nightlight_forced,
             caffeine_active: self.caffeine_active,
             idle_inhibited: self.caffeine_active,
-            dark_mode: self.dark_mode,
+            dark_mode: self.effective_theme_mode_dark(),
             clipboard_count: self.clipboard.entries.len() as u32,
             wallpaper_name: self
                 .wallpaper_path

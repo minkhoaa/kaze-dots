@@ -209,7 +209,7 @@ local function make_bar(overrides)
         reserve_space = true,
         auto_hide_reserve_space = false,
         font_family = "",
-        font_weight = 700,
+        font_weight = 600,
         background_opacity = 0.94,
         compositor_blur = true,
         border = "outline_variant",
@@ -314,7 +314,7 @@ M.PRESETS = {
                 contact_shadow = false,
                 capsule = false,
                 capsule_border_width = 1.0,
-                font_weight = 700,
+                font_weight = 600,
                 start = { "launcher", "ws" },
                 center = { "vclock" },
                 ["end"] = { "record", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
@@ -1244,7 +1244,7 @@ M.PRESETS = {
             widget_spacing = 4,
             margin_edge = 0,
             margin_ends = 0,
-            font_family = "",
+            font_family = "JetBrainsMono Nerd Font",
             background_opacity = 1.0,
             compositor_blur = false,
             border = "primary",
@@ -1379,7 +1379,7 @@ M.PRESETS = {
             widget_spacing = 6,
             margin_edge = 0,
             margin_ends = 0,
-            font_family = "",
+            font_family = "JetBrainsMono Nerd Font",
             background_opacity = 1.0,
             compositor_blur = false,
             border = "outline_variant",
@@ -2048,7 +2048,10 @@ function M.shell_state_file(opts)
     if opts and opts.shell_state_path then
         return opts.shell_state_path
     end
-    local state_home = os.getenv("XDG_STATE_HOME")
+    local state_home = os.getenv("KAZE_SHELL_STATE_HOME")
+    if not state_home or state_home == "" then
+        state_home = os.getenv("XDG_STATE_HOME")
+    end
     if not state_home or state_home == "" then
         state_home = fs.home() .. "/.local/state"
     end
@@ -2148,8 +2151,37 @@ local THEME_OWNED_KEYS = {
     custom_palette = true,
 }
 
+local function strip_toml_comment(raw)
+    local q = nil
+    local i = 1
+    local n = #raw
+    while i <= n do
+        local c = raw:sub(i, i)
+        if q then
+            if q == '"' and c == "\\" then
+                i = i + 2
+            elseif c == q then
+                q = nil
+                i = i + 1
+            else
+                i = i + 1
+            end
+        else
+            if c == "#" then
+                return raw:sub(1, i - 1):match("^(.-)%s*$")
+            elseif c == '"' or c == "'" then
+                q = c
+                i = i + 1
+            else
+                i = i + 1
+            end
+        end
+    end
+    return raw:match("^(.-)%s*$")
+end
+
 local function parse_theme_value(raw)
-    local v = raw:gsub("%s+#.*$", "")
+    local v = strip_toml_comment(raw)
     if v == "true" then
         return true
     elseif v == "false" then
@@ -2166,24 +2198,34 @@ function M.extract_theme(toml_text)
     local blocks = split_blocks(toml_text)
     for _, blk in ipairs(blocks) do
         if blk.sec == nil then
+            local state = { ml = nil, depth = 0 }
             for i = 1, #blk.lines do
-                local k, v = blk.lines[i]:match("^%s*theme%.([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
-                if k and THEME_KEYS[k] then
-                    local parsed = parse_theme_value(v)
-                    if parsed ~= nil then
-                        out[k] = parsed
+                local ln = blk.lines[i]
+                if not state.ml and state.depth == 0 then
+                    local k, v = ln:match("^%s*theme%.([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
+                    if k and THEME_KEYS[k] then
+                        local parsed = parse_theme_value(v)
+                        if parsed ~= nil then
+                            out[k] = parsed
+                        end
                     end
                 end
+                state = scan_line_state(ln, state)
             end
         elseif not blk.is_array and blk.sec == "theme" then
+            local state = { ml = nil, depth = 0 }
             for i = 2, #blk.lines do
-                local k, v = blk.lines[i]:match("^%s*([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
-                if k and THEME_KEYS[k] then
-                    local parsed = parse_theme_value(v)
-                    if parsed ~= nil then
-                        out[k] = parsed
+                local ln = blk.lines[i]
+                if not state.ml and state.depth == 0 then
+                    local k, v = ln:match("^%s*([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
+                    if k and THEME_KEYS[k] then
+                        local parsed = parse_theme_value(v)
+                        if parsed ~= nil then
+                            out[k] = parsed
+                        end
                     end
                 end
+                state = scan_line_state(ln, state)
             end
         end
     end
@@ -2731,9 +2773,10 @@ local function prune_theme_block(blk, theme_keys)
     local out = { blk.lines[1] }
     local changed = false
     local has_content = false
+    local state = { ml = nil, depth = 0 }
     for i = 2, #blk.lines do
         local ln = blk.lines[i]
-        local k = ln:match("^%s*([A-Za-z0-9_%-]+)%s*=")
+        local k = (not state.ml and state.depth == 0) and ln:match("^%s*([A-Za-z0-9_%-]+)%s*=") or nil
         if k and theme_keys[k] then
             changed = true
         else
@@ -2742,6 +2785,7 @@ local function prune_theme_block(blk, theme_keys)
             end
             out[#out + 1] = ln
         end
+        state = scan_line_state(ln, state)
     end
     if not changed then
         return blk.lines, false

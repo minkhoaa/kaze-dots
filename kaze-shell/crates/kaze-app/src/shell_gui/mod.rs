@@ -4245,6 +4245,16 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn effective_theme_mode_dark(&self) -> bool {
+        if self.settings.config.theme.shell_mode
+            == kaze_config::config_types::ShellThemeMode::Follow
+        {
+            self.dark_mode
+        } else {
+            LiveFeatures::resolve_app_theme_dark(&self.settings.config)
+        }
+    }
+
     pub(super) fn sync_wallpaper_favorites(
         &mut self,
         wallpaper: &kaze_config::config_overrides::WallpaperState,
@@ -4267,18 +4277,21 @@ impl ShellGuiState {
         if wallpaper_path.is_some() {
             self.wallpaper_path = wallpaper_path;
         }
+        let prev_dark = self.dark_mode;
         let prev_app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
         let app_dark = LiveFeatures::resolve_app_theme_dark(&config);
-        let theme_changed = self.settings.config.theme != config.theme
-            || self.settings.config.accessibility.high_contrast
-                != config.accessibility.high_contrast
-            || (config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper
-                && self.wallpaper_path != prev_wallpaper);
         let (next_style, generated, resolved_dark) =
             LiveFeatures::resolve_theme_style_with_wallpaper(
                 &config,
                 self.wallpaper_path.as_deref(),
             );
+        let theme_changed = self.settings.config.theme != config.theme
+            || self.settings.config.accessibility.high_contrast
+                != config.accessibility.high_contrast
+            || app_dark != prev_app_dark
+            || resolved_dark != prev_dark
+            || (config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper
+                && self.wallpaper_path != prev_wallpaper);
         self.style = next_style;
         self.dark_mode = resolved_dark;
         let was_theme_initialized = self.theme_initialized;
@@ -4361,6 +4374,9 @@ impl ShellGuiState {
                 config.lockscreen.enabled && config.lockscreen.lock_before_suspend,
             ));
         self.settings.config = config;
+        if theme_changed && !self.theme_hub_palettes.is_empty() {
+            self.populate_theme_hub();
+        }
         self.sync_launcher_from_config();
         self.sync_desktop_widgets_from_config();
         self.mark_all_dirty();

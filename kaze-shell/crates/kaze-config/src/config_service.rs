@@ -486,6 +486,8 @@ impl ConfigService {
     }
 
     pub fn force_reload(&mut self) {
+        self.reload_deadline = None;
+        self.pending_overrides_reload = false;
         self.reload_with_callbacks(true);
     }
 
@@ -1658,6 +1660,19 @@ mod tests {
             Some("ok\n")
         );
         assert!(service.problem().is_none());
+        assert!(!service.config().dock.enabled);
+    }
+
+    #[test]
+    fn force_reload_clears_pending_reload_deadline() {
+        let (_temp, mut service, source) = fixture(true);
+        let now = Instant::now();
+        fs::write(&source, "[dock]\nenabled = false\n").expect("update config");
+        service.check_reload(now).expect("check_reload");
+        assert!(service.next_deadline().is_some());
+        service.force_reload();
+        assert!(service.reload_deadline.is_none());
+        assert!(!service.pending_overrides_reload);
         assert!(!service.config().dock.enabled);
     }
 }

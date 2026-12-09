@@ -2049,7 +2049,7 @@ impl ShellGuiState {
                 )
             }
             PanelId::Custom(name) if name == "theme-hub" => {
-                let dark_mode = self.dark_mode;
+                let dark_mode = self.effective_theme_mode_dark();
                 let active_palette = if self.settings.config.theme.source
                     == kaze_config::config_types::PaletteSource::Wallpaper
                 {

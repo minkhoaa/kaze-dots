@@ -6312,10 +6312,15 @@ fn theme_mode_toggle_works_with_pinned_shell_mode() {
     state.live_mode = true;
     state.apply_config(services.config.config().clone(), None);
     assert!(state.dark_mode);
+    assert!(!state.effective_theme_mode_dark());
+    assert!(!state.build_bar_snapshot().dark_mode);
+    state.populate_theme_hub();
+    let light_swatches = state.theme_hub_palettes[0].3;
     assert!(!LiveFeatures::resolve_app_theme_dark(
         &state.settings.config
     ));
 
+    state.dirty_all = false;
     state
         .handle_action("theme-mode-toggle")
         .expect("toggle light to dark");
@@ -6324,6 +6329,10 @@ fn theme_mode_toggle_works_with_pinned_shell_mode() {
         kaze_config::config_types::ThemeMode::Dark
     );
     assert!(state.dark_mode);
+    assert!(state.effective_theme_mode_dark());
+    assert!(state.build_bar_snapshot().dark_mode);
+    assert!(state.dirty_all);
+    assert_ne!(state.theme_hub_palettes[0].3, light_swatches);
     assert!(matches!(state.pending_theme_templates, Some((_, true))));
     state.flush_backend_services(&mut services, None, None);
     let restarted_dark =
@@ -6334,6 +6343,7 @@ fn theme_mode_toggle_works_with_pinned_shell_mode() {
     );
 
     state.pending_theme_templates = None;
+    state.dirty_all = false;
     state
         .handle_action("theme-mode-toggle")
         .expect("toggle dark to light");
@@ -6342,6 +6352,10 @@ fn theme_mode_toggle_works_with_pinned_shell_mode() {
         kaze_config::config_types::ThemeMode::Light
     );
     assert!(state.dark_mode);
+    assert!(!state.effective_theme_mode_dark());
+    assert!(!state.build_bar_snapshot().dark_mode);
+    assert!(state.dirty_all);
+    assert_eq!(state.theme_hub_palettes[0].3, light_swatches);
     assert!(matches!(state.pending_theme_templates, Some((_, false))));
     state.flush_backend_services(&mut services, None, None);
     let restarted_light =
@@ -6350,6 +6364,13 @@ fn theme_mode_toggle_works_with_pinned_shell_mode() {
         restarted_light.config.config().theme.mode,
         kaze_config::config_types::ThemeMode::Light
     );
+
+    state.dirty_all = false;
+    state
+        .handle_action("theme-mode dark")
+        .expect("ipc theme-mode dark");
+    assert!(state.dirty_all);
+    assert!(state.effective_theme_mode_dark());
 }
 
 #[test]
@@ -6619,4 +6640,66 @@ fn wallpaper_fill_mode_and_favorites_persist_across_restart() {
     state.flush_backend_services(&mut services, None, None);
     let restarted_unfav = BackendServices::new_headless(tmp.path()).expect("restarted unfav");
     assert!(restarted_unfav.config.wallpaper().favorites.is_empty());
+}
+
+#[test]
+fn apply_config_solar_auto_coordinate_change_and_non_parity_fill_mode_persist() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = kaze_config::config_types::Config::default();
+    cfg.theme.mode = kaze_config::config_types::ThemeMode::Auto;
+    let now = SystemTime::now();
+    let mut day_lon = None;
+    let mut night_lon = None;
+    for step in -18..=18 {
+        let lon = f64::from(step) * 10.0;
+        let is_night = kaze_theme::theme_service::Schedule::solar(Some(0.0), Some(lon), now).night;
+        if is_night && night_lon.is_none() {
+            night_lon = Some(lon);
+        } else if !is_night && day_lon.is_none() {
+            day_lon = Some(lon);
+        }
+    }
+    let day_lon = day_lon.expect("found daytime longitude");
+    let night_lon = night_lon.expect("found nighttime longitude");
+
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    cfg.location.latitude = Some(0.0);
+    cfg.location.longitude = Some(day_lon);
+    state.apply_config(cfg.clone(), None);
+    assert!(!state.dark_mode);
+    state.pending_theme_templates = None;
+    state.pending_hooks.clear();
+
+    cfg.location.longitude = Some(night_lon);
+    state.apply_config(cfg, None);
+    assert!(state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    assert!(state
+        .pending_hooks
+        .iter()
+        .any(|(kind, _)| *kind == kaze_hooks::HookKind::ThemeModeChanged));
+
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut wp_state = ShellGuiState::new();
+    wp_state.apply_config(services.config.config().clone(), None);
+    wp_state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".to_owned()));
+    wp_state.rendered_panel = None;
+    wp_state.last_panel_hits.clear();
+    assert!(wp_state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 40.0, y: 60.0 },
+            button: 1,
+        },
+    ));
+    assert_eq!(wp_state.wallpaper_panel.fill_mode, "fit");
+    wp_state.flush_backend_services(&mut services, None, None);
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted non-parity");
+    assert_eq!(
+        restarted.config.config().wallpaper.fill_mode.as_str(),
+        "fit"
+    );
 }

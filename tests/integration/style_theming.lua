@@ -646,6 +646,63 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       tui.restore_snapshot(snap, tui_opts)
       assert_eq(read_file(state_path), orig_state, "TUI Esc cancel must restore settings.toml dark mode")
       assert_eq(read_file(sb:config_toml_path()), light_cfg, "TUI Esc cancel must restore config.toml")
+
+      local parsed_comments = styles.extract_theme(table.concat({
+        "[theme]",
+        'mode = "dark"#no-space-comment',
+        "builtin = 'Nord'#single-quote-comment",
+        'custom_palette = "Theme #1" # trailing comment',
+        "pure_black_dark = true#bool-comment",
+        "",
+      }, "\n"))
+      assert_eq(parsed_comments.mode, "dark", "extract_theme must strip unspaced # comments")
+      assert_eq(parsed_comments.builtin, "Nord", "extract_theme must handle single-quoted string with # comment")
+      assert_eq(parsed_comments.custom_palette, "Theme #1", "extract_theme must keep # inside quoted strings")
+      assert_eq(parsed_comments.pure_black_dark, true, "extract_theme must parse bool before unspaced # comment")
+
+      write_file(sb:config_toml_path(), light_cfg)
+      write_file(state_path, table.concat({
+        "[theme]",
+        'mode = "dark"',
+        'shell_mode = "dark"',
+        "pure_black_dark = true",
+        'note = """',
+        'mode = "should-stay-inside-multiline"',
+        '"""',
+        "",
+        "[theme.templates]",
+        "enable_builtin_templates = true",
+        "",
+      }, "\n"))
+      assert_eq(sb:run("bin/kaze-style", { "swiss-grid", "--no-reload" }).code, 0)
+      local st_hop1 = read_file(state_path) or ""
+      assert_contains(st_hop1, 'mode = "should-stay-inside-multiline"', "prune_theme_block must not prune inside multiline strings")
+      assert_contains(st_hop1, 'shell_mode = "dark"')
+      assert_contains(st_hop1, "[theme.templates]")
+      assert_eq(sb:run("bin/kaze-style", { "tui-hacker", "--no-reload" }).code, 0)
+      local backup_hop2 = json.decode(assert(read_file(sb.config .. "/kaze/saved-theme.json")))
+      assert_eq(backup_hop2.mode, "dark", "multi-hop locked transition must preserve original pre-locked mode")
+      assert_eq(backup_hop2.pure_black_dark, true, "multi-hop locked transition must preserve original pure_black_dark")
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local cfg_hop3 = assert(read_file(sb:config_toml_path()))
+      assert_contains(cfg_hop3, 'mode = "dark"', "leaving multi-hop locked presets must restore original dark mode")
+      assert_contains(cfg_hop3, "pure_black_dark = true", "leaving multi-hop locked presets must restore original pure_black_dark")
+      local st_hop3 = read_file(state_path) or ""
+      assert_contains(st_hop3, 'shell_mode = "dark"', "multi-hop transitions must preserve shell_mode")
+      assert_contains(st_hop3, "[theme.templates]", "multi-hop transitions must preserve [theme.templates]")
+
+      local custom_state_home = sb.root .. "/custom-shell-state"
+      local custom_state_path = custom_state_home .. "/kaze-shell/settings.toml"
+      mkdir_p(custom_state_home .. "/kaze-shell")
+      write_file(sb:config_toml_path(), light_cfg)
+      write_file(state_path, '[theme]\nmode = "light"\n')
+      write_file(custom_state_path, '[theme]\nmode = "dark"\n')
+      local r_custom_env = sb:run("bin/kaze-style", { "--current", "--json" }, {
+        KAZE_SHELL_STATE_HOME = custom_state_home,
+      })
+      assert_eq(r_custom_env.code, 0, r_custom_env.stderr)
+      local cur_custom_env = json.decode(r_custom_env.stdout)
+      assert_eq(cur_custom_env.mode, "dark", "shell_state_file must honor KAZE_SHELL_STATE_HOME before XDG_STATE_HOME")
     end)
   end)
 end

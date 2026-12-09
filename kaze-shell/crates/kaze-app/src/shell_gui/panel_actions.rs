@@ -2529,6 +2529,7 @@ impl ShellGuiState {
                     value: serde_json::Value::String(self.wallpaper_panel.fill_mode.clone()),
                 });
                 self.persist_settings_patches();
+                self.mark_wallpaper_dirty();
                 Some(WallpaperPanelAction::CycleFillMode(
                     self.wallpaper_panel.fill_mode.clone(),
                 ))

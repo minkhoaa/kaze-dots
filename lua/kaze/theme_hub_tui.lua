@@ -1108,6 +1108,11 @@ done
             reload = opts.reload ~= false,
             template_path = opts.template_path,
             config_path = opts.config_path,
+            state_file = opts.state_file,
+            theme_backup_path = opts.theme_backup_path,
+            hypr_style_path = opts.hypr_style_path,
+            gtk_style_path = opts.gtk_style_path,
+            shell_state_path = opts.shell_state_path,
         }
         if state.tab == "styles" then
             local it = state.style_items[state.style_idx]
@@ -1152,6 +1157,11 @@ done
             reload = opts.reload ~= false,
             template_path = opts.template_path,
             config_path = opts.config_path,
+            state_file = opts.state_file,
+            theme_backup_path = opts.theme_backup_path,
+            hypr_style_path = opts.hypr_style_path,
+            gtk_style_path = opts.gtk_style_path,
+            shell_state_path = opts.shell_state_path,
         })
         if res then
             state.mode = res.mode

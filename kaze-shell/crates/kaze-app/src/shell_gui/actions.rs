@@ -401,6 +401,8 @@ impl ShellGuiState {
                 self.trigger_theme_templates(generated, app_dark);
                 self.pending_hooks
                     .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "color-scheme-wallpaper-tonal" | "color-scheme-wallpaper-vibrant" => {
                 let scheme = if verb == "color-scheme-wallpaper-vibrant" {
@@ -427,6 +429,11 @@ impl ShellGuiState {
                     path: "theme.wallpaper_scheme".to_owned(),
                     value: serde_json::Value::String(scheme.to_owned()),
                 });
+                if !self.theme_hub_palettes.is_empty() {
+                    self.populate_theme_hub();
+                }
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "theme-mode" => {
                 let mode = match target {
@@ -455,6 +462,11 @@ impl ShellGuiState {
                         if app_dark { "dark" } else { "light" }.to_owned(),
                     )],
                 ));
+                if !self.theme_hub_palettes.is_empty() {
+                    self.populate_theme_hub();
+                }
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "wallpaper-set" => {
                 let (connector_opt, path_str) =
@@ -679,13 +691,7 @@ impl ShellGuiState {
                 self.pending_gamma_sync = true;
             }
             "theme-mode-toggle" => {
-                let current_dark = if self.settings.config.theme.shell_mode
-                    == kaze_config::config_types::ShellThemeMode::Follow
-                {
-                    self.dark_mode
-                } else {
-                    LiveFeatures::resolve_app_theme_dark(&self.settings.config)
-                };
+                let current_dark = self.effective_theme_mode_dark();
                 let next_app_dark = !current_dark;
                 let next_mode_str = if next_app_dark { "dark" } else { "light" };
                 self.settings.config.theme.mode = if next_app_dark {
@@ -708,6 +714,11 @@ impl ShellGuiState {
                     kaze_hooks::HookKind::ThemeModeChanged,
                     vec![("KAZE_SHELL_THEME_MODE".to_owned(), next_mode_str.to_owned())],
                 ));
+                if !self.theme_hub_palettes.is_empty() {
+                    self.populate_theme_hub();
+                }
+                self.motion.invalidate_panel_cache();
+                self.mark_all_dirty();
             }
             "audio-volume-set" => {
                 let value = parse_percent_arg(target, self.audio_volume);

@@ -2535,6 +2535,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let _ = services.config.check_reload(now);
                 }
                 if config_due || explicit_reload {
+                    if explicit_reload {
+                        services.config.force_reload();
+                    }
                     if config_due {
                         services.config.dispatch_deadline(now);
                     }
