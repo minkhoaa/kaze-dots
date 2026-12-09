@@ -2049,8 +2049,7 @@ impl ShellGuiState {
                 )
             }
             PanelId::Custom(name) if name == "theme-hub" => {
-                let dark_mode =
-                    self.settings.config.theme.mode != kaze_config::config_types::ThemeMode::Light;
+                let dark_mode = self.dark_mode;
                 let active_palette = if self.settings.config.theme.source
                     == kaze_config::config_types::PaletteSource::Wallpaper
                 {
@@ -3002,7 +3001,7 @@ impl ShellGuiState {
             "fit" => WallpaperFillMode::Fit,
             "stretch" => WallpaperFillMode::Stretch,
             "center" => WallpaperFillMode::Center,
-            "tile" => WallpaperFillMode::Tile,
+            "tile" | "repeat" => WallpaperFillMode::Tile,
             "span" => WallpaperFillMode::Span,
             _ => WallpaperFillMode::Fill,
         };

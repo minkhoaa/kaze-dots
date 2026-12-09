@@ -3875,41 +3875,51 @@ impl ShellGuiState {
                                     let pal = id.trim_start_matches("palette:").to_owned();
                                     self.setup_palette = pal.clone();
                                     self.wizard_wallpaper_colors = false;
-                                    self.settings.config.theme.builtin_palette = pal.clone();
-                                    self.settings.config.theme.source =
-                                        kaze_config::config_types::PaletteSource::Builtin;
                                     self.pending_settings_patches.push(SettingsPatch {
                                         path: "theme.builtin".to_owned(),
-                                        value: serde_json::Value::String(pal),
+                                        value: serde_json::Value::String(pal.clone()),
                                     });
                                     self.pending_settings_patches.push(SettingsPatch {
                                         path: "theme.source".to_owned(),
                                         value: serde_json::Value::String("builtin".to_owned()),
                                     });
-                                    self.style = theme_style_from_config(&self.settings.config);
+                                    let mut preview = self.settings.config.clone();
+                                    preview.theme.builtin_palette = pal;
+                                    preview.theme.source =
+                                        kaze_config::config_types::PaletteSource::Builtin;
+                                    let (style, _, dark) =
+                                        LiveFeatures::resolve_theme_style_with_wallpaper(
+                                            &preview,
+                                            self.wallpaper_path.as_deref(),
+                                        );
+                                    self.style = style;
+                                    self.dark_mode = dark;
                                 }
                                 "mode:dark" | "mode:light" | "mode:auto" => {
                                     let mode = hit.id.trim_start_matches("mode:");
-                                    self.settings.config.theme.mode = match mode {
-                                        "light" => kaze_config::config_types::ThemeMode::Light,
-                                        "auto" => kaze_config::config_types::ThemeMode::Auto,
-                                        _ => kaze_config::config_types::ThemeMode::Dark,
-                                    };
-                                    self.style = theme_style_from_config(&self.settings.config);
                                     self.pending_settings_patches.push(SettingsPatch {
                                         path: "theme.mode".to_owned(),
                                         value: serde_json::Value::String(mode.to_owned()),
                                     });
+                                    let mut preview = self.settings.config.clone();
+                                    preview.theme.mode = match mode {
+                                        "light" => kaze_config::config_types::ThemeMode::Light,
+                                        "auto" => kaze_config::config_types::ThemeMode::Auto,
+                                        _ => kaze_config::config_types::ThemeMode::Dark,
+                                    };
+                                    let (style, _, dark) =
+                                        LiveFeatures::resolve_theme_style_with_wallpaper(
+                                            &preview,
+                                            self.wallpaper_path.as_deref(),
+                                        );
+                                    self.style = style;
+                                    self.dark_mode = dark;
                                 }
                                 "wallpaper-colors" => {
                                     self.wizard_wallpaper_colors = !self.wizard_wallpaper_colors;
                                     let src = if self.wizard_wallpaper_colors {
-                                        self.settings.config.theme.source =
-                                            kaze_config::config_types::PaletteSource::Wallpaper;
                                         "wallpaper"
                                     } else {
-                                        self.settings.config.theme.source =
-                                            kaze_config::config_types::PaletteSource::Builtin;
                                         "builtin"
                                     };
                                     self.pending_settings_patches.push(SettingsPatch {
@@ -4424,9 +4434,12 @@ impl ShellGuiState {
                                                 &self.settings.config,
                                                 self.wallpaper_path.as_deref(),
                                             );
+                                        let app_dark = LiveFeatures::resolve_app_theme_dark(
+                                            &self.settings.config,
+                                        );
                                         self.style = style;
                                         self.dark_mode = dark;
-                                        self.trigger_theme_templates(generated, dark);
+                                        self.trigger_theme_templates(generated, app_dark);
                                     }
                                     self.panel_manager.close();
                                 } else if let Some(alias) = id.strip_prefix("ssh:") {

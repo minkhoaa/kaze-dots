@@ -696,6 +696,7 @@ pub struct ShellGuiState {
     pending_launcher_cache_clear: bool,
     pending_settings_patches: Vec<SettingsPatch>,
     pending_wallpaper_writes: Vec<(Option<String>, String)>,
+    pending_wallpaper_favorite_ops: Vec<(String, bool)>,
     pending_notification_ops: Vec<NotificationSyncOp>,
     pending_dbus_notif_closes: Vec<u32>,
     pending_workspace_switch: Option<String>,
@@ -1044,10 +1045,6 @@ pub struct ShellGuiState {
     focus_grab_transition_grace_until: Option<Instant>,
 }
 
-fn theme_style_from_config(config: &kaze_config::config_types::Config) -> ThemeStyle {
-    LiveFeatures::resolve_theme_style(config)
-}
-
 fn theme_style_with_wallpaper(
     config: &kaze_config::config_types::Config,
     wallpaper_path: Option<&str>,
@@ -1121,6 +1118,21 @@ impl ShellGuiState {
             .unwrap_or_default();
         let initial_polkit_enabled = config.shell.polkit_agent;
         let setup_palette = config.theme.builtin_palette.clone();
+        let mut wallpaper_panel = WallpaperPanel::new();
+        wallpaper_panel.fill_mode = config.wallpaper.fill_mode.as_str().to_owned();
+        let wallpaper_favorites: HashSet<String> = config_service
+            .as_ref()
+            .map(|service| {
+                service
+                    .wallpaper()
+                    .favorites
+                    .iter()
+                    .map(|fav| fav.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut wallpaper_shuffle_state = WallpaperShuffleState::default();
+        wallpaper_shuffle_state.favorites = wallpaper_favorites.clone();
         let mut state = Self {
             style,
             bar_visible,
@@ -1148,7 +1160,7 @@ impl ShellGuiState {
                 ..CalendarPanel::default()
             },
             clipboard: ClipboardPanel::default(),
-            wallpaper_panel: WallpaperPanel::new(),
+            wallpaper_panel,
             osd: Osd::new(OsdKind::Volume, 0.5, Duration::ZERO),
             overview: Overview {
                 columns: 3,
@@ -1218,7 +1230,7 @@ impl ShellGuiState {
             hostname,
             wallpaper_sort_mode: 0,
             wallpaper_flatten: false,
-            wallpaper_favorites: HashSet::new(),
+            wallpaper_favorites,
             wallpaper_favorites_only: false,
             wallpaper_keyboard_selected: false,
             monitor_w: 1920,
@@ -1247,6 +1259,7 @@ impl ShellGuiState {
             pending_launcher_cache_clear: false,
             pending_settings_patches: Vec::new(),
             pending_wallpaper_writes: Vec::new(),
+            pending_wallpaper_favorite_ops: Vec::new(),
             pending_notification_ops: Vec::new(),
             pending_dbus_notif_closes: Vec::new(),
             pending_workspace_switch: None,
@@ -1578,7 +1591,7 @@ impl ShellGuiState {
             wallpaper_target_monitor: "ALL".to_owned(),
             wallpaper_subdir: None,
             wallpaper_dirs: HashSet::new(),
-            wallpaper_shuffle_state: WallpaperShuffleState::default(),
+            wallpaper_shuffle_state,
             switcher_grid_row: 0,
             workspace_outputs: HashMap::new(),
             launcher_context_menu_index: None,
@@ -2114,9 +2127,27 @@ impl ShellGuiState {
     ) {
         let wallpaper_writes = std::mem::take(&mut self.pending_wallpaper_writes);
         for (connector, wp_path) in wallpaper_writes {
-            let _ = services
+            if let Err(err) = services
                 .config
-                .set_wallpaper_path(connector.as_deref(), &wp_path);
+                .set_wallpaper_path(connector.as_deref(), &wp_path)
+            {
+                eprintln!("[kaze-shell] failed to persist wallpaper path '{wp_path}': {err}");
+            }
+        }
+        let favorite_ops = std::mem::take(&mut self.pending_wallpaper_favorite_ops);
+        if !favorite_ops.is_empty() {
+            for (path, added) in favorite_ops {
+                let res = if added {
+                    services.config.add_wallpaper_favorite(&path, None)
+                } else {
+                    services.config.remove_wallpaper_favorite(&path)
+                };
+                if let Err(err) = res {
+                    eprintln!("[kaze-shell] failed to persist wallpaper favorite '{path}': {err}");
+                }
+            }
+            self.sync_wallpaper_favorites(services.config.wallpaper());
+            self.settings_overridden_paths = services.config.overridden_paths();
         }
         let patches = std::mem::take(&mut self.pending_settings_patches);
         let clears = std::mem::take(&mut self.pending_settings_clears);
@@ -2127,8 +2158,18 @@ impl ShellGuiState {
                     .split('.')
                     .filter(|segment| !segment.is_empty())
                     .collect();
-                if !segments.is_empty() && services.config.clear_override(&segments).is_ok() {
-                    applied = true;
+                if segments.is_empty() {
+                    continue;
+                }
+                match services.config.clear_override(&segments) {
+                    Ok(changed) => {
+                        if changed {
+                            applied = true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[kaze-shell] failed to clear setting override '{path}': {err}");
+                    }
                 }
             }
             for patch in patches {
@@ -2140,9 +2181,25 @@ impl ShellGuiState {
                 if segments.is_empty() {
                     continue;
                 }
-                if let Some(value) = json_to_toml(&patch.value) {
-                    if services.config.set_override(&segments, value).is_ok() {
-                        applied = true;
+                match json_to_toml(&patch.value) {
+                    Some(value) => match services.config.set_override(&segments, value) {
+                        Ok(changed) => {
+                            if changed {
+                                applied = true;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[kaze-shell] failed to persist setting override '{}': {err}",
+                                patch.path
+                            );
+                        }
+                    },
+                    None => {
+                        eprintln!(
+                            "[kaze-shell] skipped unsupported setting override value for '{}'",
+                            patch.path
+                        );
                     }
                 }
             }
@@ -2156,6 +2213,7 @@ impl ShellGuiState {
                         .to_owned(),
                 )
                 .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+                self.sync_wallpaper_favorites(services.config.wallpaper());
                 self.apply_config(services.config.config().clone(), wallpaper);
             }
         }
@@ -2163,20 +2221,6 @@ impl ShellGuiState {
             self.pending_mark_setup_complete = false;
             let _ = services.config.mark_setup_wizard_completed();
             mark_setup_complete();
-        }
-        if self.pending_config_reload {
-            self.pending_config_reload = false;
-            services.reconfigure_storage_key_provider();
-            let wallpaper = Some(
-                services
-                    .config
-                    .wallpaper()
-                    .default_wallpaper_path(None)
-                    .to_owned(),
-            )
-            .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
-            self.settings_overridden_paths = services.config.overridden_paths();
-            self.apply_config(services.config.config().clone(), wallpaper);
         }
         let problem_text = services.config.problem().map(|p| p.to_string());
         if problem_text != self.last_config_problem {
@@ -2283,10 +2327,10 @@ impl ShellGuiState {
     fn has_pending_backend_work(&self) -> bool {
         self.pending_save_encrypted_notifications
             || !self.pending_wallpaper_writes.is_empty()
+            || !self.pending_wallpaper_favorite_ops.is_empty()
             || !self.pending_settings_patches.is_empty()
             || !self.pending_settings_clears.is_empty()
             || self.pending_mark_setup_complete
-            || self.pending_config_reload
             || !self.pending_notification_ops.is_empty()
             || !self.pending_notif_actions.is_empty()
     }
@@ -4201,36 +4245,59 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn sync_wallpaper_favorites(
+        &mut self,
+        wallpaper: &kaze_config::config_overrides::WallpaperState,
+    ) {
+        self.wallpaper_favorites = wallpaper
+            .favorites
+            .iter()
+            .map(|fav| fav.path.clone())
+            .collect();
+        self.wallpaper_shuffle_state.favorites = self.wallpaper_favorites.clone();
+    }
+
     fn apply_config(
         &mut self,
         config: kaze_config::config_types::Config,
         wallpaper_path: Option<String>,
     ) {
         let bar_cfg = config.bars.first();
+        let prev_wallpaper = self.wallpaper_path.clone();
         if wallpaper_path.is_some() {
             self.wallpaper_path = wallpaper_path;
         }
-        let prev_dark = self.dark_mode;
-        let (next_style, resolved_dark) =
-            theme_style_with_wallpaper(&config, self.wallpaper_path.as_deref());
+        let prev_app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
+        let app_dark = LiveFeatures::resolve_app_theme_dark(&config);
+        let theme_changed = self.settings.config.theme != config.theme
+            || self.settings.config.accessibility.high_contrast
+                != config.accessibility.high_contrast
+            || (config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper
+                && self.wallpaper_path != prev_wallpaper);
+        let (next_style, generated, resolved_dark) =
+            LiveFeatures::resolve_theme_style_with_wallpaper(
+                &config,
+                self.wallpaper_path.as_deref(),
+            );
         self.style = next_style;
         self.dark_mode = resolved_dark;
         let was_theme_initialized = self.theme_initialized;
         self.theme_initialized = true;
-        if self.live_mode && was_theme_initialized && resolved_dark != prev_dark {
-            LiveFeatures::sync_color_scheme_async(&config, resolved_dark);
-            self.pending_hooks.push((
-                kaze_hooks::HookKind::ThemeModeChanged,
-                vec![(
-                    "KAZE_SHELL_THEME_MODE".to_owned(),
-                    if resolved_dark { "dark" } else { "light" }.to_owned(),
-                )],
-            ));
-        }
-        if was_theme_initialized {
+        if was_theme_initialized && theme_changed {
+            self.trigger_theme_templates(generated, app_dark);
+            if self.live_mode && app_dark != prev_app_dark {
+                self.pending_hooks.push((
+                    kaze_hooks::HookKind::ThemeModeChanged,
+                    vec![(
+                        "KAZE_SHELL_THEME_MODE".to_owned(),
+                        if app_dark { "dark" } else { "light" }.to_owned(),
+                    )],
+                ));
+            }
             self.pending_hooks
                 .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
         }
+        self.wallpaper_panel.fill_mode = config.wallpaper.fill_mode.as_str().to_owned();
         self.nightlight_active = config.nightlight.enabled;
         self.nightlight_forced = config.nightlight.force;
         self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
@@ -4434,6 +4501,7 @@ impl ShellGuiState {
         if let Ok(service) = ConfigService::with_watch(ConfigPaths::from_environment(), false) {
             let wallpaper = Some(service.wallpaper().default_wallpaper_path(None).to_owned())
                 .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+            self.sync_wallpaper_favorites(service.wallpaper());
             self.apply_config(service.config().clone(), wallpaper);
         }
     }
@@ -4915,9 +4983,10 @@ impl ShellGuiState {
         } else {
             let (style, generated, dark) =
                 LiveFeatures::resolve_theme_style_with_wallpaper(&self.settings.config, Some(path));
+            let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
             self.style = style;
             self.dark_mode = dark;
-            self.trigger_theme_templates(generated, dark);
+            self.trigger_theme_templates(generated, app_dark);
         }
     }
 

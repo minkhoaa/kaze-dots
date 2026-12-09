@@ -150,14 +150,29 @@ impl ShellGuiState {
             }
             "dock-show" => {
                 self.dock_visible = true;
+                self.settings.config.dock.enabled = true;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "dock.enabled".to_owned(),
+                    value: serde_json::Value::Bool(true),
+                });
                 self.mark_dock_dirty();
             }
             "dock-hide" => {
                 self.dock_visible = false;
+                self.settings.config.dock.enabled = false;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "dock.enabled".to_owned(),
+                    value: serde_json::Value::Bool(false),
+                });
                 self.mark_dock_dirty();
             }
             "dock-toggle" => {
                 self.dock_visible = !self.dock_visible;
+                self.settings.config.dock.enabled = self.dock_visible;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "dock.enabled".to_owned(),
+                    value: serde_json::Value::Bool(self.dock_visible),
+                });
                 self.mark_dock_dirty();
             }
             "panel-close" => {
@@ -380,9 +395,10 @@ impl ShellGuiState {
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
+                let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                 self.style = style;
                 self.dark_mode = dark;
-                self.trigger_theme_templates(generated, dark);
+                self.trigger_theme_templates(generated, app_dark);
                 self.pending_hooks
                     .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
             }
@@ -399,9 +415,10 @@ impl ShellGuiState {
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
+                let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                 self.style = style;
                 self.dark_mode = dark;
-                self.trigger_theme_templates(generated, dark);
+                self.trigger_theme_templates(generated, app_dark);
                 self.pending_settings_patches.push(SettingsPatch {
                     path: "theme.source".to_owned(),
                     value: serde_json::Value::String("wallpaper".to_owned()),
@@ -423,14 +440,19 @@ impl ShellGuiState {
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
+                let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                 self.dark_mode = dark;
                 self.style = style;
-                self.trigger_theme_templates(generated, dark);
+                self.trigger_theme_templates(generated, app_dark);
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "theme.mode".to_owned(),
+                    value: serde_json::Value::String(target.to_owned()),
+                });
                 self.pending_hooks.push((
                     kaze_hooks::HookKind::ThemeModeChanged,
                     vec![(
                         "KAZE_SHELL_THEME_MODE".to_owned(),
-                        if dark { "dark" } else { "light" }.to_owned(),
+                        if app_dark { "dark" } else { "light" }.to_owned(),
                     )],
                 ));
             }
@@ -657,27 +679,34 @@ impl ShellGuiState {
                 self.pending_gamma_sync = true;
             }
             "theme-mode-toggle" => {
-                self.dark_mode = !self.dark_mode;
-                self.settings.config.theme.mode = if self.dark_mode {
+                let current_dark = if self.settings.config.theme.shell_mode
+                    == kaze_config::config_types::ShellThemeMode::Follow
+                {
+                    self.dark_mode
+                } else {
+                    LiveFeatures::resolve_app_theme_dark(&self.settings.config)
+                };
+                let next_app_dark = !current_dark;
+                let next_mode_str = if next_app_dark { "dark" } else { "light" };
+                self.settings.config.theme.mode = if next_app_dark {
                     kaze_config::config_types::ThemeMode::Dark
                 } else {
                     kaze_config::config_types::ThemeMode::Light
                 };
-                let (style, dark) = theme_style_with_wallpaper(
+                let (style, generated, dark) = LiveFeatures::resolve_theme_style_with_wallpaper(
                     &self.settings.config,
                     self.wallpaper_path.as_deref(),
                 );
                 self.style = style;
                 self.dark_mode = dark;
-                if self.live_mode {
-                    LiveFeatures::sync_color_scheme_async(&self.settings.config, dark);
-                }
+                self.trigger_theme_templates(generated, next_app_dark);
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "theme.mode".to_owned(),
+                    value: serde_json::Value::String(next_mode_str.to_owned()),
+                });
                 self.pending_hooks.push((
                     kaze_hooks::HookKind::ThemeModeChanged,
-                    vec![(
-                        "KAZE_SHELL_THEME_MODE".to_owned(),
-                        if dark { "dark" } else { "light" }.to_owned(),
-                    )],
+                    vec![("KAZE_SHELL_THEME_MODE".to_owned(), next_mode_str.to_owned())],
                 ));
             }
             "audio-volume-set" => {

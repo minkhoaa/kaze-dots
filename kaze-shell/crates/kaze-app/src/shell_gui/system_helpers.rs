@@ -270,12 +270,28 @@ pub(super) fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Some(toml::Value::Integer(i))
+            } else if let Some(u) = n.as_u64().and_then(|v| i64::try_from(v).ok()) {
+                Some(toml::Value::Integer(u))
             } else {
-                n.as_f64().map(toml::Value::Float)
+                n.as_f64().filter(|f| f.is_finite()).map(toml::Value::Float)
             }
         }
         serde_json::Value::String(s) => Some(toml::Value::String(s.clone())),
-        _ => None,
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_toml(item)?);
+            }
+            Some(toml::Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut table = toml::map::Map::new();
+            for (key, item) in map {
+                table.insert(key.clone(), json_to_toml(item)?);
+            }
+            Some(toml::Value::Table(table))
+        }
+        serde_json::Value::Null => None,
     }
 }
 

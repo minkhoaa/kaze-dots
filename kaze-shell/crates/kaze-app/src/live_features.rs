@@ -3137,6 +3137,21 @@ impl LiveFeatures {
         Self::resolve_theme_style_with_wallpaper(config, None).0
     }
 
+    pub fn resolve_app_theme_dark(config: &PublicConfig) -> bool {
+        match config.theme.mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::Auto => {
+                kaze_theme::theme_service::Schedule::solar(
+                    config.location.latitude,
+                    config.location.longitude,
+                    SystemTime::now(),
+                )
+                .night
+            }
+        }
+    }
+
     pub fn resolve_theme_style_with_wallpaper(
         config: &PublicConfig,
         wallpaper_path: Option<&str>,
@@ -3145,12 +3160,21 @@ impl LiveFeatures {
         Option<kaze_theme::palette::GeneratedPalette>,
         bool,
     ) {
-        let solar_night = kaze_theme::theme_service::Schedule::solar(
-            config.location.latitude,
-            config.location.longitude,
-            SystemTime::now(),
-        )
-        .night;
+        let solar_night = matches!(config.theme.mode, ThemeMode::Auto)
+            || matches!(
+                config.theme.shell_mode,
+                kaze_config::config_types::ShellThemeMode::Auto
+            );
+        let solar_night = if solar_night {
+            kaze_theme::theme_service::Schedule::solar(
+                config.location.latitude,
+                config.location.longitude,
+                SystemTime::now(),
+            )
+            .night
+        } else {
+            false
+        };
         let mode_dark = match config.theme.mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,

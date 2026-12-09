@@ -706,20 +706,27 @@ impl ApplicationIpc {
                             match backends.try_borrow_mut() {
                             Ok(mut services) => {
                                 let current = format!("{:?}", services.config.config().theme.mode).to_ascii_lowercase();
+                                let resolved_current = if current == "auto" {
+                                    ui.as_deref()
+                                        .and_then(|host| host.status_snapshot().ok())
+                                        .map(|s| s.resolved_theme_mode)
+                                        .filter(|m| matches!(m.as_str(), "dark" | "light"))
+                                        .unwrap_or_else(|| {
+                                            if crate::live_features::LiveFeatures::resolve_app_theme_dark(
+                                                services.config.config(),
+                                            ) {
+                                                "dark".to_owned()
+                                            } else {
+                                                "light".to_owned()
+                                            }
+                                        })
+                                } else {
+                                    current
+                                };
                                 let next = match name {
-                                    "theme-mode-get" => {
-                                        if current == "auto" {
-                                            ui.as_deref()
-                                                .and_then(|host| host.status_snapshot().ok())
-                                                .map(|s| s.resolved_theme_mode)
-                                                .filter(|m| !m.is_empty())
-                                                .unwrap_or_else(|| "dark".to_owned())
-                                        } else {
-                                            current
-                                        }
-                                    }
+                                    "theme-mode-get" => resolved_current,
                                     "theme-mode-set" => args.trim().to_owned(),
-                                    _ if current == "light" => "dark".to_owned(),
+                                    _ if resolved_current == "light" => "dark".to_owned(),
                                     _ => "light".to_owned(),
                                 };
                                 if !matches!(next.as_str(), "dark" | "light" | "auto") {

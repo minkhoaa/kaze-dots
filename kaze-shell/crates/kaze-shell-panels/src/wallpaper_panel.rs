@@ -107,7 +107,7 @@ pub struct WallpaperPanel {
     last_width: f32,
 }
 
-const FILL_MODES: [&str; 6] = ["crop", "fit", "stretch", "center", "tile", "span"];
+const FILL_MODES: [&str; 6] = ["crop", "fit", "stretch", "center", "repeat", "span"];
 
 pub(crate) fn fill_mode_label(mode: &str) -> &str {
     match mode {
@@ -115,7 +115,7 @@ pub(crate) fn fill_mode_label(mode: &str) -> &str {
         "fit" => "Fit",
         "stretch" => "Stretch",
         "center" => "Center",
-        "tile" => "Tile",
+        "repeat" | "tile" => "Repeat",
         "span" => "Span",
         other => other,
     }
@@ -375,10 +375,10 @@ impl WallpaperPanel {
                     return Some(WallpaperPanelAction::Shuffle);
                 }
                 if position.y >= 44.0 && position.y < 80.0 && position.x < 120.0 {
-                    let current = if fill_mode_label(&self.fill_mode) == "Crop" {
-                        FILL_MODES[0]
-                    } else {
-                        &self.fill_mode
+                    let current = match self.fill_mode.as_str() {
+                        "fill" | "Fill" => FILL_MODES[0],
+                        "tile" => "repeat",
+                        other => other,
                     };
                     let next = FILL_MODES
                         .iter()

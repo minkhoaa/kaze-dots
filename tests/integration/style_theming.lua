@@ -529,6 +529,125 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       end
     end)
   end)
+
+  test("bb.style.preserves_shell_state_dark_mode_across_style_palette_and_tui_cancel", function()
+    with_sandbox(abs_repo, function(sb)
+      local json = require("kaze.json")
+      local styles = require("kaze.styles")
+      local tui = require("kaze.theme_hub_tui")
+      sb:seed()
+
+      local cfg_text = assert(read_file(sb:config_toml_path()))
+      local light_cfg = cfg_text:gsub('mode%s*=%s*"dark"', 'mode = "light"')
+      write_file(sb:config_toml_path(), light_cfg)
+
+      local state_path = sb.state .. "/kaze-shell/settings.toml"
+      write_file(state_path, table.concat({
+        "[theme]",
+        "mode = 'dark'",
+        'shell_mode = "dark"',
+        "pure_black_dark = true",
+        "",
+        "[theme.templates]",
+        "enable_builtin_templates = true",
+        "",
+        "[dock]",
+        "enabled = true",
+        "",
+      }, "\n"))
+
+      local r_cur0 = sb:run("bin/kaze-style", { "--current", "--json" })
+      assert_eq(r_cur0.code, 0, r_cur0.stderr)
+      local cur0 = json.decode(r_cur0.stdout)
+      assert_eq(cur0.mode, "dark", "current_theme must merge single-quoted settings.toml dark mode")
+
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local st_after_layout = read_file(state_path) or ""
+      assert_contains(st_after_layout, "mode = 'dark'", "layout preset must preserve theme.mode in settings.toml")
+      assert_contains(st_after_layout, 'shell_mode = "dark"', "layout preset must preserve theme.shell_mode")
+      assert_contains(st_after_layout, "pure_black_dark = true", "layout preset must preserve pure_black_dark")
+      assert_contains(st_after_layout, "[theme.templates]", "layout preset must preserve [theme.templates]")
+      assert_true(not st_after_layout:find("%[dock%]"), "layout preset must still clean shadowed [dock]")
+      local cur1 = json.decode(sb:run("bin/kaze-style", { "--current", "--json" }).stdout)
+      assert_eq(cur1.mode, "dark")
+
+      write_file(state_path, 'theme.mode = "dark"\ntheme.shell_mode = "dark"\ndock.enabled = true\n')
+      local cur_dotted = json.decode(sb:run("bin/kaze-style", { "--current", "--json" }).stdout)
+      assert_eq(cur_dotted.mode, "dark", "extract_theme must support root dotted theme.mode")
+      assert_eq(sb:run("bin/kaze-style", { "dynamic-island", "--no-reload" }).code, 0)
+      local st_dotted = read_file(state_path) or ""
+      assert_contains(st_dotted, 'theme.mode = "dark"')
+      assert_contains(st_dotted, 'theme.shell_mode = "dark"')
+      assert_true(not st_dotted:find("dock%.enabled"), "layout preset must clean root dock.*")
+
+      write_file(state_path, table.concat({
+        "[theme]",
+        'mode = "dark"',
+        'shell_mode = "dark"',
+        "pure_black_dark = true",
+        "",
+        "[theme.templates]",
+        "enable_builtin_templates = true",
+        "",
+      }, "\n"))
+      assert_eq(sb:run("bin/kaze-style", { "swiss-grid", "--no-reload" }).code, 0)
+      local backup_raw = assert(read_file(sb.config .. "/kaze/saved-theme.json"))
+      local backup_tbl = json.decode(backup_raw)
+      assert_eq(backup_tbl.mode, "dark", "theme-locked preset backup must capture effective dark mode")
+      local st_swiss = read_file(state_path) or ""
+      assert_true(not ("\n" .. st_swiss):find('\n%s*mode%s*=%s*"dark"'), "theme-locked preset must prune shadowed mode")
+      assert_contains(st_swiss, 'shell_mode = "dark"', "theme-locked preset must keep shell_mode")
+      assert_contains(st_swiss, "[theme.templates]", "theme-locked preset must keep [theme.templates]")
+
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local cfg_restored = assert(read_file(sb:config_toml_path()))
+      assert_contains(cfg_restored, 'mode = "dark"', "leaving theme-locked preset must restore dark mode")
+      local cur_restored = json.decode(sb:run("bin/kaze-style", { "--current", "--json" }).stdout)
+      assert_eq(cur_restored.mode, "dark")
+
+      write_file(sb:config_toml_path(), light_cfg)
+      write_file(state_path, table.concat({
+        "[theme]",
+        'mode = "dark"',
+        'shell_mode = "dark"',
+        "pure_black_dark = true",
+        "",
+        "[theme.templates]",
+        "enable_builtin_templates = true",
+        "",
+      }, "\n"))
+      assert_eq(sb:run("bin/kaze-style", { "--theme", "Kaze-Amber", "--no-reload" }).code, 0)
+      local cfg_amber = assert(read_file(sb:config_toml_path()))
+      assert_contains(cfg_amber, 'mode = "dark"', "apply_theme must preserve effective dark mode from settings.toml")
+      assert_contains(cfg_amber, 'custom_palette = "Kaze-Amber"')
+      local st_amber = read_file(state_path) or ""
+      assert_true(not ("\n" .. st_amber):find('\n%s*mode%s*=%s*"dark"'), "apply_theme must prune owned theme.mode")
+      assert_contains(st_amber, "pure_black_dark = true", "apply_theme must preserve pure_black_dark")
+      assert_contains(st_amber, 'shell_mode = "dark"', "apply_theme must preserve shell_mode")
+      assert_contains(st_amber, "[theme.templates]", "apply_theme must preserve [theme.templates]")
+
+      write_file(sb:config_toml_path(), light_cfg)
+      local orig_state = '[theme]\nmode = "dark"\nshell_mode = "dark"\n'
+      write_file(state_path, orig_state)
+      local tui_opts = {
+        config_path = sb:config_toml_path(),
+        state_file = sb:style_file_path(),
+        theme_backup_path = sb.config .. "/kaze/saved-theme.json",
+        hypr_style_path = sb:hypr_style_path(),
+        gtk_style_path = sb:gtk_style_path(),
+        shell_state_path = state_path,
+        reload = false,
+        validate = false,
+      }
+      local snap = tui.capture_snapshot(tui_opts)
+      local res_preview, err_preview = styles.apply("swiss-grid", tui_opts)
+      assert_true(res_preview ~= nil, tostring(err_preview))
+      assert_true(not ("\n" .. (read_file(state_path) or "")):find('\n%s*mode%s*=%s*"dark"'))
+      tui.restore_snapshot(snap, tui_opts)
+      assert_eq(read_file(state_path), orig_state, "TUI Esc cancel must restore settings.toml dark mode")
+      assert_eq(read_file(sb:config_toml_path()), light_cfg, "TUI Esc cancel must restore config.toml")
+    end)
+  end)
 end
 
 return register_tests

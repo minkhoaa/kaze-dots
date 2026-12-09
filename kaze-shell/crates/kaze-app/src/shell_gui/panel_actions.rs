@@ -2513,10 +2513,15 @@ impl ShellGuiState {
             }
             "random" | "shuffle" => Some(WallpaperPanelAction::Shuffle),
             "crop" => {
-                let modes = ["fill", "fit", "stretch", "center", "tile", "span"];
+                let modes = ["crop", "fit", "stretch", "center", "repeat", "span"];
+                let current = match self.wallpaper_panel.fill_mode.as_str() {
+                    "fill" | "Fill" => "crop",
+                    "tile" => "repeat",
+                    other => other,
+                };
                 let index = modes
                     .iter()
-                    .position(|mode| *mode == self.wallpaper_panel.fill_mode)
+                    .position(|mode| *mode == current)
                     .map_or(0, |index| (index + 1) % modes.len());
                 self.wallpaper_panel.fill_mode = modes[index].to_owned();
                 self.pending_settings_patches.push(SettingsPatch {
@@ -2594,10 +2599,15 @@ impl ShellGuiState {
             }
             "favorite-current" => {
                 if let Some(path) = self.wallpaper_path.clone() {
-                    self.wallpaper_shuffle_state.toggle_favorite(path.clone());
-                    if !self.wallpaper_favorites.remove(&path) {
-                        self.wallpaper_favorites.insert(path);
-                    }
+                    let added = if self.wallpaper_favorites.remove(&path) {
+                        self.wallpaper_shuffle_state.favorites.remove(&path);
+                        false
+                    } else {
+                        self.wallpaper_favorites.insert(path.clone());
+                        self.wallpaper_shuffle_state.favorites.insert(path.clone());
+                        true
+                    };
+                    self.pending_wallpaper_favorite_ops.push((path, added));
                     if self.wallpaper_favorites_only {
                         self.clamp_wallpaper_selection();
                     }
@@ -2654,9 +2664,10 @@ impl ShellGuiState {
                         &self.settings.config,
                         self.wallpaper_path.as_deref(),
                     );
+                    let app_dark = LiveFeatures::resolve_app_theme_dark(&self.settings.config);
                     self.style = style;
                     self.dark_mode = dark;
-                    self.trigger_theme_templates(generated, dark);
+                    self.trigger_theme_templates(generated, app_dark);
                     self.wallpaper_palette_menu_open = false;
                     self.dirty = true;
                     return None;
@@ -2668,10 +2679,15 @@ impl ShellGuiState {
                 if let Some(index) = hit_index(id, "favorite:") {
                     if let Some(item) = self.wallpaper_panel.items.get(index) {
                         let path = item.path.clone();
-                        self.wallpaper_shuffle_state.toggle_favorite(path.clone());
-                        if !self.wallpaper_favorites.remove(&path) {
-                            self.wallpaper_favorites.insert(path);
-                        }
+                        let added = if self.wallpaper_favorites.remove(&path) {
+                            self.wallpaper_shuffle_state.favorites.remove(&path);
+                            false
+                        } else {
+                            self.wallpaper_favorites.insert(path.clone());
+                            self.wallpaper_shuffle_state.favorites.insert(path.clone());
+                            true
+                        };
+                        self.pending_wallpaper_favorite_ops.push((path, added));
                         if self.wallpaper_favorites_only {
                             self.clamp_wallpaper_selection();
                         }

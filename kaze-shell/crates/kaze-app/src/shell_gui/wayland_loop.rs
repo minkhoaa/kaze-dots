@@ -157,7 +157,7 @@ impl UiSurfaceHost for SharedGuiHost {
             nightlight_active: state.nightlight_active,
             nightlight_forced: state.nightlight_forced,
             nightlight_kelvin: state.nightlight_kelvin,
-            resolved_theme_mode: if state.dark_mode {
+            resolved_theme_mode: if LiveFeatures::resolve_app_theme_dark(&state.settings.config) {
                 "dark".to_owned()
             } else {
                 "light".to_owned()
@@ -268,6 +268,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         let _ = live_features.reload_plugins(services.config.config());
         initial_gui.calendar.events = live_features.calendar_events().to_vec();
         initial_gui.settings_overridden_paths = services.config.overridden_paths();
+        initial_gui.sync_wallpaper_favorites(services.config.wallpaper());
         initial_gui.apply_config(services.config.config().clone(), wallpaper);
         if let Some(saved_preset) = load_layout_state_preset() {
             initial_gui.apply_layout_preset(&saved_preset, false, false);
@@ -639,6 +640,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
             animating = state.motion.has_active_animations();
             if !state.pending_clipboard_ops.is_empty()
+                || state.pending_config_reload
                 || state.pending_theme_templates.is_some()
                 || state.pending_save_encrypted_notifications
                 || state.pending_eyedropper_capture
@@ -1505,7 +1507,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     if state.wallpaper_path.as_deref() == Some(wp_path.as_str()) {
                         state.style = style;
                         state.dark_mode = dark;
-                        state.trigger_theme_templates(generated, dark);
+                        let app_dark = LiveFeatures::resolve_app_theme_dark(&state.settings.config);
+                        state.trigger_theme_templates(generated, app_dark);
                         state
                             .pending_hooks
                             .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
@@ -2119,7 +2122,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             );
                         state.style = style;
                         state.dark_mode = dark;
-                        state.trigger_theme_templates(generated, dark);
+                        let app_dark = LiveFeatures::resolve_app_theme_dark(&state.settings.config);
+                        state.trigger_theme_templates(generated, app_dark);
                         state
                             .pending_hooks
                             .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
@@ -2590,6 +2594,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         state.pending_config_reload = false;
                         state.settings_overridden_paths = services.config.overridden_paths();
                         state.calendar.events = live_features.calendar_events().to_vec();
+                        state.sync_wallpaper_favorites(services.config.wallpaper());
                         state.apply_config(cfg_clone, wallpaper);
                         state.pending_gamma_sync = true;
                         let problem_text = services.config.problem().map(|p| p.to_string());
@@ -2756,7 +2761,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             capture_region_post,
         )?;
         if let Ok(mut state) = gui.lock() {
-            if state.pending_screenshot.is_some() {
+            if state.pending_screenshot.is_some() || state.pending_theme_templates.is_some() {
                 state.flush_live_backends(
                     &mut live_backends,
                     &mut live_features,

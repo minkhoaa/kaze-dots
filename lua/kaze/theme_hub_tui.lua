@@ -539,6 +539,7 @@ function M.capture_snapshot(opts)
     local saved_path = styles.theme_backup_file(opts)
     local hypr_path = styles.hypr_style_file(opts)
     local gtk_path = styles.gtk_style_file(opts)
+    local shell_state_path = styles.shell_state_file(opts)
     return {
         config_path = cfg_path,
         config_text = fs.read_file(cfg_path),
@@ -550,6 +551,8 @@ function M.capture_snapshot(opts)
         hypr_text = fs.read_file(hypr_path),
         gtk_path = gtk_path,
         gtk_text = fs.read_file(gtk_path),
+        shell_state_path = shell_state_path,
+        shell_state_text = fs.read_file(shell_state_path),
     }
 end
 
@@ -562,6 +565,7 @@ function M.restore_snapshot(snap, opts)
         { snap.saved_path, snap.saved_text },
         { snap.hypr_path, snap.hypr_text },
         { snap.gtk_path, snap.gtk_text },
+        { snap.shell_state_path, snap.shell_state_text },
     }
     for _, item in ipairs(pairs_list) do
         local path, content = item[1], item[2]

@@ -436,3 +436,71 @@ fn home_nightlight_toggle_updates_nightlight_active() -> Result<(), Box<dyn Erro
     assert!(!gui.nightlight_active);
     Ok(())
 }
+
+#[test]
+fn ipc_theme_mode_toggle_respects_resolved_auto_mode() -> Result<(), Box<dyn Error>> {
+    for (resolved_auto, expected_toggled) in [("light", "dark"), ("dark", "light")] {
+        let dir = tempfile::tempdir()?;
+        let cfg_dir = dir.path().join("cfg");
+        let sock = dir.path().join("kaze-auto-toggle.sock");
+        let backends = Rc::new(RefCell::new(
+            BackendServices::new_headless(&cfg_dir).map_err(std::io::Error::other)?,
+        ));
+        let ui = Arc::new(StaticUi {
+            actions: Mutex::new(Vec::new()),
+            snapshot: UiStatusSnapshot {
+                resolved_theme_mode: resolved_auto.to_owned(),
+                ..UiStatusSnapshot::default()
+            },
+        });
+        let ui_dyn: Arc<dyn UiSurfaceHost> = ui;
+        let ipc = ApplicationIpc::new(
+            &sock,
+            backends,
+            Some(ui_dyn),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .map_err(std::io::Error::other)?;
+
+        let client_sock = sock.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let cmds = [
+                "theme-mode-set auto",
+                "theme-mode-get",
+                "theme-mode-toggle",
+                "theme-mode-get",
+            ];
+            let out = cmds
+                .into_iter()
+                .map(|c| IpcClient::send_to(&client_sock, c, Duration::from_secs(3)))
+                .collect::<Result<Vec<_>, _>>();
+            let _ = tx.send(out);
+        });
+        let responses = loop {
+            ipc.dispatch();
+            match rx.try_recv() {
+                Ok(res) => break res?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("client thread disconnected".into());
+                }
+            }
+        };
+        let _ = client.join();
+
+        assert_eq!(responses[0], "ok\n");
+        assert_eq!(responses[1], format!("{resolved_auto}\n"));
+        assert_eq!(responses[2], "ok\n");
+        assert_eq!(responses[3], format!("{expected_toggled}\n"));
+
+        let restarted = BackendServices::new_headless(&cfg_dir).map_err(std::io::Error::other)?;
+        assert_eq!(
+            restarted.config.config().theme.mode.as_str(),
+            expected_toggled
+        );
+    }
+    Ok(())
+}

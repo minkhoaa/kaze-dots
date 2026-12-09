@@ -93,7 +93,7 @@ impl ShellGuiState {
                 }
             }
         }
-        let dark = self.settings.config.theme.mode != kaze_config::config_types::ThemeMode::Light;
+        let dark = self.dark_mode;
         let to_rgb = |c: kaze_theme::color::RgbaColor| [c.r, c.g, c.b];
         let mut palettes: Vec<(String, String, String, [[f32; 3]; 6])> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();

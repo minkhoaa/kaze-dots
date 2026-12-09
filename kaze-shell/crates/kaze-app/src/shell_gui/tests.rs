@@ -6228,3 +6228,395 @@ fn sustained_clipboard_png_and_notification_churn_stays_bounded_after_idle_trim(
     assert!(services.notifications.take_events().is_empty());
     assert!(services.notifications.history().entries.len() <= 100);
 }
+
+#[test]
+fn theme_mode_toggle_and_launcher_mode_persist_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.toml"),
+        "[theme]\nmode = \"light\"\n",
+    )
+    .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    assert_eq!(
+        services.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.apply_config(services.config.config().clone(), None);
+    assert!(!state.dark_mode);
+    assert!(state.pending_theme_templates.is_none());
+
+    state
+        .handle_action("theme-mode-toggle")
+        .expect("theme-mode-toggle");
+    assert!(state.dark_mode);
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    assert!(state.has_pending_backend_work());
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        services.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted services");
+    assert_eq!(
+        restarted.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    state.pending_theme_templates = None;
+    state
+        .handle_action("theme-mode light")
+        .expect("theme-mode light");
+    assert!(!state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, false))));
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_light =
+        BackendServices::new_headless(tmp.path()).expect("restarted light services");
+    assert_eq!(
+        restarted_light.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+
+    state.pending_theme_templates = None;
+    state
+        .handle_action("theme-mode auto")
+        .expect("theme-mode auto");
+    assert!(state.pending_theme_templates.is_some());
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_auto =
+        BackendServices::new_headless(tmp.path()).expect("restarted auto services");
+    assert_eq!(
+        restarted_auto.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Auto
+    );
+}
+
+#[test]
+fn theme_mode_toggle_works_with_pinned_shell_mode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.toml"),
+        "[theme]\nmode = \"light\"\nshell_mode = \"dark\"\n",
+    )
+    .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.apply_config(services.config.config().clone(), None);
+    assert!(state.dark_mode);
+    assert!(!LiveFeatures::resolve_app_theme_dark(
+        &state.settings.config
+    ));
+
+    state
+        .handle_action("theme-mode-toggle")
+        .expect("toggle light to dark");
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    assert!(state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_dark =
+        BackendServices::new_headless(tmp.path()).expect("restarted dark services");
+    assert_eq!(
+        restarted_dark.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    state.pending_theme_templates = None;
+    state
+        .handle_action("theme-mode-toggle")
+        .expect("toggle dark to light");
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+    assert!(state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, false))));
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_light =
+        BackendServices::new_headless(tmp.path()).expect("restarted light services");
+    assert_eq!(
+        restarted_light.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+}
+
+#[test]
+fn settings_window_theme_mode_queues_templates_and_drains_without_duplicate_apply() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.toml"),
+        "[theme]\nmode = \"light\"\n",
+    )
+    .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.apply_config(services.config.config().clone(), None);
+    assert!(!state.dark_mode);
+    assert!(state.pending_theme_templates.is_none());
+    assert!(state.pending_hooks.is_empty());
+
+    state
+        .settings
+        .set("theme.mode", serde_json::Value::String("dark".to_owned()));
+    state.persist_settings_patches();
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.dark_mode);
+    assert!(matches!(state.pending_theme_templates, Some((_, true))));
+    assert_eq!(
+        state
+            .pending_hooks
+            .iter()
+            .filter(|(kind, _)| *kind == kaze_hooks::HookKind::ThemeModeChanged)
+            .count(),
+        1
+    );
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted services");
+    assert_eq!(
+        restarted.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+
+    state.pending_theme_templates = None;
+    state.pending_hooks.clear();
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "theme.mode".to_owned(),
+        value: serde_json::Value::String("dark".to_owned()),
+    });
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.pending_theme_templates.is_none());
+    assert!(state.pending_hooks.is_empty());
+
+    state.pending_config_reload = true;
+    assert!(!state.has_pending_backend_work());
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.pending_config_reload);
+
+    state.pending_config_reload = false;
+    state
+        .panel_manager
+        .open(PanelId::Custom("setup-wizard".to_owned()));
+    state.rendered_panel = Some(PanelId::Custom("setup-wizard".to_owned()));
+    state.last_panel_hits = vec![HitRegion {
+        id: "mode:light".to_owned(),
+        rect: Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 80.0,
+            height: 30.0,
+        },
+    }];
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 20.0, y: 20.0 },
+            button: 1,
+        },
+    ));
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+    assert!(matches!(state.pending_theme_templates, Some((_, false))));
+    let restarted_wizard =
+        BackendServices::new_headless(tmp.path()).expect("restarted wizard services");
+    assert_eq!(
+        restarted_wizard.config.config().theme.mode,
+        kaze_config::config_types::ThemeMode::Light
+    );
+}
+
+#[test]
+fn json_to_toml_persists_arrays_and_objects_across_restart() {
+    let nested = serde_json::json!({
+        "tags": ["alpha", "beta"],
+        "meta": { "enabled": true, "count": 3 }
+    });
+    let converted = json_to_toml(&nested).expect("nested json converts to toml");
+    let table = converted.as_table().expect("table");
+    assert_eq!(
+        table
+            .get("tags")
+            .and_then(toml::Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        table
+            .get("meta")
+            .and_then(toml::Value::as_table)
+            .and_then(|m| m.get("count"))
+            .and_then(toml::Value::as_integer),
+        Some(3)
+    );
+    assert!(json_to_toml(&serde_json::Value::Null).is_none());
+    assert!(json_to_toml(&serde_json::json!(["ok", null])).is_none());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.apply_config(services.config.config().clone(), None);
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "dock.pinned".to_owned(),
+        value: serde_json::json!(["foot", "firefox"]),
+    });
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "widget.taskbar.pinned".to_owned(),
+        value: serde_json::json!(["foot"]),
+    });
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "shell.launcher.pinned".to_owned(),
+        value: serde_json::json!(["foot.desktop"]),
+    });
+    state.pending_settings_patches.push(SettingsPatch {
+        path: "plugins.enabled".to_owned(),
+        value: serde_json::json!(["kaze/demo-plugin"]),
+    });
+    state.flush_backend_services(&mut services, None, None);
+
+    let restarted = BackendServices::new_headless(tmp.path()).expect("restarted services");
+    let cfg = restarted.config.config();
+    assert_eq!(
+        cfg.dock.pinned,
+        vec!["foot".to_owned(), "firefox".to_owned()]
+    );
+    assert_eq!(
+        cfg.widgets
+            .get("taskbar")
+            .and_then(|w| w.find_setting("pinned"))
+            .and_then(|v| v.as_strings()),
+        Some(&["foot".to_owned()][..])
+    );
+    assert_eq!(cfg.shell.launcher.pinned, vec!["foot.desktop".to_owned()]);
+    assert_eq!(cfg.plugins.enabled, vec!["kaze/demo-plugin".to_owned()]);
+}
+
+#[test]
+fn dock_toggle_persists_override_while_runtime_actions_do_not() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("config.toml"), "[dock]\nenabled = false\n")
+        .expect("write config.toml");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.apply_config(services.config.config().clone(), None);
+    assert!(!state.dock_visible);
+
+    state.handle_action("dock-show").expect("dock-show");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(
+        BackendServices::new_headless(tmp.path())
+            .expect("restarted after show")
+            .config
+            .config()
+            .dock
+            .enabled
+    );
+
+    state.handle_action("dock-hide").expect("dock-hide");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(
+        !BackendServices::new_headless(tmp.path())
+            .expect("restarted after hide")
+            .config
+            .config()
+            .dock
+            .enabled
+    );
+
+    state.handle_action("dock-toggle").expect("dock-toggle");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(
+        BackendServices::new_headless(tmp.path())
+            .expect("restarted after toggle")
+            .config
+            .config()
+            .dock
+            .enabled
+    );
+
+    state.pending_settings_patches.clear();
+    state
+        .handle_action("bar-auto-hide-set on")
+        .expect("bar-auto-hide-set");
+    state
+        .handle_action("bar-layer-set overlay")
+        .expect("bar-layer-set");
+    state
+        .handle_action("bar-reserve-toggle")
+        .expect("bar-reserve-toggle");
+    state.handle_action("osd-disable").expect("osd-disable");
+    state
+        .handle_action("desktop-widgets-hide")
+        .expect("desktop-widgets-hide");
+    assert!(state.pending_settings_patches.is_empty());
+}
+
+#[test]
+fn wallpaper_fill_mode_and_favorites_persist_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wp = tmp.path().join("wall.png");
+    fs::write(&wp, b"fake").expect("write wall");
+    let wp_str = wp.to_string_lossy().into_owned();
+
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut state = ShellGuiState::new();
+    state.apply_config(services.config.config().clone(), Some(wp_str.clone()));
+    assert_eq!(state.wallpaper_panel.fill_mode, "crop");
+
+    for expected in ["fit", "stretch", "center", "repeat", "span", "crop"] {
+        let action = state.parity_wallpaper_action("crop");
+        assert_eq!(
+            action,
+            Some(WallpaperPanelAction::CycleFillMode(expected.to_owned()))
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(services.config.problem().is_none());
+        let restarted = BackendServices::new_headless(tmp.path()).expect("restarted fill_mode");
+        assert_eq!(
+            restarted.config.config().wallpaper.fill_mode.as_str(),
+            expected
+        );
+    }
+
+    let _ = state.parity_wallpaper_action("crop");
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_fit = BackendServices::new_headless(tmp.path()).expect("restarted fit");
+    let mut restored_state = ShellGuiState::new();
+    restored_state.apply_config(restarted_fit.config.config().clone(), None);
+    assert_eq!(restored_state.wallpaper_panel.fill_mode, "fit");
+
+    assert!(state.parity_wallpaper_action("favorite-current").is_none());
+    assert!(state.has_pending_backend_work());
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_fav = BackendServices::new_headless(tmp.path()).expect("restarted fav");
+    assert!(restarted_fav
+        .config
+        .wallpaper()
+        .favorites
+        .iter()
+        .any(|fav| fav.path == wp_str));
+    restored_state.sync_wallpaper_favorites(restarted_fav.config.wallpaper());
+    assert!(restored_state.wallpaper_favorites.contains(&wp_str));
+
+    assert!(state.parity_wallpaper_action("favorite-current").is_none());
+    state.flush_backend_services(&mut services, None, None);
+    let restarted_unfav = BackendServices::new_headless(tmp.path()).expect("restarted unfav");
+    assert!(restarted_unfav.config.wallpaper().favorites.is_empty());
+}

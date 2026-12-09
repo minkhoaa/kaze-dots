@@ -209,7 +209,7 @@ local function make_bar(overrides)
         reserve_space = true,
         auto_hide_reserve_space = false,
         font_family = "",
-        font_weight = 600,
+        font_weight = 700,
         background_opacity = 0.94,
         compositor_blur = true,
         border = "outline_variant",
@@ -314,7 +314,7 @@ M.PRESETS = {
                 contact_shadow = false,
                 capsule = false,
                 capsule_border_width = 1.0,
-                font_weight = 600,
+                font_weight = 700,
                 start = { "launcher", "ws" },
                 center = { "vclock" },
                 ["end"] = { "record", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
@@ -1244,7 +1244,7 @@ M.PRESETS = {
             widget_spacing = 4,
             margin_edge = 0,
             margin_ends = 0,
-            font_family = "JetBrainsMono Nerd Font",
+            font_family = "",
             background_opacity = 1.0,
             compositor_blur = false,
             border = "primary",
@@ -1379,7 +1379,7 @@ M.PRESETS = {
             widget_spacing = 6,
             margin_edge = 0,
             margin_ends = 0,
-            font_family = "JetBrainsMono Nerd Font",
+            font_family = "",
             background_opacity = 1.0,
             compositor_blur = false,
             border = "outline_variant",
@@ -2122,6 +2122,10 @@ function M.current_style(opts)
 end
 
 local function unquote_toml_str(raw)
+    local lit = raw:match("^'(.*)'$")
+    if lit then
+        return lit
+    end
     local inner = raw:match('^"(.*)"$')
     if not inner then
         return nil
@@ -2129,34 +2133,75 @@ local function unquote_toml_str(raw)
     return (inner:gsub('\\(["\\])', "%1"))
 end
 
+local THEME_KEYS = {
+    mode = true,
+    source = true,
+    builtin = true,
+    custom_palette = true,
+    pure_black_dark = true,
+}
+
+local THEME_OWNED_KEYS = {
+    mode = true,
+    source = true,
+    builtin = true,
+    custom_palette = true,
+}
+
+local function parse_theme_value(raw)
+    local v = raw:gsub("%s+#.*$", "")
+    if v == "true" then
+        return true
+    elseif v == "false" then
+        return false
+    end
+    return unquote_toml_str(v)
+end
+
 function M.extract_theme(toml_text)
     if type(toml_text) ~= "string" then
         return {}
     end
+    local out = {}
     local blocks = split_blocks(toml_text)
     for _, blk in ipairs(blocks) do
-        if not blk.is_array and blk.sec == "theme" then
-            local out = {}
-            for i = 2, #blk.lines do
-                local k, v = blk.lines[i]:match("^%s*([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
-                if k and (k == "mode" or k == "source" or k == "builtin" or k == "custom_palette" or k == "pure_black_dark") then
-                    v = v:gsub("%s+#.*$", "")
-                    if v == "true" then
-                        out[k] = true
-                    elseif v == "false" then
-                        out[k] = false
-                    else
-                        local s = unquote_toml_str(v)
-                        if s ~= nil then
-                            out[k] = s
-                        end
+        if blk.sec == nil then
+            for i = 1, #blk.lines do
+                local k, v = blk.lines[i]:match("^%s*theme%.([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
+                if k and THEME_KEYS[k] then
+                    local parsed = parse_theme_value(v)
+                    if parsed ~= nil then
+                        out[k] = parsed
                     end
                 end
             end
-            return out
+        elseif not blk.is_array and blk.sec == "theme" then
+            for i = 2, #blk.lines do
+                local k, v = blk.lines[i]:match("^%s*([A-Za-z0-9_%-]+)%s*=%s*(.-)%s*$")
+                if k and THEME_KEYS[k] then
+                    local parsed = parse_theme_value(v)
+                    if parsed ~= nil then
+                        out[k] = parsed
+                    end
+                end
+            end
         end
     end
-    return {}
+    return out
+end
+
+local function extract_effective_theme(cfg_text, state_path)
+    local out = M.extract_theme(cfg_text)
+    if type(state_path) == "string" and state_path ~= "" then
+        local state_raw = fs.read_file(state_path)
+        if state_raw and state_raw:find("%S") then
+            local ov = M.extract_theme(state_raw)
+            for k, v in pairs(ov) do
+                out[k] = v
+            end
+        end
+    end
+    return out
 end
 
 local function themes_equal(a, b)
@@ -2652,15 +2697,9 @@ local DYNAMIC_STATE_WIDGETS = {
     ["widget.record.actions"] = true,
 }
 
-local function is_shadowed_state_section(blk, mode)
+local function is_shadowed_layout_section(blk)
     local sec = blk.sec
     if not sec then
-        return false
-    end
-    if sec == "theme" or sec:sub(1, 6) == "theme." then
-        return true
-    end
-    if mode == "theme" then
         return false
     end
     if sec == "dock" or sec:sub(1, 5) == "dock." then
@@ -2675,17 +2714,45 @@ local function is_shadowed_state_section(blk, mode)
     return false
 end
 
-local function is_shadowed_root_line(line, mode)
-    if line:match("^%s*theme%.") then
-        return true
+local function is_shadowed_root_line(line, clean_layout, theme_keys)
+    if theme_keys then
+        local tk = line:match("^%s*theme%.([A-Za-z0-9_%-]+)%s*=")
+        if tk and theme_keys[tk] then
+            return true
+        end
     end
-    if mode == "theme" then
-        return false
+    if clean_layout then
+        return line:match("^%s*dock%.") ~= nil or line:match("^%s*bar%.") ~= nil
     end
-    return line:match("^%s*dock%.") ~= nil or line:match("^%s*bar%.") ~= nil
+    return false
 end
 
-local function clean_shell_state_overrides(state_path, mode)
+local function prune_theme_block(blk, theme_keys)
+    local out = { blk.lines[1] }
+    local changed = false
+    local has_content = false
+    for i = 2, #blk.lines do
+        local ln = blk.lines[i]
+        local k = ln:match("^%s*([A-Za-z0-9_%-]+)%s*=")
+        if k and theme_keys[k] then
+            changed = true
+        else
+            if ln:match("%S") then
+                has_content = true
+            end
+            out[#out + 1] = ln
+        end
+    end
+    if not changed then
+        return blk.lines, false
+    end
+    if not has_content then
+        return {}, true
+    end
+    return out, true
+end
+
+local function clean_shell_state_overrides(state_path, clean_layout, theme_keys)
     local raw = fs.read_file(state_path)
     if not raw or not raw:find("%S") then
         return true
@@ -2694,11 +2761,19 @@ local function clean_shell_state_overrides(state_path, mode)
     local kept = {}
     local changed = false
     for _, blk in ipairs(blocks) do
-        if is_shadowed_state_section(blk, mode) then
+        if clean_layout and is_shadowed_layout_section(blk) then
             changed = true
+        elseif theme_keys and not blk.is_array and blk.sec == "theme" then
+            local pruned, blk_changed = prune_theme_block(blk, theme_keys)
+            if blk_changed then
+                changed = true
+            end
+            for _, ln in ipairs(pruned) do
+                kept[#kept + 1] = ln
+            end
         elseif blk.sec == nil then
             for _, ln in ipairs(blk.lines) do
-                if is_shadowed_root_line(ln, mode) then
+                if is_shadowed_root_line(ln, clean_layout, theme_keys) then
                     changed = true
                 else
                     kept[#kept + 1] = ln
@@ -2747,16 +2822,22 @@ function M.apply(style_name, opts)
         end
     end
 
+    local noc_state_path = M.shell_state_file(opts)
+    local before_theme = extract_effective_theme(src_text, noc_state_path)
+
     local render_opts = {}
     local save_backup_tbl = nil
     local remove_backup = false
+    local clean_theme_keys = nil
     if preset.theme then
         if not existing_backup then
-            save_backup_tbl = M.extract_theme(src_text)
+            save_backup_tbl = before_theme
         end
+        clean_theme_keys = THEME_KEYS
     elseif existing_backup then
         render_opts.restore_theme = existing_backup
         remove_backup = true
+        clean_theme_keys = THEME_KEYS
     end
 
     local rendered, render_err = M.render_config(src_text, resolved, render_opts)
@@ -2826,8 +2907,7 @@ function M.apply(style_name, opts)
         return nil, st_err
     end
 
-    local noc_state_path = M.shell_state_file(opts)
-    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path, "style")
+    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path, true, clean_theme_keys)
     if not ok_nst then
         rollback_writes()
         return nil, nst_err
@@ -2845,7 +2925,7 @@ function M.apply(style_name, opts)
         os.remove(state_base .. "/kaze/layout-state.toml")
     end
 
-    local theme_changed = not themes_equal(M.extract_theme(src_text), M.extract_theme(rendered))
+    local theme_changed = not themes_equal(before_theme, extract_effective_theme(rendered, noc_state_path))
     if opts.reload ~= false then
         if cmd_exists("kaze-shell") then
             os.execute("kaze-shell msg config-reload >/dev/null 2>&1")
@@ -2918,7 +2998,7 @@ function M.current_theme(opts)
     if not raw and opts.template_path then
         raw = fs.read_file(opts.template_path)
     end
-    local tbl = raw and M.extract_theme(raw) or {}
+    local tbl = extract_effective_theme(raw or "", M.shell_state_file(opts))
     local mode = tbl.mode or "dark"
     local source = tbl.source or "builtin"
     local active_id
@@ -3015,7 +3095,8 @@ function M.apply_theme(target, opts)
         return nil, "kaze-shell config not found: " .. cfg_path
     end
 
-    local cur = M.extract_theme(src_text)
+    local noc_state_path = M.shell_state_file(opts)
+    local cur = extract_effective_theme(src_text, noc_state_path)
     local next_theme = {
         mode = opts.mode or cur.mode or "dark",
     }
@@ -3050,8 +3131,7 @@ function M.apply_theme(target, opts)
         return nil, cfg_err
     end
 
-    local noc_state_path = M.shell_state_file(opts)
-    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path, "theme")
+    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path, false, THEME_OWNED_KEYS)
     if not ok_nst then
         if prev_cfg ~= nil then
             pcall(fs.write_atomic, cfg_path, prev_cfg)
