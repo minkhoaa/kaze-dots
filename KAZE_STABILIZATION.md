@@ -4,15 +4,15 @@ Single centralized engineering tracker for Kaze Shell stabilization, technical d
 
 ## A. Executive Status
 
-- **Current stabilization milestone**: Overnight Bug-Hunter Cycle 4 Complete & Verified incl. Adversarial Review Hardening (Baseline `7f28abb` + Cycle 1 `a84ce68`/`a0d533b` + Cycle 2 `c23d5eb`/`fa15a7c` + Cycle 3 `bb614cf`/`25d930b` + `KZ-CFG-001` `324feba`/`d37a499` + Cycle 4 `bbfee03`/`63b9133` resolving `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, and `KZ-SVC-003`; verified in an isolated clean worktree at `63b9133` across Gate 1 (`203` Lua tests, `8` sampler, `check_kds_chrome.py`), `1123` Rust workspace tests across 87 suites (`51` `kaze-ui`, `0` clippy warnings, `+24` new Cycle 4 regression tests total over `d37a499`), `--frozen` release build (`3m 06s`), and disposable Arch KVM/VirGL Gates 2-7 (`PID=527`, `threads=4`, `virgl`, `0` SHM commits, Gate 3 `-53 KiB` / `p95Us=3269` / `0.000%` post-idle CPU, Gate 6 `+33 KiB`, Gate 7 `-20 KiB` / `memfd 0->0`); Cycles 5-7 queued in Section E)
-- **Current overall readiness**: **Ready for cautious owner-controlled personal validation on Hyprland (with Noctalia retained as fallback; not yet certified final daily-driver)** — all confirmed P0, P1, Milestone 4 P2, Milestone 5 post-54m-soak defects, `KZ-CFG-001`, and Overnight Bug-Hunter Cycles 1-4 defects (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`, `KZ-WL-007`, `KZ-WL-008`, `KZ-IDLE-001`, `KZ-COMP-001`, `KZ-RENDER-002`, `KZ-RENDER-003`, `KZ-CAPTURE-001`, `KZ-CFG-001`, `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, `KZ-SVC-003`) are remediated and verified across all headless gates (zero clippy warnings, `1123` workspace tests, `203` Lua tests) and disposable Arch KVM/VirGL acceptance gates (Baseline `7f28abb` Cold T0 `56.39 MiB` PSS / `0.00%` CPU / `0.05 CS/s`; Cycle 1 Stage 5N `54868 KiB`; Cycle 2 Stage 5O all 6 compositors `57210->57642 KiB`; Cycle 3 Stage 5M `53987->54472 KiB`; `KZ-CFG-001` Stage 5M `+688 KiB` + live persistence probe; Cycle 4 `63b9133` Gates 2-7 GPU render / `p95Us=3269` / `-53 KiB` / `0.000%` post-idle / Gate 6 `+33 KiB` / Gate 7 `-20 KiB` / `memfd 0->0`), while Cycles 5-7 bug hunting and a post-stabilization bare-metal re-soak remain in progress / owner-controlled.
+- **Current stabilization milestone**: Overnight Bug-Hunter Cycle 6 Complete & Verified (executed ahead of Cycle 5 to avoid file collisions with concurrent sibling UI/panel/parity work; Baseline `7f28abb` + Cycle 1 `a84ce68`/`a0d533b` + Cycle 2 `c23d5eb`/`fa15a7c` + Cycle 3 `bb614cf`/`25d930b` + `KZ-CFG-001` `324feba`/`d37a499` + Cycle 4 `bbfee03`/`63b9133` + Cycle 6 `9eb96f4` resolving `KZ-IPC-004`, `KZ-CLI-001`, `KZ-CFG-002`, `KZ-THEME-001`, `KZ-LAUNCH-001`, `KZ-SCRIPT-001`, and `KZ-CORE-001` across 44 clean files; verified in an isolated clean worktree at `9eb96f4` across Gate 1 (`203` Lua tests, `8` sampler, `check_kds_chrome.py`), `1141` Rust workspace tests across 87 suites (`51` `kaze-ui`, `0` clippy warnings, `+18` new Cycle 6 regression tests over `63b9133`), `--frozen` release build (`3m 13s`), disposable Arch KVM/VirGL Stage 5N (`54961 KiB` PSS, `0644` greeter manifest, zero secret leakage, greetd QMP PASS), and Gates 2-7 (`PID=515`, `threads=4`, `virgl`, `0` SHM commits, Gate 3 `-74 KiB` / `p95Us=5373` / `0.000%` post-idle CPU, Gate 6 `+10 KiB`, Gate 7 `+16 KiB` / `memfd 0->0`); Cycles 5 & 7 queued in Section E)
+- **Current overall readiness**: **Ready for cautious owner-controlled personal validation on Hyprland (with Noctalia retained as fallback; not yet certified final daily-driver)** — all confirmed P0, P1, Milestone 4 P2, Milestone 5 post-54m-soak defects, `KZ-CFG-001`, and Overnight Bug-Hunter Cycles 1-4 & 6 defects (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`, `KZ-WL-007`, `KZ-WL-008`, `KZ-IDLE-001`, `KZ-COMP-001`, `KZ-RENDER-002`, `KZ-RENDER-003`, `KZ-CAPTURE-001`, `KZ-CFG-001`, `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, `KZ-SVC-003`, `KZ-IPC-004`, `KZ-CLI-001`, `KZ-CFG-002`, `KZ-THEME-001`, `KZ-LAUNCH-001`, `KZ-SCRIPT-001`, `KZ-CORE-001`) are remediated and verified across all headless gates (zero clippy warnings, `1141` workspace tests, `203` Lua tests) and disposable Arch KVM/VirGL acceptance gates (Baseline `7f28abb` Cold T0 `56.39 MiB` PSS / `0.00%` CPU / `0.05 CS/s`; Cycle 2 Stage 5O all 6 compositors `57210->57642 KiB`; Cycle 3 Stage 5M `53987->54472 KiB`; `KZ-CFG-001` Stage 5M `+688 KiB` + live persistence probe; Cycle 6 `9eb96f4` Stage 5N `54961 KiB` + Gates 2-7 GPU render / `p95Us=5373` / `-74 KiB` / `0.000%` post-idle / Gate 6 `+10 KiB` / Gate 7 `+16 KiB` / `memfd 0->0`), while Cycles 5 & 7 bug hunting (including a newly observed pre-existing `wayland_loop.rs:666` OSD expiry timeout race in a dirty sibling file) and a post-stabilization bare-metal re-soak remain in progress / owner-controlled.
 - **Current release blockers / open high-priority items**:
-  - None in headless or disposable KVM/VirGL verification (all confirmed defects through Overnight Bug-Hunter Cycle 4 are resolved and verified with zero compiler/clippy warnings).
-  - Overnight Bug-Hunter Cycles 5-7 are queued to audit remaining subsystems and perform final Cold T0 + full-stage KVM certification.
+  - None in headless or disposable KVM/VirGL verification for Cycles 1-4 & 6 (all confirmed defects in clean Cycle 6 scope are resolved and verified with zero compiler/clippy warnings; one pre-existing `wayland_loop.rs:666` OSD sub-ms/expired-timeout race observed during the first Cycle 6 KVM Gates 2-7 run is recorded under Cycle 5 open observations because `wayland_loop.rs` is currently owned by a concurrent sibling session).
+  - Overnight Bug-Hunter Cycles 5 & 7 are queued to audit remaining UI/panel/session/Lua/CLI/deployment subsystems and perform final Cold T0 + full-stage KVM certification.
   - Post-stabilization bare-metal validation (re-verifying `PolkitAgent` against live `systemd --user` + `polkitd`, confirming bounded PSS on live PNG/notification churn, verifying custom v2 palette hover rendering visually on host, plus multi-monitor/fractional scaling/real PAM+fprintd+BlueZ+NM hardware and multi-day soak) remains owner-controlled (host-safety boundary).
 - **Latest verified Kaze revision**:
   - Branch: `reskin`
-  - Committed baseline: `7f28abb` (commits all 35 pre-existing files + Milestones 1-5 stabilization fixes + `scripts/apply.sh` atomic-symlink fix over `22dd5fe0630c9c86a61ac4097def4fde00b119db`) + Overnight Bug-Hunter Cycle 1 (`a84ce68`, `a0d533b` for `KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`) + Cycle 2 (`c23d5eb`, `fa15a7c` for `KZ-WL-007`, `KZ-WL-008`, `KZ-IDLE-001`, `KZ-COMP-001`) + Cycle 3 (`bb614cf`, `25d930b` for `KZ-RENDER-002`, `KZ-RENDER-003`, `KZ-CAPTURE-001`) + `KZ-CFG-001` (`324feba`, `d37a499`) + Cycle 4 (`bbfee03`, `63b9133` for `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, `KZ-SVC-003`, local commits only, not pushed)
+  - Committed baseline: `7f28abb` (commits all 35 pre-existing files + Milestones 1-5 stabilization fixes + `scripts/apply.sh` atomic-symlink fix over `22dd5fe0630c9c86a61ac4097def4fde00b119db`) + Overnight Bug-Hunter Cycle 1 (`a84ce68`, `a0d533b` for `KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`) + Cycle 2 (`c23d5eb`, `fa15a7c` for `KZ-WL-007`, `KZ-WL-008`, `KZ-IDLE-001`, `KZ-COMP-001`) + Cycle 3 (`bb614cf`, `25d930b` for `KZ-RENDER-002`, `KZ-RENDER-003`, `KZ-CAPTURE-001`) + `KZ-CFG-001` (`324feba`, `d37a499`) + Cycle 4 (`bbfee03`, `63b9133` for `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, `KZ-SVC-003`) + Cycle 6 (`9eb96f4` for `KZ-IPC-004`, `KZ-CLI-001`, `KZ-CFG-002`, `KZ-THEME-001`, `KZ-LAUNCH-001`, `KZ-SCRIPT-001`, `KZ-CORE-001`, local commits only, not pushed)
   - Reference branches inspected: `main` (`43be5db92a02f435c8e711980ddc3c56aabc04af`), `kaze-shell` (`3d4a26320ab8dcb8b7bdbfcf18f94ea65161cbd0`)
 - **Pinned Noctalia reference revision**:
   - Local branch `noctalia-upstream-cpp`: commit `fe5b9bb1c3edb022e9ed86dd0f3c49e171d09cce` (upstream `noctalia-dev/noctalia` `08c4d509483e66b83da15a3db511307bb5b8ffad`, `VERSION = 5.6.0`)
@@ -1016,6 +1016,131 @@ Status legend:
 - **Verification results**: PASS in clean worktree `63b9133` (`kaze-dbus`: `17` unit + `11` private-bus = `28` passed; `kaze-app`: all `live_*` tests PASS) + disposable Arch KVM/VirGL Gates 2-7 PASS.
 - **Remaining limitations**: Live hardware BlueZ pairing, NetworkManager EAP/VPN plugins, and hung third-party SNI/MPRIS apps are verified via private-bus/unit tests rather than physical hardware.
 
+### `KZ-IPC-004` — IPC framing-separator command injection, missing `SO_PEERCRED` peer UID verification, runtime-dir `set_permissions` TOCTOU, and `pixel_stream_client` `cmsg` alignment/EINTR hazards (Cycle 6)
+
+- **Category**: Security / IPC Framing & Socket Hygiene
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`)
+- **Location**:
+  - `kaze-shell/crates/kaze-ipc/src/ipc_service.rs`: `start_at`, `execute_bytes`, `poll_timeout_ms`, `accept_connections`
+  - `kaze-shell/crates/kaze-ipc/src/ipc_client.rs`: `ensure_safe_runtime_dir`, `peer_matches_euid`, `runtime_dir_or_uid_fallback`, `connect`, `IpcClient::send_raw`
+  - `kaze-shell/crates/kaze-ipc/src/pixel_stream_client.rs`: `SCM_RIGHTS` `cmsg` extraction and `connect` `EINTR` retry
+- **Root cause & remediation**:
+  - `IpcService::execute_bytes` scanned the entire request payload for `\x1f` (`HOOK_DEPTH_SEPARATOR`) and `\x1e` (`CALLER_CWD_SEPARATOR`), allowing unprefixed arguments containing `\x1f`/`\x1e` (e.g. `clipboard-copy hello\x1fstatus`) to truncate the prefix and execute arbitrary IPC commands. Fixed by requiring a non-empty pure ASCII-digit `u32` prefix before `\x1f` and a NUL-free leading-`/` path prefix before `\x1e`.
+  - Added `SO_PEERCRED` UID verification (`peer_matches_euid`) on both `IpcService::accept_connections` and `IpcClient::send_raw`, cleaned up bound socket paths on setup error with pre/post `symlink_metadata` identity checks in `start_at`, clamped `poll_timeout_ms` to `i32::MAX`, switched `ensure_safe_runtime_dir` to `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` + `fstat` + `fchmod`, added bounded attempt fallback in `runtime_dir_or_uid_fallback` so rejected `/tmp` symlinks are never returned, retried `EINTR` on `connect`, and used `saturating_sub` + `read_unaligned()` for `SCM_RIGHTS` descriptors in `pixel_stream_client.rs`.
+- **Relevant regression tests**: `framing_separators_inside_command_args_cannot_inject_commands` (`ipc_service.rs`), `peer_matches_euid_accepts_same_user_and_rejects_invalid_fd` & expanded `ensure_safe_runtime_dir_rejects_symlinks_and_files` (`ipc_client.rs`).
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-ipc`: `34/34` passed) + Arch KVM Stage 5N & Gates 2-7 PASS.
+
+### `KZ-CLI-001` — CLI parser silently accepted `=value` on boolean flags and lacked `--` end-of-options support (Cycle 6)
+
+- **Category**: CLI Parsing / Usability
+- **Severity**: Medium
+- **Priority**: P2
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`)
+- **Location**: `kaze-shell/crates/kaze-cli/src/parse.rs`, `kaze-shell/crates/kaze-cli/tests/cli_tests.rs`
+- **Root cause & remediation**: Passing `--json=false` silently enabled `--json` because inline values were ignored when `flag.value_name.is_empty()`, and `--` was rejected as an unknown argument instead of ending option parsing. Rejected inline `=value` on boolean flags and added `--` handling to both `parse_args` and `count_remaining_positionals`.
+- **Relevant regression tests**: `parser_rejects_boolean_flag_values_and_supports_double_dash` (`kaze-cli/tests/cli_tests.rs`).
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-cli`: `8/8` passed).
+
+### `KZ-CFG-002` — Atomic write mode widening, `settings.toml` secret exposure, FIFO-blocking reload/report reads, unbounded inotify drains, and unbounded include recursion (Cycle 6 — clean files only)
+
+- **Category**: Security / Config Persistence & Reliability
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`; strictly excluded the 5 pre-existing dirty sibling `kaze-config` files)
+- **Location**:
+  - `kaze-shell/crates/kaze-config/src/atomic_file.rs`: `write_text_file_atomic`, `create_staging_file`, `write_existing_file`
+  - `kaze-shell/crates/kaze-config/src/{config_origins.rs, state_store.rs, config_service.rs, config_overrides.rs}`
+  - `kaze-shell/crates/kaze-config/src/{config_poll_source.rs, config_merge.rs}`
+- **Root cause & remediation**:
+  - `write_text_file_atomic(..., mode: None, ...)` created temp files with `0o666 & ~umask`, silently widening existing `0o600` files to `0o644`; now preserves existing regular target mode when `mode.is_none()` and passes `O_CLOEXEC`.
+  - `settings.toml` overrides (which may contain plugin tokens/calendar URLs) now explicitly write with `Some(0o600)` in `config_service.rs` and `config_overrides.rs`.
+  - Replaced blocking unbounded `fs::read_to_string` in `check_reload`, `read_optional_text`, and `report_content` with `config_origins::read_config_source` (`O_NONBLOCK | O_CLOEXEC`, regular-file check, size bound), and added `O_CLOEXEC` to `state_store.rs`.
+  - Bounded `Inotify::drain` in `config_poll_source.rs` to `64` reads per dispatch with checked header+len arithmetic and enforced `MAX_INCLUDE_DEPTH = 32` in `config_merge.rs`.
+- **Relevant regression tests**: `preserves_existing_file_mode_when_mode_is_none` (`atomic_file.rs`), `overrides_are_saved_private_and_fifo_settings_do_not_block` (`config_service.rs`), `include_chain_stops_at_max_depth` (`config_merge.rs`).
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-config`: `72/72` passed) + Arch KVM Gates 2-7 PASS.
+
+### `KZ-THEME-001` — Template engine range/nesting/output DoS, image/ICO OOM-bomb & negative-DIB panic, CSS/WCAG/M3 non-finite & infinite-loop hazards, FIFO-blocking theme reads, and non-atomic custom palette writes (Cycle 6)
+
+- **Category**: Security / Denial-of-Service / Color Math & Atomic I/O
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`)
+- **Location**:
+  - `kaze-shell/crates/kaze-theme/src/template_engine.rs`
+  - `kaze-shell/crates/kaze-theme/src/{image_loader.rs, ico_decoder.rs}`
+  - `kaze-shell/crates/kaze-theme/src/{color.rs, contrast.rs, m3_schemes.rs}`
+  - `kaze-shell/crates/kaze-theme/src/{fixed_palette_json.rs, custom_palettes.rs, kde_color_scheme.rs, community_templates.rs, template_apply_service.rs, firefox_theme/host.rs, checksum.rs}`
+- **Root cause & remediation**:
+  - Bounded `template_engine.rs` parsing recursion (`MAX_PARSE_DEPTH = 64`), render steps (`100_000`), output size (`16 MiB`), range iterations (`10_000`), `replace` expansion, `Stdio::null()` on hooks/dynamic-path commands, `rem_euclid(360.0)` for negative hue wraps, and FIFO-safe bounded file reads.
+  - Added `image::Limits` (`16_384` dim / `160 MiB` alloc for wallpapers; `1024` dim / `16 MiB` alloc for ICOs) and FIFO-safe bounded reads in `image_loader.rs` and `ico_decoder.rs`; fixed negative top-down `dib_height` halving (`dib_height / 2`), checked `u32` size conversions, and added dimension/buffer bounds checks in `apply_and_mask`.
+  - Fixed `color.rs` (`from_hsl` non-finite/negative hue, CSS `hsl()` non-finite hue, `strip_suffix('%')`, and percent/4-arg `hsla()` alpha), `contrast.rs` (channel clamp `0..=255` and non-finite/`< 1.0` ratio guards), and `m3_schemes.rs` (`find_desired_chroma_by_tone` infinite loop when `answer` crosses outside `0.0..=100.0`).
+  - Converted blocking reads in `fixed_palette_json.rs`, `kde_color_scheme.rs`, `community_templates.rs`, `template_apply_service.rs`, `firefox_theme/host.rs`, and `checksum.rs` (`sha256_file`) to FIFO-safe bounded `O_NONBLOCK | O_CLOEXEC` reads; propagated `ELOOP` in `kde_color_scheme::write_target`; rejected `.`/`..`/`\` and symlinks in `custom_palettes.rs` using atomic writes.
+- **Relevant regression tests**: `template_bounds_prevent_range_nesting_and_negative_hue_hazards`, `negative_dib_height_and_apply_mask_handle_bounds_safely`, `css_hsl_rejects_non_finite_hue_and_double_percent`, `guards_out_of_range_channels_and_non_finite_ratios`, `find_desired_chroma_by_tone_terminates_at_tone_boundaries`, `custom_palette_save_refuses_symlinks_and_dot_names`.
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-theme`: `57/57` passed) + Arch KVM Gates 2-7 PASS.
+
+### `KZ-LAUNCH-001` — UsageTracker crash-bricking fixed temp file, dmenu IPC missing `SO_PEERCRED` & blocking stale probe, desktop-entry unbounded reads/walks, streaming process stdin inheritance, and calculator FFI null guards (Cycle 6)
+
+- **Category**: Reliability / Security / Process Lifecycle
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`)
+- **Location**:
+  - `kaze-shell/crates/kaze-launcher/src/{usage_tracker.rs, dmenu_ipc.rs, dmenu_cli.rs, qalculate_bridge.cc}`
+  - `kaze-shell/crates/kaze-system/src/{freedesktop_key_file.rs, desktop_entry.rs, process.rs}`
+- **Root cause & remediation**:
+  - `UsageTracker::save` used fixed `.json.new` with `create_new(true)`, permanently failing all future saves if a crash left the temp file behind; replaced with collision-retried PID+counter atomic staging, symlink refusal, and FIFO-safe bounded `load`.
+  - Enforced `SO_PEERCRED` UID matching in both `DmenuIpc::accept` and `dmenu_cli::run_with_timeout`, replaced blocking stale socket probe in `DmenuIpc::bind` with non-blocking `O_CLOEXEC` connect + inode verification before unlink, and clamped `poll_timeout_ms` to `i32::MAX`.
+  - Made `freedesktop_key_file::parse_key_file` and `desktop_entry::is_app_image` FIFO-safe and bounded (`1 MiB`, `O_NONBLOCK | O_CLOEXEC`, `is_file()`), capped `WalkDir` depth (`8`) and visited entries (`50_000`), attached `Stdio::null()` and replaced unconditional `100ms` cancel sleep with `pidfd` poll in `process::run_streaming`, and added null pointer guards in `qalculate_bridge.cc`.
+- **Relevant regression tests**: `saves_despite_stale_temp_file_and_recovers_from_fifo_load` (`usage_tracker.rs`), `parse_key_file_rejects_fifo_without_blocking` (`freedesktop_key_file.rs`), `run_streaming_attaches_null_stdin_when_none` (`process.rs`).
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-launcher`: `12/12`, `kaze-system`: `82/82`) + Arch KVM Gates 2-7 PASS.
+
+### `KZ-SCRIPT-001` — Unbounded host heap growth in `PluginStateStore`/string utilities, leaked watchers/callbacks/streams on failed Luau invocations, and `writeFile` pre-check truncation (Cycle 6)
+
+- **Category**: Security / Plugin Sandbox Isolation & Cleanup
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`)
+- **Location**:
+  - `kaze-shell/crates/kaze-scripting/src/{plugin_state_store.rs, script_api_context.rs, luau_host.rs, plugin_bindings.rs, plugin_i18n.rs}`
+  - `kaze-shell/crates/kaze-scripting/tests/scripting.rs`
+- **Root cause & remediation**:
+  - Enforced `MAX_KEYS_PER_PLUGIN = 1024`, `MAX_KEY_BYTES = 256`, and `MAX_WATCHERS_PER_PLUGIN = 256` via `try_set`/`try_watch_with_id` (preserving existing `set`/`watch` Rust API compatibility) so plugins cannot exhaust host RAM outside Luau's 128 MiB cap.
+  - Tracked invocation-local `added_callbacks`, `added_process_streams`, `added_state_watchers`, and `stopped_http_lines` in `Invocation`; on failed `LuauHost::invoke`, rolled back all newly added callbacks, cancelled newly started process streams, removed newly added state watchers, and kept stopped HTTP line callbacks intact unless the invocation committed.
+  - Removed `.truncate(true)` from `kaze.writeFile`'s `open()` (adding `O_CLOEXEC`) so regular-file metadata is verified before `set_len(0)`; bounded `kaze.string.{trim,urlEncode,urlDecode}`, `kaze.fuzzyScore`, and `PluginTranslationCatalog::translate` (`1 MiB`) output allocations.
+- **Relevant regression tests**: `failed_invocation_rolls_back_watchers_and_state_store_enforces_key_cap` and `string_utilities_and_write_file_reject_oversized_and_non_regular_targets` (`kaze-scripting/tests/scripting.rs`).
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-scripting`: `21/21` passed) + Arch KVM Stage 5N PASS.
+
+### `KZ-CORE-001` — Negative `format_duration` wraparound, `strftime` growth cap, FIFO-blocking core/timezone reads, `walk_directory_tree` depth/error abort, unbounded `Inotify::drain`, and quadratic `sanitize_markup` (Cycle 6)
+
+- **Category**: Reliability / Core Utilities & DoS Hardening
+- **Severity**: Medium
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified** (`9eb96f4`)
+- **Location**:
+  - `kaze-shell/crates/kaze-core/src/time/{time_format.rs, timezone.rs}`
+  - `kaze-shell/crates/kaze-core/src/core/{inotify.rs, file_watcher.rs}`
+  - `kaze-shell/crates/kaze-core/src/util/{file_utils.rs, string_utils.rs}`
+- **Root cause & remediation**:
+  - Clamped negative `seconds` in `format_duration` (`seconds.max(0) as u64`) instead of wrapping `i64` to `u64::MAX`, and capped `strftime_bytes` buffer growth at `64 KiB`.
+  - Replaced blocking reads in `timezone::load` (plus `1024`-entry cache cap), `default_pictures_directory`, `read_small_text_file`, and `read_binary_file` (eliminating `metadata()` -> `open()` TOCTOU) with bounded `O_NONBLOCK | O_CLOEXEC` regular-file reads.
+  - Bounded `walk_directory_tree` depth (`64`) and handled transient subdirectory errors without aborting the entire walk; bounded `Inotify::drain` (`64` reads per dispatch + checked event length), triggered watches on `IN_Q_OVERFLOW` in `FileWatcher::dispatch`, and eliminated `O(N^2)` scanning in `sanitize_markup` when no `>` remains.
+- **Relevant regression tests**: Expanded `translates_duration_and_relative_age_at_all_thresholds` (`time_format.rs`) and `small_text_and_binary_reads_reject_fifos_without_blocking` (`file_utils.rs`).
+- **Verification results**: PASS in clean worktree `9eb96f4` (`kaze-core`: `56/56` passed).
+
+### Open Observations Recorded for Cycle 5 / Dirty Sibling Files (Untouched in Cycle 6)
+
+- **Pre-existing OSD sub-ms / expired-timeout poll race (`kaze-shell/crates/kaze-app/src/shell_gui/wayland_loop.rs:666-669`)**: Observed live during the first Cycle 6 KVM Gates 2-7 run (`FAIL: timed out waiting for layer removal: kaze-osd`; second run passed all Gates 2-7). When `state.osd.remaining_ms(loop_now)` returns `0` (either because the OSD expired between line 2354 and line 666 or has `< 1ms` remaining truncated by `as_millis()`), `if osd_rem > 0` skips setting `timeout_ms = 0`, allowing `libc::poll` to sleep until the next unrelated event while `kaze-osd` remains mapped. Not edited in Cycle 6 because `wayland_loop.rs` is currently dirty from a concurrent sibling session; must be fixed in Cycle 5 by clamping sub-ms positive remaining durations to `1ms` and setting `timeout_ms = 0` whenever `kaze-osd` is mapped (or `osd_absorbed_active`) and expired.
+- **Pre-existing host-config leakage in `shell_gui_tests.rs:68` (`kaze-shell/crates/kaze-app/tests/shell_gui_tests.rs`)**: `shell_gui_renders_wallpaper_bar_dock_and_panels_to_pixels` invokes `ShellGuiState::new()` without isolating `XDG_CONFIG_HOME`, causing it to fail (`7 != 3` surfaces) on hosts whose live `~/.config/kaze-shell/config.toml` enables `[shell.screen_corners]` (passes 13/13 with isolated `XDG_CONFIG_HOME`). Recorded for Cycle 5 test isolation hardening.
+
 ### Additional Supporting Fixes (Milestone 5)
 
 - **`scripts/apply.sh` (`atomic_symlink`, line 151)**: Preserved the atomic temporary-directory `ln -sfn` + `mv -Tf` symlink replacement fix and replaced `rmdir -- "$tmp_dir"` with `rm -rf -- "$tmp_dir"` so `apply.sh` also works inside minimal-PATH environments (fixed 18 Lua installer/style integration tests; `202/202` PASS).
@@ -1086,8 +1211,8 @@ Status legend:
   - **Cycle 3 (Completed & Verified incl. Adversarial Review Hardening)**: Renderer pipeline, EGL/GLES2 context-loss/LRU/filter/clip/non-finite-uniform/overflow/state-restore safety, SHM direct-pixmap stride & EGL damage bounds, scene-graph transforms/clipping/opacity, exact text shaping/raster caps, SVG/image/thumbnail OOM-bomb & `O_NONBLOCK` fd-verified decoding + atomic thumbnail writes, async cache generation/panic/wakeup-unwind/worker-guard races, and `kaze-capture` protocol negotiation/`POLLHUP` hangup/atomic `--save-only`/FIFO-safe `open_file`/overlay resize caps/annotation-view-gesture-backdrop safety (`kaze-render`, `kaze-capture`, `kaze-shell-wayland/{draw_bridge,shm_pool,egl_surface}`) -> resolved & verified `KZ-RENDER-002`, `KZ-RENDER-003`, and `KZ-CAPTURE-001` (`+17` new tests, `1090` total, KVM Stage 5M `+485 KiB` + Gates 2-7 PASS).
   - **Focused Config Persistence & Dark/Light Mode Round (Completed & Verified incl. Clean-Worktree Adversarial Hardening before Cycle 4)**: Resolved & verified `KZ-CFG-001` across `kaze-app` (`live_features.rs`, `application_ipc.rs`, `shell_gui/{actions,bar_dock,system_helpers,mod,wayland_loop,hubs,render,input,panel_actions}.rs`), `kaze-config/src/config_service.rs`, `kaze-shell-panels/src/wallpaper_panel.rs`, `lua/kaze/{styles,theme_hub_tui}.lua`, and regression tests (`+9` Rust tests, `+1` Lua integration test; verified in an isolated clean worktree across Gate 1 `203` Lua tests, `1099` Rust workspace tests, `51` `kaze-ui`, `0` clippy warnings, `--frozen` release build, KVM Stage 5M `+688 KiB`, KVM Gates 2-7 `-9 KiB` / `0.000%` post-idle / `+48 KiB` / `+53 KiB`, and live disposable KVM pinned-`shell_mode=dark` Theme Hub `Ctrl+D` + `0.000%` idle (`dj=0`, `d_vcs=0`) + multi-hop `swiss-grid -> tui-hacker -> omarchy-rail` + `dock-show` restart + external edit `dock-reload` + `auto` toggle restart probe).
   - **Cycle 4 (Completed & Verified incl. Adversarial Review Hardening — `bbfee03`, `63b9133`)**: D-Bus services & agents, PipeWire/WirePlumber FFI/mixer/spectrum/sound/camera/privacy, NetworkManager/BlueZ/UPower/MPRIS/SNI/ScreenSaver/Polkit, notification daemon/persistence/expiry/PCRE2 filter, clipboard offer/selection/sensitive-MIME/persistence, and calendar/iCal recurrence/timezones/vdir/OAuth (`kaze-dbus`, `kaze-pipewire`, `kaze-notification`, `kaze-calendar`, `kaze-wayland`, `kaze-core`, `kaze-security`, `kaze-app/src/{application_services,live_*}.rs`) -> resolved & verified `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, and `KZ-SVC-003` (`+24` new regression tests total over `d37a499`, `1123` workspace tests, `51` `kaze-ui`, `203` Lua tests, `0` warnings, clean-worktree release build + Arch KVM Gates 2-7 PASS).
-  - **Cycle 5 (Queued)**: UI engine, layout/flex/grid/scroll/clipping, hit-testing/focus/keyboard/touch dispatch, panels, Settings window, launcher UI, bar/dock/island geometry, and session/lock/OSD/toast state machines (`kaze-ui`, `kaze-shell-bar`, `kaze-shell-panels`, `kaze-shell-session`, `kaze-app/src/shell_gui/*`).
-  - **Cycle 6 (Queued)**: IPC server/client framing & lockscreen guards, TOML config parsing/validation/atomic save/hot-reload watcher, theming/color palettes/templates, desktop entry & launcher providers, and Luau plugin sandbox limits/fault isolation (`kaze-ipc`, `kaze-config`, `kaze-theme`, `kaze-launcher`, `kaze-scripting`).
+  - **Cycle 5 (Queued — deferred behind Cycle 6 to avoid sibling UI/panel/parity file collisions)**: UI engine, layout/flex/grid/scroll/clipping, hit-testing/focus/keyboard/touch dispatch, panels, Settings window, launcher UI, bar/dock/island geometry, session/lock/OSD/toast state machines (including the newly observed `wayland_loop.rs:666` OSD sub-ms/expired-timeout race and `shell_gui_tests.rs:68` `XDG_CONFIG_HOME` isolation), and the 5 dirty `kaze-config` schema/validation files (`kaze-ui`, `kaze-shell-bar`, `kaze-shell-panels`, `kaze-shell-session`, `kaze-app/src/shell_gui/*`).
+  - **Cycle 6 (Completed & Verified — `9eb96f4`)**: IPC server/client framing & `SO_PEERCRED`, CLI parser flags/`--`, clean `kaze-config` atomic save/permissions/FIFO-safe reads/inotify drain/include depth, theming/templates/image+ICO limits/color+WCAG+M3 math/custom palettes, launcher/dmenu/desktop-entry/process-runner/qalculate FFI, Luau plugin sandbox/state-store/rollback/string caps, and `kaze-core` time/timezone/inotify/file/markup utilities (`kaze-ipc`, `kaze-cli`, clean `kaze-config`, `kaze-theme`, `kaze-launcher`, `kaze-system`, `kaze-scripting`, `kaze-hooks`, `kaze-core`) -> resolved & verified `KZ-IPC-004`, `KZ-CLI-001`, `KZ-CFG-002`, `KZ-THEME-001`, `KZ-LAUNCH-001`, `KZ-SCRIPT-001`, and `KZ-CORE-001` (`+18` new regression tests, `1141` workspace tests, `51` `kaze-ui`, `203` Lua tests, `0` warnings, clean-worktree release build + Arch KVM Stage 5N & Gates 2-7 PASS).
   - **Cycle 7 (Queued — Final Stress & Certification before `07:00 +07:00`)**: Lua modules (`lua/`), CLI helpers (`bin/kaze-*`), Hyprland config/hooks (`hypr/`), installer/apply/rollback scripts (`scripts/`), VM test harnesses (`tests/`), plus final full Cold T0 + Gates 1–7 + Stages 5L/5M/5N/5O disposable Arch KVM/VirGL certification and clean final summary report.
 - **Next Owner-Controlled Validation (Post-Stabilization)**:
   - Re-run live bare-metal host validation on post-Milestone-5 binary: confirm `PolkitAgent` registers cleanly under `systemd --user` with zero `NoSessionForPID` errors, confirm bounded PSS under 1,000+ PNG clipboard & 2,200+ notification churn, visually confirm non-black hover on custom v2 palettes (`Kaze-Everforest`, etc.), plus multi-monitor hotplug, mixed fractional DPI (125%/150%/175%/200%), real `fprintd`/hardware `polkitd`/Wi-Fi/BlueZ/`upowerd`/suspend-resume, live interactive region/eyedropper/annotate capture, and multi-day owner soak (with Noctalia kept as fallback).
@@ -1136,6 +1261,28 @@ Status legend:
 - **Measurement limitations**: VirGL memory and frame-timing overhead differs from bare-metal GPU drivers; Gate 3 `p95Us=4889` reflects guest render/swap pacing rather than physical monitor scanout presentation latency; Stages 5L and 5N were not re-run in Milestone 5.
 
 ## G. Verification and Regression Results
+
+### Overnight Bug-Hunter Cycle 6 Verification (`9eb96f4` — Clean Worktree + KVM Stage 5N & Gates 2-7 PASS)
+
+All executed in an isolated clean temporary `git worktree` (`/tmp/kaze-verify-c6`, removed after verification) checked out at exact commit `9eb96f4` on `reskin` (zero contamination from pre-existing unstaged sibling files):
+
+1. `find lua hypr bin tests -type f \( -name '*.lua' -o -path 'bin/kaze-*' \) -print0 | xargs -0 -r -n1 luac -p` -> **PASS** (exit 0)
+2. `lua tests/run.lua` -> **PASS** (`203 passed, 0 failed`)
+3. `python3 -B -m unittest tests/vm/test_idle_sampler.py` -> **PASS** (`8 tests OK`)
+4. `python3 -B tests/check_kds_chrome.py` -> **PASS** (exit 0 — zero comments, plain ASCII, zero forbidden tokens across `kaze-shell/crates/**/*.rs`) + verified `kaze-launcher/src/qalculate_bridge.cc` is plain ASCII with zero comments
+5. `find scripts tests/vm kaze-shell/scripts -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n` -> **PASS** (exit 0)
+6. `shellcheck --severity=error scripts/*.sh tests/vm/*.sh kaze-shell/scripts/*.sh` -> **PASS** (exit 0)
+7. `cargo fmt --all -- --check` -> **PASS** (exit 0)
+8. `cargo clippy --workspace --all-targets --frozen -- -D warnings` -> **PASS** (exit 0; **`0` warnings**)
+9. `XDG_CONFIG_HOME=/tmp/kaze-verify-c6-xdg cargo test --workspace --frozen` -> **PASS** (**`1141 passed, 0 failed, 0 ignored`** across 87 suites — `+18` new Cycle 6 regression tests over `63b9133`'s `1123`: `kaze-ipc` `34`, `kaze-cli` `8`, `kaze-config` `72`, `kaze-theme` `57`, `kaze-launcher` `9` unit + `3` integration = `12`, `kaze-system` `82`, `kaze-scripting` `1` unit + `20` integration = `21`, `kaze-core` `56`, `kaze-hooks` `9`; note: without isolated `XDG_CONFIG_HOME`, pre-existing `kaze-app/tests/shell_gui_tests.rs:68` reads the host's live `~/.config/kaze-shell/config.toml` `[shell.screen_corners]` and sees `7` vs `3` surfaces — recorded for Cycle 5)
+10. `cargo test -p kaze-ui --frozen` -> **PASS** (`36 unit + 15 integration = 51 passed, 0 failed`)
+11. `cargo build --release --frozen --bin kaze-shell --bin kaze-dmenu --bin kaze-pam-helper` -> **PASS** (`3m 13s`, `0` warnings)
+12. `./tests/vm/verify-kaze-shell.sh --samples 0 --stage 5N` (Disposable Arch KVM/VirGL plugin isolation + mock greetd QMP at `9eb96f4`, `1m 07s`, exit 0 — **PASS**):
+    - Cold boot `11s`, plugin fault isolation + overlay cleanup **`54961 KiB`** PSS, greeter public bundle `0644` manifest & zero secret leakage, greetd wrong-password retry + session start + clean exit, guest powered off cleanly.
+13. `./tests/vm/verify-kaze-shell.sh --samples 0` (Disposable Arch KVM/VirGL Gates 2-7 at `9eb96f4`):
+    - First run (`task-416`, `2m 26s`) passed Gates 2-3 (`PID=511`, `threads=4`, `virgl`, `0` SHM commits, Gate 3 `-23 KiB` / `0.000%` post-idle CPU) and surfaced a pre-existing Gate 4 OSD expiry race (`FAIL: timed out waiting for layer removal: kaze-osd`) traced to `wayland_loop.rs:666-669` (dirty sibling file, recorded above for Cycle 5).
+    - Second run (`task-438`, `3m 29s`, exit 0 — **ALL GATES 2-7 PASS**): cold boot `10s`, `PID=515`, `threads=4` (budget `<= 7`), `virgl (Mesa Intel(R) Graphics (ADL GT2))`, `gpuSurfaces=['kaze-bar', 'kaze-wallpaper']`, `shmCommits=0`; Gate 3 `GPU swaps=+286` / `shmCommits=+0` / `p95Us=5373` / PSS `58015->57941 KiB` (**`-74 KiB`**) / post-idle CPU **`0.000%`**; Gate 4 & Gate 5 PASS (including Launcher, Settings, dmenu, restart); Gate 6 stress PSS `58095->58105 KiB` (**`+10 KiB`**); Gate 7 GPU Lockscreen BlurRegion + QMP PAM unlock + 10x overlay PSS delta **`+16 KiB`**, `memfd=0->0`. Cold T0 was not re-run in Cycle 6 and is scheduled for Cycle 7 full re-certification.
+14. Overlay & worktree hygiene: removed `/tmp/kaze-verify-c6` and `/tmp/kaze-verify-c6-tests.log` and verified **`CLEAN_ALL`** (zero leftover `/tmp/kaze-vm-*`, `/tmp/kaze-verify-*`, `/tmp/kaze-review-*`, `/tmp/kaze-shell-vm.*`, or `/tmp/kaze-warm-vm`).
 
 ### Overnight Bug-Hunter Cycle 4 Verification (`bbfee03` + Adversarial Review Hardening `63b9133` — Clean Worktree + KVM Gates 2-7 PASS)
 
@@ -1276,8 +1423,8 @@ Release build `(cd kaze-shell && cargo build --release --frozen --bin kaze-shell
 1. Zero open P0 security/protocol/disconnect/agent-registration defects (`KZ-SEC-001`, `KZ-WL-001`, `KZ-SEC-002`, `KZ-SEC-003`, `KZ-SVC-002`, `KZ-SEC-004`) -> **MET** (all fixed and verified, including `systemd --user` `PolkitAgent` `User.Display`/`unix-user` resolution)
 2. Zero open P1 lifecycle/renderer/IPC/D-Bus-recovery/memory-reclamation/hook-timeout/capture-flake/theme defects (`KZ-UI-001`, `KZ-WL-002`, `KZ-RENDER-001`, `KZ-WL-003`, `KZ-IPC-001`, `KZ-SVC-001`, `KZ-PERF-001`, `KZ-WL-004`, `KZ-HOOK-001`, `KZ-WL-005`, `KZ-IPC-002`, `KZ-IPC-003`, `KZ-PERF-002`, `KZ-UI-002`) -> **MET**
 3. Milestone 4 build hygiene & non-blocking capture hardening (`KZ-BUILD-001`, `KZ-ARCH-001`) -> **MET** (`0` clippy/rustc warnings, zero main-loop capture sleeps/blocking `grim`)
-4. Gate 1 + Rust workspace gates green with regression tests (`1123` workspace tests, `51` `kaze-ui` tests, `203` Lua tests, `0` warnings, `check_kds_chrome.py`) -> **MET**
-5. Disposable Arch KVM/VirGL VM verification (`verify-kaze-shell.sh` Cold T0 + Gates 1-7 + Stages 5M & 5O on baseline `7f28abb`, Cycle 1 Stage 5N + Gates 2-7, Cycle 2 Stage 5O + Gates 2-7, Cycle 3 Stage 5M + Gates 2-7, `KZ-CFG-001` Stage 5M + Gates 2-7 + live persistence probe, Cycle 4 Gates 2-7; Stage 5L on Milestone 4) -> **MET** (zero leftover overlays)
+4. Gate 1 + Rust workspace gates green with regression tests (`1141` workspace tests, `51` `kaze-ui` tests, `203` Lua tests, `0` warnings, `check_kds_chrome.py`) -> **MET**
+5. Disposable Arch KVM/VirGL VM verification (`verify-kaze-shell.sh` Cold T0 + Gates 1-7 + Stages 5M & 5O on baseline `7f28abb`, Cycle 1 Stage 5N + Gates 2-7, Cycle 2 Stage 5O + Gates 2-7, Cycle 3 Stage 5M + Gates 2-7, `KZ-CFG-001` Stage 5M + Gates 2-7 + live persistence probe, Cycle 4 Gates 2-7, Cycle 6 `9eb96f4` Stage 5N + Gates 2-7; Stage 5L on Milestone 4) -> **MET** (zero leftover overlays)
 6. Post-Milestone-5 bare-metal re-soak, hardware daemons & owner multi-day soak -> **PENDING (owner-controlled)**
 
 ### Confirmed Capabilities (Headless + Live KVM/VirGL Evidence)
@@ -1292,6 +1439,6 @@ Release build `(cd kaze-shell && cargo build --release --frozen --bin kaze-shell
 
 ### Remaining Blockers & Honest Assessment
 
-Kaze Shell has cleared every confirmed P0, P1, Milestone 4 P2, Milestone 5 post-54m-soak defect (`KZ-SEC-004`, `KZ-WL-005`, `KZ-IPC-002`, `KZ-IPC-003`, `KZ-PERF-002`, `KZ-UI-002`), `KZ-CFG-001`, and Overnight Bug-Hunter Cycles 1-4 defects (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`, `KZ-WL-007`, `KZ-WL-008`, `KZ-IDLE-001`, `KZ-COMP-001`, `KZ-RENDER-002`, `KZ-RENDER-003`, `KZ-CAPTURE-001`, `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, `KZ-SVC-003`) and passes **all** headless CI checks (`0` warnings, `1123` workspace tests, `203` Lua tests) and disposable Arch KVM/VirGL acceptance verification (Baseline `7f28abb` Cold T0 `56.39 MiB` + Gates 1-7 + Stage 5M, Cycle 1 Stage 5N, Cycle 2 Stage 5O, Cycle 3 Stage 5M `+485 KiB` + Gates 2-7, `KZ-CFG-001` Stage 5M + live persistence probe, Cycle 4 `63b9133` Gates 2-7 `-53 KiB` / `0.000%` post-idle / Gate 6 `+33 KiB` / Gate 7 `-20 KiB`, Stage 5L on Milestone 4), making it **ready for cautious owner-controlled personal validation on Hyprland with Noctalia retained as fallback**, while **not yet certified final real-world daily-driver complete** until:
+Kaze Shell has cleared every confirmed P0, P1, Milestone 4 P2, Milestone 5 post-54m-soak defect (`KZ-SEC-004`, `KZ-WL-005`, `KZ-IPC-002`, `KZ-IPC-003`, `KZ-PERF-002`, `KZ-UI-002`), `KZ-CFG-001`, and Overnight Bug-Hunter Cycles 1-4 & 6 defects (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`, `KZ-WL-007`, `KZ-WL-008`, `KZ-IDLE-001`, `KZ-COMP-001`, `KZ-RENDER-002`, `KZ-RENDER-003`, `KZ-CAPTURE-001`, `KZ-PW-001`, `KZ-CAL-001`, `KZ-NOTIF-001`, `KZ-CLIP-001`, `KZ-SVC-003`, `KZ-IPC-004`, `KZ-CLI-001`, `KZ-CFG-002`, `KZ-THEME-001`, `KZ-LAUNCH-001`, `KZ-SCRIPT-001`, `KZ-CORE-001`) and passes **all** headless CI checks (`0` warnings, `1141` workspace tests, `203` Lua tests) and disposable Arch KVM/VirGL acceptance verification (Baseline `7f28abb` Cold T0 `56.39 MiB` + Gates 1-7 + Stage 5M, Cycle 2 Stage 5O, Cycle 3 Stage 5M `+485 KiB` + Gates 2-7, `KZ-CFG-001` Stage 5M + live persistence probe, Cycle 4 `63b9133` Gates 2-7, Cycle 6 `9eb96f4` Stage 5N `54961 KiB` + Gates 2-7 `-74 KiB` / `0.000%` post-idle / Gate 6 `+10 KiB` / Gate 7 `+16 KiB` / `memfd 0->0`, Stage 5L on Milestone 4), making it **ready for cautious owner-controlled personal validation on Hyprland with Noctalia retained as fallback**, while **not yet certified final real-world daily-driver complete** until:
 1. Owner-controlled bare-metal re-validation of Milestone 5 fixes (confirming live `PolkitAgent` registration under `systemd --user` + `polkitd`, live PSS boundedness under heavy PNG clipboard & notification churn, visual non-black hover on custom v2 palettes, plus AMD/Intel/NVIDIA drivers, physical multi-monitor hotplug, mixed fractional DPI, real `fprintd`/Wi-Fi/BlueZ/`upowerd`/suspend-resume, live capture, and multi-day soak) is completed; and
 2. Non-blocking deferred items (auxiliary Wayland auto-reconnection after aux-only disconnect, Gate 3 clock-phase sensitivity after cold `ExactTextEngine::trim_idle()`, further `wayland_loop.rs` modularity splits only when motivated by future changes, and optional `// SAFETY:` policy decision `KZ-POLICY-001`) are evaluated by the owner.
