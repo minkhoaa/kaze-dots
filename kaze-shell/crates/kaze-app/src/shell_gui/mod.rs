@@ -582,6 +582,20 @@ enum NotificationSyncOp {
     SetDnd(bool),
     ClearAll,
     Dismiss(u32),
+    MarkSeen,
+}
+
+#[derive(Clone, Debug)]
+struct ToastDragState {
+    notif_id: u32,
+    surface_id: String,
+    initial_hit: Option<String>,
+    start_pos: Point,
+    last_pos: Point,
+    last_time: Instant,
+    dx: f32,
+    velocity_x: f32,
+    dragging: bool,
 }
 
 pub struct ShellGuiState {
@@ -728,6 +742,11 @@ pub struct ShellGuiState {
     confirm_dialog: Option<(ConfirmDialog, String)>,
     notification_history: Vec<Notification>,
     hovered_toast_id: Option<u32>,
+    toast_hover_hit: Option<(u32, String)>,
+    toast_drag: Option<ToastDragState>,
+    toast_expanded_ids: HashSet<u32>,
+    toast_expanded_groups: HashSet<String>,
+    toast_scroll_accum: HashMap<u32, (f32, Instant)>,
     keyboard_layout: String,
     layout_initialized: bool,
     caps_lock: bool,
@@ -1303,6 +1322,11 @@ impl ShellGuiState {
             confirm_dialog: None,
             notification_history: Vec::new(),
             hovered_toast_id: None,
+            toast_hover_hit: None,
+            toast_drag: None,
+            toast_expanded_ids: HashSet::new(),
+            toast_expanded_groups: HashSet::new(),
+            toast_scroll_accum: HashMap::new(),
             keyboard_layout: String::new(),
             layout_initialized: false,
             caps_lock: false,
@@ -1897,7 +1921,7 @@ impl ShellGuiState {
                         actions,
                         urgency,
                         transient,
-                        resident: _,
+                        resident,
                         category,
                         desktop_entry,
                         sender,
@@ -1947,6 +1971,7 @@ impl ShellGuiState {
                                 actions: flat_actions,
                                 urgency,
                                 transient,
+                                resident,
                                 timeout: timeout_ms,
                                 persist_in_history: true,
                                 ..NotificationRequest::default()
@@ -2310,6 +2335,9 @@ impl ShellGuiState {
                             }
                         }
                     }
+                    NotificationSyncOp::MarkSeen => {
+                        services.notifications.mark_seen();
+                    }
                 }
             }
             if let Some(live) = live_backends {
@@ -2343,6 +2371,10 @@ impl ShellGuiState {
         self.notifications.items.shrink_to_fit();
         self.cc_expanded_notifications.shrink_to_fit();
         self.toast_paused_remaining.shrink_to_fit();
+        self.toast_expanded_ids.shrink_to_fit();
+        self.toast_expanded_groups.shrink_to_fit();
+        self.toast_scroll_accum.clear();
+        self.toast_scroll_accum.shrink_to_fit();
         self.clipboard.entries.shrink_to_fit();
         self.clipboard_meta.shrink_to_fit();
     }
@@ -2563,6 +2595,10 @@ impl ShellGuiState {
             }
             ControlCenterTab::Capture => {
                 self.refresh_capture_status();
+            }
+            ControlCenterTab::Notifications => {
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::MarkSeen);
             }
             _ => {}
         }
@@ -3812,6 +3848,11 @@ impl ShellGuiState {
         self.lockscreen_widgets_editing = false;
         self.toast_reply_state = None;
         self.hovered_toast_id = None;
+        self.toast_hover_hit = None;
+        self.toast_drag = None;
+        self.toast_expanded_ids.clear();
+        self.toast_expanded_groups.clear();
+        self.toast_scroll_accum.clear();
         self.toast_paused_remaining.clear();
         self.pressed_target = None;
         self.panel_slider = None;
@@ -4249,6 +4290,10 @@ impl ShellGuiState {
         if prev == Some(&PanelId::Notifications) && curr != Some(PanelId::Notifications) {
             self.cancel_pending_network_and_bluetooth_prompts();
             self.cc_reply_state = None;
+        }
+        if curr == Some(PanelId::Notifications) && prev != Some(&PanelId::Notifications) {
+            self.pending_notification_ops
+                .push(NotificationSyncOp::MarkSeen);
         }
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();

@@ -540,7 +540,7 @@ impl NotificationManager {
         true
     }
 
-    fn invokable(&self, id: u32, key: &str) -> Option<(Origin, String)> {
+    fn invokable(&self, id: u32, key: &str) -> Option<(Origin, String, bool)> {
         let n = self.live.iter().find(|n| n.id == id).or_else(|| {
             self.pending
                 .contains_key(&id)
@@ -554,14 +554,14 @@ impl NotificationManager {
                 .flatten()
         })?;
         n.has_action(key)
-            .then(|| (n.data.origin, n.data.sender.clone()))
+            .then(|| (n.data.origin, n.data.sender.clone(), n.data.resident))
     }
 
     pub fn invoke_action(&mut self, id: u32, key: &str, token: &str, close: bool) -> bool {
         if key == INLINE_REPLY {
             return false;
         }
-        let Some((origin, sender)) = self.invokable(id, key) else {
+        let Some((origin, sender, resident)) = self.invokable(id, key) else {
             return false;
         };
         if origin == Origin::External {
@@ -574,7 +574,7 @@ impl NotificationManager {
         } else if let Some(handler) = self.handlers.get_mut(&id) {
             handler(key, token);
         }
-        if close {
+        if close && !resident {
             self.close(id, CloseReason::Dismissed);
         }
         true
@@ -584,7 +584,7 @@ impl NotificationManager {
         if text.trim().is_empty() {
             return false;
         }
-        let Some((Origin::External, sender)) = self.invokable(id, INLINE_REPLY) else {
+        let Some((Origin::External, sender, resident)) = self.invokable(id, INLINE_REPLY) else {
             return false;
         };
         self.push_event(NotificationEvent::Reply {
@@ -593,7 +593,7 @@ impl NotificationManager {
             token: token.into(),
             sender,
         });
-        if close {
+        if close && !resident {
             self.close(id, CloseReason::Dismissed);
         }
         true
@@ -695,5 +695,38 @@ mod tests {
         assert_eq!(manager.events.capacity(), 0);
         assert!(manager.pending.is_empty());
         assert!(manager.handlers.is_empty());
+    }
+
+    #[test]
+    fn resident_notification_preserves_live_item_on_action_and_reply() {
+        let mut manager = NotificationManager::default();
+        let now = Instant::now();
+        let id = manager.adopt_external(
+            0,
+            NotificationRequest {
+                app_name: "Chat".into(),
+                summary: "Pinned thread".into(),
+                body: "Stay open".into(),
+                sender: ":1.9".into(),
+                timeout: 0,
+                resident: true,
+                actions: vec![
+                    "open".into(),
+                    "Open".into(),
+                    "inline-reply".into(),
+                    "Reply".into(),
+                ],
+                ..Default::default()
+            },
+            now,
+            1000,
+        );
+        let _ = manager.take_events();
+        assert!(manager.invoke_action(id, "open", "tok-1", true));
+        assert_eq!(manager.all().len(), 1);
+        assert!(manager.invoke_reply(id, "ping", "tok-2", true));
+        assert_eq!(manager.all().len(), 1);
+        assert!(manager.close(id, CloseReason::Dismissed));
+        assert!(manager.all().is_empty());
     }
 }

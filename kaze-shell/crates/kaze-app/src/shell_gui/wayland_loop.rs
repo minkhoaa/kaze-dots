@@ -743,9 +743,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             {
                 timeout_ms = timeout_ms.min(16);
             }
-            let hovered_toast = state.hovered_toast_id;
             for item in &state.notifications.items {
-                if Some(item.id) == hovered_toast
+                if state.is_toast_interaction_paused(item.id)
                     || state.toast_paused_remaining.contains_key(&item.id)
                 {
                     continue;
@@ -1671,7 +1670,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if poll_fds[index].revents != 0 && compositor.dispatch_events() {
                 let lock_keys_changed = compositor.take_lock_keys_dirty();
                 if lock_keys_changed {
-                    lock_keys_service.refresh_now();
+                    lock_keys_service.rescan_and_refresh();
                 }
                 if let Ok(mut state) = gui.lock() {
                     if lock_keys_changed {

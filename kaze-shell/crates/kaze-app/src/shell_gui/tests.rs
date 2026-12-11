@@ -7705,3 +7705,344 @@ fn caelestia_config_activates_m3_rendering_for_lockscreen_polkit_dialogs_wizard_
         );
     }
 }
+
+#[test]
+fn toast_swipe_to_dismiss_snap_back_and_flick_velocity() {
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(true, 1.0, false);
+
+    state.push_transient_notification(
+        101,
+        "Mail".to_owned(),
+        "Swipe short".to_owned(),
+        "Drag below threshold snaps back".to_owned(),
+        Duration::from_secs(10),
+    );
+    let _ = state.render_surfaces(1920, 1080, true, None);
+    assert!(state.toast_hits.contains_key("kaze-toast"));
+
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: Point { x: 80.0, y: 40.0 },
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input("kaze-toast", InputEvent::Move(Point { x: 110.0, y: 42.0 }),));
+    assert!(state.toast_drag.as_ref().is_some_and(|d| d.dragging));
+    assert!((state.motion.toast_swipe_offset(101) - 30.0).abs() < 1.0);
+    if let Some(drag) = state.toast_drag.as_mut() {
+        drag.velocity_x = 120.0;
+    }
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: Point { x: 110.0, y: 42.0 },
+            button: 1,
+        },
+    ));
+    assert!(state.notifications.items.iter().any(|n| n.id == 101));
+    assert!(state.toast_drag.is_none());
+    assert!(state.motion.has_toast_animations());
+
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: Point { x: 40.0, y: 40.0 },
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input("kaze-toast", InputEvent::Move(Point { x: 180.0, y: 42.0 }),));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: Point { x: 180.0, y: 42.0 },
+            button: 1,
+        },
+    ));
+    assert!(state.notifications.items.iter().all(|n| n.id != 101));
+    assert!(state.motion.exiting_toast_ids().contains(&101));
+
+    state.push_transient_notification(
+        102,
+        "Chat".to_owned(),
+        "Fast flick".to_owned(),
+        "High velocity short swipe dismisses".to_owned(),
+        Duration::from_secs(10),
+    );
+    let _ = state.render_surfaces(1920, 1080, true, None);
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: Point { x: 120.0, y: 40.0 },
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input("kaze-toast", InputEvent::Move(Point { x: 80.0, y: 40.0 }),));
+    if let Some(drag) = state.toast_drag.as_mut() {
+        drag.velocity_x = -900.0;
+    }
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: Point { x: 80.0, y: 40.0 },
+            button: 1,
+        },
+    ));
+    assert!(state.notifications.items.iter().all(|n| n.id != 102));
+}
+
+#[test]
+fn toast_scroll_gestures_expand_collapse_and_horizontal_dismiss() {
+    let mut state = ShellGuiState::new();
+    state.push_transient_notification(
+        201,
+        "Notes".to_owned(),
+        "Long message".to_owned(),
+        "Body text for scroll expand and dismiss test".to_owned(),
+        Duration::from_secs(10),
+    );
+    let _ = state.render_surfaces(1920, 1080, true, None);
+
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Scroll {
+            position: Point { x: 80.0, y: 40.0 },
+            dx: 0.0,
+            dy: 2.0,
+        },
+    ));
+    assert!(state.toast_expanded_ids.contains(&201));
+
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Scroll {
+            position: Point { x: 80.0, y: 40.0 },
+            dx: 0.0,
+            dy: -2.0,
+        },
+    ));
+    assert!(!state.toast_expanded_ids.contains(&201));
+
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Scroll {
+            position: Point { x: 80.0, y: 40.0 },
+            dx: 20.0,
+            dy: 0.0,
+        },
+    ));
+    assert!(state.notifications.items.iter().any(|n| n.id == 201));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Scroll {
+            position: Point { x: 80.0, y: 40.0 },
+            dx: 20.0,
+            dy: 0.0,
+        },
+    ));
+    assert!(state.notifications.items.iter().all(|n| n.id != 201));
+}
+
+#[test]
+fn toast_controls_hover_mute_group_expand_resident_window_focus_and_transient_history() {
+    let mut state = ShellGuiState::new();
+    state.settings.config.notification.group_by_app = true;
+    state.push_transient_notification(
+        301,
+        "Slack".to_owned(),
+        "First".to_owned(),
+        "One".to_owned(),
+        Duration::from_secs(10),
+    );
+    state.push_transient_notification(
+        302,
+        "Slack".to_owned(),
+        "Second".to_owned(),
+        "Two".to_owned(),
+        Duration::from_secs(10),
+    );
+    let surfaces = state.render_surfaces(1920, 1080, true, None);
+    let toast_count = surfaces
+        .iter()
+        .filter(|(s, _)| s.namespace == "kaze-toast")
+        .count();
+    assert_eq!(toast_count, 1);
+
+    let group_rect = state
+        .toast_hits
+        .get("kaze-toast")
+        .and_then(|(_, hits)| hits.iter().find(|h| h.id == "group").map(|h| h.rect))
+        .expect("group badge hit");
+    let group_pt = Point {
+        x: group_rect.x + group_rect.width * 0.5,
+        y: group_rect.y + group_rect.height * 0.5,
+    };
+    assert!(state.handle_input("kaze-toast", InputEvent::Move(group_pt)));
+    assert_eq!(
+        state.toast_hover_hit.as_ref().map(|(_, h)| h.as_str()),
+        Some("group")
+    );
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: group_pt,
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: group_pt,
+            button: 1,
+        },
+    ));
+    assert!(state.toast_expanded_groups.contains("slack"));
+    let expanded_surfaces = state.render_surfaces(1920, 1080, true, None);
+    let expanded_toast_count = expanded_surfaces
+        .iter()
+        .filter(|(s, _)| s.namespace == "kaze-toast")
+        .count();
+    assert_eq!(expanded_toast_count, 2);
+
+    let mute_rect = state
+        .toast_hits
+        .get("kaze-toast")
+        .and_then(|(_, hits)| hits.iter().find(|h| h.id == "mute-app").map(|h| h.rect))
+        .expect("hover mute-app hit");
+    let mute_pt = Point {
+        x: mute_rect.x + mute_rect.width * 0.5,
+        y: mute_rect.y + mute_rect.height * 0.5,
+    };
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: mute_pt,
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: mute_pt,
+            button: 1,
+        },
+    ));
+    assert!(state.is_notification_app_muted("Slack"));
+    assert!(state.notifications.items.is_empty());
+
+    let now = Instant::now();
+    state.notifications.push(Notification {
+        id: 303,
+        data: NotificationRequest {
+            app_name: "Player".to_owned(),
+            summary: "Now playing".to_owned(),
+            body: "Track".to_owned(),
+            resident: true,
+            actions: vec!["next".to_owned(), "Next".to_owned()],
+            ..NotificationRequest::default()
+        },
+        received_time: Some(now),
+        expiry_time: Some(now + Duration::from_secs(10)),
+        ..Notification::default()
+    });
+    let _ = state.render_surfaces(1920, 1080, true, None);
+    let act_rect = state
+        .toast_hits
+        .get("kaze-toast")
+        .and_then(|(_, hits)| hits.iter().find(|h| h.id == "action:next").map(|h| h.rect))
+        .expect("resident action hit");
+    let act_pt = Point {
+        x: act_rect.x + act_rect.width * 0.5,
+        y: act_rect.y + act_rect.height * 0.5,
+    };
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: act_pt,
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: act_pt,
+            button: 1,
+        },
+    ));
+    assert_eq!(state.pending_notif_actions.len(), 1);
+    assert!(state.notifications.items.iter().any(|n| n.id == 303));
+    state.dismiss_notification(303);
+
+    state.running_windows.push(LiveWindow {
+        id: "win-tg".to_owned(),
+        app_id: "org.telegram.desktop".to_owned(),
+        title: "Telegram".to_owned(),
+        workspace: "1".to_owned(),
+        focused: false,
+    });
+    state.notifications.push(Notification {
+        id: 304,
+        data: NotificationRequest {
+            app_name: "Telegram".to_owned(),
+            desktop_entry: Some("org.telegram.desktop".to_owned()),
+            summary: "Alice".to_owned(),
+            body: "Hello".to_owned(),
+            ..NotificationRequest::default()
+        },
+        received_time: Some(now),
+        expiry_time: Some(now + Duration::from_secs(10)),
+        ..Notification::default()
+    });
+    let _ = state.render_surfaces(1920, 1080, true, None);
+    let body_pt = Point { x: 100.0, y: 40.0 };
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: body_pt,
+            button: 1,
+        },
+    ));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: body_pt,
+            button: 1,
+        },
+    ));
+    assert_eq!(state.pending_focus_window.as_deref(), Some("win-tg"));
+    assert!(state.notifications.items.iter().all(|n| n.id != 304));
+
+    let tmp_cfg = tempfile::tempdir().expect("tempdir");
+    let mut services = BackendServices::new_headless(tmp_cfg.path()).expect("headless services");
+    let transient_id = services.notifications.add_or_replace(
+        NotificationRequest {
+            origin: Origin::External,
+            app_name: "Volume".to_owned(),
+            summary: "Transient".to_owned(),
+            body: "Not persisted".to_owned(),
+            transient: true,
+            timeout: 5000,
+            ..NotificationRequest::default()
+        },
+        Instant::now(),
+        1_700_000_000_000,
+    );
+    state.notification_history.clear();
+    state.sync_notifications_from_backend(&services);
+    assert!(state
+        .notifications
+        .items
+        .iter()
+        .any(|n| n.id == transient_id));
+    assert!(state.notification_history.is_empty());
+
+    state.pending_notification_ops.clear();
+    state.open_panel_and_sync(PanelId::Notifications);
+    assert!(state
+        .pending_notification_ops
+        .iter()
+        .any(|op| matches!(op, NotificationSyncOp::MarkSeen)));
+}

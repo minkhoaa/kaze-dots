@@ -137,6 +137,11 @@ impl LockKeysService {
         }
     }
 
+    pub fn rescan_and_refresh(&mut self) {
+        self.sysfs_discovered = false;
+        self.refresh_now();
+    }
+
     fn read_current_state(&mut self) -> LockKeysState {
         if !self.sysfs_discovered {
             self.discover_sysfs_leds();

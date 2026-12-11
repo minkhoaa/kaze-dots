@@ -1185,6 +1185,9 @@ impl ShellGuiState {
                 match self.panel_manager.active().cloned() {
                     Some(PanelId::ControlCenter) | Some(PanelId::Notifications) if parity_press => {
                         if let Some((hit, _)) = released_right.as_ref() {
+                            if self.handle_notification_center_secondary_hit(&hit.id) {
+                                return true;
+                            }
                             match hit.id.as_str() {
                                 "audio-device:volume" => {
                                     self.pending_audio_ops.push(PendingAudioOp::CycleOutput);
@@ -1219,8 +1222,11 @@ impl ShellGuiState {
                             button: 3 | 0x111,
                         } = event
                         {
-                            if let Some(hit) = self.panel_hit(position) {
-                                let tab = match hit.id.as_str() {
+                            if let Some(hit_id) = self.panel_hit(position).map(|h| h.id.clone()) {
+                                if self.handle_notification_center_secondary_hit(&hit_id) {
+                                    return true;
+                                }
+                                let tab = match hit_id.as_str() {
                                     "toggle:0" | "wifi" => Some(ControlCenterTab::Network),
                                     "toggle:1" | "bluetooth" => Some(ControlCenterTab::Bluetooth),
                                     "toggle:2" | "dnd" => Some(ControlCenterTab::Notifications),
@@ -1245,8 +1251,27 @@ impl ShellGuiState {
                             .strip_prefix("notification:")
                             .and_then(|id| id.parse::<u32>().ok())
                         {
-                            self.remove_notification_from_history(id);
+                            self.activate_notification_history_card(id);
                             return true;
+                        }
+                        return false;
+                    }
+                    Some(PanelId::ControlCenter) | Some(PanelId::Notifications)
+                        if parity
+                            && matches!(
+                                &event,
+                                InputEvent::Press {
+                                    button: 2 | 0x112,
+                                    ..
+                                }
+                            ) =>
+                    {
+                        if let InputEvent::Press { position, .. } = event {
+                            if let Some(hit_id) = self.panel_hit(position).map(|h| h.id.clone()) {
+                                if self.handle_notification_center_secondary_hit(&hit_id) {
+                                    return true;
+                                }
+                            }
                         }
                         return false;
                     }
@@ -4873,50 +4898,98 @@ impl ShellGuiState {
                     .or_else(|| self.toast_dismiss.get(id).map(|(nid, _)| *nid));
                 if let Some(notif_id) = notif_id {
                     match event {
-                        InputEvent::Move(_) => {
-                            if self.hovered_toast_id != Some(notif_id) {
+                        InputEvent::Move(position) => {
+                            let now = Instant::now();
+                            let hover_entered = self.hovered_toast_id != Some(notif_id);
+                            if hover_entered {
                                 self.hovered_toast_id = Some(notif_id);
-                                if let Some(item) = self
-                                    .notifications
-                                    .items
-                                    .iter()
-                                    .find(|item| item.id == notif_id)
-                                {
-                                    if let Some(deadline) = item.expiry_time {
-                                        let rem =
-                                            deadline.saturating_duration_since(Instant::now());
-                                        self.toast_paused_remaining.insert(notif_id, rem);
+                                self.pause_toast_expiry(notif_id, now);
+                            }
+                            if let Some(drag) = self.toast_drag.as_mut() {
+                                if drag.notif_id == notif_id && drag.surface_id == id {
+                                    let delta_x = position.x - drag.start_pos.x;
+                                    let delta_y = position.y - drag.start_pos.y;
+                                    if !drag.dragging
+                                        && drag.initial_hit.as_deref() != Some("reply-input")
+                                        && delta_x.abs() >= 8.0
+                                        && delta_x.abs() >= delta_y.abs() * 0.8
+                                    {
+                                        drag.dragging = true;
+                                    }
+                                    if drag.dragging {
+                                        let dt = now
+                                            .saturating_duration_since(drag.last_time)
+                                            .as_secs_f32()
+                                            .max(0.001);
+                                        let inst_vx = (position.x - drag.last_pos.x) / dt;
+                                        drag.velocity_x = drag.velocity_x * 0.4 + inst_vx * 0.6;
+                                        drag.dx = delta_x;
+                                        drag.last_pos = position;
+                                        drag.last_time = now;
+                                        self.motion.set_toast_drag_x(notif_id, delta_x);
+                                        self.mark_toast_dirty();
+                                        return true;
                                     }
                                 }
+                            }
+                            let next_hit = self
+                                .toast_hit_at(id, position)
+                                .unwrap_or_else(|| "toast".to_owned());
+                            let hit_changed = self
+                                .toast_hover_hit
+                                .as_ref()
+                                .is_none_or(|(hid, h)| *hid != notif_id || h != &next_hit);
+                            if hover_entered || hit_changed {
+                                self.toast_hover_hit = Some((notif_id, next_hit));
                                 self.mark_toast_dirty();
                                 return true;
                             }
                         }
                         InputEvent::Leave => {
-                            if self.hovered_toast_id == Some(notif_id) {
-                                self.hovered_toast_id = None;
-                                let rem = self
-                                    .toast_paused_remaining
-                                    .remove(&notif_id)
-                                    .unwrap_or_else(|| Duration::from_millis(1500));
-                                if let Some(item) = self
-                                    .notifications
-                                    .items
-                                    .iter_mut()
-                                    .find(|item| item.id == notif_id)
-                                {
-                                    if let Some(old_deadline) = item.expiry_time {
-                                        let now = Instant::now();
-                                        let new_deadline = now + rem;
-                                        if let Some(old_received) = item.received_time {
-                                            let total = old_deadline
-                                                .saturating_duration_since(old_received);
-                                            item.received_time =
-                                                new_deadline.checked_sub(total).or(Some(now));
+                            let mut changed = false;
+                            if self
+                                .toast_hover_hit
+                                .as_ref()
+                                .is_some_and(|(hid, _)| *hid == notif_id)
+                            {
+                                self.toast_hover_hit = None;
+                                changed = true;
+                            }
+                            if self
+                                .toast_drag
+                                .as_ref()
+                                .is_some_and(|d| d.notif_id == notif_id && d.surface_id == id)
+                            {
+                                if let Some(drag) = self.toast_drag.take() {
+                                    changed = true;
+                                    if drag.dragging {
+                                        let w = self.toast_effective_width();
+                                        if drag.dx.abs() >= w * 0.28 {
+                                            self.motion.begin_toast_swipe_exit(
+                                                notif_id,
+                                                drag.dx.signum(),
+                                                drag.dx,
+                                            );
+                                            self.dismiss_notification(notif_id);
+                                            return true;
                                         }
-                                        item.expiry_time = Some(new_deadline);
+                                        self.motion.release_toast_drag_snap_back(
+                                            notif_id,
+                                            drag.velocity_x,
+                                        );
                                     }
                                 }
+                            }
+                            if self.hovered_toast_id == Some(notif_id) {
+                                self.hovered_toast_id = None;
+                                self.resume_toast_expiry(
+                                    notif_id,
+                                    Instant::now(),
+                                    Duration::from_millis(800),
+                                );
+                                changed = true;
+                            }
+                            if changed {
                                 self.mark_toast_dirty();
                                 return true;
                             }
@@ -4925,98 +4998,133 @@ impl ShellGuiState {
                             position,
                             button: 1 | 0x110,
                         } => {
-                            let hit_id = self.toast_hits.get(id).and_then(|(_, hits)| {
-                                hits.iter()
-                                    .rev()
-                                    .find(|h| h.rect.contains(position))
-                                    .map(|h| h.id.clone())
-                            });
-                            if let Some(hit_id) = hit_id {
-                                if hit_id == "close" {
-                                    self.dismiss_notification(notif_id);
-                                    return true;
-                                }
-                                if hit_id == "reply-cancel" {
-                                    self.toast_reply_state = None;
-                                    self.mark_toast_dirty();
-                                    return true;
-                                }
-                                if hit_id == "reply-send" {
-                                    if self.toast_reply_state.as_ref().is_some_and(
-                                        |(_, input, _)| !input.value().trim().is_empty(),
-                                    ) {
-                                        if let Some((nid, input, action_key)) =
-                                            self.toast_reply_state.take()
-                                        {
-                                            self.pending_notif_actions.push((
-                                                nid,
-                                                action_key,
-                                                input.value().to_owned(),
-                                                String::new(),
-                                            ));
-                                            self.dismiss_notification(nid);
-                                        }
-                                    }
-                                    return true;
-                                }
-                                if hit_id == "reply-input" {
-                                    self.mark_toast_dirty();
-                                    return true;
-                                }
-                                if let Some(action_key) = hit_id.strip_prefix("action:") {
-                                    if let Some(code) = action_key.strip_prefix("kaze-copy-otp:") {
-                                        if Self::is_valid_otp_code(code) {
-                                            self.enqueue_copy_text(code.to_owned());
-                                        }
-                                        self.dismiss_notification(notif_id);
-                                        return true;
-                                    }
-                                    if action_key == "inline-reply" {
-                                        let mut ti = TextInput::new("");
-                                        ti.focus(true, self.motion_elapsed_ms());
-                                        self.toast_reply_state =
-                                            Some((notif_id, ti, action_key.to_owned()));
-                                        self.mark_toast_dirty();
-                                        return true;
-                                    }
-                                    self.pending_notif_actions.push((
-                                        notif_id,
-                                        action_key.to_owned(),
-                                        String::new(),
-                                        String::new(),
-                                    ));
-                                    self.dismiss_notification(notif_id);
-                                    return true;
-                                }
-                                if hit_id == "toast" {
-                                    let default_action = self
-                                        .notifications
-                                        .items
-                                        .iter()
-                                        .find(|item| item.id == notif_id)
-                                        .and_then(|item| {
-                                            item.data
-                                                .actions
-                                                .as_chunks::<2>()
-                                                .0
-                                                .iter()
-                                                .find(|[k, _]| k == "default")
-                                                .map(|[k, _]| k.clone())
-                                        });
-                                    if let Some(key) = default_action {
-                                        self.pending_notif_actions.push((
-                                            notif_id,
-                                            key,
-                                            String::new(),
-                                            String::new(),
-                                        ));
-                                    }
-                                    self.dismiss_notification(notif_id);
-                                    return true;
-                                }
+                            let now = Instant::now();
+                            self.pause_toast_expiry(notif_id, now);
+                            let hit_id = self.toast_hit_at(id, position);
+                            if hit_id.as_deref() == Some("close") {
+                                self.dismiss_notification(notif_id);
+                                return true;
+                            }
+                            if hit_id.as_deref() == Some("reply-input") {
+                                self.mark_toast_dirty();
+                                return true;
+                            }
+                            if hit_id.is_some() {
+                                self.toast_drag = Some(ToastDragState {
+                                    notif_id,
+                                    surface_id: id.to_owned(),
+                                    initial_hit: hit_id,
+                                    start_pos: position,
+                                    last_pos: position,
+                                    last_time: now,
+                                    dx: 0.0,
+                                    velocity_x: 0.0,
+                                    dragging: false,
+                                });
+                                self.mark_toast_dirty();
+                                return true;
                             } else if let Some(&(_, rect)) = self.toast_dismiss.get(id) {
                                 if rect.contains(position) {
                                     self.dismiss_notification(notif_id);
+                                    return true;
+                                }
+                            }
+                        }
+                        InputEvent::Release {
+                            position,
+                            button: 1 | 0x110,
+                        } => {
+                            if self
+                                .toast_drag
+                                .as_ref()
+                                .is_some_and(|d| d.notif_id == notif_id && d.surface_id == id)
+                            {
+                                if let Some(drag) = self.toast_drag.take() {
+                                    if drag.dragging {
+                                        let w = self.toast_effective_width();
+                                        let past_distance = drag.dx.abs() >= w * 0.30;
+                                        let fast_flick = drag.dx.abs() >= 28.0
+                                            && drag.velocity_x.abs() >= 450.0
+                                            && drag.dx.signum() == drag.velocity_x.signum();
+                                        if past_distance || fast_flick {
+                                            let dir = if drag.dx.abs() > 0.1 {
+                                                drag.dx.signum()
+                                            } else {
+                                                drag.velocity_x.signum()
+                                            };
+                                            self.motion
+                                                .begin_toast_swipe_exit(notif_id, dir, drag.dx);
+                                            self.dismiss_notification(notif_id);
+                                        } else {
+                                            self.motion.release_toast_drag_snap_back(
+                                                notif_id,
+                                                drag.velocity_x,
+                                            );
+                                            self.resume_toast_expiry(
+                                                notif_id,
+                                                Instant::now(),
+                                                Duration::from_millis(800),
+                                            );
+                                            self.mark_toast_dirty();
+                                        }
+                                        return true;
+                                    }
+                                    let release_hit = self.toast_hit_at(id, position);
+                                    let target_hit =
+                                        match (drag.initial_hit.as_deref(), release_hit.as_deref())
+                                        {
+                                            (Some(init), Some(rel)) if init == rel => {
+                                                Some(init.to_owned())
+                                            }
+                                            (Some("toast"), Some(_)) => Some("toast".to_owned()),
+                                            (Some("toast"), None) => Some("toast".to_owned()),
+                                            _ => None,
+                                        };
+                                    if let Some(hit) = target_hit {
+                                        return self.activate_toast_hit(notif_id, &hit);
+                                    }
+                                    self.mark_toast_dirty();
+                                    return true;
+                                }
+                            }
+                        }
+                        InputEvent::Scroll { dx, dy, .. } => {
+                            let now = Instant::now();
+                            if dx.abs() > dy.abs() && dx.abs() > 0.1 {
+                                let entry = self
+                                    .toast_scroll_accum
+                                    .entry(notif_id)
+                                    .or_insert((0.0, now));
+                                if now.saturating_duration_since(entry.1)
+                                    > Duration::from_millis(350)
+                                {
+                                    entry.0 = 0.0;
+                                }
+                                entry.0 += dx * 2.5;
+                                entry.1 = now;
+                                let accum = entry.0;
+                                self.motion.set_toast_drag_x(notif_id, accum);
+                                if accum.abs() >= 72.0 {
+                                    self.motion.begin_toast_swipe_exit(
+                                        notif_id,
+                                        accum.signum(),
+                                        accum,
+                                    );
+                                    self.dismiss_notification(notif_id);
+                                } else {
+                                    self.motion.release_toast_drag_snap_back(notif_id, 0.0);
+                                    self.mark_toast_dirty();
+                                }
+                                return true;
+                            }
+                            if dy.abs() >= 0.5 {
+                                let changed = if dy > 0.0 {
+                                    self.toast_expanded_ids.insert(notif_id)
+                                } else {
+                                    self.toast_expanded_ids.remove(&notif_id)
+                                };
+                                if changed {
+                                    self.mark_toast_dirty();
                                     return true;
                                 }
                             }
@@ -5040,6 +5148,11 @@ impl ShellGuiState {
                                     InputEvent::KeyPress { key, .. } if key == "Escape"
                                 ) {
                                     self.toast_reply_state = None;
+                                    self.resume_toast_expiry(
+                                        notif_id,
+                                        Instant::now(),
+                                        Duration::from_millis(800),
+                                    );
                                     self.mark_toast_dirty();
                                     return true;
                                 }
@@ -5054,13 +5167,28 @@ impl ShellGuiState {
                                         if let Some((nid, input, action_key)) =
                                             self.toast_reply_state.take()
                                         {
+                                            let resident = self
+                                                .notifications
+                                                .items
+                                                .iter()
+                                                .find(|item| item.id == nid)
+                                                .is_some_and(|item| item.data.resident);
                                             self.pending_notif_actions.push((
                                                 nid,
                                                 action_key,
                                                 input.value().to_owned(),
                                                 String::new(),
                                             ));
-                                            self.dismiss_notification(nid);
+                                            if resident {
+                                                self.resume_toast_expiry(
+                                                    nid,
+                                                    Instant::now(),
+                                                    Duration::from_millis(800),
+                                                );
+                                                self.mark_toast_dirty();
+                                            } else {
+                                                self.dismiss_notification(nid);
+                                            }
                                         }
                                     }
                                     return true;
@@ -5231,6 +5359,245 @@ impl ShellGuiState {
             }
             _ => false,
         }
+    }
+
+    fn toast_effective_width(&self) -> f32 {
+        (self.settings.config.notification.width.max(200) as f32
+            * self.settings.config.notification.scale.max(0.5)
+            * self.settings.config.accessibility.ui_scale.max(0.5))
+        .max(160.0)
+    }
+
+    fn toast_hit_at(&self, surface_id: &str, position: Point) -> Option<String> {
+        self.toast_hits.get(surface_id).and_then(|(_, hits)| {
+            hits.iter()
+                .rev()
+                .find(|h| h.rect.contains(position))
+                .map(|h| h.id.clone())
+        })
+    }
+
+    fn activate_toast_hit(&mut self, notif_id: u32, hit_id: &str) -> bool {
+        if hit_id == "close" {
+            self.dismiss_notification(notif_id);
+            return true;
+        }
+        if hit_id == "mute-app" {
+            if let Some(app_name) = self
+                .notifications
+                .items
+                .iter()
+                .find(|item| item.id == notif_id)
+                .map(|item| item.data.app_name.clone())
+                .filter(|app| !app.trim().is_empty())
+            {
+                self.toggle_mute_notification_app(&app_name);
+            }
+            return true;
+        }
+        if hit_id == "expand" {
+            if !self.toast_expanded_ids.insert(notif_id) {
+                self.toast_expanded_ids.remove(&notif_id);
+            }
+            self.mark_toast_dirty();
+            return true;
+        }
+        if hit_id == "group" {
+            if let Some(app_lower) = self
+                .notifications
+                .items
+                .iter()
+                .find(|item| item.id == notif_id)
+                .map(|item| item.data.app_name.trim().to_ascii_lowercase())
+                .filter(|app| !app.is_empty())
+            {
+                if !self.toast_expanded_groups.insert(app_lower.clone()) {
+                    self.toast_expanded_groups.remove(&app_lower);
+                }
+                self.mark_toast_dirty();
+            }
+            return true;
+        }
+        if hit_id == "reply-cancel" {
+            self.toast_reply_state = None;
+            self.resume_toast_expiry(notif_id, Instant::now(), Duration::from_millis(800));
+            self.mark_toast_dirty();
+            return true;
+        }
+        if hit_id == "reply-send" {
+            if self
+                .toast_reply_state
+                .as_ref()
+                .is_some_and(|(_, input, _)| !input.value().trim().is_empty())
+            {
+                if let Some((nid, input, action_key)) = self.toast_reply_state.take() {
+                    let resident = self
+                        .notifications
+                        .items
+                        .iter()
+                        .find(|item| item.id == nid)
+                        .is_some_and(|item| item.data.resident);
+                    self.pending_notif_actions.push((
+                        nid,
+                        action_key,
+                        input.value().to_owned(),
+                        String::new(),
+                    ));
+                    if resident {
+                        self.resume_toast_expiry(nid, Instant::now(), Duration::from_millis(800));
+                        self.mark_toast_dirty();
+                    } else {
+                        self.dismiss_notification(nid);
+                    }
+                }
+            }
+            return true;
+        }
+        if hit_id == "reply-input" {
+            self.mark_toast_dirty();
+            return true;
+        }
+        let resident = self
+            .notifications
+            .items
+            .iter()
+            .find(|item| item.id == notif_id)
+            .is_some_and(|item| item.data.resident);
+        if let Some(action_key) = hit_id.strip_prefix("action:") {
+            if let Some(code) = action_key.strip_prefix("kaze-copy-otp:") {
+                if Self::is_valid_otp_code(code) {
+                    self.enqueue_copy_text(code.to_owned());
+                }
+                if resident {
+                    self.mark_toast_dirty();
+                } else {
+                    self.dismiss_notification(notif_id);
+                }
+                return true;
+            }
+            if action_key == "inline-reply" {
+                let mut ti = TextInput::new("");
+                ti.focus(true, self.motion_elapsed_ms());
+                self.toast_reply_state = Some((notif_id, ti, action_key.to_owned()));
+                self.pause_toast_expiry(notif_id, Instant::now());
+                self.mark_toast_dirty();
+                return true;
+            }
+            self.pending_notif_actions.push((
+                notif_id,
+                action_key.to_owned(),
+                String::new(),
+                String::new(),
+            ));
+            if resident {
+                self.mark_toast_dirty();
+            } else {
+                self.dismiss_notification(notif_id);
+            }
+            return true;
+        }
+        if hit_id == "toast" {
+            let item = self
+                .notifications
+                .items
+                .iter()
+                .find(|item| item.id == notif_id)
+                .cloned();
+            if let Some(item) = item {
+                let default_action = item
+                    .data
+                    .actions
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .find(|[k, _]| k == "default")
+                    .map(|[k, _]| k.clone());
+                if let Some(key) = default_action {
+                    self.pending_notif_actions
+                        .push((notif_id, key, String::new(), String::new()));
+                    if resident {
+                        self.mark_toast_dirty();
+                    } else {
+                        self.dismiss_notification(notif_id);
+                    }
+                    return true;
+                }
+                if let Some(win_id) = self.find_window_for_notification(&item) {
+                    self.pending_focus_window = Some(win_id);
+                    if resident {
+                        self.mark_toast_dirty();
+                    } else {
+                        self.dismiss_notification(notif_id);
+                    }
+                    return true;
+                }
+            }
+            self.dismiss_notification(notif_id);
+            return true;
+        }
+        false
+    }
+
+    fn handle_notification_center_secondary_hit(&mut self, hit_id: &str) -> bool {
+        if let Some(id) = hit_id
+            .strip_prefix("notification:")
+            .or_else(|| hit_id.strip_prefix("notification-expand:"))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.remove_notification_from_history(id);
+            return true;
+        }
+        if let Some(app) = hit_id.strip_prefix("notification-group:") {
+            let remove_ids: Vec<u32> = self
+                .notification_history
+                .iter()
+                .filter(|item| item.data.app_name == app)
+                .map(|item| item.id)
+                .collect();
+            if !remove_ids.is_empty() {
+                for rid in remove_ids {
+                    self.remove_notification_from_history(rid);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn activate_notification_history_card(&mut self, id: u32) {
+        let item = self
+            .notification_history
+            .iter()
+            .find(|item| item.id == id)
+            .cloned();
+        if let Some(item) = item {
+            let default_action = item
+                .data
+                .actions
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|[k, _]| k == "default")
+                .map(|[k, _]| k.clone());
+            if let Some(key) = default_action {
+                self.pending_notif_actions
+                    .push((id, key, String::new(), String::new()));
+                if !item.data.resident {
+                    self.remove_notification_from_history(id);
+                }
+                self.close_active_panel_with_cleanup();
+                return;
+            }
+            if let Some(win_id) = self.find_window_for_notification(&item) {
+                self.pending_focus_window = Some(win_id);
+                if !item.data.resident {
+                    self.remove_notification_from_history(id);
+                }
+                self.close_active_panel_with_cleanup();
+                return;
+            }
+        }
+        self.remove_notification_from_history(id);
     }
 }
 

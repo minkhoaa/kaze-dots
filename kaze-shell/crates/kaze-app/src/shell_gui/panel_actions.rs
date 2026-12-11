@@ -1454,9 +1454,7 @@ impl ShellGuiState {
             ControlCenterAction::ClearNotifications => {
                 self.notifications.items.clear();
                 self.notification_history.clear();
-                self.toast_paused_remaining.clear();
-                self.hovered_toast_id = None;
-                self.toast_reply_state = None;
+                self.clear_all_toast_interactions();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
                 self.save_persisted_notifications();
@@ -1542,14 +1540,7 @@ impl ShellGuiState {
 
     pub(super) fn dismiss_notification(&mut self, id: u32) {
         self.notifications.dismiss(id);
-        if self
-            .toast_reply_state
-            .as_ref()
-            .is_some_and(|(nid, _, _)| *nid == id)
-        {
-            self.toast_reply_state = None;
-        }
-        self.toast_paused_remaining.remove(&id);
+        self.clear_toast_interaction_for(id);
         if !self.settings.config.notification.keep_dismissed_in_history {
             self.notification_history.retain(|item| item.id != id);
             if self
@@ -1561,9 +1552,6 @@ impl ShellGuiState {
             }
             self.cc_expanded_notifications.remove(&id);
             self.save_persisted_notifications();
-        }
-        if self.hovered_toast_id == Some(id) {
-            self.hovered_toast_id = None;
         }
         self.pending_notification_ops
             .push(NotificationSyncOp::Dismiss(id));
@@ -1580,13 +1568,7 @@ impl ShellGuiState {
 
     pub(super) fn remove_notification_from_history(&mut self, id: u32) {
         self.notifications.dismiss(id);
-        if self
-            .toast_reply_state
-            .as_ref()
-            .is_some_and(|(nid, _, _)| *nid == id)
-        {
-            self.toast_reply_state = None;
-        }
+        self.clear_toast_interaction_for(id);
         if self
             .cc_reply_state
             .as_ref()
@@ -1595,12 +1577,8 @@ impl ShellGuiState {
             self.cc_reply_state = None;
         }
         self.cc_expanded_notifications.remove(&id);
-        self.toast_paused_remaining.remove(&id);
         self.notification_history.retain(|item| item.id != id);
         self.save_persisted_notifications();
-        if self.hovered_toast_id == Some(id) {
-            self.hovered_toast_id = None;
-        }
         self.pending_notification_ops
             .push(NotificationSyncOp::Dismiss(id));
         self.dirty = true;

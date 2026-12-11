@@ -645,9 +645,7 @@ impl ShellGuiState {
             "notifications-clear" => {
                 self.notifications.clear_all();
                 self.notification_history.clear();
-                self.toast_paused_remaining.clear();
-                self.hovered_toast_id = None;
-                self.toast_reply_state = None;
+                self.clear_all_toast_interactions();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
                 self.save_persisted_notifications();
@@ -664,9 +662,7 @@ impl ShellGuiState {
             }
             "notifications-clear-active" => {
                 self.notifications.clear_all();
-                self.toast_paused_remaining.clear();
-                self.hovered_toast_id = None;
-                self.toast_reply_state = None;
+                self.clear_all_toast_interactions();
                 self.pending_notification_ops
                     .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();

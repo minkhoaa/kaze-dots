@@ -687,6 +687,9 @@ pub struct ToastState<'a> {
     pub reply_placeholder: &'a str,
     pub now_ms: u64,
     pub group_count: Option<u32>,
+    pub expanded: bool,
+    pub can_mute_app: bool,
+    pub group_expanded: bool,
     pub interaction: Interaction<'a>,
 }
 
@@ -712,6 +715,9 @@ impl Default for ToastState<'_> {
             reply_placeholder: "Reply...",
             now_ms: 0,
             group_count: None,
+            expanded: false,
+            can_mute_app: false,
+            group_expanded: false,
             interaction: Interaction::default(),
         }
     }
@@ -799,7 +805,7 @@ pub fn render_toast_parity(
     } else {
         0.0
     };
-    let ((title_h, body_h, app_h), actions, height) = with_exact_text(|engine| {
+    let ((title_h, body_h, app_h, body_truncatable), actions, height) = with_exact_text(|engine| {
         let mut ops = Vec::new();
         let mut hits = Vec::new();
         let mut canvas = ControlCanvas::new(
@@ -829,7 +835,7 @@ pub fn render_toast_parity(
             title_w,
         )
         .max(close);
-        let body_h = measure(
+        let body_clamped_h = measure(
             &mut canvas,
             state.body,
             Style::FONT_SIZE_BODY,
@@ -837,6 +843,20 @@ pub fn render_toast_parity(
             3,
             text_w,
         );
+        let body_full_h = measure(
+            &mut canvas,
+            state.body,
+            Style::FONT_SIZE_BODY,
+            400,
+            12,
+            text_w,
+        );
+        let body_truncatable = !state.body.is_empty() && body_full_h > body_clamped_h + 1.0;
+        let body_h = if state.expanded {
+            body_full_h
+        } else {
+            body_clamped_h
+        };
         let app_h = measure(
             &mut canvas,
             state.app,
@@ -883,13 +903,15 @@ pub fn render_toast_parity(
             0.0
         };
         let has_group_badge = state.group_count.is_some_and(|c| c > 1);
-        let footer_h = if has_group_badge {
+        let has_footer_controls =
+            has_group_badge || body_truncatable || state.expanded || state.can_mute_app;
+        let footer_h = if has_footer_controls {
             app_h.max(px(22.0))
         } else {
             app_h
         };
         let footer_block = if footer_h > 0.0 { gap + footer_h } else { 0.0 };
-        let max_h = px(380.0);
+        let max_h = px(if state.expanded { 520.0 } else { 380.0 });
         let base_h = 2.0 * pad + icon.max(block) + reply_block + footer_block + progress_block;
         let max_action_block = (max_h - base_h).max(0.0);
         actions.retain(|(_, _, area)| gap + bottom(*area) <= max_action_block + 0.5);
@@ -897,7 +919,7 @@ pub fn render_toast_parity(
             .last()
             .map_or(0.0, |(_, _, bounds)| gap + bottom(*bounds));
         let height = (base_h + action_block).min(max_h).ceil();
-        ((title_h, body_h, app_h), actions, height)
+        ((title_h, body_h, app_h, body_truncatable), actions, height)
     });
     let paint_toast = |canvas: &mut ControlCanvas<'_>, bounds: Rect| {
         canvas.hit("toast", bounds, draw.input.control("toast"));
@@ -1021,7 +1043,7 @@ pub fn render_toast_parity(
         }
         let mut body_label = draw
             .label(canvas, state.body, Style::FONT_SIZE_BODY, 400, body_role)
-            .multiline(TextWrap::Word, 3, true);
+            .multiline(TextWrap::Word, if state.expanded { 12 } else { 3 }, true);
         if critical_tonal {
             body_label.color = body_label.color.map(|c| c.multiply_alpha(0.88));
         }
@@ -1181,7 +1203,10 @@ pub fn render_toast_parity(
             y += reply_h;
         }
         let has_group_badge = state.group_count.is_some_and(|c| c > 1);
-        let footer_h = if has_group_badge {
+        let show_expand = body_truncatable || state.expanded;
+        let show_mute = state.can_mute_app && state.interaction.hovered.is_some();
+        let has_footer_controls = has_group_badge || show_expand || state.can_mute_app;
+        let footer_h = if has_footer_controls {
             app_h.max(px(22.0))
         } else {
             app_h
@@ -1191,19 +1216,104 @@ pub fn render_toast_parity(
             let mut badge_offset = 0.0;
             let badge_h = app_h.max(px(22.0));
             if let Some(count) = state.group_count.filter(|&c| c > 1) {
-                let badge_text = format!("+{count}");
+                let group_ctrl = draw.input.control("group");
+                let badge_text = if state.group_expanded {
+                    format!("{count}")
+                } else {
+                    format!("+{count}")
+                };
                 let bw = px(36.0);
                 let badge = rect(row.x, y, bw, badge_h);
                 let (b_fill, b_fg) = if critical_tonal {
-                    (Error, OnError)
+                    if group_ctrl.hovered || group_ctrl.pressed || state.group_expanded {
+                        (OnErrorContainer, ErrorContainer)
+                    } else {
+                        (Error, OnError)
+                    }
+                } else if group_ctrl.pressed || state.group_expanded {
+                    (Primary, OnPrimary)
+                } else if group_ctrl.hovered {
+                    (Hover, OnHover)
                 } else {
                     (PrimaryContainer, OnPrimaryContainer)
                 };
                 canvas.rect(badge, badge.height * 0.5, canvas.color(b_fill));
                 centered(draw.label(canvas, &badge_text, Style::FONT_SIZE_MINI, 700, b_fg))
                     .draw(canvas, badge);
-                badge_offset = bw + gap;
+                canvas.hit("group", badge, group_ctrl);
+                badge_offset = bw + xs;
             }
+            if show_expand {
+                let expand_ctrl = draw.input.control("expand");
+                let btn = rect(row.x + badge_offset, y, badge_h, badge_h);
+                let bg = if critical_tonal {
+                    canvas.color(OnErrorContainer).multiply_alpha(
+                        if expand_ctrl.hovered || expand_ctrl.pressed {
+                            0.24
+                        } else {
+                            0.12
+                        },
+                    )
+                } else if expand_ctrl.hovered || expand_ctrl.pressed {
+                    canvas.color(Hover)
+                } else {
+                    canvas.color(SurfaceContainerHigh)
+                };
+                let fg = canvas.color(if critical_tonal {
+                    OnErrorContainer
+                } else if expand_ctrl.hovered || expand_ctrl.pressed {
+                    OnHover
+                } else {
+                    OnSurfaceVariant
+                });
+                canvas.rect(btn, btn.height * 0.5, bg);
+                canvas.glyph(
+                    btn,
+                    if state.expanded {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    },
+                    px(12.0),
+                    fg,
+                );
+                canvas.hit("expand", btn, expand_ctrl);
+                badge_offset += badge_h + xs;
+            }
+            if show_mute {
+                let mute_ctrl = draw.input.control("mute-app");
+                let btn = rect(row.x + badge_offset, y, badge_h, badge_h);
+                let bg = if critical_tonal {
+                    canvas.color(OnErrorContainer).multiply_alpha(
+                        if mute_ctrl.hovered || mute_ctrl.pressed {
+                            0.24
+                        } else {
+                            0.12
+                        },
+                    )
+                } else if mute_ctrl.hovered || mute_ctrl.pressed {
+                    canvas.color(Hover)
+                } else {
+                    canvas.color(SurfaceContainerHigh)
+                };
+                let fg = canvas.color(if critical_tonal {
+                    OnErrorContainer
+                } else if mute_ctrl.hovered || mute_ctrl.pressed {
+                    OnHover
+                } else {
+                    OnSurfaceVariant
+                });
+                canvas.rect(btn, btn.height * 0.5, bg);
+                canvas.glyph(btn, "bell-off", px(12.0), fg);
+                canvas.hit("mute-app", btn, mute_ctrl);
+                badge_offset += badge_h + xs;
+            }
+            let reserved_offset = badge_offset
+                + if state.can_mute_app && !show_mute {
+                    badge_h + xs
+                } else {
+                    0.0
+                };
             let mut app_label = Label {
                 align: TextAlign::End,
                 ..draw.label(canvas, state.app, Style::FONT_SIZE_MINI, 500, meta_role)
@@ -1214,10 +1324,10 @@ pub fn render_toast_parity(
             app_label.draw(
                 canvas,
                 rect(
-                    row.x + badge_offset,
+                    row.x + reserved_offset,
                     y,
-                    (row.width - badge_offset).max(1.0),
-                    if badge_offset > 0.0 { badge_h } else { app_h },
+                    (row.width - reserved_offset).max(1.0),
+                    footer_h,
                 ),
             );
         }

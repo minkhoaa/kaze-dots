@@ -275,6 +275,19 @@ impl ShellGuiState {
                         let h = rgba.height();
                         kaze_render::core::Texture::new(w, h, rgba.into_raw())
                     })
+                    .or_else(|| {
+                        let p = item.data.icon.as_deref()?;
+                        let resolved = if Path::new(p).is_file() {
+                            p
+                        } else {
+                            self.icon_paths.get(p).map(String::as_str)?
+                        };
+                        if self.live_mode {
+                            kaze_render::load_icon_texture_async(resolved, 48, 48)
+                        } else {
+                            kaze_render::load_icon_texture(resolved, 48, 48)
+                        }
+                    })
             })
             .collect();
         let notif_action_owned: Vec<Vec<(String, String)>> = self
@@ -2735,7 +2748,11 @@ impl ShellGuiState {
         let now = Instant::now();
         let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
         let notif_cfg = self.settings.config.notification.clone();
-        let max_visible = (notif_cfg.max_visible.max(1) as usize).min(10);
+        let max_visible = if notif_cfg.max_visible <= 0 {
+            5
+        } else {
+            (notif_cfg.max_visible as usize).min(10)
+        };
         let pos = notif_cfg.position.as_str();
         let bottom_edge = pos.starts_with("bottom");
         let anchor = match pos {
@@ -2777,7 +2794,7 @@ impl ShellGuiState {
             .items
             .iter()
             .filter(|item| {
-                (Some(item.id) == self.hovered_toast_id
+                (self.is_toast_interaction_paused(item.id)
                     || self.toast_paused_remaining.contains_key(&item.id)
                     || item.expiry_time.is_none_or(|deadline| deadline > now))
                     && (!dnd
@@ -2787,16 +2804,34 @@ impl ShellGuiState {
             })
             .cloned()
             .collect();
-        let grouped: Vec<(Notification, u32)> = if notif_cfg.group_by_app {
+        let grouped: Vec<(Notification, u32, bool)> = if notif_cfg.group_by_app {
             let mut order: Vec<Notification> = Vec::new();
             let mut counts: Vec<u32> = Vec::new();
+            let mut expanded_flags: Vec<bool> = Vec::new();
             let ordered_src: Vec<_> = if notif_cfg.newest_on_edge {
                 filtered.into_iter().rev().collect()
             } else {
                 filtered
             };
+            let mut app_totals: HashMap<String, u32> = HashMap::new();
+            for item in &ordered_src {
+                let app_key = item.data.app_name.trim().to_ascii_lowercase();
+                if !app_key.is_empty() {
+                    *app_totals.entry(app_key).or_insert(0) += 1;
+                }
+            }
+            let mut expanded_emitted: HashSet<String> = HashSet::new();
             for item in ordered_src {
                 let app_key = item.data.app_name.trim();
+                let app_lower = app_key.to_ascii_lowercase();
+                if !app_lower.is_empty() && self.toast_expanded_groups.contains(&app_lower) {
+                    let total = app_totals.get(&app_lower).copied().unwrap_or(1);
+                    let is_head = expanded_emitted.insert(app_lower);
+                    order.push(item);
+                    counts.push(if is_head && total > 1 { total } else { 1 });
+                    expanded_flags.push(is_head && total > 1);
+                    continue;
+                }
                 if !app_key.is_empty() {
                     if let Some(pos) = order
                         .iter()
@@ -2808,18 +2843,33 @@ impl ShellGuiState {
                 }
                 order.push(item);
                 counts.push(1);
+                expanded_flags.push(false);
             }
-            order.into_iter().zip(counts).collect()
+            order
+                .into_iter()
+                .zip(counts)
+                .zip(expanded_flags)
+                .map(|((item, count), exp)| (item, count, exp))
+                .collect()
         } else if notif_cfg.newest_on_edge {
-            filtered.into_iter().rev().map(|item| (item, 1)).collect()
+            filtered
+                .into_iter()
+                .rev()
+                .map(|item| (item, 1, false))
+                .collect()
         } else {
-            filtered.into_iter().map(|item| (item, 1)).collect()
+            filtered.into_iter().map(|item| (item, 1, false)).collect()
         };
         let active_items: Vec<_> = grouped.iter().take(max_visible).cloned().collect();
-        let active_id_set: HashSet<u32> = active_items.iter().map(|(item, _)| item.id).collect();
+        let active_id_set: HashSet<u32> = active_items.iter().map(|(item, _, _)| item.id).collect();
+        let paused_ids: HashSet<u32> = active_id_set
+            .iter()
+            .copied()
+            .filter(|&id| self.is_toast_interaction_paused(id))
+            .collect();
         for item in &mut self.notifications.items {
             if active_id_set.contains(&item.id) {
-                if self.hovered_toast_id != Some(item.id) {
+                if !paused_ids.contains(&item.id) {
                     if let Some(rem) = self.toast_paused_remaining.remove(&item.id) {
                         if let Some(old_deadline) = item.expiry_time {
                             let new_deadline = now + rem;
@@ -2845,7 +2895,7 @@ impl ShellGuiState {
                 }
             }
         }
-        for (index, (item, group_count)) in active_items.iter().enumerate() {
+        for (index, (item, group_count, group_expanded)) in active_items.iter().enumerate() {
             live_ids.insert(item.id);
             let otp_action =
                 kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
@@ -2908,6 +2958,21 @@ impl ShellGuiState {
                     }
                 });
             let is_hovered = self.hovered_toast_id == Some(item.id);
+            let hovered_hit = self
+                .toast_hover_hit
+                .as_ref()
+                .filter(|(nid, _)| *nid == item.id)
+                .map(|(_, hit)| hit.as_str())
+                .or_else(|| is_hovered.then_some("toast"));
+            let pressed_hit = self
+                .toast_drag
+                .as_ref()
+                .filter(|drag| drag.notif_id == item.id && !drag.dragging)
+                .and_then(|drag| drag.initial_hit.as_deref());
+            let app_trimmed = item.data.app_name.trim();
+            let can_mute_app = !app_trimmed.is_empty()
+                && !app_trimmed.eq_ignore_ascii_case("kaze-shell")
+                && !app_trimmed.eq_ignore_ascii_case("kaze shell config");
             let reply_for_item = self
                 .toast_reply_state
                 .as_ref()
@@ -2947,8 +3012,12 @@ impl ShellGuiState {
                         reply_placeholder: "Reply...",
                         now_ms,
                         group_count: (*group_count > 1).then_some(*group_count),
+                        expanded: self.toast_expanded_ids.contains(&item.id),
+                        can_mute_app,
+                        group_expanded: *group_expanded,
                         interaction: extras::Interaction {
-                            hovered: is_hovered.then_some("toast"),
+                            hovered: hovered_hit,
+                            pressed: pressed_hit,
                             ..extras::Interaction::default()
                         },
                     },
@@ -3951,22 +4020,17 @@ impl ShellGuiState {
             };
             let ox = osd_cfg.offset_x.max(0);
             let oy = osd_cfg.offset_y.max(0);
-            let bar_clear = self.bar_height as i32 + self.bar_margin_edge + oy.max(10);
             let (osd_anchor, osd_margins) = match pos {
-                "top_left" => (Anchor::TOP | Anchor::LEFT, (bar_clear, 0, 0, ox.max(12))),
-                "top_right" => (Anchor::TOP | Anchor::RIGHT, (bar_clear, ox.max(12), 0, 0)),
-                "top_center" => (Anchor::TOP, (bar_clear, 0, 0, 0)),
-                "bottom_left" => (
-                    Anchor::BOTTOM | Anchor::LEFT,
-                    (0, 0, oy.max(48), ox.max(12)),
-                ),
-                "bottom_right" => (
-                    Anchor::BOTTOM | Anchor::RIGHT,
-                    (0, ox.max(12), oy.max(48), 0),
-                ),
-                "center_left" => (Anchor::LEFT, (0, 0, 0, ox.max(16))),
-                "center_right" => (Anchor::RIGHT, (0, ox.max(16), 0, 0)),
-                _ => (Anchor::BOTTOM, (0, 0, oy.max(64), 0)),
+                "top_left" => (Anchor::TOP | Anchor::LEFT, (oy, 0, 0, ox)),
+                "top_right" => (Anchor::TOP | Anchor::RIGHT, (oy, ox, 0, 0)),
+                "top_center" => (Anchor::TOP, (oy, 0, 0, 0)),
+                "bottom_left" => (Anchor::BOTTOM | Anchor::LEFT, (0, 0, oy, ox)),
+                "bottom_right" => (Anchor::BOTTOM | Anchor::RIGHT, (0, ox, oy, 0)),
+                "bottom_center" => (Anchor::BOTTOM, (0, 0, oy, 0)),
+                "center_left" => (Anchor::LEFT, (0, 0, 0, ox)),
+                "center_right" => (Anchor::RIGHT, (0, ox, 0, 0)),
+                "center" => (Anchor::empty(), (0, 0, 0, 0)),
+                _ => (Anchor::TOP, (oy, 0, 0, 0)),
             };
             let mut osd_spec = SurfaceSpec {
                 id: osd_id,

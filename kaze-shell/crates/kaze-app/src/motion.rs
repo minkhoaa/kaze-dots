@@ -403,6 +403,9 @@ fn anchor_toast_transform(
     spec: &SurfaceSpec,
     p: f32,
     offset_y: f32,
+    swipe_x: f32,
+    exit_dir_x: f32,
+    exit_start_x: f32,
     exiting: bool,
 ) -> SurfaceTransition {
     let p = p.clamp(0.0, 1.0);
@@ -411,7 +414,28 @@ fn anchor_toast_transform(
     let is_left = spec.anchor.contains(Anchor::LEFT) && !spec.anchor.contains(Anchor::RIGHT);
     let is_right = spec.anchor.contains(Anchor::RIGHT) && !spec.anchor.contains(Anchor::LEFT);
     let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
-    let (tx, ty, px, py) = if is_left {
+    if exiting && exit_dir_x.abs() > 0.5 {
+        let dir = if exit_dir_x < 0.0 { -1.0 } else { 1.0 };
+        let end_x = dir * (w + 48.0);
+        let t = Easing::ExpressiveFastEffects
+            .sample(1.0 - p)
+            .clamp(0.0, 1.0);
+        let tx = exit_start_x + (end_x - exit_start_x) * t;
+        let drag_ratio = (tx.abs() / (w * 1.15)).clamp(0.0, 1.0);
+        let opacity = (p.powf(0.8) * (1.0 - drag_ratio * 0.72)).clamp(0.0, 1.0);
+        let scale = (0.95 + 0.05 * p).clamp(0.92, 1.0);
+        return SurfaceTransition {
+            translate_x: tx,
+            translate_y: offset_y,
+            scale_x: scale,
+            scale_y: scale,
+            pivot_x: w * 0.5,
+            pivot_y: h * 0.5,
+            opacity,
+            ..SurfaceTransition::default()
+        };
+    }
+    let (base_tx, ty, px, py) = if is_left {
         (-36.0 * (1.0 - p), offset_y, 0.0, h * 0.5)
     } else if is_right {
         (36.0 * (1.0 - p), offset_y, w, h * 0.5)
@@ -420,19 +444,34 @@ fn anchor_toast_transform(
     } else {
         (0.0, offset_y - 24.0 * (1.0 - p), w * 0.5, 0.0)
     };
-    let scale = (0.94 + 0.06 * p).min(1.0);
-    let opacity = if exiting {
+    let swipe_clamped = if swipe_x.is_finite() {
+        swipe_x.clamp(-(w + 48.0), w + 48.0)
+    } else {
+        0.0
+    };
+    let drag_ratio = (swipe_clamped.abs() / w).clamp(0.0, 1.0);
+    let tx = base_tx + swipe_clamped;
+    let base_scale = (0.94 + 0.06 * p).min(1.0);
+    let scale = (base_scale * (1.0 - drag_ratio * 0.025)).clamp(0.90, 1.0);
+    let base_opacity = if exiting {
         p.powf(0.85).clamp(0.0, 1.0)
     } else {
         Easing::ExpressiveFastEffects.sample(p).clamp(0.0, 1.0)
+    };
+    let drag_alpha = (1.0 - drag_ratio * 0.62).clamp(0.25, 1.0);
+    let opacity = (base_opacity * drag_alpha).clamp(0.0, 1.0);
+    let (pivot_x, pivot_y) = if swipe_clamped.abs() > 0.5 {
+        (w * 0.5, h * 0.5)
+    } else {
+        (px, py)
     };
     SurfaceTransition {
         translate_x: tx,
         translate_y: ty,
         scale_x: scale,
         scale_y: scale,
-        pivot_x: px,
-        pivot_y: py,
+        pivot_x,
+        pivot_y,
         opacity,
         ..SurfaceTransition::default()
     }
@@ -502,6 +541,10 @@ struct TrayHoverTrack {
 struct ToastTrack {
     slide: SpringAnimation,
     top: SpringAnimation,
+    swipe_x: SpringAnimation,
+    dragging: bool,
+    exit_dir_x: f32,
+    exit_start_x: f32,
     exiting: bool,
     last_spec: Option<SurfaceSpec>,
     last_frame: Option<CachedTransitionSource>,
@@ -979,6 +1022,7 @@ impl ShellMotion {
         for track in self.toasts.values_mut() {
             track.slide.set_params(osd_k, osd_c);
             track.top.set_params(glide_k, glide_c);
+            track.swipe_x.set_params(glide_k, glide_c);
         }
         self.launcher_scroll.set_params(crit_k, crit_c);
         self.clipboard_scroll.set_params(crit_k, crit_c);
@@ -1076,6 +1120,10 @@ impl ShellMotion {
         for track in self.toasts.values_mut() {
             track.slide.snap(1.0);
             track.top.snap(track.top.target());
+            track.swipe_x.snap(0.0);
+            track.dragging = false;
+            track.exit_dir_x = 0.0;
+            track.exit_start_x = 0.0;
             track.last_frame = None;
         }
         self.launcher_sel.snap(self.launcher_sel.target());
@@ -2276,28 +2324,39 @@ impl ShellMotion {
             let mut slide = SpringAnimation::new(0.0, osd_k, osd_c);
             slide.set_target(1.0);
             let top = px_spring(target_top as f32, glide_k, glide_c);
+            let swipe_x = px_spring(0.0, glide_k, glide_c);
             ToastTrack {
                 slide,
                 top,
+                swipe_x,
+                dragging: false,
+                exit_dir_x: 0.0,
+                exit_start_x: 0.0,
                 exiting: false,
                 last_spec: None,
                 last_frame: None,
             }
         });
         track.exiting = false;
+        track.exit_dir_x = 0.0;
+        track.exit_start_x = 0.0;
         track.slide.set_target(1.0);
         track.top.set_target(target_top as f32);
         let p = track.slide.value();
         let offset_y = (track.top.value() - target_top as f32).clamp(-64.0, 64.0);
+        let swipe_x = track.swipe_x.value();
         track.last_spec = Some(spec.clone());
         if (p - 1.0).abs() > 0.002
             || !track.slide.is_idle()
             || offset_y.abs() > 0.5
             || !track.top.is_idle()
+            || track.dragging
+            || swipe_x.abs() > 0.5
+            || !track.swipe_x.is_idle()
         {
             let captured = capture(scene);
             track.last_frame = captured.clone();
-            let mut tr = anchor_toast_transform(spec, p, offset_y, false);
+            let mut tr = anchor_toast_transform(spec, p, offset_y, swipe_x, 0.0, 0.0, false);
             if let Some(CachedTransitionSource::Pixmap(f)) = captured {
                 tr.cached_frame = Some(f);
             }
@@ -2307,13 +2366,89 @@ impl ShellMotion {
         }
     }
 
+    pub fn set_toast_drag_x(&mut self, id: u32, dx: f32) {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let osd_k = 560.0 * scale_k;
+        let osd_c = 1.90 * osd_k.sqrt();
+        let glide_k = 640.0 * scale_k;
+        let glide_c = 1.72 * glide_k.sqrt();
+        let track = self.toasts.entry(id).or_insert_with(|| {
+            let slide = SpringAnimation::new(1.0, osd_k, osd_c);
+            let top = px_spring(0.0, glide_k, glide_c);
+            let swipe_x = px_spring(0.0, glide_k, glide_c);
+            ToastTrack {
+                slide,
+                top,
+                swipe_x,
+                dragging: true,
+                exit_dir_x: 0.0,
+                exit_start_x: 0.0,
+                exiting: false,
+                last_spec: None,
+                last_frame: None,
+            }
+        });
+        track.dragging = true;
+        track.swipe_x.snap(dx);
+    }
+
+    pub fn release_toast_drag_snap_back(&mut self, id: u32, velocity_x: f32) {
+        let active = self.is_active_mode();
+        if let Some(track) = self.toasts.get_mut(&id) {
+            track.dragging = false;
+            if active {
+                track.swipe_x.set_target(0.0);
+                let vel = if velocity_x.is_finite() {
+                    velocity_x.clamp(-1800.0, 1800.0)
+                } else {
+                    0.0
+                };
+                track.swipe_x.set_velocity(vel);
+                self.last_tick = Instant::now();
+            } else {
+                track.swipe_x.snap(0.0);
+            }
+        }
+    }
+
+    pub fn begin_toast_swipe_exit(&mut self, id: u32, dir_x: f32, current_dx: f32) {
+        if !self.is_active_mode() {
+            self.toasts.remove(&id);
+            return;
+        }
+        if let Some(track) = self.toasts.get_mut(&id) {
+            track.dragging = false;
+            track.exiting = true;
+            track.exit_dir_x = if dir_x < 0.0 { -1.0 } else { 1.0 };
+            track.exit_start_x = if current_dx.is_finite() {
+                current_dx
+            } else {
+                0.0
+            };
+            track.swipe_x.snap(0.0);
+            track.slide.snap(1.0);
+            track.slide.set_target(0.0);
+            self.last_tick = Instant::now();
+        }
+    }
+
+    pub fn toast_swipe_offset(&self, id: u32) -> f32 {
+        self.toasts
+            .get(&id)
+            .map_or(0.0, |track| track.swipe_x.value())
+    }
+
     pub fn begin_toast_exit(&mut self, id: u32) {
         if !self.is_active_mode() {
             self.toasts.remove(&id);
             return;
         }
         if let Some(track) = self.toasts.get_mut(&id) {
+            track.dragging = false;
             track.exiting = true;
+            track.exit_dir_x = 0.0;
+            track.exit_start_x = 0.0;
             track.slide.set_target(0.0);
             self.last_tick = Instant::now();
         }
@@ -2363,7 +2498,15 @@ impl ShellMotion {
         let source = track.last_frame.clone()?;
         spec.keyboard_mode = KeyboardMode::None;
         spec.input_rect = Some((0, 0, 0, 0));
-        let tr = anchor_toast_transform(&spec, p, 0.0, true);
+        let tr = anchor_toast_transform(
+            &spec,
+            p,
+            0.0,
+            0.0,
+            track.exit_dir_x,
+            track.exit_start_x,
+            true,
+        );
         let scene = build_transition_scene(&source, spec.width, spec.height, tr);
         Some((spec, scene))
     }
@@ -2394,7 +2537,15 @@ impl ShellMotion {
                     if !surfaces.iter().any(|(existing, _)| existing.id == spec.id) {
                         spec.keyboard_mode = KeyboardMode::None;
                         spec.input_rect = Some((0, 0, 0, 0));
-                        let tr = anchor_toast_transform(&spec, p, 0.0, true);
+                        let tr = anchor_toast_transform(
+                            &spec,
+                            p,
+                            0.0,
+                            0.0,
+                            track.exit_dir_x,
+                            track.exit_start_x,
+                            true,
+                        );
                         let scene = build_transition_scene(&source, spec.width, spec.height, tr);
                         surfaces.push((spec, scene));
                     }
@@ -3062,10 +3213,9 @@ impl ShellMotion {
 
     pub fn has_toast_animations(&self) -> bool {
         (self.is_active_mode()
-            && self
-                .toasts
-                .values()
-                .any(|t| !t.slide.is_idle() || !t.top.is_idle()))
+            && self.toasts.values().any(|t| {
+                !t.slide.is_idle() || !t.top.is_idle() || (!t.dragging && !t.swipe_x.is_idle())
+            }))
             || self.toast_countdown_active
     }
 
@@ -3269,6 +3419,9 @@ impl ShellMotion {
         for track in self.toasts.values_mut() {
             track.slide.advance(dt);
             track.top.advance(dt);
+            if !track.dragging {
+                track.swipe_x.advance(dt);
+            }
         }
         self.toasts
             .retain(|_, track| !(track.exiting && track.slide.value() <= 0.015));
@@ -3564,7 +3717,7 @@ mod tests {
                 );
                 assert!(tr.scale_x <= 1.0 && tr.scale_x >= 0.80);
                 assert!(tr.scale_y <= 1.0 && tr.scale_y >= 0.80);
-                let toast_tr = anchor_toast_transform(&spec, p, 0.0, false);
+                let toast_tr = anchor_toast_transform(&spec, p, 0.0, 0.0, 0.0, 0.0, false);
                 assert!(toast_tr.scale_x <= 1.0 && toast_tr.scale_y <= 1.0);
                 let osd_tr = anchor_osd_transform(&spec, p, false);
                 assert!(osd_tr.scale_x <= 1.0 && osd_tr.scale_y <= 1.0);

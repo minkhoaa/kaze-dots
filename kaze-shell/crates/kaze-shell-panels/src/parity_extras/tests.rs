@@ -558,11 +558,15 @@ fn caelestia_calendar_clipboard_wallpaper_overview_and_switcher_render_tonal_and
         assert!(!has_any_border(&cal_empty_scene));
         assert!(renderer.render(&cal_empty_scene, None).is_ok());
 
+        let long_clip_text = std::iter::once("https://example.com".to_owned())
+            .chain((2..=64).map(|n| format!("line{n}")))
+            .collect::<Vec<_>>()
+            .join("\n");
         let clip_entries = (0..20)
             .map(|i| ClipboardEntry {
                 title: if i == 0 { "Palette" } else { "Snippet" },
                 mime: "text/plain",
-                text: "https://example.com\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22",
+                text: &long_clip_text,
                 metadata: "text/plain",
                 pinned: i == 0,
                 image: None,
@@ -1324,4 +1328,88 @@ fn expressive_overview_close_contrast_keybinds_vm_hub_and_trait_gate() {
         &CalendarState::default(),
     );
     assert!(has_any_border(&cal_bordered));
+}
+
+#[test]
+fn toast_exposes_interactive_group_expand_and_hover_mute_controls() {
+    let palette = Palette::dark_default();
+    let style = caelestia_style();
+    let long_body = "Line one of a detailed notification payload that wraps cleanly across multiple lines so the toast offers an expand toggle for reading the full message without losing context or clipping important details in the body area.";
+    let collapsed = ToastState {
+        app: "ChatApp",
+        summary: "Long alert",
+        body: long_body,
+        group_count: Some(3),
+        expanded: false,
+        can_mute_app: true,
+        group_expanded: false,
+        interaction: Interaction {
+            hovered: Some("toast"),
+            ..Interaction::default()
+        },
+        ..ToastState::default()
+    };
+    let (collapsed_scene, collapsed_hits) = render_toast_parity(&palette, &style, &collapsed);
+    assert!(collapsed_hits.iter().any(|h| h.id == "group"));
+    assert!(collapsed_hits.iter().any(|h| h.id == "expand"));
+    assert!(collapsed_hits.iter().any(|h| h.id == "mute-app"));
+    assert!(collapsed_hits.iter().any(|h| h.id == "close"));
+
+    let expanded = ToastState {
+        expanded: true,
+        group_expanded: true,
+        interaction: Interaction::default(),
+        ..collapsed
+    };
+    let (expanded_scene, expanded_hits) = render_toast_parity(&palette, &style, &expanded);
+    assert!(expanded_hits.iter().any(|h| h.id == "group"));
+    assert!(expanded_hits.iter().any(|h| h.id == "expand"));
+    assert!(!expanded_hits.iter().any(|h| h.id == "mute-app"));
+    assert!(expanded_scene.height > collapsed_scene.height);
+}
+
+#[test]
+fn toast_hover_mute_never_shifts_layout_or_app_label() {
+    let palette = Palette::dark_default();
+    let style = caelestia_style();
+    let base = ToastState {
+        app: "ChatApp",
+        summary: "Ping",
+        body: "Short notification body",
+        group_count: None,
+        expanded: false,
+        can_mute_app: true,
+        group_expanded: false,
+        interaction: Interaction::default(),
+        ..ToastState::default()
+    };
+    let hovered = ToastState {
+        interaction: Interaction {
+            hovered: Some("toast"),
+            ..Interaction::default()
+        },
+        ..base
+    };
+    let (idle_scene, idle_hits) = render_toast_parity(&palette, &style, &base);
+    let (hover_scene, hover_hits) = render_toast_parity(&palette, &style, &hovered);
+    assert_eq!(idle_scene.width, hover_scene.width);
+    assert_eq!(idle_scene.height, hover_scene.height);
+    assert!(!idle_hits.iter().any(|h| h.id == "mute-app"));
+    assert!(hover_hits.iter().any(|h| h.id == "mute-app"));
+    let app_origin = |scene: &Scene| {
+        scene
+            .paint_scene
+            .as_ref()
+            .expect("paint scene")
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                kaze_render::PaintOp::Text { rect, payload, .. } if payload.text == "ChatApp" => {
+                    Some((rect.x, rect.y, rect.width, rect.height))
+                }
+                _ => None,
+            })
+            .expect("app label op")
+    };
+    assert_eq!(app_origin(&idle_scene), app_origin(&hover_scene));
 }

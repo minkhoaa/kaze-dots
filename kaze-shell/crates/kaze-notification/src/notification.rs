@@ -46,6 +46,7 @@ pub struct NotificationRequest {
     pub origin: Origin,
     pub dnd_policy: DndPolicy,
     pub transient: bool,
+    pub resident: bool,
     pub persist_in_history: bool,
     pub app_name: String,
     pub summary: String,

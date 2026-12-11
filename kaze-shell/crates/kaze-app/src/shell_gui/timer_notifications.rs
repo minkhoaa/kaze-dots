@@ -188,22 +188,11 @@ impl ShellGuiState {
             !muted
         });
         if !removed_ids.is_empty() {
-            self.toast_paused_remaining
-                .retain(|id, _| !removed_ids.contains(id));
-            if self
-                .hovered_toast_id
-                .is_some_and(|id| removed_ids.contains(&id))
-            {
-                self.hovered_toast_id = None;
-            }
-            if self
-                .toast_reply_state
-                .as_ref()
-                .is_some_and(|(id, _, _)| removed_ids.contains(id))
-            {
-                self.toast_reply_state = None;
+            for id in &removed_ids {
+                self.clear_toast_interaction_for(*id);
             }
         }
+        self.toast_expanded_groups.remove(&app_norm);
         self.mark_toast_dirty();
         self.mark_bar_dirty();
         self.mark_panel_dirty();
@@ -247,7 +236,11 @@ impl ShellGuiState {
         let items: Vec<Notification> = services.notifications.all().iter().cloned().collect();
         let now = Instant::now();
         let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
+        let dragging = self.toast_drag.as_ref().map(|d| d.notif_id);
         for item in &items {
+            if item.data.transient {
+                continue;
+            }
             if let Some(existing) = self
                 .notification_history
                 .iter_mut()
@@ -265,6 +258,7 @@ impl ShellGuiState {
                 !self.is_notification_app_muted(&item.data.app_name)
                     && (Some(item.id) == self.hovered_toast_id
                         || Some(item.id) == replying
+                        || Some(item.id) == dragging
                         || self.toast_paused_remaining.contains_key(&item.id)
                         || item.expiry_time.is_none_or(|deadline| deadline > now))
             })
@@ -282,13 +276,39 @@ impl ShellGuiState {
             }
         }
         let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
+        let active_apps: HashSet<String> = self
+            .notifications
+            .items
+            .iter()
+            .map(|i| i.data.app_name.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
         self.toast_paused_remaining
             .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_ids.retain(|id| active_ids.contains(id));
+        self.toast_scroll_accum
+            .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_groups
+            .retain(|app| active_apps.contains(app));
         if self
             .hovered_toast_id
             .is_some_and(|id| !active_ids.contains(&id))
         {
             self.hovered_toast_id = None;
+        }
+        if self
+            .toast_hover_hit
+            .as_ref()
+            .is_some_and(|(id, _)| !active_ids.contains(id))
+        {
+            self.toast_hover_hit = None;
+        }
+        if self
+            .toast_drag
+            .as_ref()
+            .is_some_and(|d| !active_ids.contains(&d.notif_id))
+        {
+            self.toast_drag = None;
         }
         if self
             .toast_reply_state
@@ -502,13 +522,174 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn is_toast_interaction_paused(&self, notif_id: u32) -> bool {
+        self.hovered_toast_id == Some(notif_id)
+            || self
+                .toast_reply_state
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == notif_id)
+            || self
+                .toast_drag
+                .as_ref()
+                .is_some_and(|d| d.notif_id == notif_id)
+    }
+
+    pub(super) fn pause_toast_expiry(&mut self, notif_id: u32, now: Instant) {
+        if self.toast_paused_remaining.contains_key(&notif_id) {
+            return;
+        }
+        if let Some(item) = self
+            .notifications
+            .items
+            .iter()
+            .find(|item| item.id == notif_id)
+        {
+            if let Some(deadline) = item.expiry_time {
+                let rem = deadline.saturating_duration_since(now);
+                self.toast_paused_remaining.insert(notif_id, rem);
+            }
+        }
+    }
+
+    pub(super) fn resume_toast_expiry(&mut self, notif_id: u32, now: Instant, min_grace: Duration) {
+        if self.is_toast_interaction_paused(notif_id) {
+            return;
+        }
+        let Some(rem) = self.toast_paused_remaining.remove(&notif_id) else {
+            return;
+        };
+        let effective = rem.max(min_grace);
+        if let Some(item) = self
+            .notifications
+            .items
+            .iter_mut()
+            .find(|item| item.id == notif_id)
+        {
+            if let Some(old_deadline) = item.expiry_time {
+                let new_deadline = now + effective;
+                if let Some(old_received) = item.received_time {
+                    let total = old_deadline.saturating_duration_since(old_received);
+                    item.received_time = new_deadline.checked_sub(total).or(Some(now));
+                }
+                item.expiry_time = Some(new_deadline);
+            }
+        }
+    }
+
+    pub(super) fn clear_toast_interaction_for(&mut self, notif_id: u32) {
+        self.toast_paused_remaining.remove(&notif_id);
+        self.toast_expanded_ids.remove(&notif_id);
+        self.toast_scroll_accum.remove(&notif_id);
+        if self.hovered_toast_id == Some(notif_id) {
+            self.hovered_toast_id = None;
+        }
+        if self
+            .toast_hover_hit
+            .as_ref()
+            .is_some_and(|(id, _)| *id == notif_id)
+        {
+            self.toast_hover_hit = None;
+        }
+        if self
+            .toast_drag
+            .as_ref()
+            .is_some_and(|d| d.notif_id == notif_id)
+        {
+            self.toast_drag = None;
+        }
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == notif_id)
+        {
+            self.toast_reply_state = None;
+        }
+    }
+
+    pub(super) fn clear_all_toast_interactions(&mut self) {
+        self.toast_paused_remaining.clear();
+        self.hovered_toast_id = None;
+        self.toast_hover_hit = None;
+        self.toast_drag = None;
+        self.toast_reply_state = None;
+        self.toast_expanded_ids.clear();
+        self.toast_expanded_groups.clear();
+        self.toast_scroll_accum.clear();
+    }
+
+    pub(super) fn find_window_for_notification(&self, notif: &Notification) -> Option<String> {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(entry) = notif.data.desktop_entry.as_deref() {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_ascii_lowercase());
+            }
+            let stripped = trimmed
+                .strip_suffix(".desktop")
+                .or_else(|| trimmed.strip_suffix(".DESKTOP"))
+                .unwrap_or(trimmed);
+            if !stripped.is_empty() {
+                let stripped_lower = stripped.to_ascii_lowercase();
+                if !keys.contains(&stripped_lower) {
+                    keys.push(stripped_lower);
+                }
+                if let Some(last) = stripped.rsplit('.').next() {
+                    if !last.is_empty() && last.len() < stripped.len() {
+                        let last_lower = last.to_ascii_lowercase();
+                        if !keys.contains(&last_lower) {
+                            keys.push(last_lower);
+                        }
+                    }
+                }
+            }
+        }
+        let app = notif.data.app_name.trim();
+        if !app.is_empty() {
+            let app_lower = app.to_ascii_lowercase();
+            if !keys.contains(&app_lower) {
+                keys.push(app_lower);
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        for key in &keys {
+            if let Some(win) = self
+                .running_windows
+                .iter()
+                .find(|w| w.app_id.trim().eq_ignore_ascii_case(key))
+            {
+                return Some(win.id.clone());
+            }
+        }
+        for key in &keys {
+            if let Some(win) = self.running_windows.iter().find(|w| {
+                let app_id = w.app_id.trim();
+                let app_base = app_id
+                    .strip_suffix(".desktop")
+                    .or_else(|| app_id.strip_suffix(".DESKTOP"))
+                    .unwrap_or(app_id);
+                app_base.eq_ignore_ascii_case(key)
+                    || app_base
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|seg| seg.eq_ignore_ascii_case(key))
+            }) {
+                return Some(win.id.clone());
+            }
+        }
+        None
+    }
+
     pub(super) fn expire_notifications(&mut self, now: Instant) -> Vec<u32> {
         let hovered = self.hovered_toast_id;
         let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
+        let dragging = self.toast_drag.as_ref().map(|d| d.notif_id);
         let mut expired = Vec::new();
         self.notifications.items.retain(|item| {
             if Some(item.id) == hovered
                 || Some(item.id) == replying
+                || Some(item.id) == dragging
                 || self.toast_paused_remaining.contains_key(&item.id)
             {
                 return true;
@@ -520,14 +701,42 @@ impl ShellGuiState {
             keep
         });
         let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
+        let active_apps: HashSet<String> = self
+            .notifications
+            .items
+            .iter()
+            .map(|i| i.data.app_name.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
         self.toast_paused_remaining
             .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_ids.retain(|id| active_ids.contains(id));
+        self.toast_scroll_accum
+            .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_groups
+            .retain(|app| active_apps.contains(app));
         let mut state_cleared = false;
         if self
             .hovered_toast_id
             .is_some_and(|id| !active_ids.contains(&id))
         {
             self.hovered_toast_id = None;
+            state_cleared = true;
+        }
+        if self
+            .toast_hover_hit
+            .as_ref()
+            .is_some_and(|(id, _)| !active_ids.contains(id))
+        {
+            self.toast_hover_hit = None;
+            state_cleared = true;
+        }
+        if self
+            .toast_drag
+            .as_ref()
+            .is_some_and(|d| !active_ids.contains(&d.notif_id))
+        {
+            self.toast_drag = None;
             state_cleared = true;
         }
         if self
