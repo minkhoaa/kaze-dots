@@ -706,16 +706,26 @@ impl ShellGuiState {
                 self.push_notification(id, "Kaze Shell".to_owned(), summary, body);
             }
             "caffeine" => {
-                self.caffeine_active = matches!(target, "true" | "1" | "on");
+                let next = matches!(target, "true" | "1" | "on");
+                let changed = self.caffeine_active != next;
+                self.caffeine_active = next;
                 self.control_center.caffeine = self.caffeine_active;
                 self.pending_power_commands
                     .push(LivePowerCommand::SetCaffeine(self.caffeine_active));
+                if changed {
+                    self.show_osd(OsdKind::Caffeine, f32::from(u8::from(next)), !next);
+                }
             }
             "caffeine-toggle" => {
                 self.caffeine_active = !self.caffeine_active;
                 self.control_center.caffeine = self.caffeine_active;
                 self.pending_power_commands
                     .push(LivePowerCommand::SetCaffeine(self.caffeine_active));
+                self.show_osd(
+                    OsdKind::Caffeine,
+                    f32::from(u8::from(self.caffeine_active)),
+                    !self.caffeine_active,
+                );
             }
             "power-cycle" => {
                 let direction = if target == "prev" { -1 } else { 1 };
@@ -726,10 +736,14 @@ impl ShellGuiState {
                 if target.is_empty() {
                     return Err("power-set requires a profile name".to_owned());
                 }
+                let changed = self.power_profile != target;
                 self.power_profile = target.to_owned();
                 self.control_center.power_profile = target != "balanced";
                 self.pending_power_commands
                     .push(LivePowerCommand::SetPowerProfile(target.to_owned()));
+                if changed {
+                    self.show_osd(OsdKind::PowerProfile, 1.0, false);
+                }
             }
             "dpms-on" => {
                 self.pending_dpms = Some(true);
@@ -755,19 +769,28 @@ impl ShellGuiState {
             }
             "nightlight-set" => {
                 let enabled = matches!(target, "on" | "true" | "1");
+                let prev = self.nightlight_active || self.nightlight_forced;
                 self.nightlight_active = enabled;
-                self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
+                let now_on = self.nightlight_active || self.nightlight_forced;
+                self.control_center.night_light = now_on;
                 self.pending_gamma_sync = true;
+                if prev != now_on {
+                    self.show_osd(OsdKind::NightLight, f32::from(u8::from(now_on)), !now_on);
+                }
             }
             "nightlight-toggle" => {
                 self.nightlight_active = !self.nightlight_active;
-                self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
+                let now_on = self.nightlight_active || self.nightlight_forced;
+                self.control_center.night_light = now_on;
                 self.pending_gamma_sync = true;
+                self.show_osd(OsdKind::NightLight, f32::from(u8::from(now_on)), !now_on);
             }
             "nightlight-force-toggle" => {
                 self.nightlight_forced = !self.nightlight_forced;
-                self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
+                let now_on = self.nightlight_active || self.nightlight_forced;
+                self.control_center.night_light = now_on;
                 self.pending_gamma_sync = true;
+                self.show_osd(OsdKind::NightLight, f32::from(u8::from(now_on)), !now_on);
             }
             "theme-mode-toggle" => {
                 let current_dark = self.effective_theme_mode_dark();
@@ -949,14 +972,56 @@ impl ShellGuiState {
                 let kind = match target {
                     "brightness" => OsdKind::Brightness,
                     "mic" | "microphone" => OsdKind::Microphone,
-                    "capslock" | "caps" => OsdKind::CapsLock,
+                    "capslock" | "caps" => {
+                        self.osd_lock_key = kaze_shell_panels::parity_extras::LockKey::Caps;
+                        OsdKind::CapsLock
+                    }
+                    "numlock" | "num" => {
+                        self.osd_lock_key = kaze_shell_panels::parity_extras::LockKey::Num;
+                        OsdKind::LockKeys
+                    }
+                    "scrolllock" | "scroll" => {
+                        self.osd_lock_key = kaze_shell_panels::parity_extras::LockKey::Scroll;
+                        OsdKind::LockKeys
+                    }
                     "layout" | "keyboard-layout" => OsdKind::KeyboardLayout,
+                    "media" => OsdKind::Media,
+                    "privacy" => OsdKind::Privacy,
+                    "power" | "power-profile" => OsdKind::PowerProfile,
+                    "wifi" => OsdKind::Wifi,
+                    "bluetooth" => OsdKind::Bluetooth,
+                    "caffeine" => OsdKind::Caffeine,
+                    "nightlight" => OsdKind::NightLight,
+                    "dnd" => OsdKind::Dnd,
                     _ => OsdKind::Volume,
                 };
                 let val = match kind {
                     OsdKind::Brightness => f32::from(self.brightness_percent.unwrap_or(70)) / 100.0,
                     OsdKind::Microphone => self.control_center.mic_volume,
                     OsdKind::CapsLock => f32::from(u8::from(self.caps_lock)),
+                    OsdKind::LockKeys => match self.osd_lock_key {
+                        kaze_shell_panels::parity_extras::LockKey::Caps => {
+                            f32::from(u8::from(self.caps_lock))
+                        }
+                        kaze_shell_panels::parity_extras::LockKey::Num => {
+                            f32::from(u8::from(self.num_lock))
+                        }
+                        kaze_shell_panels::parity_extras::LockKey::Scroll => {
+                            f32::from(u8::from(self.scroll_lock))
+                        }
+                    },
+                    OsdKind::Wifi => f32::from(u8::from(self.wifi_enabled)),
+                    OsdKind::Bluetooth => f32::from(u8::from(self.bluetooth_powered)),
+                    OsdKind::Caffeine => f32::from(u8::from(self.caffeine_active)),
+                    OsdKind::NightLight => {
+                        f32::from(u8::from(self.nightlight_active || self.nightlight_forced))
+                    }
+                    OsdKind::Dnd => f32::from(u8::from(self.notifications.dnd)),
+                    OsdKind::Privacy => f32::from(u8::from(
+                        self.privacy_mic || self.privacy_camera || self.privacy_screen,
+                    )),
+                    OsdKind::Media => f32::from(u8::from(self.media_playing)),
+                    OsdKind::PowerProfile | OsdKind::KeyboardLayout => 1.0,
                     _ => f32::from(self.audio_volume) / 100.0,
                 };
                 let muted = match kind {
@@ -2026,5 +2091,139 @@ mod cycle5c_tests {
         assert!(state.handle_action("osd-show capslock").is_ok());
         assert_eq!(state.osd.kind, OsdKind::CapsLock);
         assert!(!state.osd.muted);
+    }
+
+    #[test]
+    fn lock_keys_and_toggle_osds_suppress_startup_and_show_on_transitions() {
+        let mut state = ShellGuiState::new();
+        let now = std::time::Instant::now();
+        assert!(!state.osd.is_active_at(now));
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: false,
+            num_lock: true,
+            scroll_lock: false,
+        });
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+        assert!(!state.caps_lock);
+        assert!(state.num_lock);
+        assert!(!state.scroll_lock);
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        });
+        assert_eq!(state.osd.kind, OsdKind::LockKeys);
+        assert_eq!(
+            state.osd_lock_key,
+            kaze_shell_panels::parity_extras::LockKey::Caps
+        );
+        assert!(state.osd.value > 0.5);
+        assert!(state.osd.is_active_at(std::time::Instant::now()));
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: false,
+        });
+        assert_eq!(state.osd.kind, OsdKind::LockKeys);
+        assert_eq!(
+            state.osd_lock_key,
+            kaze_shell_panels::parity_extras::LockKey::Num
+        );
+        assert_eq!(state.osd.value, 0.0);
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: true,
+        });
+        assert_eq!(state.osd.kind, OsdKind::LockKeys);
+        assert_eq!(
+            state.osd_lock_key,
+            kaze_shell_panels::parity_extras::LockKey::Scroll
+        );
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("caffeine-toggle").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Caffeine);
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("nightlight-toggle").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::NightLight);
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("dnd on").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Dnd);
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("power-set performance").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::PowerProfile);
+
+        state.settings.config.osd.kinds.lock_keys = false;
+        state.osd.show_for_ms(0);
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: false,
+            num_lock: false,
+            scroll_lock: true,
+        });
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn privacy_wifi_bluetooth_and_media_osds_fire_after_initial_snapshot() {
+        let mut state = ShellGuiState::new();
+
+        let base_audio = LiveAudioSnapshot {
+            volume: 50,
+            muted: false,
+            mic_volume: 50,
+            mic_muted: false,
+            output_device: None,
+            input_device: None,
+            sinks: Vec::new(),
+            sources: Vec::new(),
+            streams: Vec::new(),
+            privacy_mic: false,
+            privacy_camera: false,
+            privacy_screen: false,
+        };
+        state.apply_audio_snapshot(base_audio.clone());
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+
+        let mut cam_audio = base_audio;
+        cam_audio.privacy_camera = true;
+        state.apply_audio_snapshot(cam_audio);
+        assert_eq!(state.osd.kind, OsdKind::Privacy);
+        assert_eq!(
+            state.osd_privacy_device,
+            kaze_shell_panels::parity_extras::PrivacyDevice::Camera
+        );
+        assert!(state.osd.value > 0.5);
+
+        state.osd.show_for_ms(0);
+        let base_mn = LiveMediaNetSnapshot::default();
+        state.apply_media_net_snapshot(base_mn.clone());
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+
+        let mut wifi_mn = base_mn.clone();
+        wifi_mn.wifi_enabled = true;
+        state.apply_media_net_snapshot(wifi_mn.clone());
+        assert_eq!(state.osd.kind, OsdKind::Wifi);
+        assert!(state.osd.value > 0.5);
+
+        let mut bt_mn = wifi_mn.clone();
+        bt_mn.bluetooth_powered = true;
+        state.apply_media_net_snapshot(bt_mn.clone());
+        assert_eq!(state.osd.kind, OsdKind::Bluetooth);
+        assert!(state.osd.value > 0.5);
+
+        let mut media_mn = bt_mn;
+        media_mn.media_playing = true;
+        media_mn.media_title = "Nujabes - Feather".to_owned();
+        state.apply_media_net_snapshot(media_mn);
+        assert_eq!(state.osd.kind, OsdKind::Media);
+        assert!(state.osd.value > 0.5);
     }
 }

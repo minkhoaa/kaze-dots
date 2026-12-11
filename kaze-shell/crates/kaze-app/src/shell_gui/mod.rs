@@ -729,7 +729,14 @@ pub struct ShellGuiState {
     notification_history: Vec<Notification>,
     hovered_toast_id: Option<u32>,
     keyboard_layout: String,
+    layout_initialized: bool,
     caps_lock: bool,
+    num_lock: bool,
+    scroll_lock: bool,
+    lock_keys_initialized: bool,
+    osd_lock_key: kaze_shell_panels::parity_extras::LockKey,
+    osd_privacy_device: kaze_shell_panels::parity_extras::PrivacyDevice,
+    media_net_initialized: bool,
     tooltip_candidate: Option<(String, Rect, Instant)>,
     tooltip_hide_deadline: Option<Instant>,
     tooltip_shown: Option<(String, Rect)>,
@@ -1297,7 +1304,14 @@ impl ShellGuiState {
             notification_history: Vec::new(),
             hovered_toast_id: None,
             keyboard_layout: String::new(),
+            layout_initialized: false,
             caps_lock: false,
+            num_lock: false,
+            scroll_lock: false,
+            lock_keys_initialized: false,
+            osd_lock_key: kaze_shell_panels::parity_extras::LockKey::Caps,
+            osd_privacy_device: kaze_shell_panels::parity_extras::PrivacyDevice::Microphone,
+            media_net_initialized: false,
             tooltip_candidate: None,
             tooltip_hide_deadline: None,
             tooltip_shown: None,
@@ -2344,9 +2358,51 @@ impl ShellGuiState {
             || !self.pending_notif_actions.is_empty()
     }
 
+    pub fn apply_lock_keys_state(&mut self, next: kaze_system::lock_keys_service::LockKeysState) {
+        let caps_changed = self.caps_lock != next.caps_lock;
+        let num_changed = self.num_lock != next.num_lock;
+        let scroll_changed = self.scroll_lock != next.scroll_lock;
+        let was_initialized = self.lock_keys_initialized;
+        self.lock_keys_initialized = true;
+        if !caps_changed && !num_changed && !scroll_changed {
+            return;
+        }
+        self.caps_lock = next.caps_lock;
+        self.lockscreen.caps_lock = next.caps_lock;
+        self.num_lock = next.num_lock;
+        self.scroll_lock = next.scroll_lock;
+        self.mark_bar_dirty();
+        if self.locked {
+            self.mark_lock_dirty();
+        }
+        if was_initialized {
+            let (key, enabled) = if caps_changed {
+                (
+                    kaze_shell_panels::parity_extras::LockKey::Caps,
+                    next.caps_lock,
+                )
+            } else if num_changed {
+                (
+                    kaze_shell_panels::parity_extras::LockKey::Num,
+                    next.num_lock,
+                )
+            } else {
+                (
+                    kaze_shell_panels::parity_extras::LockKey::Scroll,
+                    next.scroll_lock,
+                )
+            };
+            self.osd_lock_key = key;
+            self.show_osd(OsdKind::LockKeys, f32::from(u8::from(enabled)), !enabled);
+        }
+    }
+
     fn apply_audio_snapshot(&mut self, snap: LiveAudioSnapshot) {
         let prev_vol = self.audio_volume;
         let prev_muted = self.audio_muted;
+        let prev_privacy_mic = self.privacy_mic;
+        let prev_privacy_cam = self.privacy_camera;
+        let prev_privacy_screen = self.privacy_screen;
         let initialized = self.audio_initialized;
         self.audio_initialized = true;
         self.audio_volume = snap.volume;
@@ -2368,6 +2424,29 @@ impl ShellGuiState {
             && self.panel_manager.active() != Some(&PanelId::ControlCenter)
         {
             self.show_osd(OsdKind::Volume, f32::from(snap.volume) / 100.0, snap.muted);
+        } else if initialized {
+            let privacy_change = if prev_privacy_screen != snap.privacy_screen {
+                Some((
+                    kaze_shell_panels::parity_extras::PrivacyDevice::Screen,
+                    snap.privacy_screen,
+                ))
+            } else if prev_privacy_cam != snap.privacy_camera {
+                Some((
+                    kaze_shell_panels::parity_extras::PrivacyDevice::Camera,
+                    snap.privacy_camera,
+                ))
+            } else if prev_privacy_mic != snap.privacy_mic {
+                Some((
+                    kaze_shell_panels::parity_extras::PrivacyDevice::Microphone,
+                    snap.privacy_mic,
+                ))
+            } else {
+                None
+            };
+            if let Some((device, active)) = privacy_change {
+                self.osd_privacy_device = device;
+                self.show_osd(OsdKind::Privacy, f32::from(u8::from(active)), !active);
+            }
         }
         self.mark_bar_dirty();
         if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
@@ -2376,6 +2455,12 @@ impl ShellGuiState {
     }
 
     fn apply_media_net_snapshot(&mut self, snap: LiveMediaNetSnapshot) {
+        let prev_wifi = self.wifi_enabled;
+        let prev_bt = self.bluetooth_powered;
+        let prev_title = self.media_title.clone();
+        let prev_playing = self.media_playing;
+        let initialized = self.media_net_initialized;
+        self.media_net_initialized = true;
         self.wifi_enabled = snap.wifi_enabled;
         self.control_center.wifi = snap.wifi_enabled;
         self.network_connected = snap.network_connected;
@@ -2417,6 +2502,29 @@ impl ShellGuiState {
         self.media_position_us = snap.media_position_us;
         self.media_length_us = snap.media_length_us;
         self.media_position_synced_at = Some(Instant::now());
+        if initialized {
+            if prev_wifi != self.wifi_enabled {
+                self.show_osd(
+                    OsdKind::Wifi,
+                    f32::from(u8::from(self.wifi_enabled)),
+                    !self.wifi_enabled,
+                );
+            } else if prev_bt != self.bluetooth_powered {
+                self.show_osd(
+                    OsdKind::Bluetooth,
+                    f32::from(u8::from(self.bluetooth_powered)),
+                    !self.bluetooth_powered,
+                );
+            } else if !self.media_title.is_empty()
+                && (prev_title != self.media_title || prev_playing != self.media_playing)
+            {
+                self.show_osd(
+                    OsdKind::Media,
+                    f32::from(u8::from(self.media_playing)),
+                    !self.media_playing,
+                );
+            }
+        }
         self.mark_bar_dirty();
         if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
             self.mark_panel_dirty();
@@ -3065,8 +3173,13 @@ impl ShellGuiState {
             self.mark_dirty("kaze-submap");
         }
         if let Some(layout) = compositor.active_layout() {
+            let was_initialized = self.layout_initialized;
+            self.layout_initialized = true;
             if self.keyboard_layout != layout {
                 self.keyboard_layout = layout.to_owned();
+                if was_initialized {
+                    self.show_osd(OsdKind::KeyboardLayout, 1.0, false);
+                }
                 self.mark_bar_dirty();
                 if self.locked {
                     self.mark_lock_dirty();
@@ -4790,6 +4903,7 @@ impl ShellGuiState {
                     if enabled { "on" } else { "off" }.to_owned(),
                 )],
             );
+            self.show_osd(OsdKind::Dnd, f32::from(u8::from(enabled)), !enabled);
             self.mark_bar_dirty();
         }
     }
@@ -4881,6 +4995,11 @@ impl ShellGuiState {
             OsdKind::Media => osd_cfg.kinds.media,
             OsdKind::Privacy => osd_cfg.kinds.privacy,
             OsdKind::PowerProfile => osd_cfg.kinds.power_profile,
+            OsdKind::Wifi => osd_cfg.kinds.wifi,
+            OsdKind::Bluetooth => osd_cfg.kinds.bluetooth,
+            OsdKind::Caffeine => osd_cfg.kinds.caffeine,
+            OsdKind::NightLight => osd_cfg.kinds.nightlight,
+            OsdKind::Dnd => osd_cfg.kinds.dnd,
         };
         if !kind_enabled {
             return;

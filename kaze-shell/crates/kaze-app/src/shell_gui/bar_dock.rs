@@ -434,6 +434,8 @@ impl ShellGuiState {
             do_not_disturb: self.notifications.dnd,
             keyboard_layout: self.keyboard_layout.clone(),
             caps_lock: self.caps_lock,
+            num_lock: self.num_lock,
+            scroll_lock: self.scroll_lock,
             privacy_mic: self.privacy_mic,
             privacy_camera: self.privacy_camera,
             privacy_screen: self.privacy_screen,

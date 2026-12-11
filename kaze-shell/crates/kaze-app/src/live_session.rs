@@ -349,6 +349,7 @@ pub enum HyprlandEvent {
     FullscreenChanged(bool),
     SubmapChanged(String),
     ActiveLayoutChanged(String),
+    Custom(String),
     MonitorsChanged,
     ConfigReloaded,
 }
@@ -398,6 +399,7 @@ pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
         }
         "configreloaded" => Some(HyprlandEvent::ConfigReloaded),
         "urgent" => Some(HyprlandEvent::Urgent(value.to_owned())),
+        "custom" => Some(HyprlandEvent::Custom(value.to_owned())),
         _ => None,
     }
 }
@@ -570,6 +572,10 @@ mod tests {
                 "DP-1".to_owned(),
                 "3".to_owned()
             ))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("custom>>kaze-lock-keys"),
+            Some(HyprlandEvent::Custom("kaze-lock-keys".to_owned()))
         );
     }
 

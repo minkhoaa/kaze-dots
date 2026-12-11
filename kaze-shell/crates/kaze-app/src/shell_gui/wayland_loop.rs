@@ -234,6 +234,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     initial_gui.init_from_live_backends(&mut live_backends);
     let mut compositor = LiveCompositor::new();
     initial_gui.sync_from_compositor(&compositor);
+    let mut lock_keys_service = kaze_system::lock_keys_service::LockKeysService::default();
+    lock_keys_service.refresh_now();
+    initial_gui.apply_lock_keys_state(lock_keys_service.state());
     let mut power_services = LivePowerServices::new_with_runtime(&live_runtime);
     let mut media_net = LiveMediaNet::new_with_runtime(&live_runtime);
     let mut live_features = LiveFeatures::new_headless();
@@ -429,6 +432,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut prev_wifi_hook: Option<bool> = None;
     let mut prev_bt_hook: Option<bool> = None;
     let mut prev_profile_hook: Option<String> = None;
+    let mut prev_kbd_backlight: Option<i32> = None;
     if let Ok(mut services) = backends.try_borrow_mut() {
         services.aux_wayland_idle = aux_wayland.is_some();
     }
@@ -448,6 +452,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         }
     }
     let mut prev_mod_bits: u32 = 0;
+    let mut prev_presenter_caps_lock: Option<bool> = None;
     let mut idle_trim_needed = true;
     reconcile_surfaces(
         &mut presenter,
@@ -1049,16 +1054,27 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         switcher_focus_after_reconcile = true;
                     }
                 }
-                if state.caps_lock != caps_lock || state.lockscreen.caps_lock != caps_lock {
-                    state.caps_lock = caps_lock;
-                    state.lockscreen.caps_lock = caps_lock;
-                    state.mark_bar_dirty();
-                    if state.locked {
-                        state.mark_lock_dirty();
-                    }
+                let presenter_caps_changed = prev_presenter_caps_lock
+                    .is_some_and(|prev| prev != caps_lock)
+                    && kbd_focus_surface.is_some();
+                if kbd_focus_surface.is_some() {
+                    prev_presenter_caps_lock = Some(caps_lock);
+                }
+                if presenter_caps_changed {
+                    let next = kaze_system::lock_keys_service::LockKeysState {
+                        caps_lock,
+                        num_lock: state.num_lock,
+                        scroll_lock: state.scroll_lock,
+                    };
+                    state.apply_lock_keys_state(next);
                 }
                 if !kb_layout.is_empty() && state.keyboard_layout != kb_layout {
+                    let was_initialized = state.layout_initialized;
+                    state.layout_initialized = true;
                     state.keyboard_layout = kb_layout;
+                    if was_initialized {
+                        state.show_osd(OsdKind::KeyboardLayout, 1.0, false);
+                    }
                     state.mark_bar_dirty();
                     if state.locked {
                         state.mark_lock_dirty();
@@ -1653,7 +1669,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         }
         if let Some(index) = comp_idx {
             if poll_fds[index].revents != 0 && compositor.dispatch_events() {
+                let lock_keys_changed = compositor.take_lock_keys_dirty();
+                if lock_keys_changed {
+                    lock_keys_service.refresh_now();
+                }
                 if let Ok(mut state) = gui.lock() {
+                    if lock_keys_changed {
+                        state.apply_lock_keys_state(lock_keys_service.state());
+                    }
                     state.sync_from_compositor(&compositor);
                     state.flush_compositor(&mut compositor);
                 }
@@ -1814,19 +1837,30 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 max,
                                 available,
                             } => {
+                                let show_kbd_osd = available
+                                    && max > 0
+                                    && prev_kbd_backlight.is_some_and(|prev| prev != level);
+                                prev_kbd_backlight = Some(level);
                                 state.keyboard_backlight_level = level;
                                 state.keyboard_backlight_max = max;
                                 state.keyboard_backlight_available = available;
+                                if show_kbd_osd {
+                                    state.show_osd(
+                                        OsdKind::KeyboardBacklight,
+                                        (level as f32 / max as f32).clamp(0.0, 1.0),
+                                        level <= 0,
+                                    );
+                                }
                                 state.mark_bar_dirty();
                                 if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
                                     state.mark_panel_dirty();
                                 }
                             }
                             LivePowerEvent::PowerProfileChanged(profile) => {
-                                if prev_profile_hook
+                                let profile_changed = prev_profile_hook
                                     .as_deref()
-                                    .is_some_and(|prev| prev != profile)
-                                {
+                                    .is_some_and(|prev| prev != profile);
+                                if profile_changed {
                                     state.pending_hooks.push((
                                         kaze_hooks::HookKind::PowerProfileChanged,
                                         vec![(
@@ -1839,6 +1873,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 state.power_profile = profile;
                                 state.control_center.power_profile =
                                     state.power_profile != "balanced";
+                                if profile_changed {
+                                    state.show_osd(OsdKind::PowerProfile, 1.0, false);
+                                }
                                 state.mark_bar_dirty();
                                 if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
                                     state.mark_panel_dirty();

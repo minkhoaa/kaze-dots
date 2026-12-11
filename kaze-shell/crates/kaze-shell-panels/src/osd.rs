@@ -20,6 +20,11 @@ pub enum OsdKind {
     Media,
     Privacy,
     PowerProfile,
+    Wifi,
+    Bluetooth,
+    Caffeine,
+    NightLight,
+    Dnd,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +120,11 @@ impl Osd {
             OsdKind::Media => ("media", "Media"),
             OsdKind::Privacy => ("privacy", "Privacy"),
             OsdKind::PowerProfile => ("power", "Power profile"),
+            OsdKind::Wifi => ("wifi", "Wi-Fi"),
+            OsdKind::Bluetooth => ("bluetooth", "Bluetooth"),
+            OsdKind::Caffeine => ("coffee", "Caffeine"),
+            OsdKind::NightLight => ("moon", "Night Light"),
+            OsdKind::Dnd => ("bell-off", "Do Not Disturb"),
         };
         draw.push_pill(
             Rect {
@@ -244,6 +254,11 @@ impl Osd {
             OsdKind::Media => "Media",
             OsdKind::Privacy => "Privacy",
             OsdKind::PowerProfile => "Power profile",
+            OsdKind::Wifi => "Wi-Fi",
+            OsdKind::Bluetooth => "Bluetooth",
+            OsdKind::Caffeine => "Caffeine",
+            OsdKind::NightLight => "Night Light",
+            OsdKind::Dnd => "Do Not Disturb",
         }
     }
 }

@@ -2561,8 +2561,12 @@ impl ShellGuiState {
             },
             OsdKind::Brightness => extras::OsdKind::Brightness(level),
             OsdKind::KeyboardBacklight => extras::OsdKind::KeyboardBacklight(level),
-            OsdKind::CapsLock | OsdKind::LockKeys => extras::OsdKind::LockKeys {
+            OsdKind::CapsLock => extras::OsdKind::LockKeys {
                 key: extras::LockKey::Caps,
+                enabled: level > 0.0,
+            },
+            OsdKind::LockKeys => extras::OsdKind::LockKeys {
+                key: self.osd_lock_key,
                 enabled: level > 0.0,
             },
             OsdKind::KeyboardLayout => {
@@ -2573,17 +2577,87 @@ impl ShellGuiState {
                 })
             }
             OsdKind::Media => extras::OsdKind::Media {
-                label: &self.media_title,
+                label: if self.media_title.is_empty() {
+                    "Media"
+                } else {
+                    &self.media_title
+                },
                 level: None,
             },
             OsdKind::Privacy => extras::OsdKind::Privacy {
-                device: extras::PrivacyDevice::Microphone,
+                device: self.osd_privacy_device,
                 active: level > 0.0,
             },
-            OsdKind::PowerProfile => extras::OsdKind::PowerProfile {
-                label: &self.power_profile,
-                glyph: "gauge",
-            },
+            OsdKind::PowerProfile => {
+                let (label, glyph) = match self.power_profile.as_str() {
+                    "power-saver" => ("Power Saver", "leaf"),
+                    "performance" => ("Performance", "flame"),
+                    "balanced" => ("Balanced", "scale"),
+                    other if !other.is_empty() => (other, "scale"),
+                    _ => ("Balanced", "scale"),
+                };
+                extras::OsdKind::PowerProfile { label, glyph }
+            }
+            OsdKind::Wifi => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "wifi" } else { "wifi-off" },
+                    label: if enabled { "Wi-Fi On" } else { "Wi-Fi Off" },
+                    enabled,
+                }
+            }
+            OsdKind::Bluetooth => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled {
+                        "bluetooth"
+                    } else {
+                        "bluetooth-off"
+                    },
+                    label: if enabled {
+                        "Bluetooth On"
+                    } else {
+                        "Bluetooth Off"
+                    },
+                    enabled,
+                }
+            }
+            OsdKind::Caffeine => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "coffee" } else { "coffee-off" },
+                    label: if enabled {
+                        "Caffeine On"
+                    } else {
+                        "Caffeine Off"
+                    },
+                    enabled,
+                }
+            }
+            OsdKind::NightLight => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "moon" } else { "sun" },
+                    label: if enabled {
+                        "Night Light On"
+                    } else {
+                        "Night Light Off"
+                    },
+                    enabled,
+                }
+            }
+            OsdKind::Dnd => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "bell-off" } else { "bell" },
+                    label: if enabled {
+                        "Do Not Disturb On"
+                    } else {
+                        "Do Not Disturb Off"
+                    },
+                    enabled,
+                }
+            }
         };
         extras::OsdState {
             kind,

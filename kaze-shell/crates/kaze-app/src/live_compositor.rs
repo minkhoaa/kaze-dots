@@ -56,6 +56,7 @@ pub struct LiveCompositor {
     fullscreen_active: bool,
     active_submap: String,
     active_layout: String,
+    lock_keys_dirty: bool,
     active_window_title: String,
     windows: Vec<LiveWindow>,
     minimized_ids: HashSet<String>,
@@ -99,6 +100,7 @@ impl LiveCompositor {
             fullscreen_active: false,
             active_submap: String::new(),
             active_layout: String::new(),
+            lock_keys_dirty: false,
             active_window_title: String::new(),
             windows: Vec::new(),
             minimized_ids: HashSet::new(),
@@ -186,6 +188,10 @@ impl LiveCompositor {
 
     pub fn active_layout(&self) -> Option<&str> {
         (!self.active_layout.is_empty()).then_some(self.active_layout.as_str())
+    }
+
+    pub fn take_lock_keys_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.lock_keys_dirty)
     }
 
     pub fn fullscreen_active(&self) -> bool {
@@ -290,6 +296,12 @@ impl LiveCompositor {
                         HyprlandEvent::ActiveLayoutChanged(layout) => {
                             if self.active_layout != layout {
                                 self.active_layout = layout;
+                                state_changed = true;
+                            }
+                        }
+                        HyprlandEvent::Custom(payload) => {
+                            if payload.trim() == "kaze-lock-keys" {
+                                self.lock_keys_dirty = true;
                                 state_changed = true;
                             }
                         }
@@ -1751,6 +1763,7 @@ mod tests {
             fullscreen_active: false,
             active_submap: String::new(),
             active_layout: String::new(),
+            lock_keys_dirty: false,
             active_window_title: String::new(),
             windows: Vec::new(),
             minimized_ids: HashSet::new(),
@@ -1785,6 +1798,7 @@ mod tests {
             fullscreen_active: false,
             active_submap: String::new(),
             active_layout: String::new(),
+            lock_keys_dirty: false,
             active_window_title: String::new(),
             windows: Vec::new(),
             minimized_ids: HashSet::new(),
@@ -1833,6 +1847,7 @@ mod tests {
             fullscreen_active: false,
             active_submap: String::new(),
             active_layout: String::new(),
+            lock_keys_dirty: false,
             active_window_title: String::new(),
             windows: Vec::new(),
             minimized_ids: HashSet::new(),

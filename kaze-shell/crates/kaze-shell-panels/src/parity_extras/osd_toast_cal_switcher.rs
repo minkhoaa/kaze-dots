@@ -51,6 +51,11 @@ pub enum OsdKind<'a> {
         label: &'a str,
         glyph: &'a str,
     },
+    Toggle {
+        glyph: &'a str,
+        label: &'a str,
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +194,26 @@ fn osd_content(kind: OsdKind<'_>) -> (&'static str, String, Option<f32>, bool, b
                 _ => "scale",
             };
             (g, label.to_owned(), None, false, false)
+        }
+        OsdKind::Toggle {
+            glyph,
+            label,
+            enabled,
+        } => {
+            let g = match glyph {
+                "wifi" => "wifi",
+                "wifi-off" => "wifi-off",
+                "bluetooth" => "bluetooth",
+                "bluetooth-off" => "bluetooth-off",
+                "coffee" => "coffee",
+                "coffee-off" => "coffee-off",
+                "moon" => "moon",
+                "sun" => "sun",
+                "bell" => "bell",
+                "bell-off" => "bell-off",
+                _ => "info-circle",
+            };
+            (g, label.to_owned(), None, !enabled, false)
         }
     }
 }
