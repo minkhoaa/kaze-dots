@@ -1,7 +1,6 @@
 use super::ranges::*;
 use super::{Field, Range};
 
-const THICKNESS: Range = Range::bounds(10.0, 300.0);
 const RADIUS: Range = Range::bounds(0.0, 500.0);
 const PANEL_OVERLAP: Range = Range::bounds(-2.0, 3.0);
 const CAPSULE_THICKNESS: Range = Range::bounds(0.1, 1.0);
@@ -46,7 +45,7 @@ macro_rules! bar_fields {
             Field::bool("reserve_space"),
             Field::bool("auto_hide_reserve_space"),
             Field::exact_choices("layer", &["top", "overlay", "auto"]),
-            Field::int("thickness").ranged(THICKNESS),
+            Field::int("thickness").ranged(BAR_THICKNESS),
             Field::float("background_opacity").ranged(UNIT),
             Field::bool("compositor_blur"),
             Field::color("border", false),

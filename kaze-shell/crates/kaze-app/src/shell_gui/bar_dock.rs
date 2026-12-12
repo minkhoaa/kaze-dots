@@ -4,12 +4,12 @@ pub(super) struct CachedBarEntry {
     pub(super) config: kaze_config::config_types::BarConfig,
     pub(super) widget_configs:
         std::collections::BTreeMap<String, kaze_config::config_types::WidgetConfig>,
+    pub(super) factory_context: WidgetFactoryContext,
     pub(super) size: (u32, u32),
     pub(super) bar: ConfiguredBar,
     pub(super) layout_cache: Option<ParityBarCache>,
     pub(super) hits: Vec<ParityBarHit>,
     pub(super) hovered: Option<(usize, Option<String>)>,
-    pub(super) has_marquee_overflow: bool,
 }
 
 impl CachedBarEntry {
@@ -29,26 +29,7 @@ pub(super) fn bar_cache_key(output: &str, index: usize) -> String {
     }
 }
 
-pub(super) fn scene_has_marquee_overflow(scene: &Scene) -> bool {
-    scene.paint_scene.as_ref().is_some_and(|ps| {
-        ps.ops.windows(2).any(|pair| {
-            matches!(
-                pair,
-                [
-                    kaze_render::PaintOp::PushClip { rect: clip, .. },
-                    kaze_render::PaintOp::Text { rect: tr, .. },
-                ] if tr.width > clip.width + 0.5
-            ) || matches!(
-                pair,
-                [
-                    kaze_render::PaintOp::PushClip { rect: clip, .. },
-                    kaze_render::PaintOp::Image { rect: ir, .. },
-                ] if ir.height > clip.height + 0.5
-            )
-        })
-    })
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_cached_bar_entry(
     entry: &mut CachedBarEntry,
     snapshot: &BarSnapshot,
@@ -57,6 +38,7 @@ pub(super) fn render_cached_bar_entry(
     tray_meta: &[LiveTrayItem],
     icon_paths: &HashMap<String, String>,
     live_mode: bool,
+    font_family: &str,
 ) -> Scene {
     let mut palette = kaze_ui::Palette::from_theme_style(style);
     palette.outline_variant = style.outline;
@@ -129,7 +111,7 @@ pub(super) fn render_cached_bar_entry(
     };
     let resources = BarPaintResources {
         palette: &palette,
-        font_family: "",
+        font_family,
         icon: Some(&icon_lookup),
     };
     let (scene, hits, _) = paint_configured_bar_scene_cached(
@@ -147,7 +129,6 @@ pub(super) fn render_cached_bar_entry(
         motion,
     );
     entry.hits = hits;
-    entry.has_marquee_overflow = scene_has_marquee_overflow(&scene);
     scene
 }
 
@@ -162,11 +143,6 @@ pub(super) struct DockDragPress {
 }
 
 impl ShellGuiState {
-    pub(super) fn bar_surface_width(&self, monitor_w: u32) -> u32 {
-        let inset = (self.bar_margin_ends.max(0) as u32).saturating_mul(2);
-        monitor_w.saturating_sub(inset).max(320)
-    }
-
     pub(super) fn build_bar_snapshot(&self) -> BarSnapshot {
         self.build_bar_snapshot_for_output(None)
     }
@@ -179,6 +155,7 @@ impl ShellGuiState {
             .unwrap_or_default();
         BarSnapshot {
             monitor_name,
+            windows_known: self.windows_known,
             workspaces: self
                 .workspaces
                 .iter()
@@ -186,7 +163,7 @@ impl ShellGuiState {
                     let count = self
                         .running_windows
                         .iter()
-                        .filter(|w| w.workspace == ws.name || w.workspace == ws.id.to_string())
+                        .filter(|w| ws.contains(&w.workspace))
                         .count() as u32;
                     let is_alerted = alerted.contains(ws.name.as_str())
                         || alerted.contains(ws.id.to_string().as_str());
@@ -194,8 +171,12 @@ impl ShellGuiState {
                         id: ws.id,
                         name: ws.name.clone(),
                         active: ws.active,
-                        occupied: count > 0 || ws.active,
-                        urgent: is_alerted,
+                        occupied: count > 0 || (!self.windows_known && ws.occupied),
+                        urgent: ws.urgent
+                            || self
+                                .running_windows
+                                .iter()
+                                .any(|w| w.urgent && ws.contains(&w.workspace)),
                         alerted: is_alerted,
                         window_count: count,
                         monitor: self
@@ -213,7 +194,7 @@ impl ShellGuiState {
                     let workspace_id = self
                         .workspaces
                         .iter()
-                        .find(|ws| ws.name == w.workspace || ws.id.to_string() == w.workspace)
+                        .find(|ws| ws.contains(&w.workspace))
                         .map(|ws| ws.id)
                         .unwrap_or_else(|| w.workspace.parse::<i32>().unwrap_or(0));
                     WindowSnapshot {
@@ -222,7 +203,7 @@ impl ShellGuiState {
                         app_id: w.app_id.clone(),
                         workspace_id,
                         active: w.focused,
-                        urgent: false,
+                        urgent: w.urgent,
                         minimized: self.minimized_windows.contains(&w.id),
                     }
                 })
@@ -268,6 +249,8 @@ impl ShellGuiState {
                 .unwrap_or_default(),
             clock: self.clock_text.clone(),
             date: self.date_text.clone(),
+            unix_seconds: self.clock_unix_seconds,
+            clock_utc_offset_secs: self.clock_utc_offset_secs,
             cpu_percent: self.cpu_percent,
             ram_percent: self.ram_percent,
             volume_percent: self.audio_volume,
@@ -302,9 +285,29 @@ impl ShellGuiState {
             media_title: self.media_title.clone(),
             media_artist: self.media_artist.clone(),
             media_player: self.media_player.clone(),
-            media_has_player: self.media_playing
+            media_bus_name: self.media_players.first().cloned().unwrap_or_default(),
+            media_art_path: self.media_art_path.clone().unwrap_or_default(),
+            media_position_us: if self.media_playing && self.media_length_us > 0 {
+                let drift = self
+                    .media_position_synced_at
+                    .map_or(0, |t| t.elapsed().as_micros() as i64);
+                self.media_position_us
+                    .saturating_add(drift)
+                    .clamp(0, self.media_length_us)
+            } else {
+                self.media_position_us
+            },
+            media_length_us: self.media_length_us,
+            media_has_player: !self.media_players.is_empty()
+                || !self.media_player.is_empty()
+                || self.media_playing
                 || !self.media_title.is_empty()
                 || !self.media_artist.is_empty(),
+            audio_spectrum: if self.bar_has_audio_visualizer() {
+                self.media_spectrum.clone()
+            } else {
+                Vec::new()
+            },
             tray_items: {
                 let tray_cfg_raw = self.settings.config.widgets.get("tray");
                 let tray_cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(tray_cfg_raw);
@@ -448,14 +451,69 @@ impl ShellGuiState {
                 0
             },
             notification_count: self.notification_history.len() as u32,
+            notification_unread_count: self.notification_unread_count,
+            notifications_panel_open: self.notification_panel_latch
+                || matches!(self.panel_manager.active(), Some(PanelId::Notifications)),
             do_not_disturb: self.notifications.dnd,
             keyboard_layout: self.keyboard_layout.clone(),
+            keyboard_layout_count: self.layout_count,
+            keyboard_input_method: self
+                .tray_meta
+                .iter()
+                .find(|item| {
+                    !item.title.is_empty()
+                        && [item.id.as_str(), item.icon_name.as_str()]
+                            .iter()
+                            .any(|name| name.to_ascii_lowercase().contains("fcitx"))
+                })
+                .map(|item| item.title.clone()),
             caps_lock: self.caps_lock,
             num_lock: self.num_lock,
             scroll_lock: self.scroll_lock,
-            privacy_mic: self.privacy_mic,
-            privacy_camera: self.privacy_camera,
-            privacy_screen: self.privacy_screen,
+            privacy_mic: if !self.privacy_mic_apps.is_empty() {
+                !filter_privacy_apps(
+                    &self.privacy_mic_apps,
+                    &self.settings.config.shell.privacy.mic_filter_regex,
+                )
+                .is_empty()
+            } else {
+                self.privacy_mic
+            },
+            privacy_camera: if !self.privacy_camera_apps.is_empty() {
+                !filter_privacy_apps(
+                    &self.privacy_camera_apps,
+                    &self.settings.config.shell.privacy.cam_filter_regex,
+                )
+                .is_empty()
+            } else {
+                self.privacy_camera
+            },
+            privacy_screen: if !self.privacy_screen_apps.is_empty() {
+                !filter_privacy_apps(
+                    &self.privacy_screen_apps,
+                    &self.settings.config.shell.privacy.screen_filter_regex,
+                )
+                .is_empty()
+            } else {
+                self.privacy_screen
+            },
+            privacy_mic_apps: filter_privacy_apps(
+                &self.privacy_mic_apps,
+                &self.settings.config.shell.privacy.mic_filter_regex,
+            ),
+            privacy_camera_apps: filter_privacy_apps(
+                &self.privacy_camera_apps,
+                &self.settings.config.shell.privacy.cam_filter_regex,
+            ),
+            privacy_screen_apps: filter_privacy_apps(
+                &self.privacy_screen_apps,
+                &self.settings.config.shell.privacy.screen_filter_regex,
+            ),
+            plugin_outputs: self
+                .plugin_widget_outputs
+                .get(output_name.unwrap_or("__primary__"))
+                .cloned()
+                .unwrap_or_default(),
             nightlight_active: self.nightlight_active,
             nightlight_forced: self.nightlight_forced,
             caffeine_active: self.caffeine_active,
@@ -519,51 +577,164 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn bar_name(index: usize, cfg: &kaze_config::config_types::BarConfig) -> String {
+        if !cfg.name.is_empty() {
+            cfg.name.clone()
+        } else if index == 0 {
+            "default".into()
+        } else {
+            format!("bar-{index}")
+        }
+    }
+
+    pub(super) fn bar_ipc_visible(&self, name: &str, out: Option<&str>) -> bool {
+        let key = name.to_owned();
+        out.and_then(|out| {
+            self.bar_visibility
+                .get(&(key.clone(), Some(out.to_owned())))
+        })
+        .or_else(|| self.bar_visibility.get(&(key, None)))
+        .copied()
+        .unwrap_or(self.bar_visible)
+    }
+
+    pub(super) fn panel_attaches_to_bar(&self, panel: &PanelId) -> bool {
+        use kaze_config::config_types::PanelPlacement;
+        let cfg = &self.settings.config.shell.panel;
+        let placement = match panel {
+            PanelId::Launcher => cfg.launcher_placement,
+            PanelId::Clipboard => cfg.clipboard_placement,
+            PanelId::ControlCenter | PanelId::Notifications => cfg.control_center_placement,
+            PanelId::Custom(name) if name == "wallpaper" => cfg.wallpaper_placement,
+            PanelId::Custom(name) if name == "session" => cfg.session_placement,
+            PanelId::Custom(name) if name == "polkit" => cfg.polkit_placement,
+            PanelId::Calendar => return true,
+            PanelId::Custom(name)
+                if matches!(
+                    name.as_str(),
+                    "settings"
+                        | "annotate"
+                        | "plugin-layer"
+                        | "eyedropper"
+                        | "region-capture"
+                        | "lock"
+                ) =>
+            {
+                return false
+            }
+            PanelId::Switcher | PanelId::Overview => return false,
+            _ => return self.panel_bar.is_some(),
+        };
+        placement == PanelPlacement::Attached
+    }
+
+    pub(super) fn bar_held(&self, key: &str) -> bool {
+        self.bar_peek_forced
+            || (self
+                .panel_manager
+                .active()
+                .is_some_and(|id| self.panel_attaches_to_bar(id))
+                && self
+                    .panel_bar
+                    .as_ref()
+                    .is_some_and(|(o, i)| bar_cache_key(o, *i) == key))
+            || (self.active_tray_menu.as_ref().is_some_and(|m| !m.from_dock)
+                && self
+                    .tray_bar
+                    .as_ref()
+                    .is_some_and(|(o, i)| bar_cache_key(o, *i) == key))
+    }
+
+    pub(super) fn bar_target(
+        &self,
+        key: &str,
+        out: Option<&str>,
+        bar: &kaze_config::config_types::BarConfig,
+    ) -> bool {
+        !(bar.auto_hide || bar.smart_auto_hide)
+            || self.bar_held(key)
+            || (bar.smart_auto_hide && self.output_smart_auto_hide_keep(out))
+            || self.bar_auto_hide_by_output.get(key).is_some_and(|ctrl| {
+                ctrl.is_visible_at(self.motion_elapsed_ms(), true, false, false)
+            })
+    }
+
+    fn bar_instances(&self) -> Vec<(String, Option<String>, kaze_config::config_types::BarConfig)> {
+        let mut result = Vec::new();
+        let mut collect = |out: Option<&str>, w, h| {
+            for (idx, cfg) in self.matching_bars_for_output(out, w, h) {
+                result.push((
+                    bar_cache_key(out.unwrap_or("__primary__"), idx),
+                    out.map(str::to_owned),
+                    cfg,
+                ));
+            }
+        };
+        if self.output_sizes.is_empty() {
+            collect(None, self.monitor_w, self.monitor_h);
+        } else {
+            for (name, &(w, h)) in &self.output_sizes {
+                collect(Some(name), w, h);
+            }
+        }
+        result
+    }
+
+    pub(super) fn prune_bar_instances(&mut self) {
+        let keys: HashSet<_> = self
+            .bar_instances()
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect();
+        self.bar_caches.retain(|key, _| keys.contains(key));
+        self.bar_hover_by_output.retain(|key, _| keys.contains(key));
+        self.bar_auto_hide_by_output
+            .retain(|key, _| keys.contains(key));
+        for origin in [&mut self.panel_bar, &mut self.tray_bar] {
+            if origin
+                .as_ref()
+                .is_some_and(|(o, i)| !keys.contains(&bar_cache_key(o, *i)))
+            {
+                *origin = None;
+            }
+        }
+    }
+
     pub(super) fn matching_bars_for_output(
         &self,
         output_name: Option<&str>,
         width: u32,
         height: u32,
     ) -> Vec<(usize, kaze_config::config_types::BarConfig)> {
-        if self.settings.config.bars.is_empty() {
-            return vec![(0, kaze_config::config_types::BarConfig::default())];
-        }
-        let Some(out_name) = output_name.filter(|n| !n.is_empty() && *n != "__primary__") else {
-            return self
-                .settings
-                .config
-                .bars
-                .iter()
-                .enumerate()
-                .filter(|(idx, bar)| *idx == 0 || bar.enabled)
-                .map(|(idx, bar)| (idx, bar.clone()))
-                .collect();
+        let fallback = [kaze_config::config_types::BarConfig::default()];
+        let configured = &self.settings.config.bars;
+        let bars = if configured.is_empty() {
+            &fallback[..]
+        } else {
+            configured.as_slice()
         };
-        let identity = Self::output_identity(out_name);
-        let mut matched = Vec::new();
-        for (idx, base) in self.settings.config.bars.iter().enumerate() {
-            if idx > 0
-                && !base.name.is_empty()
-                && base.name != "default"
-                && !base.name.eq_ignore_ascii_case(out_name)
-                && self.output_sizes.contains_key(&base.name)
-            {
-                continue;
-            }
-            let resolved =
-                ConfigService::resolve_bar_for_output(base, &identity, width as i32, height as i32);
-            if idx == 0 || resolved.enabled {
-                matched.push((idx, resolved));
-            }
-        }
-        if matched.is_empty() {
-            let base = &self.settings.config.bars[0];
-            matched.push((
-                0,
-                ConfigService::resolve_bar_for_output(base, &identity, width as i32, height as i32),
-            ));
-        }
-        matched
+        bars.iter()
+            .enumerate()
+            .filter_map(|(idx, base)| {
+                let name = Self::bar_name(idx, base);
+                if !self.bar_ipc_visible(&name, output_name) {
+                    return None;
+                }
+                let resolved = if let Some(out) =
+                    output_name.filter(|o| !o.is_empty() && *o != "__primary__")
+                {
+                    ConfigService::resolve_bar_for_output(
+                        base,
+                        &Self::output_identity(out),
+                        width as i32,
+                        height as i32,
+                    )
+                } else {
+                    base.clone()
+                };
+                resolved.enabled.then_some((idx, resolved))
+            })
+            .collect()
     }
 
     pub(super) fn primary_bar_config_for_output(
@@ -577,7 +748,10 @@ impl ShellGuiState {
             .into_iter()
             .next()
             .map(|(_, cfg)| cfg)
-            .unwrap_or_default();
+            .unwrap_or_else(|| kaze_config::config_types::BarConfig {
+                enabled: false,
+                ..Default::default()
+            });
         if output_name.is_none() || output_name == Some("__primary__") {
             cfg.background_opacity = self.bar_bg_opacity;
         }
@@ -590,30 +764,65 @@ impl ShellGuiState {
         output_w: u32,
         output_h: u32,
     ) -> (u32, u32) {
-        let thickness = bar_cfg.thickness.clamp(28, 72) as u32;
-        let margin_ends = bar_cfg
+        let thickness = kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32;
+        let vertical = matches!(bar_cfg.position.as_str(), "left" | "right");
+        let extent = if vertical { output_h } else { output_w };
+        let margin = bar_cfg
             .margin_ends
-            .resolve(if matches!(bar_cfg.position.as_str(), "left" | "right") {
-                output_h as i32
-            } else {
-                output_w as i32
-            })
-            .clamp(0, 512) as u32;
-        if matches!(bar_cfg.position.as_str(), "left" | "right") {
-            (
-                thickness,
-                output_h
-                    .saturating_sub(margin_ends.saturating_mul(2))
-                    .max(320),
-            )
+            .resolve(extent as i32)
+            .clamp(0, (extent.saturating_sub(1) / 2) as i32) as u32;
+        let length = extent.saturating_sub(2 * margin).max(1);
+        if vertical {
+            (thickness, length)
         } else {
-            (
-                output_w
-                    .saturating_sub(margin_ends.saturating_mul(2))
-                    .max(320),
-                thickness,
-            )
+            (length, thickness)
         }
+    }
+
+    pub(super) fn widget_factory_context(&self) -> WidgetFactoryContext {
+        WidgetFactoryContext {
+            clipboard_enabled: self.settings.config.shell.clipboard_enabled,
+            screenshots_available: self.screenshots_available,
+            lock_keys_available: self.lock_keys_available,
+            plugin_widgets: self.plugin_widget_specs.clone(),
+        }
+    }
+
+    pub(super) fn bar_has_audio_visualizer(&self) -> bool {
+        self.bar_caches.iter().any(|(key, entry)| {
+            self.cache_is_visible(key)
+                && entry
+                    .bar
+                    .start
+                    .iter()
+                    .chain(&entry.bar.center)
+                    .chain(&entry.bar.end)
+                    .any(|w| matches!(w.widget_type(), "audio-visualizer" | "audio_visualizer"))
+        })
+    }
+
+    pub(super) fn bar_wants_second_ticks(&self) -> bool {
+        self.bar_caches.iter().any(|(key, entry)| {
+            entry.layout_cache.as_ref().is_some_and(|layout| {
+                layout.second_ticks
+                    || entry
+                        .hovered
+                        .as_ref()
+                        .is_some_and(|(idx, _)| layout.tooltip_ticks.contains(idx))
+            }) && self.cache_is_visible(key)
+        })
+    }
+
+    pub(super) fn bar_media_progress_active(&self) -> bool {
+        self.media_playing
+            && self.media_length_us > 0
+            && self.bar_caches.iter().any(|(key, entry)| {
+                entry
+                    .layout_cache
+                    .as_ref()
+                    .is_some_and(|layout| layout.media_progress)
+                    && self.cache_is_visible(key)
+            })
     }
 
     pub(super) fn bar_cache_hit_and_render(
@@ -625,34 +834,45 @@ impl ShellGuiState {
         height: u32,
         hover_pos: Option<Point>,
     ) -> Scene {
-        let size = if matches!(bar_cfg.position.as_str(), "left" | "right") {
-            (width.max(24), height.max(320))
-        } else {
-            (width.max(320), height.max(24))
-        };
-        let snapshot = self.build_bar_snapshot_for_output(output_name);
+        let size = (width.max(1), height.max(1));
+        let mut snapshot = self.build_bar_snapshot_for_output(output_name);
+        if !self.plugin_widget_outputs.is_empty() {
+            snapshot.plugin_outputs = self
+                .plugin_widget_outputs
+                .get(cache_key)
+                .cloned()
+                .unwrap_or_default();
+        }
+        let factory_context = self.widget_factory_context();
         let widget_configs = &self.settings.config.widgets;
         let rebuild = match self.bar_caches.get(cache_key) {
             Some(entry) => {
                 &entry.config != bar_cfg
                     || &entry.widget_configs != widget_configs
+                    || entry.factory_context != factory_context
                     || entry.size != size
             }
             None => true,
         };
         if rebuild {
-            let bar = build_configured_bar(bar_cfg, widget_configs, size.0, size.1);
+            let bar = build_configured_bar_with_context(
+                bar_cfg,
+                widget_configs,
+                size.0,
+                size.1,
+                &factory_context,
+            );
             self.bar_caches.insert(
                 cache_key.to_owned(),
                 CachedBarEntry {
                     config: bar_cfg.clone(),
                     widget_configs: widget_configs.clone(),
+                    factory_context,
                     size,
                     bar,
                     layout_cache: None,
                     hits: Vec::new(),
                     hovered: None,
-                    has_marquee_overflow: false,
                 },
             );
         }
@@ -679,81 +899,82 @@ impl ShellGuiState {
             &self.tray_meta,
             &self.icon_paths,
             self.live_mode,
+            &self.settings.config.shell.font_family,
         )
     }
 
-    pub(super) fn bar_has_active_marquee(&self) -> bool {
-        let has_active_text = !self.active_window_title.is_empty();
-        let has_media_text = !self.media_title.is_empty() || !self.media_artist.is_empty();
-        if !has_active_text && !has_media_text {
+    pub(super) fn cache_is_visible(&self, key: &str) -> bool {
+        let (out, idx) = key
+            .rsplit_once(':')
+            .and_then(|(o, i)| i.parse::<usize>().ok().map(|idx| (o, idx)))
+            .unwrap_or((key, 0));
+        let bound = if out == "__primary__" {
+            self.output_sizes.is_empty()
+        } else {
+            self.output_sizes.contains_key(out)
+        };
+        if !bound || self.locked {
             return false;
         }
-        self.bar_caches.values().any(|entry| {
-            if !entry.has_marquee_overflow {
-                return false;
-            }
-            let title_scroll_for = |w: &dyn kaze_shell_bar::widget::BarWidget| {
-                entry
-                    .widget_configs
-                    .get(w.config_name())
-                    .or_else(|| self.settings.config.widgets.get(w.config_name()))
-                    .map_or("none", |cfg| cfg.get_string("title_scroll", "none"))
-            };
-            let widget_has_text = |w: &dyn kaze_shell_bar::widget::BarWidget| match w.widget_type()
-            {
-                "active_window" | "active-window" => has_active_text,
-                "media" => has_media_text,
-                _ => false,
-            };
-            let always_active = entry
-                .bar
-                .start
-                .iter()
-                .chain(entry.bar.center.iter())
-                .chain(entry.bar.end.iter())
-                .any(|w| widget_has_text(w.as_ref()) && title_scroll_for(w.as_ref()) == "always");
-            let hover_active = entry.hovered.as_ref().is_some_and(|(idx, _)| {
-                entry
-                    .bar
-                    .start
-                    .iter()
-                    .chain(entry.bar.center.iter())
-                    .chain(entry.bar.end.iter())
-                    .nth(*idx)
-                    .is_some_and(|w| {
-                        widget_has_text(w.as_ref()) && title_scroll_for(w.as_ref()) == "on_hover"
-                    })
-            });
-            always_active || hover_active
+        let (w, h) = self
+            .output_sizes
+            .get(out)
+            .copied()
+            .unwrap_or((self.monitor_w, self.monitor_h));
+        self.matching_bars_for_output(Some(out), w, h)
+            .iter()
+            .any(|(i, bar)| {
+                *i == idx
+                    && (!(bar.auto_hide || bar.smart_auto_hide)
+                        || self
+                            .bar_auto_hide_by_output
+                            .get(key)
+                            .is_some_and(|ctrl| ctrl.slide_progress > 0.001))
+            })
+    }
+
+    pub(super) fn bar_has_active_marquee(&self) -> bool {
+        self.bar_caches.iter().any(|(key, entry)| {
+            entry.layout_cache.as_ref().is_some_and(|layout| {
+                layout.marquees.iter().any(|idx| {
+                    let Some(widget) = entry
+                        .bar
+                        .start
+                        .iter()
+                        .chain(&entry.bar.center)
+                        .chain(&entry.bar.end)
+                        .nth(*idx)
+                    else {
+                        return false;
+                    };
+                    let mode = entry
+                        .widget_configs
+                        .get(widget.config_name())
+                        .map_or("none", |cfg| cfg.get_string("title_scroll", "none"));
+                    mode == "always"
+                        || mode == "on_hover"
+                            && entry
+                                .hovered
+                                .as_ref()
+                                .is_some_and(|(hovered, _)| hovered == idx)
+                })
+            }) && self.cache_is_visible(key)
         })
     }
 
     pub(super) fn trigger_bar_workspace_peek(&mut self) {
         let now_ms = self.motion_elapsed_ms();
-        let mut keys: Vec<(String, u32, u32)> = Vec::new();
-        if self.output_sizes.is_empty() {
-            keys.push(("__primary__".to_owned(), self.monitor_w, self.monitor_h));
-        } else {
-            for (name, &(w, h)) in &self.output_sizes {
-                keys.push((name.clone(), w, h));
-            }
-            if !self.output_sizes.contains_key("__primary__") {
-                keys.push(("__primary__".to_owned(), self.monitor_w, self.monitor_h));
-            }
-        }
         let mut changed = false;
-        for (out_key, ow, oh) in keys {
-            let out_opt = (out_key != "__primary__").then_some(out_key.as_str());
-            let bars = self.matching_bars_for_output(out_opt, ow, oh);
-            if bars.iter().any(|(_, cfg)| {
-                (cfg.auto_hide || cfg.smart_auto_hide) && cfg.show_on_workspace_switch
-            }) && self
-                .bar_auto_hide_by_output
-                .entry(out_key)
-                .or_default()
-                .trigger_peek(now_ms, 1500)
+        for (key, out, cfg) in self.bar_instances() {
+            if (cfg.auto_hide || cfg.smart_auto_hide)
+                && cfg.show_on_workspace_switch
+                && (self.focused_output.is_none() || out == self.focused_output)
             {
-                changed = true;
+                changed |= self
+                    .bar_auto_hide_by_output
+                    .entry(key)
+                    .or_default()
+                    .trigger_peek(now_ms, 1500);
             }
         }
         if changed {
@@ -761,43 +982,15 @@ impl ShellGuiState {
         }
     }
 
-    fn bar_auto_hide_policy_for_output(
-        &self,
-        out_opt: Option<&str>,
-        ow: u32,
-        oh: u32,
-    ) -> Option<(bool, bool)> {
-        let bars = self.matching_bars_for_output(out_opt, ow, oh);
-        if bars.is_empty() {
-            return None;
-        }
-        let smart_keep = self.output_smart_auto_hide_keep(out_opt);
-        let any_auto = bars
-            .iter()
-            .any(|(_, cfg)| cfg.auto_hide || cfg.smart_auto_hide);
-        let any_smart_keep = bars
-            .iter()
-            .any(|(_, cfg)| cfg.smart_auto_hide && smart_keep);
-        Some((any_auto, any_smart_keep))
-    }
-
     pub(super) fn has_bar_auto_hide_slide_animating(&self) -> bool {
-        let now_ms = self.motion_elapsed_ms();
-        let panel_or_menu_open = self.panel_manager.active().is_some()
-            || self.active_tray_menu.is_some()
-            || self.bar_peek_forced;
-        self.bar_auto_hide_by_output.iter().any(|(out_key, ctrl)| {
-            let out_opt = (out_key != "__primary__").then_some(out_key.as_str());
-            let (ow, oh) = out_opt
-                .and_then(|n| self.output_sizes.get(n).copied())
-                .unwrap_or((self.monitor_w, self.monitor_h));
-            let Some((auto_hide, bar_smart_keep)) =
-                self.bar_auto_hide_policy_for_output(out_opt, ow, oh)
-            else {
-                return false;
-            };
-            let target = ctrl.is_visible_at(now_ms, auto_hide, bar_smart_keep, panel_or_menu_open);
-            auto_hide && ctrl.is_slide_animating(target)
+        if self.locked || self.bar_auto_hide_by_output.is_empty() {
+            return false;
+        }
+        self.bar_instances().into_iter().any(|(key, out, cfg)| {
+            (cfg.auto_hide || cfg.smart_auto_hide)
+                && self.bar_auto_hide_by_output.get(&key).is_some_and(|ctrl| {
+                    ctrl.is_slide_animating(self.bar_target(&key, out.as_deref(), &cfg))
+                })
         })
     }
 
@@ -825,54 +1018,22 @@ impl ShellGuiState {
             now.saturating_duration_since(prev).as_secs_f32() * 1000.0
         });
         let duration_ms = if self.motion.is_active_mode() {
-            150.0 / self.motion.speed().clamp(0.5, 2.2)
+            150.0 / self.motion.speed()
         } else {
             0.0
         };
         let now_ms = self.motion_elapsed_ms();
-        let panel_or_menu_open = self.panel_manager.active().is_some()
-            || self.active_tray_menu.is_some()
-            || self.bar_peek_forced;
-        let mut bar_keys: Vec<String> = self.bar_auto_hide_by_output.keys().cloned().collect();
-        for out in self.output_sizes.keys() {
-            if !bar_keys.contains(out) {
-                bar_keys.push(out.clone());
-            }
-        }
-        if !bar_keys.iter().any(|k| k == "__primary__") {
-            bar_keys.push("__primary__".to_owned());
-        }
         let mut bar_sliding = false;
-        for out_key in bar_keys {
-            let out_opt = (out_key != "__primary__").then_some(out_key.as_str());
-            let (ow, oh) = out_opt
-                .and_then(|n| self.output_sizes.get(n).copied())
-                .unwrap_or((self.monitor_w, self.monitor_h));
-            let Some((auto_hide, bar_smart_keep)) =
-                self.bar_auto_hide_policy_for_output(out_opt, ow, oh)
-            else {
-                continue;
-            };
-            if !auto_hide && !self.bar_auto_hide_by_output.contains_key(&out_key) {
+        for (key, out, cfg) in self.bar_instances() {
+            if !cfg.auto_hide && !cfg.smart_auto_hide {
                 continue;
             }
-            let (ticked, animating) = {
-                let ctrl = self
-                    .bar_auto_hide_by_output
-                    .entry(out_key)
-                    .or_insert_with(|| AutoHideController::new(!auto_hide));
-                let target =
-                    ctrl.is_visible_at(now_ms, auto_hide, bar_smart_keep, panel_or_menu_open);
-                (
-                    ctrl.tick_slide(target, dt_ms, duration_ms),
-                    auto_hide && ctrl.is_slide_animating(target),
-                )
-            };
-            if ticked {
+            let target = self.bar_target(&key, out.as_deref(), &cfg);
+            let ctrl = self.bar_auto_hide_by_output.entry(key).or_default();
+            let changed = ctrl.tick_slide(target, dt_ms, duration_ms);
+            bar_sliding |= ctrl.is_slide_animating(target);
+            if changed {
                 self.mark_bar_dirty();
-            }
-            if animating {
-                bar_sliding = true;
             }
         }
         let mut dock_keys: Vec<String> = self.dock_auto_hide_by_output.keys().cloned().collect();
@@ -949,7 +1110,7 @@ impl ShellGuiState {
                 let windows = self
                     .running_windows
                     .iter()
-                    .filter(|w| w.workspace == ws.name || w.workspace == ws.id.to_string())
+                    .filter(|w| ws.contains(&w.workspace))
                     .map(|w| OverviewWindow {
                         id: w.id.clone(),
                         title: w.title.clone(),
@@ -1159,6 +1320,7 @@ mod cycle5c_tests {
     use super::*;
     use kaze_config::config_types::{BarCapsuleGroupStyle, BarConfig, WidgetConfig};
     use kaze_config::widget_setting_value::WidgetSettingValue;
+    use kaze_shell_bar::widget_factory::build_configured_bar;
 
     #[test]
     fn multi_bar_auto_hide_settles_without_infinite_loop_and_bar_peek_slides_to_one() {
@@ -1182,7 +1344,7 @@ mod cycle5c_tests {
         ctrl.on_leave(0, 0);
         state
             .bar_auto_hide_by_output
-            .insert("__primary__".to_owned(), ctrl);
+            .insert("__primary__:1".to_owned(), ctrl);
 
         let mut now = Instant::now();
         for _ in 0..30 {
@@ -1195,7 +1357,7 @@ mod cycle5c_tests {
         );
         let progress = state
             .bar_auto_hide_by_output
-            .get("__primary__")
+            .get("__primary__:1")
             .expect("primary auto-hide ctrl")
             .slide_progress;
         assert!(
@@ -1213,7 +1375,7 @@ mod cycle5c_tests {
         assert!(!state.has_bar_auto_hide_slide_animating());
         let peeked = state
             .bar_auto_hide_by_output
-            .get("__primary__")
+            .get("__primary__:1")
             .expect("primary auto-hide ctrl")
             .slide_progress;
         assert!(
@@ -1231,7 +1393,7 @@ mod cycle5c_tests {
         assert!(!state.has_bar_auto_hide_slide_animating());
         let unpeeked = state
             .bar_auto_hide_by_output
-            .get("__primary__")
+            .get("__primary__:1")
             .expect("primary auto-hide ctrl")
             .slide_progress;
         assert!(
@@ -1284,60 +1446,21 @@ mod cycle5c_tests {
             .expect("built active_window widget");
         assert_eq!(built_idx, 2);
 
-        state.bar_caches.insert(
-            "__primary__:0".to_owned(),
-            CachedBarEntry {
-                config: bar_cfg,
-                widget_configs: widgets,
-                size: (1280, 38),
-                bar,
-                layout_cache: None,
-                hits: Vec::new(),
-                hovered: Some((built_idx, None)),
-                has_marquee_overflow: true,
-            },
-        );
+        state.active_window_title = "Long window title ".repeat(45);
+        state.settings.config.bars = vec![bar_cfg.clone()];
+        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, None);
+        let hit = state.bar_caches["__primary__"]
+            .hits
+            .iter()
+            .find(|hit| hit.widget == built_idx)
+            .expect("active window");
+        let pos = Point {
+            x: hit.rect.x + 1.0,
+            y: hit.rect.y + 1.0,
+        };
+        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, Some(pos));
         assert!(state.bar_has_active_marquee());
-
-        state
-            .bar_caches
-            .get_mut("__primary__:0")
-            .expect("bar cache")
-            .hovered = Some((0, None));
+        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, None);
         assert!(!state.bar_has_active_marquee());
-
-        let mut custom_media = WidgetConfig {
-            r#type: "media".to_owned(),
-            ..WidgetConfig::default()
-        };
-        custom_media.settings.insert(
-            "title_scroll".to_owned(),
-            WidgetSettingValue::String("always".to_owned()),
-        );
-        let mut custom_widgets = std::collections::BTreeMap::new();
-        custom_widgets.insert("my_media".to_owned(), custom_media);
-        let custom_bar_cfg = BarConfig {
-            start_widgets: vec!["my_media".to_owned()],
-            center_widgets: Vec::new(),
-            end_widgets: Vec::new(),
-            ..BarConfig::default()
-        };
-        let custom_bar = build_configured_bar(&custom_bar_cfg, &custom_widgets, 1280, 38);
-        state.media_title = "Long Media Title".to_owned();
-        state.bar_caches.clear();
-        state.bar_caches.insert(
-            "__primary__:0".to_owned(),
-            CachedBarEntry {
-                config: custom_bar_cfg,
-                widget_configs: custom_widgets,
-                size: (1280, 38),
-                bar: custom_bar,
-                layout_cache: None,
-                hits: Vec::new(),
-                hovered: None,
-                has_marquee_overflow: true,
-            },
-        );
-        assert!(state.bar_has_active_marquee());
     }
 }

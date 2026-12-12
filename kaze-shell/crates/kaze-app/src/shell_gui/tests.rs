@@ -110,8 +110,13 @@ fn shield_excludes_bar_strip_and_panel_bleed_uses_input_rect() {
         .find(|(spec, _)| spec.id == "kaze-panel")
         .map(|(spec, _)| spec)
         .expect("panel");
-    let strip = state.bar_margin_edge + state.bar_height as i32;
-    assert_eq!(shield.input_rect, Some((0, strip, 1920, 1080 - strip)));
+    let bar = state.primary_bar_config_for_output(None, 1920, 1080);
+    let strip = kaze_shell_bar::auto_hide::edge_distance(&bar) - bar.panel_overlap;
+    assert_eq!(shield.input_rect, None);
+    assert_eq!(
+        wayland_loop::surface_input_bounds(panel, 1920, 1080).2,
+        panel.input_rect.expect("body").2
+    );
     let (_, bleed_top, _, _) = panel.input_rect.expect("panel body input_rect");
     assert!(panel.margins.0 + bleed_top >= strip);
 }
@@ -740,6 +745,7 @@ fn left_bar_exec_dmenu_and_theme_hub_anchor_to_clicked_widget() {
     state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
         position: "left".to_owned(),
         thickness: 42,
+        margin_ends: kaze_config::config_types::LengthSpec::from_pixels(0),
         ..kaze_config::config_types::BarConfig::default()
     }];
 
@@ -901,6 +907,7 @@ fn left_bar_tray_drawer_anchors_at_clicked_icon_y() {
     state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
         position: "left".to_owned(),
         thickness: 42,
+        margin_ends: kaze_config::config_types::LengthSpec::from_pixels(0),
         ..kaze_config::config_types::BarConfig::default()
     }];
     state.tray_meta = vec![LiveTrayItem {
@@ -2724,11 +2731,19 @@ fn overview_search_clear_layered_escape_and_ctrl_digit_jump() {
     let mut state = ShellGuiState::new();
     state.workspaces = vec![
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 1,
             name: "1: Code".to_owned(),
             active: true,
         },
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 2,
             name: "2: Web".to_owned(),
             active: false,
@@ -2736,6 +2751,7 @@ fn overview_search_clear_layered_escape_and_ctrl_digit_jump() {
     ];
     state.running_windows = vec![
         LiveWindow {
+            urgent: false,
             id: "w1".to_owned(),
             app_id: "foot".to_owned(),
             title: "Terminal".to_owned(),
@@ -2743,6 +2759,7 @@ fn overview_search_clear_layered_escape_and_ctrl_digit_jump() {
             focused: true,
         },
         LiveWindow {
+            urgent: false,
             id: "w2".to_owned(),
             app_id: "firefox".to_owned(),
             title: "Browser".to_owned(),
@@ -2817,12 +2834,17 @@ fn overview_window_close_via_button_middle_click_and_ctrl_w() {
 
     let mut state = ShellGuiState::new();
     state.workspaces = vec![Workspace {
+        selector: String::new(),
+        coordinate: None,
+        occupied: false,
+        urgent: false,
         id: 1,
         name: "1: Code".to_owned(),
         active: true,
     }];
     state.running_windows = vec![
         LiveWindow {
+            urgent: false,
             id: "win-alpha".to_owned(),
             app_id: "foot".to_owned(),
             title: "Alpha".to_owned(),
@@ -2830,6 +2852,7 @@ fn overview_window_close_via_button_middle_click_and_ctrl_w() {
             focused: true,
         },
         LiveWindow {
+            urgent: false,
             id: "win-beta".to_owned(),
             app_id: "foot".to_owned(),
             title: "Beta".to_owned(),
@@ -2998,11 +3021,19 @@ fn switcher_scope_toggle_digit_jump_close_pruning_and_five_col_grid_nav() {
     state.active_workspace = 1;
     state.workspaces = vec![
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 1,
             name: "1".to_owned(),
             active: true,
         },
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 2,
             name: "2".to_owned(),
             active: false,
@@ -3010,6 +3041,7 @@ fn switcher_scope_toggle_digit_jump_close_pruning_and_five_col_grid_nav() {
     ];
     state.running_windows = (1..=7)
         .map(|i| LiveWindow {
+            urgent: false,
             id: format!("w{i}"),
             app_id: "foot".to_owned(),
             title: format!("Win {i}"),
@@ -3739,6 +3771,7 @@ fn dock_close_all_windows_queues_every_matching_window_including_wm_class() {
         ..DesktopEntry::default()
     }];
     let mk_win = |id: &str, app_id: &str, title: &str| LiveWindow {
+        urgent: false,
         id: id.to_owned(),
         title: title.to_owned(),
         app_id: app_id.to_owned(),
@@ -4227,6 +4260,7 @@ fn wallpaper_panel_uses_exclusive_keyboard_mode_and_dock_scroll_cycles_windows()
     state.pinned_apps = vec!["foot".to_owned()];
     state.running_windows = vec![
         LiveWindow {
+            urgent: false,
             id: "w1".to_owned(),
             title: "Foot 1".to_owned(),
             app_id: "foot".to_owned(),
@@ -4234,6 +4268,7 @@ fn wallpaper_panel_uses_exclusive_keyboard_mode_and_dock_scroll_cycles_windows()
             focused: true,
         },
         LiveWindow {
+            urgent: false,
             id: "w2".to_owned(),
             title: "Foot 2".to_owned(),
             app_id: "foot".to_owned(),
@@ -4241,6 +4276,7 @@ fn wallpaper_panel_uses_exclusive_keyboard_mode_and_dock_scroll_cycles_windows()
             focused: false,
         },
         LiveWindow {
+            urgent: false,
             id: "w3".to_owned(),
             title: "Foot 3".to_owned(),
             app_id: "foot".to_owned(),
@@ -4306,6 +4342,7 @@ fn dock_middle_click_close_app_matches_wm_class_prefix_and_prefers_focused() {
     state.pinned_apps = vec!["org.mozilla.firefox".to_owned()];
     state.running_windows = vec![
         LiveWindow {
+            urgent: false,
             id: "ff-bg".to_owned(),
             title: "Background".to_owned(),
             app_id: "firefox-beta".to_owned(),
@@ -4313,6 +4350,7 @@ fn dock_middle_click_close_app_matches_wm_class_prefix_and_prefers_focused() {
             focused: false,
         },
         LiveWindow {
+            urgent: false,
             id: "ff-focus".to_owned(),
             title: "Active".to_owned(),
             app_id: "firefox-beta".to_owned(),
@@ -4320,6 +4358,7 @@ fn dock_middle_click_close_app_matches_wm_class_prefix_and_prefers_focused() {
             focused: true,
         },
         LiveWindow {
+            urgent: false,
             id: "unpinned-1".to_owned(),
             title: "Helper".to_owned(),
             app_id: "custom-tool".to_owned(),
@@ -4327,6 +4366,7 @@ fn dock_middle_click_close_app_matches_wm_class_prefix_and_prefers_focused() {
             focused: false,
         },
         LiveWindow {
+            urgent: false,
             id: "unpinned-2".to_owned(),
             title: "Helper Active".to_owned(),
             app_id: "custom-tool".to_owned(),
@@ -4417,21 +4457,37 @@ fn multi_monitor_bar_snapshot_filters_workspaces_per_output_when_only_monitor_en
     let mut state = ShellGuiState::new();
     state.workspaces = vec![
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 1,
             name: "1".to_owned(),
             active: true,
         },
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 2,
             name: "2".to_owned(),
             active: false,
         },
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 3,
             name: "3".to_owned(),
             active: false,
         },
         Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id: 4,
             name: "4".to_owned(),
             active: false,
@@ -7165,6 +7221,10 @@ glyph = "presentation"
     state.apply_config(parsed, None);
     state.workspaces = (1..=5)
         .map(|id| Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id,
             name: id.to_string(),
             active: id == 1,
@@ -7172,6 +7232,7 @@ glyph = "presentation"
         .collect();
     state.running_windows = vec![
         LiveWindow {
+            urgent: false,
             id: "w1".into(),
             title: "Firefox - Caelestia Shell Architecture".into(),
             app_id: "firefox".into(),
@@ -7179,6 +7240,7 @@ glyph = "presentation"
             focused: true,
         },
         LiveWindow {
+            urgent: false,
             id: "w2".into(),
             title: "Foot".into(),
             app_id: "foot".into(),
@@ -7980,6 +8042,7 @@ fn toast_controls_hover_mute_group_expand_resident_window_focus_and_transient_hi
     state.dismiss_notification(303);
 
     state.running_windows.push(LiveWindow {
+        urgent: false,
         id: "win-tg".to_owned(),
         app_id: "org.telegram.desktop".to_owned(),
         title: "Telegram".to_owned(),
@@ -8092,6 +8155,10 @@ fn rendered_bar_hits_follow_output_and_widget_until_repaint() {
     }
     state.workspaces = (1..=5)
         .map(|id| Workspace {
+            selector: String::new(),
+            coordinate: None,
+            occupied: false,
+            urgent: false,
             id,
             name: id.to_string(),
             active: id == 1,
@@ -8835,4 +8902,456 @@ fn settings_reset_is_scoped_confirmed_and_cancelled_on_navigation() {
         .config
         .overridden_paths()
         .is_empty());
+}
+
+mod wave2b {
+    use super::*;
+    use kaze_config::{
+        config_types::{BarConfig, BarMonitorOverride, PanelPlacement, WidgetConfig},
+        widget_setting_value::WidgetSettingValue as V,
+    };
+    fn two_bars() -> ShellGuiState {
+        let mut s = ShellGuiState::new();
+        s.output_sizes.insert("A".into(), (1000, 800));
+        s.output_sizes.insert("B".into(), (1000, 800));
+        s.settings.config.bars = ["first", "second"]
+            .into_iter()
+            .map(|name| BarConfig {
+                name: name.into(),
+                enabled: true,
+                position: if name == "first" { "top" } else { "bottom" }.into(),
+                start_widgets: vec!["clock".into()],
+                center_widgets: vec![],
+                end_widgets: vec![],
+                ..Default::default()
+            })
+            .collect();
+        s
+    }
+    fn indices(s: &ShellGuiState, output: &str) -> Vec<usize> {
+        s.matching_bars_for_output(Some(output), 1000, 800)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect()
+    }
+    #[test]
+    fn per_monitor_enablement_is_independent() {
+        let mut s = two_bars();
+        s.settings.config.bars[0].enabled = false;
+        s.settings.config.bars[0]
+            .monitor_overrides
+            .push(BarMonitorOverride {
+                r#match: "B".into(),
+                enabled: Some(true),
+                ..Default::default()
+            });
+        s.settings.config.bars[1]
+            .monitor_overrides
+            .push(BarMonitorOverride {
+                r#match: "B".into(),
+                enabled: Some(false),
+                ..Default::default()
+            });
+        assert_eq!(indices(&s, "A"), [1]);
+        assert_eq!(indices(&s, "B"), [0]);
+    }
+    #[test]
+    fn named_ipc_targets_only_requested_instances() -> Result<(), String> {
+        let mut s = two_bars();
+        s.handle_action("bar-hide second A")?;
+        assert_eq!(indices(&s, "A"), [0]);
+        assert_eq!(indices(&s, "B"), [0, 1]);
+        s.handle_action("bar-toggle first B")?;
+        assert_eq!(indices(&s, "A"), [0]);
+        assert_eq!(indices(&s, "B"), [1]);
+        s.handle_action("bar-show second")?;
+        assert_eq!(indices(&s, "A"), [0, 1]);
+        assert_eq!(indices(&s, "B"), [1]);
+        assert!(s.handle_action("bar-hide missing A").is_err());
+        s.handle_action("bar-hide")?;
+        assert!(indices(&s, "B").is_empty());
+        s.handle_action("bar-show second B")?;
+        assert_eq!(indices(&s, "B"), [1]);
+        assert!(indices(&s, "A").is_empty());
+        Ok(())
+    }
+    #[test]
+    fn auto_hide_hover_and_attached_panel_are_local() -> Result<(), String> {
+        let mut s = two_bars();
+        for b in &mut s.settings.config.bars {
+            b.auto_hide = true;
+        }
+        let cfg = s.settings.config.bars[1].clone();
+        s.bar_auto_hide_by_output
+            .entry("A:1".into())
+            .or_default()
+            .on_enter();
+        assert!(s.bar_target("A:1", Some("A"), &cfg));
+        assert!(!s.bar_target("A", Some("A"), &cfg));
+        assert!(!s.bar_target("B:1", Some("B"), &cfg));
+        s.settings.config.shell.panel.clipboard_placement = PanelPlacement::Attached;
+        s.handle_action("panel-open clipboard")?;
+        s.panel_bar = Some(("B".into(), 1));
+        assert!(s.bar_held("B:1"));
+        assert!(!s.bar_held("A:1") && !s.bar_held("B"));
+        s.settings.config.shell.panel.clipboard_placement = PanelPlacement::Floating;
+        assert!(!s.bar_held("B:1"));
+        Ok(())
+    }
+    #[test]
+    fn hidden_and_disconnected_bars_retire_marquee_spectrum_and_seconds() -> Result<(), String> {
+        let mut s = two_bars();
+        s.settings.config.widgets.insert(
+            "active_window".into(),
+            WidgetConfig {
+                settings: [("title_scroll".into(), V::String("always".into()))].into(),
+                ..Default::default()
+            },
+        );
+        s.settings.config.widgets.insert(
+            "clock".into(),
+            WidgetConfig {
+                settings: [("format".into(), V::String("%T".into()))].into(),
+                ..Default::default()
+            },
+        );
+        s.settings.config.bars[1].start_widgets = vec![
+            "clock".into(),
+            "audio_visualizer".into(),
+            "active_window".into(),
+        ];
+        s.active_window_title = "short".into();
+        s.clock_unix_seconds = 3662;
+        s.render_surfaces(1000, 800, false, Some("A"));
+        assert!(!s.bar_has_active_marquee());
+        assert!(s.bar_has_audio_visualizer() && s.bar_wants_second_ticks());
+        s.media_spectrum = vec![0.1, 0.2];
+        assert_eq!(
+            s.build_bar_snapshot_for_output(Some("A")).audio_spectrum,
+            s.media_spectrum
+        );
+        s.active_window_title = "Long title ".repeat(90);
+        s.render_surfaces(1000, 800, false, Some("A"));
+        assert!(s.bar_has_active_marquee());
+        s.handle_action("bar-hide second A")?;
+        assert!(!s.bar_has_active_marquee() && !s.bar_has_audio_visualizer());
+        assert!(!s.bar_caches.contains_key("A:1"));
+        s.render_surfaces(1000, 800, false, Some("B"));
+        assert!(s.bar_has_active_marquee());
+        s.output_sizes.remove("B");
+        assert!(!s.bar_has_active_marquee());
+        s.prune_bar_instances();
+        assert!(!s.bar_caches.contains_key("B:1"));
+        s.settings
+            .config
+            .widgets
+            .get_mut("clock")
+            .expect("clock")
+            .settings
+            .insert("format".into(), V::String("%H:%M".into()));
+        s.render_surfaces(1000, 800, false, Some("A"));
+        assert!(!s.bar_wants_second_ticks());
+        Ok(())
+    }
+    #[test]
+    fn privacy_filters_by_device_and_ignores_invalid_patterns() {
+        let mut s = ShellGuiState::new();
+        s.settings.config.shell.privacy.mic_filter_regex = "^Recorder$".into();
+        s.settings.config.shell.privacy.cam_filter_regex = "[".into();
+        s.apply_privacy_captures((
+            vec!["Recorder".into()],
+            vec!["Recorder".into(), "Recorder".into()],
+            vec!["Share".into()],
+        ));
+        let snap = s.build_bar_snapshot();
+        assert!(snap.privacy_mic_apps.is_empty() && !snap.privacy_mic);
+        assert_eq!(snap.privacy_camera_apps, ["Recorder"]);
+        assert_eq!(snap.privacy_screen_apps, ["Share"]);
+    }
+    fn entry(id: i32, children: Vec<TrayMenuItem>) -> TrayMenuItem {
+        TrayMenuItem::Entry {
+            id,
+            label: id.to_string(),
+            enabled: true,
+            checked: None,
+            children,
+        }
+    }
+    #[test]
+    fn tray_refresh_remaps_ancestors_hover_and_scroll_by_id() {
+        let mut s = ShellGuiState::new();
+        let menu = entry(10, vec![entry(30, vec![entry(44, vec![])])]);
+        s.apply_tray_menu_loaded(
+            "demo".into(),
+            "/menu".into(),
+            0,
+            0,
+            None,
+            Some(22),
+            vec![menu],
+        );
+        s.tray_submenu_path = vec![0, 0];
+        s.tray_submenu_hovered = vec![Some(0), Some(0)];
+        s.tray_menu_hovered = Some(0);
+        s.tray_menu_scroll = 15.;
+        s.tray_submenu_scroll = vec![16., 12.];
+        s.apply_tray_submenu_refresh(
+            "demo",
+            "/menu",
+            10,
+            vec![
+                entry(20, vec![]),
+                TrayMenuItem::Separator,
+                entry(30, vec![entry(40, vec![]), entry(44, vec![])]),
+            ],
+        );
+        assert_eq!(s.tray_submenu_path, [0, 1]);
+        assert_eq!(s.tray_submenu_hovered, [Some(1), Some(1)]);
+        assert_eq!(s.tray_submenu_scroll, [16., 12.]);
+        assert_eq!(s.tray_menu_scroll, 15.);
+        s.apply_tray_submenu_refresh("demo", "/menu", 10, vec![entry(20, vec![])]);
+        assert_eq!(s.tray_submenu_path, [0]);
+        assert_eq!(s.tray_submenu_scroll, [16.]);
+    }
+    #[test]
+    fn overview_capture_seeds_launcher_and_requests_close_on_launch() {
+        for compositor in ["niri", "umbriel"] {
+            let mut s = ShellGuiState::new();
+            s.compositor_detected = compositor.into();
+            s.native_overview = true;
+            let shell = &mut s.settings.config.shell;
+            shell.niri_overview_type_to_launch_enabled = true;
+            shell.umbriel_overview_type_to_launch_enabled = true;
+            shell.niri_overview_close_on_launch_enabled = true;
+            shell.umbriel_overview_close_on_launch_enabled = true;
+            assert!(s
+                .render_surface_specs(1000, 800)
+                .iter()
+                .any(|(spec, _)| spec.id == "kaze-overview-capture"
+                    && spec.keyboard_mode == KeyboardMode::Exclusive));
+            assert!(!s.handle_input("kaze-overview-capture", panel_key("a", true)));
+            assert!(s.handle_input("kaze-overview-capture", panel_key("q", false)));
+            assert_eq!(s.launcher.query(), "q");
+            assert!(!s.overview_capture_enabled());
+            s.app_launched();
+            assert!(s.pending_close_overview);
+        }
+    }
+    #[test]
+    fn origin_bar_controls_layer_overlap_and_shield_rectangles() -> Result<(), String> {
+        let mut s = two_bars();
+        let second = &mut s.settings.config.bars[1];
+        second.layer = "top".into();
+        second.thickness = 50;
+        second.margin_edge = 7;
+        second.margin_opposite_edge = 6;
+        second.panel_overlap = 4;
+        second.margin_ends.value = 20;
+        s.settings.config.shell.panel.clipboard_placement = PanelPlacement::Attached;
+        s.settings.config.shell.panel.floating_layer = "bottom".into();
+        s.handle_action("panel-open clipboard")?;
+        s.panel_bar = Some(("A".into(), 1));
+        let mut entries = s
+            .render_surfaces(1000, 800, false, Some("A"))
+            .into_iter()
+            .map(|(spec, scene)| (spec, Some("A".into()), scene))
+            .collect::<Vec<_>>();
+        let panel = &entries
+            .iter()
+            .find(|(spec, _, _)| spec.id == "kaze-panel")
+            .expect("panel")
+            .0;
+        assert_eq!(panel.role, LayerRole::Top);
+        assert!(panel.anchor.contains(Anchor::BOTTOM));
+        let bounds = wayland_loop::surface_input_bounds(panel, 1000, 800);
+        assert_eq!(800 - bounds.1 - bounds.3, 59);
+        let mut foreign = entries
+            .iter()
+            .find(|(s, _, _)| s.namespace == "kaze-bar")
+            .expect("bar")
+            .clone();
+        foreign.1 = Some("B".into());
+        entries.push(foreign);
+        let holes = wayland_loop::shield_exclusions(&entries);
+        let holes = &holes["kaze-panel-shield"];
+        assert_eq!(holes.len(), 3);
+        assert!(holes.contains(&bounds));
+        assert!(holes.contains(&(20, 743, 960, 50)), "{holes:?}");
+        s.settings.config.shell.panel.clipboard_placement = PanelPlacement::Floating;
+        let surfaces = s.render_surfaces(1000, 800, false, Some("A"));
+        let panel = &surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .expect("floating")
+            .0;
+        assert_eq!(panel.role, LayerRole::Bottom);
+        Ok(())
+    }
+    #[test]
+    fn focus_grab_relaxes_only_eligible_panels() {
+        for panel in [
+            PanelId::ControlCenter,
+            PanelId::Calendar,
+            PanelId::Clipboard,
+        ] {
+            assert_eq!(
+                resolve_panel_keyboard_mode(&panel, true, false),
+                KeyboardMode::Exclusive
+            );
+            assert_eq!(
+                resolve_panel_keyboard_mode(&panel, true, true),
+                KeyboardMode::OnDemand
+            );
+        }
+        for panel in [
+            PanelId::Launcher,
+            PanelId::Switcher,
+            PanelId::Custom("lock".into()),
+        ] {
+            assert_eq!(
+                resolve_panel_keyboard_mode(&panel, true, true),
+                KeyboardMode::Exclusive
+            );
+        }
+        assert_eq!(
+            resolve_panel_keyboard_mode(&PanelId::Clipboard, false, true),
+            KeyboardMode::Exclusive
+        );
+    }
+    #[test]
+    fn readline_and_standard_shortcuts_are_distinct() {
+        for (key, text, cursor) in [
+            ("a", "abc def", 0),
+            ("e", "abc def", 7),
+            ("b", "abc def", 2),
+            ("f", "abc def", 4),
+            ("h", "ab def", 2),
+            ("d", "abcdef", 3),
+            ("k", "abc", 3),
+            ("u", " def", 0),
+            ("w", " def", 0),
+        ] {
+            let mut input = TextInput::new("abc def");
+            input.set_selection(3, 3);
+            assert!(drive_text_input(&mut input, &panel_key(key, true), 1, true)
+                .is_some_and(|result| result.handled));
+            assert_eq!((input.value(), input.cursor()), (text, cursor), "{key}");
+        }
+        let mut input = TextInput::new("abc def");
+        drive_text_input(&mut input, &panel_key("a", true), 1, false);
+        assert_eq!(input.selection(), Some(0..7));
+        drive_text_input(&mut input, &panel_key("u", true), 2, false);
+        assert_eq!(input.value(), "");
+    }
+    #[test]
+    fn wave2b_native_window_urgency_and_named_workspace_occupancy() {
+        let mut s = ShellGuiState::new();
+        s.running_windows = crate::live_compositor::parse_hyprland_clients(
+            r#"[{"address":"abc","workspace":{"type":"named","address":"dev"},"urgent":true}]"#,
+        );
+        s.workspaces = vec![kaze_shell_bar::bar::Workspace {
+            id: -42,
+            selector: "name:dev".into(),
+            name: "dev".into(),
+            active: true,
+            ..Default::default()
+        }];
+        s.windows_known = true;
+        let snapshot = s.build_bar_snapshot_for_output(None);
+        assert!(snapshot.windows[0].urgent);
+        assert_eq!(snapshot.windows[0].workspace_id, -42);
+        assert!(snapshot.workspaces[0].urgent);
+        assert!(!snapshot.workspaces[0].alerted);
+        assert!(snapshot.workspaces[0].occupied);
+        assert!(!kaze_shell_bar::auto_hide::wants_pinned_visible(
+            &snapshot, false, None
+        ));
+        s.running_windows.clear();
+        let snapshot = s.build_bar_snapshot_for_output(None);
+        assert!(!snapshot.workspaces[0].urgent);
+        assert!(!snapshot.workspaces[0].occupied);
+        assert!(kaze_shell_bar::auto_hide::wants_pinned_visible(
+            &snapshot, false, None
+        ));
+    }
+    #[test]
+    fn settings_tab_stays_stable_cycles_and_activates() -> Result<(), String> {
+        let mut s = ShellGuiState::new();
+        s.handle_action("panel-open settings")?;
+        s.render_surface_specs(960, 600);
+        let targets = s.with_settings_layout(parity_session::settings_focus_targets);
+        let last = targets.last().expect("targets").0.id.clone();
+        s.settings_focus = None;
+        assert!(s.parity_settings_input(&panel_key("ISO_Left_Tab", false), None));
+        assert_eq!(s.settings_focus.as_deref(), Some(last.as_str()));
+        if let Some((hit, Some(view))) = targets.last() {
+            if hit.rect.y + hit.rect.height > view.y + view.height {
+                assert!(s.settings_scroll > 0.0 || s.settings_sidebar_scroll > 0.0);
+            }
+        }
+        s.render_surface_specs(960, 600);
+        assert_eq!(s.settings_focus.as_deref(), Some(last.as_str()));
+        assert!(s.parity_settings_input(&panel_key("Tab", false), None));
+        assert_eq!(s.settings_focus.as_deref(), Some(targets[0].0.id.as_str()));
+        let idx = targets
+            .iter()
+            .position(|(h, _)| h.id == "advanced-toggle")
+            .expect("advanced");
+        s.settings_focus = Some(
+            targets[(idx + targets.len() - 1) % targets.len()]
+                .0
+                .id
+                .clone(),
+        );
+        assert!(s.parity_settings_input(&panel_key("Tab", false), None));
+        let before = s.settings_advanced;
+        assert!(s.parity_settings_input(&panel_key("Space", false), None));
+        assert_ne!(s.settings_advanced, before);
+        Ok(())
+    }
+    #[test]
+    fn clipboard_scrollbar_and_page_keys_use_measured_viewports() -> Result<(), String> {
+        let mut s = ShellGuiState::new();
+        s.handle_action("panel-open clipboard")?;
+        s.clipboard.entries = (0..100)
+            .map(|i| ClipboardEntry {
+                text: format!("{i} {}", "preview line\n".repeat(150)),
+                pinned: false,
+            })
+            .collect();
+        s.render_surface_specs(1300, 980);
+        let m = s.clipboard_metrics;
+        assert!(m.history.max_offset() > 0. && m.preview.max_offset() > 0.);
+        for (id, pane) in [
+            ("history-scrollbar", m.history),
+            ("preview-scrollbar", m.preview),
+        ] {
+            let (vp, extent, _) = s
+                .scrollbar_params_for(id, pane.viewport)
+                .expect("scrollbar");
+            assert_eq!((vp, extent), (pane.viewport, pane.extent));
+            assert!(s.apply_scrollbar_offset(id, 0., f32::MAX));
+        }
+        assert_eq!(s.clipboard_scroll, m.history.max_offset());
+        assert_eq!(s.clipboard_preview_scroll, m.preview.max_offset());
+        s.clipboard_scroll = 0.;
+        s.parity_clipboard_input(&panel_key("PageDown", false), None);
+        assert_eq!(
+            s.clipboard.selected,
+            (m.history.viewport.height / m.stride).floor() as usize
+        );
+        assert_eq!(s.clipboard_preview_scroll, 0.);
+        let _ = s.parity_clipboard_input(
+            &InputEvent::Scroll {
+                position: center_point(m.preview.viewport),
+                dy: 10000.,
+                dx: 0.,
+            },
+            None,
+        );
+        assert!(
+            s.clipboard_preview_scroll > 0. && s.clipboard_preview_scroll <= m.preview.max_offset()
+        );
+        Ok(())
+    }
 }

@@ -42,6 +42,15 @@ pub const SCALE: Range = Range::slider(0.5, 2.5, 0.05);
 pub const REFRESH_MINUTES: Range = Range::slider(5.0, 240.0, 5.0);
 pub const REMINDER_LEAD_MINUTES: Range = Range::slider(0.0, 1440.0, 5.0);
 pub const PAST_EVENTS_THRESHOLD_MINUTES: Range = Range::slider(0.0, 1440.0, 5.0);
+pub const BAR_THICKNESS: Range = Range::slider(10.0, 120.0, 1.0);
+
+pub fn bar_thickness(value: i32) -> i32 {
+    value.clamp(
+        BAR_THICKNESS.min.unwrap_or_default() as i32,
+        BAR_THICKNESS.max.unwrap_or_default() as i32,
+    )
+}
+
 pub const ANIMATION_SPEED: Range = Range::slider(0.1, 4.0, 0.05);
 pub const CORNER_RADIUS_SCALE: Range = Range::slider(0.0, 2.0, 0.05);
 pub const CONTROL_CENTER_WIDTH: Range = Range::slider(600.0, 1200.0, 10.0);
@@ -79,3 +88,17 @@ pub const NOTIFICATION_TOAST_BORDER_WIDTH: Range = Range::slider(0.0, 6.0, 0.5);
 pub const DOCK_ACTIVE_SCALE: Range = Range::slider(0.1, 1.75, 0.05);
 pub const DOCK_INACTIVE_SCALE: Range = Range::slider(0.1, 1.0, 0.05);
 pub const DOCK_MAGNIFICATION_SCALE: Range = Range::slider(1.0, 2.0, 0.05);
+
+#[test]
+fn wave2b_bar_thickness_clamps_to_schema_endpoints() {
+    for (raw, expected) in [
+        (0, 10),
+        (10, 10),
+        (12, 12),
+        (119, 119),
+        (120, 120),
+        (150, 120),
+    ] {
+        assert_eq!(bar_thickness(raw), expected);
+    }
+}

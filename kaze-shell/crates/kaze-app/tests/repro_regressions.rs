@@ -188,6 +188,7 @@ fn compositor_parsers_and_backlight_edge_cases() {
         id: 4,
         name: "4:web".to_owned(),
         active: false,
+        ..Default::default()
     };
     assert_eq!(
         relative_workspace_selector(&CompositorKind::Sway, &sway_ws),

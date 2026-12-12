@@ -115,6 +115,12 @@ pub enum LiveBackendEvent {
         serial: Option<u32>,
         items: Vec<TrayMenuItem>,
     },
+    TraySubmenuRefreshed {
+        item_id: String,
+        menu_path: String,
+        parent_menu_item_id: i32,
+        items: Vec<TrayMenuItem>,
+    },
     SecretServiceChanged,
 }
 
@@ -503,6 +509,31 @@ impl LiveBackends {
 
     pub fn spectrum_values(&mut self) -> Vec<f32> {
         self.audio.spectrum().levels(1).unwrap_or_default()
+    }
+
+    pub fn privacy_captures(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let privacy = self.audio.privacy_state();
+        let mut mic = Vec::new();
+        let mut camera = Vec::new();
+        let mut screen = Vec::new();
+        for capture in &privacy.captures {
+            let name = capture.app_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let target = match capture.kind {
+                CaptureKind::Microphone => &mut mic,
+                CaptureKind::Camera => &mut camera,
+                CaptureKind::Screen => &mut screen,
+            };
+            if !target.iter().any(|existing| existing == name) {
+                target.push(name.to_owned());
+            }
+        }
+        mic.sort();
+        camera.sort();
+        screen.sort();
+        (mic, camera, screen)
     }
 
     pub fn set_output_device(&mut self, id: u32) -> Result<(), String> {
@@ -1260,24 +1291,40 @@ async fn handle_tray_command(
                     tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.about_to_show(menu_item_id)).await,
                     Ok(Ok(true))
                 ) {
-                    if let Ok(Ok((_, root))) =
-                        tokio::time::timeout(TRAY_RPC_TIMEOUT, menu.layout_with_retry(0, 4)).await
+                    if let Ok(Ok((_, root))) = tokio::time::timeout(
+                        TRAY_RPC_TIMEOUT,
+                        menu.layout_with_retry(menu_item_id, 4),
+                    )
+                    .await
                     {
                         let items = convert_menu_entries(&root.children);
                         if !items.is_empty() {
-                            signal(
-                                cmd_sender,
-                                cmd_wake,
-                                LiveBackendEvent::TrayMenuLoaded {
-                                    item_id,
-                                    menu_path,
-                                    anchor_x,
-                                    anchor_y,
-                                    local_anchor_rect: None,
-                                    serial: None,
-                                    items,
-                                },
-                            );
+                            if menu_item_id == 0 {
+                                signal(
+                                    cmd_sender,
+                                    cmd_wake,
+                                    LiveBackendEvent::TrayMenuLoaded {
+                                        item_id,
+                                        menu_path,
+                                        anchor_x,
+                                        anchor_y,
+                                        local_anchor_rect: None,
+                                        serial: None,
+                                        items,
+                                    },
+                                );
+                            } else {
+                                signal(
+                                    cmd_sender,
+                                    cmd_wake,
+                                    LiveBackendEvent::TraySubmenuRefreshed {
+                                        item_id,
+                                        menu_path,
+                                        parent_menu_item_id: menu_item_id,
+                                        items,
+                                    },
+                                );
+                            }
                         }
                     }
                 }

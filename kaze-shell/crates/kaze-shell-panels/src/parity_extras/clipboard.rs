@@ -107,18 +107,58 @@ pub struct ClipboardState<'a> {
     pub interaction: Interaction<'a>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClipboardPane {
+    pub viewport: Rect,
+    pub extent: f32,
+    pub offset: f32,
+}
+
+impl ClipboardPane {
+    pub fn max_offset(self) -> f32 {
+        (self.extent - self.viewport.height).max(0.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClipboardMetrics {
+    pub history: ClipboardPane,
+    pub preview: ClipboardPane,
+    pub stride: f32,
+    pub row_height: f32,
+    pub scale: f32,
+}
+
+impl ClipboardMetrics {
+    pub fn reveal_row(self, position: usize, current: f32) -> f32 {
+        let y = self.stride * position as f32;
+        let top = (y + self.row_height - self.history.viewport.height).min(y);
+        current.clamp(top, y).clamp(0.0, self.history.max_offset())
+    }
+}
+
 pub fn render_clipboard_parity(
     palette: &Palette,
     style: &ExtraStyle,
     state: &ClipboardState<'_>,
 ) -> ParitySurface {
+    render_clipboard_measured(palette, style, state).0
+}
+
+pub fn render_clipboard_measured(
+    palette: &Palette,
+    style: &ExtraStyle,
+    state: &ClipboardState<'_>,
+) -> (ParitySurface, ClipboardMetrics) {
+    let mut metrics = ClipboardMetrics::default();
     let draw = Draw {
         style,
         input: state.interaction,
     };
     let expressive = draw.expressive();
     let px = |n| draw.px(n);
-    render_popup(
+    metrics.scale = px(1.0);
+    let surface = render_popup(
         palette,
         style,
         px(720.0),
@@ -475,6 +515,7 @@ pub fn render_clipboard_parity(
                 .selected
                 .filter(|i| filtered.contains(i))
                 .or_else(|| filtered.first().copied());
+            metrics.history.viewport = list;
             if filtered.is_empty() {
                 let message = if state.entries.is_empty() {
                     "Clipboard history is empty"
@@ -494,13 +535,17 @@ pub fn render_clipboard_parity(
                 let h = px(if expressive { 50.0 } else { 46.0 });
                 let row_gap = px(if expressive { 6.0 } else { Style::SPACE_XS });
                 let stride = h + row_gap;
+                metrics.stride = stride;
+                metrics.row_height = h;
+                metrics.history.extent = stride * filtered.len() as f32 - row_gap;
                 draw.scroll(
                     canvas,
                     "history-scrollbar",
                     list,
-                    stride * filtered.len() as f32 - row_gap,
+                    metrics.history.extent,
                     state.list_offset,
                     |canvas, offset| {
+                        metrics.history.offset = offset;
                         canvas.hit("history", list, ControlState::default());
                         let first = (offset / stride).floor() as usize;
                         let count = (list.height / stride).ceil() as usize + 1;
@@ -671,6 +716,7 @@ pub fn render_clipboard_parity(
                 }
             }
             paint_preview(
+                &mut metrics.preview,
                 canvas,
                 draw,
                 rect(preview.x, y, preview.width, bottom(preview) - y),
@@ -679,7 +725,8 @@ pub fn render_clipboard_parity(
                 !filter.is_empty() && !state.entries.is_empty(),
             );
         },
-    )
+    );
+    (surface, metrics)
 }
 
 fn confirm_pill_button(
@@ -923,6 +970,7 @@ fn history_row(
 }
 
 fn paint_preview(
+    pane: &mut ClipboardPane,
     canvas: &mut ControlCanvas<'_>,
     draw: Draw<'_>,
     card: Rect,
@@ -954,6 +1002,7 @@ fn paint_preview(
         Style::CARD_PADDING
     }) + border.map_or(0.0, |(_, width)| width);
     let view = inset(card, padding, padding);
+    pane.viewport = view;
     if let Some(entry) = entry.filter(|entry| entry.image_mime()) {
         let h = draw.px(280.0).min(view.height).max(0.0);
         let image = rect(view.x, view.y, view.width, h);
@@ -1014,7 +1063,9 @@ fn paint_preview(
         .label(canvas, content, Style::FONT_SIZE_BODY, 400, OnSurface)
         .multiline(TextWrap::Word, 500, true);
     let h = label.measure(canvas, Some(view.width)).height;
+    pane.extent = h;
     draw.scroll(canvas, "preview-scrollbar", view, h, offset, |canvas, y| {
+        pane.offset = y;
         canvas.hit("preview", view, ControlState::default());
         label.draw(canvas, rect(view.x, view.y - y, view.width, h));
     });
@@ -1086,4 +1137,40 @@ mod tests {
             matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "^2")
         }));
     }
+}
+
+#[test]
+fn wave2b_clipboard_measures_both_panes_and_clamps_dead_space() {
+    let long = "wrapped line of preview text\n".repeat(180);
+    let entries = vec![
+        ClipboardEntry {
+            mime: "text/plain",
+            text: &long,
+            ..Default::default()
+        };
+        60
+    ];
+    let measure = |entries: &[ClipboardEntry<'_>]| {
+        render_clipboard_measured(
+            &Palette::dark_default(),
+            &ExtraStyle::default(),
+            &ClipboardState {
+                entries,
+                selected: Some(0),
+                list_offset: 99000.,
+                preview_offset: 99000.,
+                ..Default::default()
+            },
+        )
+        .1
+    };
+    let m = measure(&entries);
+    assert!(m.history.max_offset() > 0. && m.preview.max_offset() > 0.);
+    for pane in [m.history, m.preview] {
+        assert_eq!(pane.offset, pane.extent - pane.viewport.height);
+    }
+    assert_eq!(m.reveal_row(59, 0.), m.history.max_offset());
+    let m = measure(&entries[..1]);
+    assert_eq!(m.history.offset, 0.);
+    assert!(m.preview.offset > 0.);
 }

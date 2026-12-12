@@ -209,6 +209,10 @@ fn composite_transition(
         let tx = translate_x * scale + px * (1.0 - sx);
         let ty = translate_y * scale + py * (1.0 - sy);
         let transform = Transform::from_row(sx, 0.0, 0.0, sy, tx, ty);
+        let reveal = transition
+            .reveal
+            .as_ref()
+            .and_then(|m| m.rasterize(width, height));
         out.draw_pixmap(
             0,
             0,
@@ -219,7 +223,7 @@ fn composite_transition(
                 quality: FilterQuality::Bilinear,
             },
             transform,
-            None,
+            reveal.as_ref(),
         );
     }
     if let Some(mask) = transition.clip_rect.filter(|m| {

@@ -62,111 +62,54 @@ impl ShellGuiState {
             }
         }
         match verb {
-            "bar-show" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                match parts.as_slice() {
-                    [] => {
-                        self.bar_visible = true;
-                        self.hidden_bar_outputs.clear();
+            "bar-show" | "bar-hide" | "bar-toggle" => {
+                let parts = rest.split_whitespace().collect::<Vec<_>>();
+                let next = |visible: bool| match verb {
+                    "bar-show" => true,
+                    "bar-hide" => false,
+                    _ => !visible,
+                };
+                if parts.is_empty() {
+                    self.bar_visible = next(self.bar_visible);
+                    self.bar_visibility.clear();
+                } else {
+                    if parts.len() > 2 {
+                        return Err(format!("usage: {verb} [bar-name] [monitor-selector]"));
                     }
-                    [first] => {
-                        if matches!(*first, "default" | "main" | "bar")
-                            || self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            self.bar_visible = true;
-                            self.hidden_bar_outputs.clear();
-                        } else {
-                            self.hidden_bar_outputs.remove(*first);
-                        }
+                    let mut names = self
+                        .settings
+                        .config
+                        .bars
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, bar)| Self::bar_name(idx, bar))
+                        .collect::<Vec<_>>();
+                    if names.is_empty() {
+                        names.push("default".to_owned());
                     }
-                    [first, monitor] => {
-                        if !matches!(*first, "default" | "main" | "bar")
-                            && !self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            return Err(format!("bar-show: unknown bar '{first}'"));
-                        }
-                        self.hidden_bar_outputs.remove(*monitor);
+                    let mut monitor = parts.get(1).copied();
+                    if names.iter().any(|n| n == parts[0]) {
+                        names.retain(|n| n == parts[0]);
+                    } else if matches!(parts[0], "default" | "main" | "bar") {
+                        names.truncate(1);
+                    } else if monitor.is_none()
+                        && (self.output_sizes.contains_key(parts[0])
+                            || self.all_output_rects.iter().any(|(n, _)| n == parts[0]))
+                    {
+                        monitor = Some(parts[0]);
+                    } else {
+                        return Err(format!("{verb}: unknown bar '{}'", parts[0]));
                     }
-                    _ => return Err("usage: bar-show [bar-name] [monitor-selector]".to_owned()),
-                }
-                self.mark_bar_dirty();
-            }
-            "bar-hide" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                match parts.as_slice() {
-                    [] => {
-                        self.bar_visible = false;
-                    }
-                    [first] => {
-                        if matches!(*first, "default" | "main" | "bar")
-                            || self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            self.bar_visible = false;
-                        } else if self.output_sizes.contains_key(*first)
-                            || self.all_output_rects.iter().any(|(n, _)| n == *first)
-                        {
-                            self.hidden_bar_outputs.insert((*first).to_owned());
-                        } else {
-                            return Err(format!("bar-hide: unknown bar '{first}'"));
+                    for name in names {
+                        let current = self.bar_ipc_visible(&name, monitor);
+                        if monitor.is_none() {
+                            self.bar_visibility.retain(|(n, _), _| *n != name);
                         }
-                    }
-                    [first, monitor] => {
-                        if !matches!(*first, "default" | "main" | "bar")
-                            && !self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            return Err(format!("bar-hide: unknown bar '{first}'"));
-                        }
-                        self.hidden_bar_outputs.insert((*monitor).to_owned());
-                    }
-                    _ => return Err("usage: bar-hide [bar-name] [monitor-selector]".to_owned()),
-                }
-                self.mark_bar_dirty();
-            }
-            "bar-toggle" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                match parts.as_slice() {
-                    [first, monitor] => {
-                        if !matches!(*first, "default" | "main" | "bar")
-                            && !self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            return Err(format!("bar-toggle: unknown bar '{first}'"));
-                        }
-                        if !self.hidden_bar_outputs.remove(*monitor) {
-                            self.hidden_bar_outputs.insert((*monitor).to_owned());
-                        }
-                    }
-                    _ => {
-                        self.bar_visible = !self.bar_visible;
-                        if self.bar_visible {
-                            self.hidden_bar_outputs.clear();
-                        }
+                        self.bar_visibility
+                            .insert((name, monitor.map(str::to_owned)), next(current));
                     }
                 }
+                self.prune_bar_instances();
                 self.mark_bar_dirty();
             }
             "bar-auto-hide-set" => {

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kaze_config::config_types::{WallpaperConfig, WallpaperTransition};
 use kaze_render::animation::{Easing, SpringAnimation};
 use kaze_render::core::styles::ColorF;
 use kaze_render::core::Rect as RenderRect;
@@ -550,6 +551,122 @@ struct ToastTrack {
     last_frame: Option<CachedTransitionSource>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WallpaperPick {
+    kind: WallpaperTransition,
+    seed: u64,
+    start: Instant,
+}
+
+impl WallpaperPick {
+    fn sample(pool: &[WallpaperTransition]) -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        let seed = RandomState::new().hash_one(pool.len());
+        Self {
+            kind: pool[seed as usize % pool.len()],
+            seed,
+            start: Instant::now(),
+        }
+    }
+
+    fn thresholds(self, width: u32, height: u32) -> Option<kaze_render::core::Texture> {
+        use WallpaperTransition::*;
+        if matches!(self.kind, Fade | Zoom) {
+            return None;
+        }
+        let random = |bits: u32| ((self.seed >> bits) & 0xfff) as f32 / 4095.0;
+        let angle = random(12) * std::f32::consts::TAU;
+        let (sin, cos) = angle.sin_cos();
+        let cx = 0.2 + 0.6 * random(24);
+        let cy = 0.2 + 0.6 * random(36);
+        let aspect = width as f32 / height.max(1) as f32;
+        let max_radius = (cx.max(1.0 - cx) * aspect).hypot(cy.max(1.0 - cy));
+        let cell = match self.kind {
+            Diamond => 0.0345 * (1.0 + random(48)),
+            Pixel => 0.02 + 0.03 * random(48),
+            _ => 0.02 + 0.04 * random(48),
+        };
+        let stripes = (4.0 + 20.0 * random(48)).round();
+        let w = width.clamp(1, 512);
+        let h = height.clamp(1, 512);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for j in 0..h {
+            for i in 0..w {
+                let x = (i as f32 + 0.5) / w as f32;
+                let y = (j as f32 + 0.5) / h as f32;
+                let dx = (x - cx) * aspect;
+                let dy = y - cy;
+                let radius = dx.hypot(dy) / max_radius;
+                let along = dx * cos + dy * sin;
+                let rank = match self.kind {
+                    Wipe => [x, 1.0 - x, y, 1.0 - y][(self.seed >> 62) as usize],
+                    Disc => radius,
+                    Stripes => (along * stripes).rem_euclid(1.0),
+                    Honeycomb => {
+                        let row = (dy / (cell * 0.866)).round();
+                        let offset = row.rem_euclid(2.0) * 0.5;
+                        let q = (dx / cell - offset).round() + offset;
+                        let a = (dx / cell - q).abs();
+                        let b = (dy / cell - row * 0.866).abs();
+                        0.7 * radius + 0.5 * a.max(0.5 * a + 0.866 * b)
+                    }
+                    Vortex => {
+                        (dy.atan2(dx) / std::f32::consts::TAU + 1.8 * radius).rem_euclid(1.0) * 0.35
+                            + 0.65 * radius
+                    }
+                    Pixel => {
+                        let noise =
+                            ((dx / cell).floor() * 12.9898 + (dy / cell).floor() * 78.233).sin();
+                        0.5 * (noise * 43758.547).rem_euclid(1.0)
+                            + 0.5
+                                * ((dx / cell).floor().hypot((dy / cell).floor()) * cell
+                                    / max_radius)
+                    }
+                    Diamond => {
+                        0.5 * radius
+                            + 0.5 * ((dx / cell).rem_euclid(1.0) - 0.5).abs()
+                            + 0.5 * ((dy / cell).rem_euclid(1.0) - 0.5).abs()
+                    }
+                    Golden => {
+                        0.6 * radius
+                            + 0.4
+                                * ((dy.atan2(dx) + angle) * 2.0 + 8.0 * (radius + 0.01).ln())
+                                    .cos()
+                                    .abs()
+                    }
+                    Melt => {
+                        0.75 * y
+                            + 0.125
+                            + 0.08 * (x * 38.0 + angle).sin()
+                            + 0.045 * (x * 95.0).cos()
+                    }
+                    Crt => (2.0 * y - 1.0).abs() * 0.8 + (2.0 * x - 1.0).abs() * 0.2,
+                    Fade | Zoom => unreachable!(),
+                };
+                let value = (rank.clamp(0.0, 1.0) * 255.0).round() as u8;
+                pixels.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        kaze_render::core::Texture::new(w, h, pixels)
+    }
+}
+
+struct WallpaperAnimation {
+    pick: WallpaperPick,
+    duration_ms: f32,
+    softness: f32,
+    thresholds: Option<kaze_render::core::Texture>,
+    previous: Option<CachedTransitionSource>,
+    next: CachedTransitionSource,
+}
+
+impl WallpaperAnimation {
+    fn progress(&self, now: Instant) -> f32 {
+        (now.saturating_duration_since(self.pick.start).as_secs_f32() * 1000.0 / self.duration_ms)
+            .clamp(0.0, 1.0)
+    }
+}
+
 pub struct ShellMotion {
     live: bool,
     enabled: bool,
@@ -682,12 +799,9 @@ pub struct ShellMotion {
     cc_popup_presence: SpringAnimation,
     cc_popup_active: bool,
 
-    wp_prev: Option<CachedTransitionSource>,
-    wp_next: Option<CachedTransitionSource>,
-    wp_started: Instant,
-    wp_animating: bool,
-    wp_duration_ms: f32,
-    wp_last_path: Option<String>,
+    wp_pick: Option<WallpaperPick>,
+    wp_paths: HashMap<String, String>,
+    wp_tracks: HashMap<String, WallpaperAnimation>,
 
     toast_countdown_active: bool,
 
@@ -840,12 +954,9 @@ impl ShellMotion {
             cc_sliders_init: false,
             cc_popup_presence: SpringAnimation::new(0.0, popup_k, popup_c),
             cc_popup_active: false,
-            wp_prev: None,
-            wp_next: None,
-            wp_started: now,
-            wp_animating: false,
-            wp_duration_ms: 600.0,
-            wp_last_path: None,
+            wp_pick: None,
+            wp_paths: HashMap::new(),
+            wp_tracks: HashMap::new(),
             toast_countdown_active: false,
             lock_started: now,
             lock_animating: false,
@@ -873,9 +984,7 @@ impl ShellMotion {
             self.panel_cached_spec = None;
             self.tray_last_frame = None;
             self.tray_last_spec = None;
-            self.wp_prev = None;
-            self.wp_next = None;
-            self.wp_animating = false;
+            self.wp_tracks.clear();
         }
     }
 
@@ -891,9 +1000,7 @@ impl ShellMotion {
             for track in self.toasts.values_mut() {
                 track.last_frame = None;
             }
-            self.wp_prev = None;
-            self.wp_next = None;
-            self.wp_animating = false;
+            self.wp_tracks.clear();
         }
     }
 
@@ -938,11 +1045,17 @@ impl ShellMotion {
     pub fn sync_config(&mut self, enabled: bool, speed: f32, reduced_motion: bool) {
         self.enabled = enabled && !reduced_motion;
         self.speed = if speed.is_finite() {
-            speed.clamp(0.25, 3.0)
+            {
+                let range = kaze_config::schema::ranges::ANIMATION_SPEED;
+                speed.clamp(
+                    range.min.unwrap_or_default() as f32,
+                    range.max.unwrap_or_default() as f32,
+                )
+            }
         } else {
             1.0
         };
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let spatial_k = 520.0 * scale_k;
         let spatial_c = 1.66 * spatial_k.sqrt();
         let glide_k = 640.0 * scale_k;
@@ -1159,9 +1272,6 @@ impl ShellMotion {
         self.cc_bright.snap(self.cc_bright.target());
         self.cc_popup_presence
             .snap(if self.cc_popup_active { 1.0 } else { 0.0 });
-        self.wp_prev = None;
-        self.wp_next = None;
-        self.wp_animating = false;
         self.lock_animating = false;
         if self.idle_grace.is_some() {
             self.idle_grace_progress = 1.0;
@@ -1193,7 +1303,7 @@ impl ShellMotion {
         if dx.abs() + dy.abs() <= 24.0 {
             return;
         }
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let open_k = 280.0 * scale_k;
         let open_c = 1.94 * open_k.sqrt();
         self.panel_enter_offset = (
@@ -1244,14 +1354,6 @@ impl ShellMotion {
         self.panel_cached
             .as_ref()
             .and_then(|(id, w, h, _)| (id == panel_id).then_some((*w, *h)))
-    }
-
-    pub fn set_wallpaper_transition_duration_ms(&mut self, duration_ms: f32) {
-        self.wp_duration_ms = if duration_ms.is_finite() {
-            duration_ms.clamp(0.0, 5000.0)
-        } else {
-            600.0
-        };
     }
 
     pub fn sync_toast_countdown(&mut self, active: bool) {
@@ -1535,7 +1637,7 @@ impl ShellMotion {
     }
 
     pub fn sync_tray_menu(&mut self, active_key: Option<&str>, edge: &str, submenu_depth: usize) {
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let popup_k = 540.0 * scale_k;
         let popup_c = 1.92 * popup_k.sqrt();
         if !self.is_active_mode() {
@@ -1613,7 +1715,7 @@ impl ShellMotion {
         row_band: Option<(f32, f32)>,
     ) -> Option<(f32, f32, f32)> {
         let live = self.is_active_mode();
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let glide_k = 640.0 * scale_k;
         let glide_c = 1.72 * glide_k.sqrt();
         let hover_alpha_k = 620.0 * scale_k;
@@ -1674,7 +1776,7 @@ impl ShellMotion {
 
     pub fn sync_tray_scroll(&mut self, depth: usize, target_scroll: f32) -> f32 {
         let live = self.is_active_mode();
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let crit_k = 720.0 * scale_k;
         let crit_c = 2.0 * crit_k.sqrt();
         while self.tray_scrolls.len() <= depth {
@@ -1802,7 +1904,7 @@ impl ShellMotion {
             return;
         }
         let now = Instant::now();
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let open_k = 280.0 * scale_k;
         let open_c = 1.94 * open_k.sqrt();
         let close_k = 495.0 * scale_k;
@@ -2305,7 +2407,7 @@ impl ShellMotion {
         }
         let gpu_transitions = self.gpu_transitions;
         let scale = self.scale;
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let osd_k = 560.0 * scale_k;
         let osd_c = 1.90 * osd_k.sqrt();
         let glide_k = 640.0 * scale_k;
@@ -2368,7 +2470,7 @@ impl ShellMotion {
 
     pub fn set_toast_drag_x(&mut self, id: u32, dx: f32) {
         let dx = if dx.is_finite() { dx } else { 0.0 };
-        let scale_k = self.speed.clamp(0.5, 2.2);
+        let scale_k = self.speed;
         let osd_k = 560.0 * scale_k;
         let osd_c = 1.90 * osd_k.sqrt();
         let glide_k = 640.0 * scale_k;
@@ -3054,67 +3156,115 @@ impl ShellMotion {
         )
     }
 
+    pub fn reset_wallpaper_batch(&mut self, outputs: &[(String, i32, i32, u32, u32)]) {
+        self.wp_pick = None;
+        let connected = |name: &String| {
+            outputs.iter().any(|out| out.0 == *name) || (outputs.is_empty() && name.is_empty())
+        };
+        self.wp_paths.retain(|name, _| connected(name));
+        self.wp_tracks.retain(|name, _| connected(name));
+    }
+
     pub fn begin_wallpaper_transition(
         &mut self,
+        output: &str,
         new_path: Option<&str>,
         prev_scene: Option<&Scene>,
         next_scene: &Scene,
+        config: &WallpaperConfig,
     ) {
-        let next_owned = new_path.map(str::to_owned);
-        if self.wp_last_path == next_owned {
+        if !config.enabled || new_path.is_none() {
+            self.wp_paths.remove(output);
+            self.wp_tracks.remove(output);
             return;
         }
-        let had_previous = self.wp_last_path.is_some();
-        self.wp_last_path = next_owned;
-        if !self.is_active_mode() || !had_previous || self.wp_duration_ms <= 0.0 {
-            self.wp_prev = None;
-            self.wp_next = None;
-            self.wp_animating = false;
+        let path = new_path.unwrap_or_default();
+        if self.wp_paths.get(output).is_some_and(|last| last == path) {
             return;
         }
-        let prev = prev_scene.and_then(|s| self.capture_source(s));
-        if let Some(next) = self.capture_source(next_scene) {
-            self.wp_prev = prev;
-            self.wp_next = Some(next);
-            self.wp_started = Instant::now();
-            self.wp_animating = true;
-            self.last_tick = self.wp_started;
+        let had_previous = self
+            .wp_paths
+            .insert(output.to_owned(), path.to_owned())
+            .is_some();
+        self.wp_tracks.remove(output);
+        let duration_ms = kaze_shell_bar::wallpaper::wallpaper_transition_duration_ms(config);
+        if !self.live || (!had_previous && !config.transition_on_startup) || duration_ms <= 0.0 {
+            return;
         }
+        let previous = prev_scene
+            .filter(|_| had_previous)
+            .and_then(|s| self.capture_source(s));
+        let Some(next) = self.capture_source(next_scene) else {
+            return;
+        };
+        let sample = || WallpaperPick::sample(&config.transitions);
+        let pick = if config.sync_transitions {
+            *self.wp_pick.get_or_insert_with(sample)
+        } else {
+            sample()
+        };
+        self.wp_tracks.insert(
+            output.to_owned(),
+            WallpaperAnimation {
+                pick,
+                duration_ms,
+                softness: config.edge_smoothness,
+                previous,
+                next,
+                thresholds: pick.thresholds(next_scene.width, next_scene.height),
+            },
+        );
     }
 
-    pub fn wallpaper_transition_scene(&self, width: u32, height: u32) -> Option<Scene> {
-        if !self.is_active_mode() || !self.wp_animating {
+    pub fn wallpaper_transition_scene(
+        &self,
+        output: &str,
+        path: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Option<Scene> {
+        if self.wp_paths.get(output).map(String::as_str) != path {
             return None;
         }
-        let next = self.wp_next.as_ref()?;
-        let dur = (self.wp_duration_ms / self.speed).max(1.0);
-        let raw = (Instant::now().duration_since(self.wp_started).as_secs_f32() * 1000.0 / dur)
-            .clamp(0.0, 1.0);
-        let fade = Easing::ExpressiveDefaultEffects.sample(raw);
-        let zoom = Easing::EmphasizedDecel.sample(raw);
-        let scale = 1.028 - 0.028 * zoom;
+        let track = self.wp_tracks.get(output)?;
+        let progress = track.progress(Instant::now());
+        let scale = if track.pick.kind == WallpaperTransition::Zoom {
+            1.0 + 0.25 * (1.0 - progress).powi(2)
+        } else {
+            1.0
+        };
         let mut tr = SurfaceTransition {
-            translate_x: 0.0,
-            translate_y: 0.0,
+            reveal: track
+                .thresholds
+                .as_ref()
+                .map(|thresholds| kaze_render::scene::RevealMask {
+                    thresholds: thresholds.clone(),
+                    progress,
+                    softness: track.softness,
+                }),
             scale_x: scale,
             scale_y: scale,
             pivot_x: width as f32 * 0.5,
             pivot_y: height as f32 * 0.5,
-            opacity: fade,
-            crossfade_alpha: if self.wp_prev.is_some() { 1.0 } else { 0.0 },
+            opacity: if track.thresholds.is_some() {
+                1.0
+            } else {
+                progress
+            },
+            crossfade_alpha: if track.previous.is_some() { 1.0 } else { 0.0 },
             ..SurfaceTransition::default()
         };
-        if let Some(prev) = self.wp_prev.as_ref() {
+        if let Some(prev) = track.previous.as_ref() {
             match prev {
                 CachedTransitionSource::Pixmap(f) => tr.crossfade_from = Some(f.clone()),
                 CachedTransitionSource::Scene(s) => tr.crossfade_from_scene = Some(s.clone()),
             }
         }
-        Some(build_transition_scene(next, width, height, tr))
+        Some(build_transition_scene(&track.next, width, height, tr))
     }
 
     pub fn is_wallpaper_animating(&self) -> bool {
-        self.is_active_mode() && self.wp_animating
+        !self.wp_tracks.is_empty()
     }
 
     pub fn notify_locked(&mut self, locked: bool) {
@@ -3220,7 +3370,7 @@ impl ShellMotion {
     }
 
     pub fn has_wallpaper_animations(&self) -> bool {
-        self.is_active_mode() && self.wp_animating
+        self.is_wallpaper_animating()
     }
 
     pub fn begin_idle_grace(&mut self, generation: u64, started: Instant, fade: Duration) {
@@ -3468,15 +3618,7 @@ impl ShellMotion {
         self.cc_mic.advance(dt);
         self.cc_bright.advance(dt);
 
-        if self.wp_animating {
-            let dur = (self.wp_duration_ms / self.speed).max(1.0);
-            if now.saturating_duration_since(self.wp_started).as_secs_f32() * 1000.0 >= dur {
-                self.wp_animating = false;
-                self.wp_prev = None;
-                self.wp_next = None;
-            }
-        }
-
+        self.wp_tracks.retain(|_, track| track.progress(now) < 1.0);
         if self.lock_animating {
             let dur = 380.0 / self.speed;
             if now
@@ -3613,10 +3755,22 @@ mod tests {
             rect: kaze_render::Rect::new(0.0, 0.0, 100.0, 60.0),
             color: kaze_render::Color::rgba(40, 50, 60, 255),
         });
-        motion.begin_wallpaper_transition(Some("/a.png"), None, &prev);
-        motion.begin_wallpaper_transition(Some("/b.png"), Some(&prev), &next);
+        motion.begin_wallpaper_transition(
+            "A",
+            Some("/a.png"),
+            None,
+            &prev,
+            &WallpaperConfig::default(),
+        );
+        motion.begin_wallpaper_transition(
+            "A",
+            Some("/b.png"),
+            Some(&prev),
+            &next,
+            &WallpaperConfig::default(),
+        );
         let scene = motion
-            .wallpaper_transition_scene(100, 60)
+            .wallpaper_transition_scene("A", motion.wp_paths.get("A").map(String::as_str), 100, 60)
             .expect("gpu wallpaper transition");
         let tr = scene.transition.as_ref().expect("transition");
         assert!(tr.cached_frame.is_none());
@@ -4139,15 +4293,102 @@ mod tests {
         motion.set_gpu_transitions(true);
         let prev = dummy_scene(100, 60);
         let next = dummy_scene(100, 60);
-        motion.begin_wallpaper_transition(Some("/one.jpg"), None, &prev);
-        motion.begin_wallpaper_transition(Some("/two.jpg"), None, &next);
+        motion.begin_wallpaper_transition(
+            "A",
+            Some("/one.jpg"),
+            None,
+            &prev,
+            &WallpaperConfig::default(),
+        );
+        motion.begin_wallpaper_transition(
+            "A",
+            Some("/two.jpg"),
+            None,
+            &next,
+            &WallpaperConfig::default(),
+        );
         assert!(motion.is_wallpaper_animating());
         let scene = motion
-            .wallpaper_transition_scene(100, 60)
+            .wallpaper_transition_scene("A", motion.wp_paths.get("A").map(String::as_str), 100, 60)
             .expect("animated wallpaper scene");
         let tr = scene.transition.expect("transition");
         assert!((tr.crossfade_alpha - 0.0).abs() < 1e-6);
         assert!(tr.crossfade_from_scene.is_none());
         assert!(tr.scale_x >= 1.0);
+    }
+}
+
+#[cfg(test)]
+mod wave2b {
+    use super::*;
+    #[test]
+    fn wallpaper_batch_shares_pick_across_outputs_and_retires_disconnects() {
+        let mut m = ShellMotion::new();
+        m.enable_live(1.);
+        m.set_gpu_transitions(true);
+        let mut config = WallpaperConfig {
+            enabled: true,
+            transitions: vec![WallpaperTransition::Wipe],
+            transition_on_startup: true,
+            sync_transitions: true,
+            edge_smoothness: 0.32,
+            ..Default::default()
+        };
+        let scene = Scene::new(120, 64);
+        for name in ["DP", "HDMI"] {
+            m.begin_wallpaper_transition(name, Some(name), None, &scene, &config);
+            let s = m
+                .wallpaper_transition_scene(name, Some(name), 120, 64)
+                .expect("startup");
+            let reveal = s.transition.expect("transition").reveal.expect("wipe");
+            assert_eq!(reveal.softness, 0.32);
+        }
+        assert_eq!(m.wp_tracks["DP"].pick, m.wp_tracks["HDMI"].pick);
+        assert_eq!(m.wp_tracks["DP"].pick.kind, WallpaperTransition::Wipe);
+        m.reset_wallpaper_batch(&[("DP".into(), 0, 0, 120, 64)]);
+        assert!(!m.wp_paths.contains_key("HDMI") && !m.wp_tracks.contains_key("HDMI"));
+        config.transitions = vec![WallpaperTransition::Fade, WallpaperTransition::Zoom];
+        m.begin_wallpaper_transition("DP", Some("other"), Some(&scene), &scene, &config);
+        assert!(config.transitions.contains(&m.wp_tracks["DP"].pick.kind));
+        config.transitions.clear();
+        m.begin_wallpaper_transition("DP", Some("third"), Some(&scene), &scene, &config);
+        assert!(!m.has_wallpaper_animations());
+    }
+    #[test]
+    fn wallpaper_uses_raw_duration_with_ui_disabled() {
+        let mut m = ShellMotion::new();
+        m.enable_live(1.);
+        m.set_gpu_transitions(true);
+        m.sync_config(false, 4., true);
+        let config = WallpaperConfig {
+            enabled: true,
+            transition_on_startup: false,
+            transition_duration_ms: 1500.,
+            transitions: vec![WallpaperTransition::Fade],
+            ..Default::default()
+        };
+        let scene = Scene::new(80, 64);
+        m.begin_wallpaper_transition("A", Some("first"), None, &scene, &config);
+        assert!(!m.has_wallpaper_animations());
+        m.begin_wallpaper_transition("A", Some("next"), Some(&scene), &scene, &config);
+        let start = m.wp_tracks["A"].pick.start;
+        m.tick(start + Duration::from_millis(1499));
+        assert!(m.has_wallpaper_animations());
+        m.tick(start + Duration::from_millis(1500));
+        assert!(!m.has_wallpaper_animations());
+    }
+    #[test]
+    fn speed_uses_full_schema_range() {
+        let mut m = ShellMotion::new();
+        for (speed, expected) in [
+            (0.01, 0.1),
+            (0.15, 0.15),
+            (3.9, 3.9),
+            (5., 4.),
+            (f32::NAN, 1.),
+        ] {
+            m.sync_config(true, speed, false);
+            assert_eq!(m.speed(), expected);
+        }
     }
 }

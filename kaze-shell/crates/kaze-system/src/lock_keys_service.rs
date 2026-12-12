@@ -244,7 +244,7 @@ impl LockKeysService {
         }
     }
 
-    fn has_cached_sysfs_leds(&self) -> bool {
+    pub fn has_cached_sysfs_leds(&self) -> bool {
         !self.caps_lock_fds.is_empty()
             || !self.num_lock_fds.is_empty()
             || !self.scroll_lock_fds.is_empty()

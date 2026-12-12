@@ -177,6 +177,10 @@ pub struct ParityBarCache {
     hover_highlight: bool,
     has_accordion: bool,
     member_hover_info: Vec<(usize, bool, ColorF, f32)>,
+    pub marquees: Vec<usize>,
+    pub second_ticks: bool,
+    pub tooltip_ticks: Vec<usize>,
+    pub media_progress: bool,
 }
 
 impl ParityBarCache {
@@ -373,6 +377,10 @@ fn build_cached_bar_layout(
     let mut has_accordion = false;
     let mut has_hover_title_scroll = false;
     let mut member_hover_info = Vec::new();
+    let mut marquees = Vec::new();
+    let mut second_ticks = false;
+    let mut tooltip_ticks = Vec::new();
+    let mut media_progress = false;
     if config.enabled && width > 0 && height > 0 {
         let (body_main, body_cross) = axes.position(body);
         let body_len = axes.main((body.width, body.height));
@@ -514,6 +522,45 @@ fn build_cached_bar_layout(
             lane.paint_backgrounds(&mut bg_ops, &state, main, body_cross, cross);
             bg_ops.push(PaintOp::PopClip);
 
+            for (offset, run) in &lane.runs {
+                for (member_offset, member) in &run.members {
+                    let start = main + offset.round() + run.padding + member_offset.round();
+                    if !member.visible
+                        || member.len <= 0.0
+                        || start >= clip_end
+                        || start + member.len <= clip_start
+                    {
+                        continue;
+                    }
+                    if member.view.tooltip_second_ticks {
+                        tooltip_ticks.push(member.index);
+                    }
+                    media_progress |= member
+                        .view
+                        .sub_items
+                        .iter()
+                        .any(|item| item.id == "media-progress");
+                    if let Content::Inline(slots) = &member.content {
+                        for slot in slots {
+                            let left = start + slot.start;
+                            if left >= clip_end || left + axes.main(slot.size) <= clip_start {
+                                continue;
+                            }
+                            if matches!(slot.ink, Ink::Text(_)) {
+                                second_ticks |= member.view.wants_second_ticks;
+                            }
+                            let overflow = match &slot.ink {
+                                Ink::ScrolledText { text, .. } => text.size.0 > slot.size.0 + 0.5,
+                                Ink::VerticalText { full_len, .. } => *full_len > slot.size.1 + 0.5,
+                                _ => false,
+                            };
+                            if overflow {
+                                marquees.push(member.index);
+                            }
+                        }
+                    }
+                }
+            }
             fg_ops.push(PaintOp::PushClip {
                 rect: render_rect(clip),
                 radius: 0.0,
@@ -555,6 +602,10 @@ fn build_cached_bar_layout(
         hover_highlight: config.hover_highlight,
         has_accordion,
         member_hover_info,
+        marquees,
+        second_ticks,
+        tooltip_ticks,
+        media_progress,
     }
 }
 
@@ -1048,7 +1099,7 @@ fn bar_geometry(config: &BarConfig, palette: &Palette, outer: Rect) -> (RectStyl
     let mut insets = RectInsets::default();
     if config.concave_edge_corners && config.margin_edge <= 0 {
         let ends = config.margin_ends.px().max(0) as f32;
-        let thickness = config.thickness.max(0) as f32;
+        let thickness = kaze_config::schema::ranges::bar_thickness(config.thickness) as f32;
         let half = thickness * 0.5;
         let inner = match config.position.as_str() {
             "bottom" => [0, 1],
@@ -1838,8 +1889,9 @@ impl<'a> Member<'a> {
             let icon_name = icon_name.filter(|name| {
                 !name.is_empty() && flag("show_glyph", flag("show_icon", options.show_icon))
             });
-            let icon_name = icon_name
-                .filter(|_| kind != "battery" || cfg_text("display_mode", "icon") != "none");
+            let icon_name = icon_name.filter(|_| {
+                kind != "battery" || !matches!(cfg_text("display_mode", "icon"), "none" | "graphic")
+            });
             let vertical_icon_only_default = axes.vertical
                 && matches!(
                     kind,
@@ -1868,6 +1920,12 @@ impl<'a> Member<'a> {
                 None
             };
             let label = label.filter(|s| !s.is_empty()).filter(|_| {
+                if kind == "lock_keys" && !view.sub_items.is_empty() {
+                    return false;
+                }
+                if kind == "media" && flag("album_art_only", false) {
+                    return false;
+                }
                 let muted = if cfg_text("device", "output") == "input" {
                     snapshot.mic_muted
                 } else {
@@ -1896,9 +1954,11 @@ impl<'a> Member<'a> {
             let vertical_clock_format = if axes.vertical && kind == "clock" {
                 let vf = cfg_text("vertical_format", "");
                 if !vf.is_empty() && snapshot.unix_seconds > 0 {
-                    Some(crate::widgets_system::format_unix_strftime(
+                    Some(crate::widgets_system::format_unix_strftime_tz(
                         vf,
                         snapshot.unix_seconds,
+                        cfg_text("timezone", ""),
+                        snapshot.clock_utc_offset_secs,
                     ))
                 } else {
                     None
@@ -2145,6 +2205,15 @@ impl<'a> Member<'a> {
                             gap,
                             None,
                         );
+                    }
+                    WidgetSubItemKind::LockKey { active } => {
+                        let tint = if *active {
+                            color(palette, ColorSpec::Role(ColorRole::Primary))
+                        } else {
+                            color(palette, ColorSpec::Role(ColorRole::OnSurfaceVariant))
+                        };
+                        let text = settings.text(&item.label, font_size, tint);
+                        inline_slot(&mut slots, axes, text.size, Ink::Text(text), gap, sub);
                     }
                     WidgetSubItemKind::Task { active, urgent, .. } => {
                         let tint = if *urgent {

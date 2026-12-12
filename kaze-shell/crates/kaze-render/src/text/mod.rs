@@ -349,3 +349,57 @@ impl TextEngine {
         }
     }
 }
+
+pub fn bidi_visual_stops(line: &str, stops: &[usize]) -> Option<Vec<usize>> {
+    if line.is_ascii() || stops.len() <= 1 {
+        return None;
+    }
+    let bidi = BidiInfo::new(line, None);
+    let has_rtl =
+        bidi.paragraphs.iter().any(|p| p.level.is_rtl()) || bidi.levels.iter().any(|l| l.is_rtl());
+    if !has_rtl {
+        return None;
+    }
+    let para = bidi.paragraphs.first()?;
+    let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+    let mut positions: Vec<(usize, usize)> = Vec::with_capacity(stops.len());
+    let mut run_x = 0_usize;
+    let mut end_pos: Option<usize> = None;
+    for run in runs {
+        let rtl = levels.get(run.start).is_some_and(|level| level.is_rtl());
+        let mut run_stops: Vec<usize> = stops
+            .iter()
+            .copied()
+            .filter(|&s| s >= run.start && s < run.end)
+            .collect();
+        run_stops.sort_unstable();
+        run_stops.dedup();
+        let count = run_stops.len();
+        for (idx, stop) in run_stops.into_iter().enumerate() {
+            let x = if rtl {
+                run_x + (count - idx)
+            } else {
+                run_x + idx
+            };
+            positions.push((x, stop));
+        }
+        if run.end == line.len() {
+            end_pos = Some(if rtl { run_x } else { run_x + count });
+        }
+        run_x += count + 1;
+    }
+    if let Some(last) = stops.last().copied().filter(|&s| s == line.len()) {
+        let x = end_pos.unwrap_or(run_x);
+        positions.push((x, last));
+    }
+    if positions.len() != stops.len() {
+        for &s in stops {
+            if !positions.iter().any(|&(_, existing)| existing == s) {
+                positions.push((run_x, s));
+                run_x += 1;
+            }
+        }
+    }
+    positions.sort_by_key(|&(x, s)| (x, s));
+    Some(positions.into_iter().map(|(_, s)| s).collect())
+}

@@ -1,4 +1,7 @@
-use kaze_config::Config;
+use kaze_config::{
+    schema::ranges::{ANIMATION_SPEED, BAR_THICKNESS},
+    Config,
+};
 use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
 use kaze_render::scene::graph::{TextAlign, TextWrap};
 use kaze_render::PaintOp;
@@ -15,7 +18,6 @@ use serde_json::Value;
 use super::{
     card_frame, control_theme_from_config, is_m3_expressive, label, m3_input_frame,
     m3_shadow_opacity, pill_radius, popup_frame, rect, shadow, surface_with_theme, Surface,
-    ORACLE_FONT,
 };
 
 pub const SETTINGS_RAIL_WIDTH: f32 = 224.0;
@@ -288,7 +290,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.animation.speed",
         "Animation Speed",
         "Change how quickly animations play",
-        Slider(0.25, 3.0, 0.05)
+        Slider(
+            ANIMATION_SPEED.min.expect("speed min"),
+            ANIMATION_SPEED.max.expect("speed max"),
+            ANIMATION_SPEED.step.expect("speed step")
+        )
     ),
     row!(
         0,
@@ -392,7 +398,10 @@ const DESCRIPTORS: &[Descriptor] = &[
         "bar.default.thickness",
         "Bar Thickness",
         "Height or width of the bar in pixels",
-        Stepper(24, 96)
+        Stepper(
+            BAR_THICKNESS.min.expect("bar min") as i64,
+            BAR_THICKNESS.max.expect("bar max") as i64
+        )
     ),
     row!(
         2,
@@ -962,6 +971,7 @@ pub struct SettingsParityExtras<'a> {
     pub confirm_storage: Option<&'a str>,
     pub search_caret: Option<usize>,
     pub focused_text_caret: Option<usize>,
+    pub focused_input: Option<&'a TextInput>,
     pub now_ms: u64,
     pub menu_open: bool,
     pub menu_progress: Option<f32>,
@@ -982,6 +992,7 @@ impl Default for SettingsParityExtras<'_> {
             confirm_storage: None,
             search_caret: None,
             focused_text_caret: None,
+            focused_input: None,
             now_ms: 0,
             menu_open: false,
             menu_progress: None,
@@ -1231,6 +1242,7 @@ fn input(
     state: ControlState,
     clear: bool,
     caret: Option<usize>,
+    live: Option<&TextInput>,
     now_ms: u64,
 ) {
     let mut input = TextInput::new(value);
@@ -1239,6 +1251,11 @@ fn input(
         let clamped = pos.min(value.len());
         input.set_selection(clamped, clamped);
     }
+    if let Some(live) = live.filter(|_| state.focused) {
+        input = live.clone();
+        input.placeholder = placeholder.to_owned();
+    }
+    let family = canvas.font_family.clone();
     if is_m3_expressive(canvas.theme) {
         m3_input_frame(canvas, area, state.focused, false);
         input.draw(
@@ -1246,7 +1263,7 @@ fn input(
             id,
             area,
             TextInputStyle {
-                font_family: ORACLE_FONT,
+                font_family: &family,
                 clear_button: clear,
                 frame_visible: false,
                 ..TextInputStyle::default()
@@ -1260,7 +1277,7 @@ fn input(
             id,
             area,
             TextInputStyle {
-                font_family: ORACLE_FONT,
+                font_family: &family,
                 clear_button: clear,
                 ..TextInputStyle::default()
             },
@@ -1291,9 +1308,12 @@ fn toggle(
 fn button(canvas: &mut ControlCanvas<'_>, area: Rect, button: Button<'_>) {
     let start = canvas.ops.len();
     button.draw(canvas, area);
+    let family = canvas.font_family.clone();
     for op in &mut canvas.ops[start..] {
         if let PaintOp::Text { payload, .. } = op {
-            payload.font_family = ORACLE_FONT.to_owned();
+            if payload.font_family.is_empty() && !family.is_empty() {
+                payload.font_family.clone_from(&family);
+            }
         }
     }
 }
@@ -1729,6 +1749,7 @@ fn draw_row(
             } else {
                 None
             },
+            extras.focused_input,
             extras.now_ms,
         ),
     }
@@ -2076,6 +2097,7 @@ fn header(
         } else {
             None
         },
+        extras.focused_input,
         extras.now_ms,
     );
     if m3 {
@@ -2274,6 +2296,71 @@ fn compute_content_extent(
     }
 }
 
+pub fn settings_focus_targets(
+    config: &Config,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    width: u32,
+    height: u32,
+) -> Vec<(kaze_ui::HitRegion, Option<Rect>)> {
+    let layout = prepare_settings_layout(config, state, extras, width.max(640), height.max(480));
+    let extent = compute_content_extent(config, &layout, state, extras);
+    let rail_y = HEADER_HEIGHT + 9.0;
+    let rail = rect(
+        8.0,
+        rail_y,
+        SETTINGS_RAIL_WIDTH - 16.0,
+        height.max(480) as f32 - rail_y - 8.0,
+    );
+    let full_height = height
+        .max((extent + layout.viewport.y + 12.0).ceil() as u32)
+        .max((settings_sidebar_extent() + rail_y + 8.0).ceil() as u32);
+    let expanded = SettingsParity {
+        sidebar_scroll: 0.0,
+        content_scroll: 0.0,
+        ..state.clone()
+    };
+    let (_, hits) = render_settings_parity_with_extras(
+        config,
+        &expanded,
+        extras,
+        &Palette::dark_default(),
+        width,
+        full_height,
+    );
+    let segments: std::collections::HashSet<_> = hits
+        .iter()
+        .filter_map(|hit| {
+            let (parent, _) = hit.id.rsplit_once(':')?;
+            parent.starts_with("setting:").then(|| parent.to_owned())
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    hits.into_iter()
+        .filter_map(|hit| {
+            let id = hit.id.as_str();
+            if matches!(
+                id,
+                "header-drag" | "menu-close" | "content-scroll" | "sidebar-scroll"
+            ) || id.ends_with("scrollbar")
+                || segments.contains(id)
+                || extras.menu_open != id.starts_with("menu:")
+                || !seen.insert(hit.id.clone())
+            {
+                return None;
+            }
+            let viewport = if id.starts_with("tab:") {
+                Some(rail)
+            } else if hit.rect.y >= layout.viewport.y && !extras.menu_open {
+                Some(layout.viewport)
+            } else {
+                None
+            };
+            Some((hit, viewport))
+        })
+        .collect()
+}
+
 pub fn settings_content_extent(
     config: &Config,
     state: &SettingsParity<'_>,
@@ -2333,6 +2420,7 @@ pub fn render_settings_parity_with_extras(
     let theme = control_theme_from_config(config);
     let m3 = is_m3_expressive(theme);
     surface_with_theme((width, height), palette, theme, Vec::new(), |canvas| {
+        canvas.font_family.clone_from(&config.shell.font_family);
         let base = canvas.color(ColorRole::Surface).multiply_alpha(
             if config.shell.settings_window_translucent {
                 0.88
@@ -2657,6 +2745,14 @@ pub fn render_settings_parity_with_extras(
                 ),
             reduced_motion,
         );
+        if let Some(hit) = canvas
+            .hits
+            .iter()
+            .find(|hit| Some(hit.id.as_str()) == state.focused_hit)
+        {
+            let area = hit.rect;
+            canvas.border(area, 6.0, canvas.color(ColorRole::Primary), 2.0);
+        }
         let menu_p = extras
             .menu_progress
             .unwrap_or(if extras.menu_open { 1.0 } else { 0.0 })
@@ -3271,6 +3367,7 @@ fn draw_widget_inspector_subview(
                             } else {
                                 None
                             },
+                            extras.focused_input,
                             extras.now_ms,
                         );
                     }
@@ -3294,4 +3391,54 @@ fn draw_widget_inspector_subview(
             y += 58.0;
         }
     });
+}
+
+#[test]
+fn wave2b_settings_type_scale_and_family_reach_text_payloads() {
+    let mut cfg = Config::default();
+    cfg.shell.font_family = "Test Sans".into();
+    let render = |cfg: &Config| {
+        let (scene, _) = render_settings_parity_with_extras(
+            cfg,
+            &SettingsParity::default(),
+            &SettingsParityExtras::default(),
+            &Palette::dark_default(),
+            960,
+            700,
+        );
+        scene
+            .paint_scene
+            .expect("settings paint")
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                PaintOp::Text { payload, .. } if payload.font_family == "Test Sans" => {
+                    Some(payload.font_size)
+                }
+                _ => None,
+            })
+            .expect("configured font")
+    };
+    cfg.accessibility.font_scale = 1.;
+    let normal = render(&cfg);
+    cfg.accessibility.font_scale = 1.5;
+    assert_eq!(render(&cfg), normal * 1.5);
+}
+
+#[test]
+fn wave2b_settings_tab_order_contains_controls_without_scroll_tracks() {
+    let cfg = Config::default();
+    let mut extras = SettingsParityExtras::default();
+    let targets = |extras: &SettingsParityExtras<'_>| {
+        settings_focus_targets(&cfg, &SettingsParity::default(), extras, 760, 480)
+    };
+    let visible = targets(&extras);
+    assert!(visible.iter().any(|(hit, _)| hit.id == "search"));
+    assert!(visible.iter().any(|(hit, _)| hit.id == "advanced-toggle"));
+    assert!(visible
+        .iter()
+        .all(|(hit, _)| !hit.id.contains("scrollbar") && !hit.id.starts_with("menu:")));
+    extras.menu_open = true;
+    let menu = targets(&extras);
+    assert!(!menu.is_empty() && menu.iter().all(|(hit, _)| hit.id.starts_with("menu:")));
 }

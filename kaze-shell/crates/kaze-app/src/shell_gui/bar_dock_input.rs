@@ -491,21 +491,12 @@ impl ShellGuiState {
             .and_then(|n| self.output_sizes.get(n).copied())
             .unwrap_or((self.monitor_w, self.monitor_h));
         let extent = if vertical_bar { oh as i32 } else { ow as i32 };
-        let bar_margin_ends = if output_name.is_none() {
-            self.bar_margin_ends
-        } else {
-            bar_cfg.margin_ends.resolve(extent).clamp(0, 512)
-        };
-        let bar_margin_edge = if output_name.is_none() {
-            self.bar_margin_edge
-        } else {
-            bar_cfg.margin_edge.max(0)
-        };
-        let bar_height = if output_name.is_none() {
-            self.bar_height
-        } else {
-            bar_cfg.thickness.clamp(28, 72) as u32
-        };
+        let bar_margin_ends = bar_cfg
+            .margin_ends
+            .resolve(extent)
+            .clamp(0, (extent - 1).max(0) / 2);
+        let bar_margin_edge = bar_cfg.margin_edge.max(0);
+        let bar_height = kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32;
         let adjust_bar_anchor = |ax: f32, ay: f32| -> (f32, f32) {
             match bar_cfg.position.as_str() {
                 "bottom" => (
@@ -531,7 +522,7 @@ impl ShellGuiState {
                 Rect {
                     x: 0.0,
                     y: r.y.max(0.0),
-                    width: bar_height.max(24) as f32,
+                    width: bar_height as f32,
                     height: r.height.max(24.0),
                 }
             } else {
@@ -539,7 +530,7 @@ impl ShellGuiState {
                     x: r.x.max(0.0),
                     y: 0.0,
                     width: r.width.max(24.0),
-                    height: bar_height.max(24) as f32,
+                    height: bar_height as f32,
                 }
             }
         };
@@ -550,6 +541,15 @@ impl ShellGuiState {
                 anchor_x,
                 anchor_y,
             } => {
+                let widget_type = self
+                    .settings
+                    .config
+                    .widgets
+                    .get(&widget_name)
+                    .map(|w| w.r#type.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(widget_name.as_str());
+                let clicked_notifications = matches!(widget_type, "notifications" | "notif");
                 let screen_anchor = adjust_bar_anchor(anchor_x, anchor_y);
                 let popup_rect = popup_anchor_rect(anchor_x, anchor_y);
                 self.apply_bar_widget_action(
@@ -560,6 +560,15 @@ impl ShellGuiState {
                     screen_anchor,
                     popup_rect,
                 );
+                if clicked_notifications
+                    && matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::ControlCenter | PanelId::Notifications)
+                    )
+                {
+                    self.notification_panel_latch = true;
+                    self.mark_bar_dirty();
+                }
             }
             BarEvent::DeadZoneAction {
                 action,
@@ -583,7 +592,12 @@ impl ShellGuiState {
                 self.active_workspace = id;
                 self.motion.notify_workspace(id);
                 self.trigger_bar_workspace_peek();
-                self.pending_workspace_switch = Some(id.to_string());
+                self.pending_workspace_switch = Some(
+                    self.workspaces
+                        .iter()
+                        .find(|ws| ws.id == id)
+                        .map_or_else(|| id.to_string(), Workspace::target),
+                );
                 self.mark_bar_dirty();
             }
             BarEvent::FocusWindow(id) => {

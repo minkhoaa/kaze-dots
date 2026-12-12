@@ -72,8 +72,16 @@ impl<'a> Label<'a> {
         }
     }
 
-    pub fn metrics(&self, canvas: &mut ControlCanvas<'_>, width: Option<f32>) -> MeasuredText {
+    pub(super) fn canvas_spec(&self, canvas: &ControlCanvas<'_>, width: Option<f32>) -> TextSpec {
         let mut spec = self.spec(canvas.text_scale, width);
+        spec.font_size = canvas.theme.font_px(spec.font_size);
+        if spec.font_family.is_empty() && !canvas.font_family.is_empty() {
+            spec.font_family.clone_from(&canvas.font_family);
+        }
+        spec
+    }
+    pub fn metrics(&self, canvas: &mut ControlCanvas<'_>, width: Option<f32>) -> MeasuredText {
+        let mut spec = self.canvas_spec(canvas, width);
         fit_text(canvas.text_engine, &mut spec);
         canvas.text_engine.measure_text(&spec)
     }
@@ -98,7 +106,7 @@ impl<'a> Label<'a> {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return;
         }
-        let mut spec = self.spec(canvas.text_scale, Some(bounds.width));
+        let mut spec = self.canvas_spec(canvas, Some(bounds.width));
         let prefit = spec.ellipsis || spec.max_lines > 0;
         fit_text(canvas.text_engine, &mut spec);
         canvas.text(
@@ -205,7 +213,7 @@ impl FillLabel<'_> {
             return;
         }
         let rtl = canvas.rtl;
-        let spec = self.label.spec(canvas.text_scale, None);
+        let spec = self.label.canvas_spec(canvas, None);
         let measured = canvas.text_engine.measure_text(&spec);
         let free = (bounds.width - measured.width).max(0.0);
         let offset = match self.label.align {
@@ -304,7 +312,9 @@ impl AppIconColorization {
         style.tint = self.tint;
         style.monochrome_tint = self.monochrome;
         style.alpha_mask_tint = false;
-        style.saturation = 0.0;
+        if self.monochrome {
+            style.saturation = 0.0;
+        }
     }
 }
 

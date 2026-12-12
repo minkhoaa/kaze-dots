@@ -226,6 +226,7 @@ impl ConfiguredBar {
                         Some(WidgetSubItemKind::Workspace { .. }) => 28.0,
                         Some(WidgetSubItemKind::Tray { .. }) => 24.0,
                         Some(WidgetSubItemKind::ProgressBar { .. }) => 48.0,
+                        Some(WidgetSubItemKind::LockKey { .. }) => 38.0,
                         None => 24.0,
                     };
                     (view.sub_items.len() as f32 * item_step + 8.0).max(24.0)
@@ -629,6 +630,17 @@ impl ConfiguredBar {
                             radius: track_h * 0.5,
                         });
                     }
+                }
+                WidgetSubItemKind::LockKey { active } => {
+                    draw_pill_item(
+                        list,
+                        palette,
+                        subrect,
+                        &item.label,
+                        *active,
+                        false,
+                        !*active,
+                    );
                 }
             }
             if let Some(hits) = hits.as_deref_mut() {

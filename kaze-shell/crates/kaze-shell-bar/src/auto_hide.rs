@@ -12,6 +12,24 @@ pub fn resolve_bar_layer(layer: &str, attached_panel_open: bool) -> &'static str
     }
 }
 
+pub fn edge_distance(bar: &BarConfig) -> i32 {
+    kaze_config::schema::ranges::bar_thickness(bar.thickness)
+        .saturating_add(bar.margin_edge.max(0))
+        .saturating_add(bar.margin_opposite_edge.max(0))
+}
+
+pub fn exclusive_zone(bar: &BarConfig, shown: bool, layer_margin: i32) -> i32 {
+    if !bar.reserve_space
+        || (bar.auto_hide || bar.smart_auto_hide) && bar.auto_hide_reserve_space && !shown
+    {
+        0
+    } else {
+        edge_distance(bar)
+            .saturating_sub(layer_margin.max(0))
+            .max(0)
+    }
+}
+
 pub fn effective_auto_hide_delay_ms(config: &BarConfig) -> u64 {
     if config.auto_hide || config.smart_auto_hide {
         config.auto_hide_delay_ms.max(0) as u64
@@ -28,30 +46,28 @@ pub fn wants_pinned_visible(
     if overview_open {
         return true;
     }
-    let active_ws = snapshot.workspaces.iter().find(|ws| {
-        ws.active
-            && monitor_name
-                .filter(|m| !m.is_empty())
-                .is_none_or(|m| ws.monitor.is_empty() || ws.monitor == m)
-    });
-    let Some(active) = active_ws else {
-        return true;
-    };
-    let has_visible_window = snapshot.windows.iter().any(|w| {
-        !w.minimized
-            && window_matches_workspace(
-                w,
-                snapshot.window_workspaces.get(&w.id).map(String::as_str),
-                active,
-            )
-    });
-    if has_visible_window {
-        return false;
-    }
-    if snapshot.windows.is_empty() {
-        return !active.occupied;
-    }
-    true
+    snapshot
+        .workspaces
+        .iter()
+        .filter(|ws| {
+            ws.active
+                && monitor_name
+                    .filter(|m| !m.is_empty())
+                    .is_none_or(|m| ws.monitor.is_empty() || ws.monitor == m)
+        })
+        .all(|active| {
+            if !snapshot.windows_known && active.occupied {
+                return false;
+            }
+            !snapshot.windows.iter().any(|w| {
+                !w.minimized
+                    && window_matches_workspace(
+                        w,
+                        snapshot.window_workspaces.get(&w.id).map(String::as_str),
+                        active,
+                    )
+            })
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

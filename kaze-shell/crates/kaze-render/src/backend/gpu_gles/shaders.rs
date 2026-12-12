@@ -382,10 +382,17 @@ varying vec2 v_local;\n\
 uniform sampler2D u_tex;\n\
 uniform vec4 u_color;\n\
 uniform float u_is_rgba;\n\
+uniform sampler2D u_reveal;\n\
+uniform vec2 u_edges;\n\
 void main() {\n\
     vec4 s = texture2D(u_tex, v_local);\n\
     if (u_is_rgba > 0.5) {\n\
-        gl_FragColor = s * u_color.a;\n\
+        float alpha = u_color.a;\n\
+        if (u_edges.y > u_edges.x) {\n\
+            float rank = texture2D(u_reveal, vec2(v_local.x, 1.0 - v_local.y)).r;\n\
+            alpha *= 1.0 - smoothstep(u_edges.x, u_edges.y, rank);\n\
+        }\n\
+        gl_FragColor = s * alpha;\n\
     } else {\n\
         gl_FragColor = u_color * s.a;\n\
     }\n\
@@ -488,6 +495,8 @@ pub struct GlyphProgram {
     pub u_tex: GLint,
     pub u_color: GLint,
     pub u_is_rgba: GLint,
+    pub u_edges: GLint,
+    pub u_reveal: GLint,
 }
 
 pub struct BlurProgram {
@@ -621,6 +630,8 @@ impl ShaderSet {
                 u_tex: gl.uniform(glyph_prog, c"u_tex"),
                 u_color: gl.uniform(glyph_prog, c"u_color"),
                 u_is_rgba: gl.uniform(glyph_prog, c"u_is_rgba"),
+                u_edges: gl.uniform(glyph_prog, c"u_edges"),
+                u_reveal: gl.uniform(glyph_prog, c"u_reveal"),
             },
             blur: BlurProgram {
                 program: blur_prog,

@@ -1,6 +1,43 @@
 use super::*;
 
 impl ShellGuiState {
+    pub(super) fn ime_surrounding(&self) -> Option<(&str, usize, usize)> {
+        let (enabled, password, _) = self.ime_state();
+        if !enabled || password {
+            return None;
+        }
+        let input = match self.panel_manager.active() {
+            Some(PanelId::Launcher) => &self.launcher.text_input,
+            Some(PanelId::Clipboard) => &self.clipboard_editor.search_input,
+            Some(PanelId::Custom(name))
+                if name == "settings" && self.settings_focus.as_deref() == Some("search") =>
+            {
+                &self.settings_search_input
+            }
+            Some(PanelId::Custom(name)) if name == "settings" => {
+                &self.settings_text_input.as_ref()?.1
+            }
+            Some(PanelId::Custom(name)) if name == "theme-hub" => &self.theme_hub_input,
+            Some(PanelId::Custom(name)) if name == "vm" => &self.vm_hub_name_input,
+            Some(PanelId::Custom(name)) if name == "keybinds" => &self.keybinds_input,
+            Some(PanelId::Custom(name)) if name == "wallpaper" => {
+                let query = self.wallpaper_panel.query.as_str();
+                return Some((query, query.len(), query.len()));
+            }
+            Some(PanelId::ControlCenter | PanelId::Notifications) => {
+                if let Some(prompt) = &self.cc_network_prompt {
+                    &prompt.username
+                } else if let Some(pair) = &self.cc_bluetooth_pairing {
+                    &pair.input
+                } else {
+                    &self.cc_reply_state.as_ref()?.1
+                }
+            }
+            _ => &self.toast_reply_state.as_ref()?.1,
+        };
+        input.surrounding_text()
+    }
+
     pub(super) fn ime_state(&self) -> (bool, bool, Option<ImeCursorRect>) {
         if self.locked {
             return (
@@ -34,6 +71,7 @@ impl ShellGuiState {
             Some(PanelId::Custom(name)) if name == "settings" => {
                 let text_focused = self.settings_focus.as_deref().is_some_and(|f| {
                     f == "search"
+                        || (f.starts_with("widget-setting:") && self.settings_text_input.is_some())
                         || f.strip_prefix("setting:")
                             .and_then(|s| s.parse::<usize>().ok())
                             .and_then(|i| {
@@ -84,6 +122,32 @@ impl ShellGuiState {
         event: InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> bool {
+        if surface_id == "kaze-overview-capture" {
+            if !self.overview_capture_enabled() {
+                return false;
+            }
+            let query = match &event {
+                InputEvent::KeyPress { key, modifiers }
+                    if !modifiers.control
+                        && !modifiers.super_key
+                        && !modifiers.alt
+                        && key.chars().count() == 1 =>
+                {
+                    key
+                }
+                InputEvent::TextInput(TextEvent::Commit(text)) => text,
+                _ => return false,
+            };
+            if query.trim().is_empty() || query.chars().any(char::is_control) {
+                return false;
+            }
+            self.open_or_toggle_panel(false, "launcher", None, None);
+            self.sync_panel_lifecycle(None);
+            self.launcher.search(query.clone());
+            self.update_launcher_extras();
+            self.mark_panel_dirty();
+            return true;
+        }
         let prev_panel = self.panel_manager.active().cloned();
         let handled = self.handle_input_inner(surface_id, event, scroll_meta);
         self.sync_panel_lifecycle(prev_panel.as_ref());
@@ -228,22 +292,23 @@ impl ShellGuiState {
                         let smart_keep = self.output_smart_auto_hide_keep(
                             (!out_name.is_empty()).then_some(out_name),
                         );
-                        let panel_or_menu_open = self.panel_manager.active().is_some()
-                            || self.active_tray_menu.is_some();
+                        let panel_or_menu_open = self.bar_held(&cache_key);
                         let auto_hide = bar_cfg.auto_hide || bar_cfg.smart_auto_hide;
                         let bar_smart_keep = bar_cfg.smart_auto_hide && smart_keep;
                         let was_visible =
-                            self.bar_auto_hide_by_output.get(out_key).is_some_and(|c| {
-                                c.is_visible_at(
-                                    now_ms,
-                                    auto_hide,
-                                    bar_smart_keep,
-                                    panel_or_menu_open,
-                                )
-                            });
+                            self.bar_auto_hide_by_output
+                                .get(&cache_key)
+                                .is_some_and(|c| {
+                                    c.is_visible_at(
+                                        now_ms,
+                                        auto_hide,
+                                        bar_smart_keep,
+                                        panel_or_menu_open,
+                                    )
+                                });
                         let entered = self
                             .bar_auto_hide_by_output
-                            .entry(out_key.to_owned())
+                            .entry(cache_key.clone())
                             .or_default()
                             .on_enter();
                         self.bar_hover_by_output.insert(cache_key.clone(), position);
@@ -283,7 +348,7 @@ impl ShellGuiState {
                         let delay_ms = effective_auto_hide_delay_ms(&bar_cfg);
                         let left = self
                             .bar_auto_hide_by_output
-                            .entry(out_key.to_owned())
+                            .entry(cache_key.clone())
                             .or_default()
                             .on_leave(now_ms, delay_ms);
                         let hover_taken = self.bar_hover_by_output.remove(&cache_key).is_some();
@@ -360,12 +425,27 @@ impl ShellGuiState {
                         }
                         if let Some(bar_event) = bar_event {
                             self.tooltip_output = output.clone();
+                            let previous = self.panel_manager.active().cloned();
+                            let tray_request = matches!(
+                                bar_event,
+                                BarEvent::TrayContextMenu { .. } | BarEvent::TrayActivate(_)
+                            );
                             self.apply_bar_event_for(
                                 &bar_cfg,
                                 output.as_deref(),
                                 bar_event,
                                 clicked_rect,
                             );
+                            if self.panel_manager.active() != previous.as_ref()
+                                && self.panel_manager.active().is_some()
+                            {
+                                self.panel_bar = Some((out_key.to_owned(), bar_idx));
+                            }
+                            if tray_request
+                                || self.active_tray_menu.as_ref().is_some_and(|m| !m.from_dock)
+                            {
+                                self.tray_bar = Some((out_key.to_owned(), bar_idx));
+                            }
                             true
                         } else if !release
                             && (self.panel_manager.active().is_some()
@@ -418,12 +498,27 @@ impl ShellGuiState {
                             entry.bar.dispatch_hit(hit, position.x, position.y, gesture)
                         {
                             let clicked_rect = hit.map(|hit| hit.rect);
+                            let previous = self.panel_manager.active().cloned();
+                            let tray_request = matches!(
+                                bar_event,
+                                BarEvent::TrayContextMenu { .. } | BarEvent::TrayActivate(_)
+                            );
                             self.apply_bar_event_for(
                                 &bar_cfg,
                                 (!out_name.is_empty()).then_some(out_name),
                                 bar_event,
                                 clicked_rect,
                             );
+                            if self.panel_manager.active() != previous.as_ref()
+                                && self.panel_manager.active().is_some()
+                            {
+                                self.panel_bar = Some((out_key.to_owned(), bar_idx));
+                            }
+                            if tray_request
+                                || self.active_tray_menu.as_ref().is_some_and(|m| !m.from_dock)
+                            {
+                                self.tray_bar = Some((out_key.to_owned(), bar_idx));
+                            }
                             true
                         } else {
                             false
@@ -1193,7 +1288,12 @@ impl ShellGuiState {
                             } else {
                                 &mut prompt.password
                             };
-                            if let Some(result) = drive_text_input(target, &event, now_ms) {
+                            if let Some(result) = drive_text_input(
+                                target,
+                                &event,
+                                now_ms,
+                                self.settings.config.shell.readline_shortcuts,
+                            ) {
                                 if matches!(
                                     &event,
                                     InputEvent::KeyPress { key, .. }
@@ -1225,8 +1325,12 @@ impl ShellGuiState {
                                 let _ = self.parity_control_action("bluetooth-pair-accept");
                                 return true;
                             }
-                            if let Some(result) = drive_text_input(&mut pair.input, &event, now_ms)
-                            {
+                            if let Some(result) = drive_text_input(
+                                &mut pair.input,
+                                &event,
+                                now_ms,
+                                self.settings.config.shell.readline_shortcuts,
+                            ) {
                                 self.dispatch_text_edit(result);
                                 self.mark_panel_dirty();
                                 return true;
@@ -1270,8 +1374,12 @@ impl ShellGuiState {
                                 return true;
                             }
                             if let Some((_, ref mut active_input, _)) = self.cc_reply_state {
-                                if let Some(result) = drive_text_input(active_input, &event, now_ms)
-                                {
+                                if let Some(result) = drive_text_input(
+                                    active_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                ) {
                                     self.dispatch_text_edit(result);
                                     self.dirty = true;
                                     self.mark_panel_dirty();
@@ -2075,7 +2183,12 @@ impl ShellGuiState {
                                     self.active_workspace = id;
                                     self.motion.notify_workspace(id);
                                     self.trigger_bar_workspace_peek();
-                                    self.pending_workspace_switch = Some(id.to_string());
+                                    self.pending_workspace_switch = Some(
+                                        self.workspaces
+                                            .iter()
+                                            .find(|ws| ws.id == id)
+                                            .map_or_else(|| id.to_string(), Workspace::target),
+                                    );
                                     self.panel_manager.close();
                                 }
                                 OverviewAction::FocusWindow(id) => {
@@ -2701,9 +2814,12 @@ impl ShellGuiState {
                                 }
                                 _ => {
                                     self.theme_hub_input.focus(true, now_ms);
-                                    if let Some(result) =
-                                        drive_text_input(&mut self.theme_hub_input, &event, now_ms)
-                                    {
+                                    if let Some(result) = drive_text_input(
+                                        &mut self.theme_hub_input,
+                                        &event,
+                                        now_ms,
+                                        self.settings.config.shell.readline_shortcuts,
+                                    ) {
                                         if self.dispatch_text_edit(result) {
                                             self.theme_hub_scroll = 0.0;
                                             self.theme_hub_selected =
@@ -2717,9 +2833,12 @@ impl ShellGuiState {
                             },
                             InputEvent::TextInput(_) => {
                                 self.theme_hub_input.focus(true, now_ms);
-                                if let Some(result) =
-                                    drive_text_input(&mut self.theme_hub_input, &event, now_ms)
-                                {
+                                if let Some(result) = drive_text_input(
+                                    &mut self.theme_hub_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                ) {
                                     if self.dispatch_text_edit(result) {
                                         self.theme_hub_scroll = 0.0;
                                         self.theme_hub_selected =
@@ -2791,6 +2910,28 @@ impl ShellGuiState {
                                 self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
+                            }
+                            InputEvent::TextInput(
+                                TextEvent::PreeditRange { .. }
+                                | TextEvent::DeleteSurrounding { .. },
+                            )
+                            | InputEvent::KeyPress { .. }
+                                if line_edit_event(&event)
+                                    || matches!(&event, InputEvent::TextInput(_)) =>
+                            {
+                                if let Some(edit) = drive_text_input(
+                                    &mut self.keybinds_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                ) {
+                                    if edit.changed {
+                                        self.keybinds_scroll = 0.0;
+                                        self.sync_keybinds_selection();
+                                    }
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
                             }
                             InputEvent::TextInput(TextEvent::Preedit(text)) => {
                                 self.keybinds_input.set_preedit(text);
@@ -3349,6 +3490,27 @@ impl ShellGuiState {
                                 self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
+                            }
+                            InputEvent::TextInput(
+                                TextEvent::PreeditRange { .. }
+                                | TextEvent::DeleteSurrounding { .. },
+                            )
+                            | InputEvent::KeyPress { .. }
+                                if self.vm_hub_tab == extras::VmHubTab::Create
+                                    && (line_edit_event(&event)
+                                        || matches!(&event, InputEvent::TextInput(_))) =>
+                            {
+                                if drive_text_input(
+                                    &mut self.vm_hub_name_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                )
+                                .is_some()
+                                {
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
                             }
                             InputEvent::TextInput(TextEvent::Preedit(text))
                                 if self.vm_hub_tab == extras::VmHubTab::Create =>
@@ -4032,6 +4194,21 @@ impl ShellGuiState {
                             return true;
                         }
                     }
+                    if line_edit_event(&event) {
+                        let now = self.motion_elapsed_ms();
+                        let enabled = self.settings.config.shell.readline_shortcuts;
+                        if let Some(result) =
+                            drive_text_input(&mut self.launcher.text_input, &event, now, enabled)
+                        {
+                            self.launcher.finish_edit(result.changed);
+                            if result.changed {
+                                self.update_launcher_extras();
+                            }
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        return false;
+                    }
                     let prev_query = self.launcher.query().to_owned();
                     let prev_selected = self.launcher.selected();
                     let action = if let Some((hit, _)) = released_right.as_ref() {
@@ -4199,6 +4376,7 @@ impl ShellGuiState {
                                             && spawn_desktop_entry(entry, &act.id).is_ok()
                                             && is_app
                                         {
+                                            self.app_launched();
                                             self.queue_launcher_usage("Applications", &id);
                                         }
                                         if self.dmenu_active && self.dmenu_finished.is_none() {
@@ -4485,10 +4663,11 @@ impl ShellGuiState {
                                     let action_id = result
                                         .as_ref()
                                         .map_or("", |item| item.desktop_action_id.as_str());
-                                    if spawn_desktop_entry(entry, action_id).is_ok()
-                                        && provider == "Applications"
-                                    {
-                                        self.queue_launcher_usage(provider, &id);
+                                    if spawn_desktop_entry(entry, action_id).is_ok() {
+                                        self.app_launched();
+                                        if provider == "Applications" {
+                                            self.queue_launcher_usage(provider, &id);
+                                        }
                                     }
                                     self.panel_manager.close();
                                 } else if let Some(result) = result.as_ref() {
@@ -4544,7 +4723,9 @@ impl ShellGuiState {
                             event,
                             InputEvent::Move(_)
                                 | InputEvent::Scroll { .. }
-                                | InputEvent::TextInput(TextEvent::Preedit(_))
+                                | InputEvent::TextInput(
+                                    TextEvent::Preedit(_) | TextEvent::PreeditRange { .. }
+                                )
                         )
                     {
                         self.dirty = true;
@@ -5060,7 +5241,12 @@ impl ShellGuiState {
                                     return true;
                                 }
                                 if let Some((_, ref mut input, _)) = self.toast_reply_state {
-                                    if let Some(result) = drive_text_input(input, &event, now_ms) {
+                                    if let Some(result) = drive_text_input(
+                                        input,
+                                        &event,
+                                        now_ms,
+                                        self.settings.config.shell.readline_shortcuts,
+                                    ) {
                                         self.dispatch_text_edit(result);
                                         self.mark_toast_dirty();
                                         return true;

@@ -116,6 +116,19 @@ impl ShellGuiState {
     }
 
     pub(super) fn settings_content_extent(&self) -> f32 {
+        self.with_settings_layout(parity_session::settings_content_extent)
+    }
+
+    pub(super) fn with_settings_layout<T>(
+        &self,
+        action: impl FnOnce(
+            &kaze_config::Config,
+            &SettingsParity<'_>,
+            &parity_session::SettingsParityExtras<'_>,
+            u32,
+            u32,
+        ) -> T,
+    ) -> T {
         let (w, h) = self.settings_window_dims();
         let active_tab = self.settings.active_tab();
         let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
@@ -157,9 +170,10 @@ impl ShellGuiState {
         };
         let extras = parity_session::SettingsParityExtras {
             subview,
+            menu_open: self.settings_menu_open,
             ..parity_session::SettingsParityExtras::default()
         };
-        parity_session::settings_content_extent(&self.settings.config, &state, &extras, w, h)
+        action(&self.settings.config, &state, &extras, w, h)
     }
 
     pub(super) fn settings_content_max_scroll(&self) -> f32 {
@@ -360,6 +374,10 @@ pub fn parse_hyprland_snapshot(
                 .as_i64()
                 .and_then(|id| i32::try_from(id).ok())?;
             Some(Workspace {
+                selector: String::new(),
+                coordinate: None,
+                occupied: false,
+                urgent: false,
                 id,
                 name: value
                     .get("name")
@@ -632,13 +650,38 @@ pub(super) fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
     }
 }
 
+pub(super) fn relaxed_keyboard_mode(panel: &PanelId) -> Option<KeyboardMode> {
+    match panel {
+        PanelId::Launcher | PanelId::Switcher | PanelId::Overview => None,
+        PanelId::Custom(name)
+            if matches!(
+                name.as_str(),
+                "settings"
+                    | "polkit"
+                    | "confirm"
+                    | "annotate"
+                    | "region-capture"
+                    | "eyedropper"
+                    | "lock"
+            ) =>
+        {
+            None
+        }
+        _ => Some(KeyboardMode::OnDemand),
+    }
+}
+
 pub(super) fn resolve_panel_keyboard_mode(
     panel: &PanelId,
     use_focus_grab: bool,
     relaxed: bool,
 ) -> KeyboardMode {
-    if use_focus_grab && !relaxed && !matches!(panel, PanelId::Custom(name) if name == "settings") {
-        KeyboardMode::Exclusive
+    if use_focus_grab && !matches!(panel, PanelId::Custom(name) if name == "settings") {
+        if relaxed {
+            relaxed_keyboard_mode(panel).unwrap_or(KeyboardMode::Exclusive)
+        } else {
+            KeyboardMode::Exclusive
+        }
     } else {
         panel_keyboard_mode(panel)
     }
@@ -668,6 +711,62 @@ pub(super) fn parse_panel_id(name: &str) -> PanelId {
         "overview" => PanelId::Overview,
         other => PanelId::Custom(other.to_owned()),
     }
+}
+
+pub(super) fn local_utc_offset_secs(unix_seconds: i64) -> i64 {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = unix_seconds as libc::time_t;
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff
+    }
+}
+
+pub(super) fn posix_regex_matches(pattern: &str, text: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(c_pat) = std::ffi::CString::new(trimmed) else {
+        return false;
+    };
+    let Ok(c_text) = std::ffi::CString::new(text) else {
+        return false;
+    };
+    let mut compiled: libc::regex_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::regcomp(
+            &mut compiled,
+            c_pat.as_ptr(),
+            libc::REG_EXTENDED | libc::REG_NOSUB | libc::REG_ICASE,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let matched =
+        unsafe { libc::regexec(&compiled, c_text.as_ptr(), 0, std::ptr::null_mut(), 0) } == 0;
+    unsafe {
+        libc::regfree(&mut compiled);
+    }
+    matched
+}
+
+pub(super) fn filter_privacy_apps(apps: &[String], filter_regex: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for app in apps {
+        let name = app.trim();
+        if name.is_empty() || posix_regex_matches(filter_regex, name) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out.sort();
+    out
 }
 
 pub(super) fn setup_complete_path() -> Option<PathBuf> {

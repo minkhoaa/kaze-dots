@@ -128,6 +128,10 @@ impl WaylandWorkspaces {
         }
     }
 
+    pub fn output_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.outputs.keys().copied()
+    }
+
     pub fn output_name(&self, id: u64) -> Option<&str> {
         self.outputs.get(&id).map(String::as_str)
     }

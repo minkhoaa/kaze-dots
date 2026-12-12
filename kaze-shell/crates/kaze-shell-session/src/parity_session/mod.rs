@@ -19,11 +19,11 @@ pub use self::settings::{
     render_settings_parity, render_settings_parity_sized, render_settings_parity_with_extras,
     setting_action_id, setting_action_title, setting_choice_keys, setting_is_text, setting_path,
     setting_resolved_path, setting_slider_bounds, setting_slider_value_for_x,
-    setting_stepper_bounds, settings_content_extent, settings_sidebar_extent, settings_tab_paths,
-    settings_tab_rail_y, settings_window_size, widget_inspector_fields, PendingSettingsReset,
-    SettingsParity, SettingsParityExtras, SettingsScrollbarDrag, SettingsSubview,
-    APPEARANCE_GROUP_COUNT, SETTINGS_BAR_TAB, SETTINGS_HOOKS_TAB, SETTINGS_PLUGINS_TAB,
-    SETTINGS_RAIL_WIDTH, SETTINGS_TABS,
+    setting_stepper_bounds, settings_content_extent, settings_focus_targets,
+    settings_sidebar_extent, settings_tab_paths, settings_tab_rail_y, settings_window_size,
+    widget_inspector_fields, PendingSettingsReset, SettingsParity, SettingsParityExtras,
+    SettingsScrollbarDrag, SettingsSubview, APPEARANCE_GROUP_COUNT, SETTINGS_BAR_TAB,
+    SETTINGS_HOOKS_TAB, SETTINGS_PLUGINS_TAB, SETTINGS_RAIL_WIDTH, SETTINGS_TABS,
 };
 
 use kaze_config::Config;
@@ -43,6 +43,12 @@ pub fn control_theme_from_config(config: &Config) -> ControlTheme {
     } else {
         1.0
     };
+    let font_scale =
+        if config.accessibility.font_scale.is_finite() && config.accessibility.font_scale > 0.0 {
+            config.accessibility.font_scale.clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
     ControlTheme {
         button_borders: config.shell.button_borders,
         card_borders: config.shell.card_borders,
@@ -50,6 +56,7 @@ pub fn control_theme_from_config(config: &Config) -> ControlTheme {
         popup_borders: config.shell.popup_borders && config.shell.panel.borders,
         corner_radius_scale: scale,
         content_scale: 1.0,
+        font_scale,
     }
 }
 

@@ -666,6 +666,7 @@ type BlurRect = (i32, i32, i32, i32, f32);
 type AppliedBlurKey = (Option<BlurRect>, u32, u32);
 
 struct LiveSurface {
+    input_exclusions: Vec<(i32, i32, i32, i32)>,
     surface: WlSurface,
     role: SurfaceRole,
     viewport: Option<WpViewport>,
@@ -721,7 +722,10 @@ struct WaylandState {
     ime_enabled: bool,
     ime_password: bool,
     ime_cursor_rect: Option<(i32, i32, i32, i32)>,
-    ime_pending_preedit: Option<String>,
+    ime_surrounding_text: String,
+    ime_surrounding_cursor: i32,
+    ime_surrounding_anchor: i32,
+    ime_pending_preedit: Option<(String, i32, i32)>,
     ime_pending_commit: Option<String>,
     ime_pending_delete: Option<(u32, u32)>,
     ime_active_preedit: bool,
@@ -1237,6 +1241,12 @@ impl WaylandPresenter {
     pub fn modifiers(&self) -> Modifiers {
         self.state.modifiers
     }
+    pub fn keyboard_layout_count(&self) -> usize {
+        self.state
+            .xkb_keymap
+            .as_ref()
+            .map_or(0, |map| map.num_layouts() as usize)
+    }
     pub fn keyboard_layout(&self) -> &str {
         &self.state.keyboard_layout
     }
@@ -1460,6 +1470,9 @@ impl WaylandPresenter {
                 live.frame_callback = None;
             }
         }
+    }
+    pub fn has_focus_grab(&self) -> bool {
+        self.state.focus_grab.is_some()
     }
     pub fn supports_focus_grab(&self) -> bool {
         self.state.focus_grab_manager.is_some()
@@ -1701,15 +1714,38 @@ impl WaylandPresenter {
         password: bool,
         cursor_rect: Option<(i32, i32, i32, i32)>,
     ) {
+        self.set_text_input_state_with_surrounding(enabled, password, cursor_rect, None);
+    }
+
+    pub fn set_text_input_state_with_surrounding(
+        &mut self,
+        enabled: bool,
+        password: bool,
+        cursor_rect: Option<(i32, i32, i32, i32)>,
+        surrounding: Option<(&str, usize, usize)>,
+    ) {
+        let (next_text, next_cursor, next_anchor) = if enabled && !password {
+            surrounding
+                .map(|(text, cursor, anchor)| clamp_surrounding_text(text, cursor, anchor))
+                .unwrap_or_default()
+        } else {
+            (String::new(), 0, 0)
+        };
         if self.state.ime_enabled == enabled
             && self.state.ime_password == password
             && self.state.ime_cursor_rect == cursor_rect
+            && self.state.ime_surrounding_text == next_text
+            && self.state.ime_surrounding_cursor == next_cursor
+            && self.state.ime_surrounding_anchor == next_anchor
         {
             return;
         }
         self.state.ime_enabled = enabled;
         self.state.ime_password = password;
         self.state.ime_cursor_rect = cursor_rect;
+        self.state.ime_surrounding_text = next_text;
+        self.state.ime_surrounding_cursor = next_cursor;
+        self.state.ime_surrounding_anchor = next_anchor;
         sync_text_input(&self.state);
         let _ = self.connection.flush();
     }
@@ -1845,6 +1881,9 @@ impl WaylandPresenter {
                 || (spec.width == 0 && stretch_w_changed)
                 || (spec.height == 0 && stretch_h_changed);
             let surface_id = spec.id.clone();
+            if surface.spec.width != spec.width || surface.spec.height != spec.height {
+                surface.input_exclusions.clear();
+            }
             surface.spec = spec;
             surface.scene = Some(scene.clone());
             if !surface.configured {
@@ -1963,6 +2002,7 @@ impl WaylandPresenter {
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
+                input_exclusions: Vec::new(),
                 surface,
                 role,
                 viewport,
@@ -2197,6 +2237,7 @@ impl WaylandPresenter {
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
+                input_exclusions: Vec::new(),
                 surface,
                 role: SurfaceRole::Popup {
                     xdg_surface,
@@ -2287,6 +2328,29 @@ impl WaylandPresenter {
     pub fn remove_popup(&mut self, id: &str) {
         self.remove_surface(id);
     }
+    pub fn set_input_exclusions(&mut self, id: &str, rects: &[(i32, i32, i32, i32)]) {
+        let (Some(compositor), Some(live)) = (
+            self.state.compositor.as_ref(),
+            self.state.surfaces.get_mut(id),
+        ) else {
+            return;
+        };
+        if live.input_exclusions == rects {
+            return;
+        }
+        live.input_exclusions = rects.to_vec();
+        let region = compositor.create_region(&self.queue.handle(), ());
+        region.add(0, 0, live.spec.width as i32, live.spec.height as i32);
+        for &(x, y, w, h) in rects {
+            if w > 0 && h > 0 {
+                region.subtract(x, y, w, h);
+            }
+        }
+        live.surface.set_input_region(Some(&region));
+        region.destroy();
+        live.surface.commit();
+    }
+
     pub fn set_surface_input_rect(&mut self, id: &str, rect: Option<(i32, i32, i32, i32)>) {
         let (Some(compositor), Some(live)) = (
             self.state.compositor.as_ref(),
@@ -5273,6 +5337,40 @@ wayland_client::delegate_noop!(WaylandState: ignore ZwpTextInputManagerV3);
 wayland_client::delegate_noop!(WaylandState: ignore HyprlandFocusGrabManagerV1);
 wayland_client::delegate_noop!(WaylandState: ignore ExtBackgroundEffectSurfaceV1);
 
+fn clamp_surrounding_text(text: &str, cursor: usize, anchor: usize) -> (String, i32, i32) {
+    const MAX_BYTES: usize = 4000;
+    let len = text.len();
+    let mut cur = cursor.min(len);
+    while cur > 0 && !text.is_char_boundary(cur) {
+        cur -= 1;
+    }
+    let mut anc = anchor.min(len);
+    while anc > 0 && !text.is_char_boundary(anc) {
+        anc -= 1;
+    }
+    if len <= MAX_BYTES {
+        return (text.to_owned(), cur as i32, anc as i32);
+    }
+    let half = MAX_BYTES / 2;
+    let mut start = cur.saturating_sub(half).min(len - MAX_BYTES);
+    if cur.abs_diff(anc) <= MAX_BYTES {
+        start = start
+            .min(cur.min(anc))
+            .max(cur.max(anc).saturating_sub(MAX_BYTES));
+    }
+    while start < len && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = (start + MAX_BYTES).min(len);
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[start..end];
+    let rel_cur = cur.saturating_sub(start).min(slice.len()) as i32;
+    let rel_anc = anc.saturating_sub(start).min(slice.len()) as i32;
+    (slice.to_owned(), rel_cur, rel_anc)
+}
+
 fn sync_text_input(state: &WaylandState) {
     let Some(ti) = state.text_input.as_ref() else {
         return;
@@ -5282,6 +5380,13 @@ fn sync_text_input(state: &WaylandState) {
     }
     if state.ime_enabled {
         ti.enable();
+        if !state.ime_password {
+            ti.set_surrounding_text(
+                state.ime_surrounding_text.clone(),
+                state.ime_surrounding_cursor,
+                state.ime_surrounding_anchor,
+            );
+        }
         let (hint, purpose) = if state.ime_password {
             (ContentHint::SensitiveData, ContentPurpose::Password)
         } else {
@@ -5349,9 +5454,14 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                     state.ime_pending_delete = None;
                 }
             }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
                 if state.ime_surface.is_some() {
-                    state.ime_pending_preedit = Some(text.unwrap_or_default());
+                    state.ime_pending_preedit =
+                        Some((text.unwrap_or_default(), cursor_begin, cursor_end));
                 }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
@@ -5405,13 +5515,20 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                         ));
                     }
                 }
-                if let Some(text) = preedit {
+                if let Some((text, cursor_begin, cursor_end)) = preedit {
                     state.ime_active_preedit = !text.is_empty();
-                    state.input_events.push((
-                        id,
-                        InputEvent::TextInput(TextEvent::Preedit(text)),
-                        None,
-                    ));
+                    let ev = if text.is_empty() {
+                        TextEvent::Preedit(text)
+                    } else {
+                        TextEvent::PreeditRange {
+                            text,
+                            cursor_begin,
+                            cursor_end,
+                        }
+                    };
+                    state
+                        .input_events
+                        .push((id, InputEvent::TextInput(ev), None));
                 }
             }
             _ => {}
@@ -5606,4 +5723,17 @@ mod keysym_tests {
         assert!(super::surface_eligible_for_gpu(1920, 44, false));
         assert!(super::surface_eligible_for_gpu(220, 48, false));
     }
+}
+
+#[test]
+fn wave2b_surrounding_text_preserves_utf8_selection_under_byte_limit() {
+    let text = "\u{20ac}".repeat(3100);
+    let (s, cur, anchor) = clamp_surrounding_text(&text, 7801, 4052);
+    assert!(s.len() <= 4000);
+    assert_eq!(cur - anchor, 3750);
+    assert!(s.is_char_boundary(cur as usize) && s.is_char_boundary(anchor as usize));
+    let (s, cur, anchor) = clamp_surrounding_text(&text, 1, usize::MAX);
+    assert!(s.len() <= 4000);
+    assert_eq!(cur, 0);
+    assert_eq!(anchor as usize, s.len());
 }

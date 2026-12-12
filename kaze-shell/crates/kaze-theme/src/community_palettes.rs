@@ -114,6 +114,12 @@ pub fn community_palette_catalog_md5(cache_root: &Path, name: &str) -> String {
         .map_or_else(String::new, |palette| palette.md5)
 }
 
+pub fn file_md5_hex(path: &Path) -> Option<String> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| crate::community_templates::legacy_md5(&bytes))
+}
+
 pub fn sync_community_palette_catalog(
     cache_root: &Path,
     fetch: impl FnOnce(&str) -> io::Result<Vec<u8>>,
@@ -199,4 +205,17 @@ mod tests {
         assert_eq!(parse_palette_file(&path), Some(parsed));
         Ok(())
     }
+}
+
+#[test]
+fn wave2b_cache_checksum_uses_exact_bytes() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("palette");
+    assert!(file_md5_hex(&path).is_none());
+    fs::write(&path, b"abc")?;
+    assert_eq!(
+        file_md5_hex(&path).as_deref(),
+        Some("900150983cd24fb0d6963f7d28e17f72")
+    );
+    Ok(())
 }

@@ -452,7 +452,7 @@ impl GlesPaintRenderer {
             } else {
                 let paint = resolve_scene_paint(scene, scale)?;
                 let mut direct_done = false;
-                if paint.ops.len() == 1 {
+                if transition.reveal.is_none() && paint.ops.len() == 1 {
                     let dst_rect = Rect::new(dx / scale, dy / scale, dw / scale, dh / scale);
                     match &paint.ops[0] {
                         PaintOp::Image {
@@ -556,7 +556,28 @@ impl GlesPaintRenderer {
                             viewport_w,
                             viewport_h,
                         );
-                        self.draw_textured_glyph(tex, &verts, [1.0, 1.0, 1.0, opacity], true, true);
+                        let reveal = transition.reveal.as_ref().and_then(|mask| {
+                            let t = &mask.thresholds;
+                            let id = self.cache.get_or_upload_rgba(
+                                &self.gl,
+                                texture_fingerprint(t),
+                                t.width,
+                                t.height,
+                                0,
+                                0,
+                                &t.pixels,
+                                true,
+                            )?;
+                            Some((id, mask.edges()))
+                        });
+                        self.draw_textured_quad(
+                            tex,
+                            &verts,
+                            [1.0, 1.0, 1.0, opacity],
+                            true,
+                            true,
+                            reveal,
+                        );
                     }
                     self.destroy_offscreen_fbo(fbo, tex);
                     res?;
@@ -1893,9 +1914,29 @@ impl GlesPaintRenderer {
         is_rgba: bool,
         linear_filter: bool,
     ) {
+        self.draw_textured_quad(tex, verts, color_premul, is_rgba, linear_filter, None);
+    }
+
+    fn draw_textured_quad(
+        &self,
+        tex: GLuint,
+        verts: &[f32; 16],
+        color_premul: [f32; 4],
+        is_rgba: bool,
+        linear_filter: bool,
+        reveal: Option<(GLuint, (f32, f32))>,
+    ) {
         let p = &self.shaders.glyph;
         unsafe {
             (self.gl.use_program)(p.program);
+            if let Some((mask, (lo, hi))) = reveal {
+                (self.gl.active_texture)(GL_TEXTURE0 + 1);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, mask);
+                (self.gl.uniform1i)(p.u_reveal, 1);
+                (self.gl.uniform2f)(p.u_edges, lo, hi);
+            } else {
+                (self.gl.uniform2f)(p.u_edges, 0.0, 0.0);
+            }
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
             if linear_filter {

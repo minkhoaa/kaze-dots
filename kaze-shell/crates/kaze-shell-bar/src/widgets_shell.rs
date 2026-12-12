@@ -25,7 +25,16 @@ pub fn window_matches_workspace(
     workspace: &WorkspaceSnapshot,
 ) -> bool {
     if let Some(ws_name) = window_workspace_name.filter(|name| !name.is_empty()) {
-        if ws_name == workspace.name || ws_name == workspace.id.to_string() {
+        if ws_name == workspace.name
+            || ws_name.strip_prefix("name:") == Some(&workspace.name)
+            || ws_name == workspace.id.to_string()
+        {
+            return true;
+        }
+        if ws_name.contains(':') && workspace.name.contains(':') {
+            return false;
+        }
+        if window.workspace_id != 0 && window.workspace_id == workspace.id {
             return true;
         }
         let digits = ws_name.bytes().take_while(u8::is_ascii_digit).count();
@@ -213,7 +222,11 @@ impl BarWidget for ShellWidget {
                     .workspaces
                     .iter()
                     .filter(|workspace| {
-                        (show_empty || workspace.occupied || workspace.active || workspace.urgent)
+                        (show_empty
+                            || workspace.occupied
+                            || workspace.active
+                            || workspace.urgent
+                            || workspace.alerted)
                             && (!only_monitor || workspace.monitor == snapshot.monitor_name)
                     })
                     .map(|workspace| {
@@ -337,10 +350,13 @@ impl BarWidget for ShellWidget {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(22)
                     .max(0) as usize;
-                let active_workspace = snapshot
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.active);
+                let is_current = |ws: &WorkspaceSnapshot| {
+                    ws.active
+                        && (snapshot.monitor_name.is_empty()
+                            || ws.monitor.is_empty()
+                            || ws.monitor == snapshot.monitor_name)
+                };
+                let active_workspace = snapshot.workspaces.iter().find(|ws| is_current(ws));
                 view.wants_hover_highlight = false;
                 let make_task_item = |window: &WindowSnapshot| {
                     let icon = show_icons.then(|| {
@@ -362,7 +378,7 @@ impl BarWidget for ShellWidget {
                 if group_by_workspace && !snapshot.workspaces.is_empty() {
                     let mut grouped = Vec::new();
                     for ws in &snapshot.workspaces {
-                        if only_current && !ws.active {
+                        if only_current && !is_current(ws) {
                             continue;
                         }
                         let ws_windows: Vec<&WindowSnapshot> = snapshot
@@ -448,17 +464,21 @@ impl BarWidget for ShellWidget {
             "launcher" => set_icon(&mut view, "apps", "Application Launcher"),
             "control-center" | "control_center" => set_icon(&mut view, "sliders", "Control Center"),
             "notifications" => {
+                let unread = snapshot.notification_unread_count;
+                let has_unread = unread > 0;
                 view.icon = Some(if snapshot.do_not_disturb {
                     "bell-off".into()
                 } else {
                     "bell".into()
                 });
-                view.badge = (snapshot.notification_count > 0)
-                    .then(|| snapshot.notification_count.to_string());
-                view.urgent = snapshot.notification_count > 0 && !snapshot.do_not_disturb;
+                view.badge = has_unread.then(|| unread.to_string());
+                view.urgent = has_unread && !snapshot.do_not_disturb;
                 view.active = snapshot.do_not_disturb;
-                view.visible = !config.is_some_and(|c| c.get_bool("hide_when_zero", false))
-                    || snapshot.notification_count > 0;
+                let hide_when_no_unread = config.is_some_and(|c| {
+                    c.get_bool("hide_when_no_unread", c.get_bool("hide_when_zero", false))
+                });
+                view.visible =
+                    snapshot.notifications_panel_open || !hide_when_no_unread || has_unread;
             }
             "session" => set_icon(&mut view, "power", "Session"),
             "settings" => set_icon(&mut view, "settings", "Settings"),
@@ -1087,7 +1107,8 @@ mod tests {
     fn fixed_widgets_reflect_snapshot_and_settings() {
         let notifications = make("notifications", None);
         let view = notifications.view(&BarSnapshot {
-            notification_count: 3,
+            notification_count: 5,
+            notification_unread_count: 3,
             do_not_disturb: true,
             ..BarSnapshot::default()
         });

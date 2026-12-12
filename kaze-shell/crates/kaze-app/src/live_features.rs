@@ -51,7 +51,10 @@ use kaze_system::{
 };
 use kaze_theme::{
     builtin_palettes::find_builtin_palette,
-    community_palettes::{community_palette_cache_path, community_palette_download_url},
+    community_palettes::{
+        community_palette_cache_path, community_palette_catalog_md5,
+        community_palette_download_url, file_md5_hex,
+    },
     custom_palettes::{
         allocate_custom_palette_name, custom_palette_path, save_custom_palette_from_generated,
     },
@@ -1050,15 +1053,27 @@ impl ThemeHost for LiveThemeHost {
 
     fn load_community(&self, name: &str) -> CommunityPalette {
         let path = community_palette_cache_path(&self.cache_root, name);
-        match parse_palette_file(&path) {
-            Some(parsed) => CommunityPalette {
-                generated: Some(parsed.expand()),
-                stale: false,
-            },
-            None => CommunityPalette {
-                generated: None,
-                stale: true,
-            },
+        if path.exists() {
+            match parse_palette_file(&path) {
+                Some(parsed) => {
+                    let expected = community_palette_catalog_md5(&self.cache_root, name)
+                        .trim()
+                        .to_ascii_lowercase();
+                    let stale = !expected.is_empty()
+                        && file_md5_hex(&path).as_deref() != Some(expected.as_str());
+                    return CommunityPalette {
+                        generated: Some(parsed.expand()),
+                        stale,
+                    };
+                }
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        CommunityPalette {
+            generated: None,
+            stale: true,
         }
     }
 
@@ -1097,13 +1112,19 @@ impl ThemeHost for LiveThemeHost {
 struct LiveTemplateApplyHost {
     config: Mutex<ApplyConfig>,
     state: Mutex<HashMap<(String, String), String>>,
+    state_path: Option<PathBuf>,
 }
 
 impl LiveTemplateApplyHost {
-    fn new() -> Self {
+    fn new(state_path: Option<PathBuf>) -> Self {
+        let loaded = state_path
+            .as_deref()
+            .map(load_template_apply_state)
+            .unwrap_or_default();
         Self {
             config: Mutex::new(ApplyConfig::default()),
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(loaded),
+            state_path,
         }
     }
 
@@ -1111,6 +1132,43 @@ impl LiveTemplateApplyHost {
         if let Ok(mut cfg) = self.config.lock() {
             *cfg = next;
         }
+    }
+}
+
+fn load_template_apply_state(path: &Path) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    let Ok(table) = raw.parse::<toml::Table>() else {
+        return map;
+    };
+    for (owner, section) in table {
+        if let Some(entries) = section.as_table() {
+            for (key, val) in entries {
+                if let Some(s) = val.as_str() {
+                    map.insert((owner.clone(), key.clone()), s.to_owned());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn save_template_apply_state(path: &Path, map: &HashMap<(String, String), String>) {
+    let mut root = toml::Table::new();
+    let mut sorted: Vec<_> = map.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for ((owner, key), value) in sorted {
+        let section = root
+            .entry(owner.clone())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(tbl) = section.as_table_mut() {
+            tbl.insert(key.clone(), toml::Value::String(value.clone()));
+        }
+    }
+    if let Ok(text) = toml::to_string_pretty(&root) {
+        let _ = write_file_atomic(path, text.as_bytes());
     }
 }
 
@@ -1132,6 +1190,9 @@ impl TemplateApplyHost for LiveTemplateApplyHost {
     fn set_state_string(&self, owner: &str, key: &str, value: &str) {
         if let Ok(mut map) = self.state.lock() {
             map.insert((owner.to_owned(), key.to_owned()), value.to_owned());
+            if let Some(path) = self.state_path.as_deref() {
+                save_template_apply_state(path, &map);
+            }
         }
     }
 }
@@ -1496,6 +1557,8 @@ impl LiveFeatures {
         } else {
             state_dir.join("screen-time.json")
         };
+        let template_state_path = (!state_dir.as_os_str().is_empty())
+            .then(|| state_dir.join("theme-templates-state.toml"));
         let calendar_cache_path =
             (!state_dir.as_os_str().is_empty()).then(|| state_dir.join("calendar-cache.enc"));
         let cache_root = std::env::var_os("XDG_CACHE_HOME")
@@ -1545,7 +1608,7 @@ impl LiveFeatures {
                 ServiceThemeConfig::default(),
                 PathBuf::new(),
             ),
-            template_apply_host: Arc::new(LiveTemplateApplyHost::new()),
+            template_apply_host: Arc::new(LiveTemplateApplyHost::new(template_state_path)),
             template_apply_service: None,
             community_palette_ready: false,
             cache_root,
@@ -3579,7 +3642,17 @@ impl LiveFeatures {
         }
         let dest = community_palette_cache_path(&self.cache_root, name);
         if dest.is_file() {
-            return;
+            if parse_palette_file(&dest).is_some() {
+                let expected = community_palette_catalog_md5(&self.cache_root, name)
+                    .trim()
+                    .to_ascii_lowercase();
+                if expected.is_empty() || file_md5_hex(&dest).as_deref() == Some(expected.as_str())
+                {
+                    return;
+                }
+            } else {
+                let _ = fs::remove_file(&dest);
+            }
         }
         let key = format!("community-palette:{name}");
         if self.http_in_flight.contains_key(&key) {
@@ -3752,6 +3825,147 @@ impl LiveFeatures {
 
     pub fn plugin_count(&self) -> usize {
         self.plugin_providers.len()
+    }
+
+    pub fn plugin_widget_specs(
+        &self,
+        config: &PublicConfig,
+    ) -> std::collections::BTreeMap<String, kaze_shell_bar::widget_factory::PluginWidgetSpec> {
+        use kaze_scripting::plugin_manifest::PluginEntryKind;
+        use kaze_shell_bar::widget_factory::PluginWidgetSpec;
+        let mut specs = std::collections::BTreeMap::new();
+        let mut short_counts: HashMap<String, usize> = HashMap::new();
+        let entries = self
+            .plugin_manager
+            .registry()
+            .entries_of_kind(PluginEntryKind::Widget)
+            .collect::<Vec<_>>();
+        for entry in &entries {
+            *short_counts.entry(entry.entry.id.clone()).or_default() += 1;
+        }
+        let empty = Default::default();
+        for entry in entries {
+            let plugin = config
+                .plugins
+                .plugin_settings
+                .get(&entry.manifest.id)
+                .unwrap_or(&empty);
+            let spec = PluginWidgetSpec {
+                full_id: entry.full_id(),
+                short_id: entry.entry.id.clone(),
+                hover_highlight: entry.entry.widget_hover_highlight,
+                default_actions: entry.entry.widget_actions.clone(),
+                seeded_settings: entry.manifest.seed_settings(entry.entry, plugin, &empty),
+            };
+            if short_counts[&spec.short_id] == 1 {
+                specs.insert(spec.short_id.clone(), spec.clone());
+            }
+            specs.insert(spec.full_id.clone(), spec);
+        }
+        specs
+    }
+
+    pub fn plugin_widget_outputs(
+        &self,
+        config: &PublicConfig,
+        bar: &kaze_config::config_types::BarConfig,
+        output: &str,
+        specs: &std::collections::BTreeMap<
+            String,
+            kaze_shell_bar::widget_factory::PluginWidgetSpec,
+        >,
+    ) -> std::collections::BTreeMap<String, kaze_shell_bar::widget::PluginWidgetSnapshot> {
+        use kaze_scripting::{
+            luau_host::{LuauHost, LuauLimits, MAX_SOURCE_BYTES},
+            plugin_runtime_context::PluginRuntimeContext,
+            plugin_source_paths::read_bounded_text,
+            script_runtime_types::ScriptSnapshot,
+        };
+        use kaze_shell_bar::{widget::PluginWidgetSnapshot, widget_factory::expand_lane_tokens};
+        let mut outputs = std::collections::BTreeMap::new();
+        let names = [&bar.start_widgets, &bar.center_widgets, &bar.end_widgets]
+            .into_iter()
+            .flat_map(|lane| expand_lane_tokens(lane, bar));
+        let empty = Default::default();
+        for name in names {
+            let cfg = config.widgets.get(&name);
+            if outputs.contains_key(&name) || cfg.is_some_and(|c| !c.get_bool("enabled", true)) {
+                continue;
+            }
+            let kind = cfg
+                .map(|c| c.r#type.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name);
+            let Some(spec) = specs.get(kind) else {
+                continue;
+            };
+            let Some(entry) = self.plugin_manager.registry().resolve(&spec.full_id) else {
+                continue;
+            };
+            let mut instance = cfg.map(|c| c.settings.clone()).unwrap_or_default();
+            if let Some(cfg) = cfg {
+                for (key, table) in &cfg.tables {
+                    instance.insert(
+                        key.clone(),
+                        kaze_config::widget_setting_value::WidgetSettingValue::StringMap(
+                            table.clone(),
+                        ),
+                    );
+                }
+            }
+            let plugin = config
+                .plugins
+                .plugin_settings
+                .get(&entry.manifest.id)
+                .unwrap_or(&empty);
+            let settings = entry.manifest.seed_settings(entry.entry, plugin, &instance);
+            let (context, _) = PluginRuntimeContext::from_entry(
+                &entry,
+                &PluginPaths::default(),
+                Default::default(),
+                "",
+            );
+            let Ok(source) = read_bounded_text(&entry.source_path, MAX_SOURCE_BYTES) else {
+                continue;
+            };
+            let Ok(host) = LuauHost::new(context, settings, LuauLimits::default(), None) else {
+                continue;
+            };
+            let snapshot = ScriptSnapshot {
+                is_vertical: matches!(bar.position.as_str(), "left" | "right"),
+                output_name: output.to_owned(),
+                bar_name: bar.name.clone(),
+                ..Default::default()
+            };
+            let load = host.load(
+                &source,
+                &spec.full_id,
+                snapshot.clone(),
+                Duration::from_millis(100),
+            );
+            if !load.is_ok() {
+                continue;
+            }
+            let update = host.call("update", &Vec::new(), snapshot, Duration::from_millis(25));
+            if !update.is_ok() {
+                continue;
+            }
+            let mut patch = load.patch;
+            patch.merge(update.patch);
+            let result = PluginWidgetSnapshot {
+                label: patch.text.or(patch.label).unwrap_or_default(),
+                icon: patch.glyph.unwrap_or_default(),
+                tooltip: patch
+                    .tooltip
+                    .filter(|t| !t.clear)
+                    .map(|t| t.text)
+                    .unwrap_or_default(),
+                active: patch.active.unwrap_or(false),
+                visible: patch.visible.unwrap_or(true),
+            };
+            outputs.insert(name, result);
+        }
+        outputs
     }
 }
 
@@ -5963,6 +6177,7 @@ mod tests {
 
     #[test]
     fn read_pipe_text_bounded_handles_small_oversized_failing_and_slow_pipes() {
+        let _env = EnvVarGuard::set(&[]);
         let spawn = |script: &str| {
             std::process::Command::new("/bin/sh")
                 .args(["-c", script])
@@ -6185,4 +6400,107 @@ mod tests {
         std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
         assert!(!super::ensure_private_art_dir(&wide));
     }
+}
+
+#[cfg(test)]
+mod wave2b {
+    use super::*;
+    #[test]
+    fn community_cache_detects_stale_and_removes_corrupt_files() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let host = LiveThemeHost::new(tmp.path().into(), tmp.path().into());
+        let path = community_palette_cache_path(tmp.path(), "Ocean");
+        let catalog = kaze_theme::community_palettes::community_palette_catalog_path(tmp.path());
+        fs::create_dir_all(catalog.parent().expect("catalog directory"))?;
+        fs::create_dir_all(path.parent().expect("directory"))?;
+        fs::write(
+            &path,
+            br##"{"version":2,"dark":{"primary":"#aabbcc","terminal":{}}}"##,
+        )?;
+        assert!(!host.load_community("Ocean").stale);
+        for (md5, stale) in [
+            ("other".into(), true),
+            (
+                file_md5_hex(&path).expect("md5").to_ascii_uppercase(),
+                false,
+            ),
+        ] {
+            fs::write(
+                &catalog,
+                serde_json::json!({"palettes":[{"name":"Ocean","md5":md5}]}).to_string(),
+            )?;
+            let cached = host.load_community("Ocean");
+            assert!(cached.generated.is_some());
+            assert_eq!(cached.stale, stale);
+        }
+        fs::write(&path, b"broken")?;
+        let cached = host.load_community("Ocean");
+        assert!(cached.stale && cached.generated.is_none() && !path.exists());
+        Ok(())
+    }
+    #[test]
+    fn template_state_preserves_unresolved_ids_across_restarts() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state/theme-templates-state.toml");
+        let host = || LiveTemplateApplyHost::new(Some(path.clone()));
+        let owner = "theme_templates";
+        host().set_state_string(owner, "builtin", "foot shell");
+        host().set_state_string(owner, "community", "editor");
+        assert_eq!(
+            host().state_string(owner, "builtin").as_deref(),
+            Some("foot shell")
+        );
+        host().set_state_string(owner, "builtin", "shell");
+        assert_eq!(
+            host().state_string(owner, "builtin").as_deref(),
+            Some("shell")
+        );
+        assert_eq!(
+            host().state_string(owner, "community").as_deref(),
+            Some("editor")
+        );
+        assert_eq!(fs::read_dir(path.parent().expect("dir"))?.count(), 1);
+        Ok(())
+    }
+}
+
+#[test]
+fn wave2b_registered_widget_seeds_script_and_manifest_actions() -> io::Result<()> {
+    crate::shell_identity::shell_application_identity();
+    let tmp = tempfile::tempdir()?;
+    let plugin = tmp.path().join("demo");
+    fs::create_dir_all(&plugin)?;
+    fs::write(plugin.join("plugin.toml"),"id = 'test/demo'\nname = 'Demo'\nversion = '1.0.0'\nplugin_api = 60\n[[setting]]\nkey = 'speed'\nlabel_key = 'speed'\ntype = 'int'\ndefault = 2\n[[widget]]\nid = 'meter'\nentry = 'main.luau'\nhover_highlight = false\n[widget.actions]\nleft = 'panel-open settings'\n")?;
+    fs::write(plugin.join("main.luau"),"function update() widget.setText(widget.outputName() .. tostring(kaze.getConfig('speed'))) end")?;
+    let mut cfg = PublicConfig::default();
+    cfg.plugins.enabled = vec!["test/demo".into()];
+    cfg.plugins
+        .plugin_settings
+        .entry("test/demo".into())
+        .or_default()
+        .insert(
+            "speed".into(),
+            kaze_config::widget_setting_value::WidgetSettingValue::Integer(7),
+        );
+    let mut features = LiveFeatures::new_headless();
+    features.plugin_manager = PluginManager::new(
+        PluginPaths {
+            local: tmp.path().into(),
+            state: tmp.path().join("state"),
+        },
+        cfg.plugins.clone(),
+    );
+    let errors = features.plugin_manager.refresh();
+    assert!(errors.is_empty(), "{errors:?}");
+    let specs = features.plugin_widget_specs(&cfg);
+    assert_eq!(specs["meter"], specs["test/demo:meter"]);
+    assert!(!specs["meter"].hover_highlight);
+    assert_eq!(specs["meter"].default_actions[0].1, "panel-open settings");
+    let bar = kaze_config::config_types::BarConfig {
+        start_widgets: vec!["meter".into()],
+        ..Default::default()
+    };
+    let output = features.plugin_widget_outputs(&cfg, &bar, "HDMI", &specs);
+    assert_eq!(output["meter"].label, "HDMI7");
+    Ok(())
 }

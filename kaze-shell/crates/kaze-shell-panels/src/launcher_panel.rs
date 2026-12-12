@@ -408,8 +408,11 @@ impl LauncherPanel {
         if let Some(clip) = result.clipboard {
             self.clipboard_output = Some(clip);
         }
+        self.finish_edit(result.changed);
+    }
+    pub fn finish_edit(&mut self, changed: bool) {
         self.sync_from_text_input();
-        if result.changed {
+        if changed {
             self.selected = 0;
             self.scroll_offset = 0;
             self.pixel_scroll = 0.0;
@@ -420,6 +423,16 @@ impl LauncherPanel {
         let cols = self.columns.max(1);
         let vis_rows = self.max_visible_rows();
         match event {
+            InputEvent::TextInput(kaze_ui::input::TextEvent::PreeditRange {
+                text,
+                cursor_begin,
+                cursor_end,
+            }) => {
+                self.preedit.clone_from(text);
+                self.text_input
+                    .set_preedit_with_range(text, *cursor_begin, *cursor_end);
+                None
+            }
             InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit(text)) => {
                 self.preedit = text.clone();
                 self.text_input.set_preedit(text);

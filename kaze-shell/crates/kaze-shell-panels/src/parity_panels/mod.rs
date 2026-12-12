@@ -32,6 +32,7 @@ pub struct PanelRenderStyle {
     pub runtime: RuntimeStyle,
     pub font_family: String,
     pub content_scale: f32,
+    pub font_scale: f32,
     pub buffer_scale: f32,
     pub background_opacity: f32,
     pub card_opacity: f32,
@@ -45,6 +46,7 @@ impl Default for PanelRenderStyle {
             runtime: RuntimeStyle::default(),
             font_family: String::new(),
             content_scale: 1.0,
+            font_scale: 1.0,
             buffer_scale: 1.0,
             background_opacity: 1.0,
             card_opacity: 1.0,
@@ -100,6 +102,11 @@ impl PanelRenderStyle {
             popup_borders: self.runtime.popup_borders,
             corner_radius_scale: self.runtime.corner_radius_scale(),
             content_scale: self.scale(),
+            font_scale: if self.font_scale.is_finite() && self.font_scale > 0.0 {
+                self.font_scale
+            } else {
+                1.0
+            },
         }
     }
 
@@ -911,6 +918,7 @@ fn render_panel(
     with_exact_text(|text| {
         let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, text);
         canvas.text_scale = scale;
+        canvas.font_family.clone_from(&style.font_family);
         canvas.rtl = style.runtime.rtl;
         canvas.frame(
             bounds,

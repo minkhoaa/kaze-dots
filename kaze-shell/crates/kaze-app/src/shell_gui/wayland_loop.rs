@@ -185,11 +185,13 @@ impl UiSurfaceHost for SharedGuiHost {
         }
         .to_owned();
         Ok(crate::application_ui::UiStatusSnapshot {
-            bar_visible: state.bar_visible
-                && !state
-                    .focused_output
-                    .as_deref()
-                    .is_some_and(|out| state.hidden_bar_outputs.contains(out)),
+            bar_visible: !state
+                .matching_bars_for_output(
+                    state.focused_output.as_deref(),
+                    state.monitor_w,
+                    state.monitor_h,
+                )
+                .is_empty(),
             panel_open: active_panel_id.is_some(),
             active_panel_id,
             locked: state.locked || state.lock_confirmed,
@@ -323,6 +325,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut lock_keys_service = kaze_system::lock_keys_service::LockKeysService::default();
     lock_keys_service.refresh_now();
     initial_gui.apply_lock_keys_state(lock_keys_service.state());
+    initial_gui.lock_keys_available =
+        lock_keys_service.has_cached_sysfs_leds() || presenter.keyboard_layout_count() > 0;
     let mut power_services = LivePowerServices::new_with_runtime(&live_runtime);
     let mut media_net = LiveMediaNet::new_with_runtime(&live_runtime);
     let mut live_features = LiveFeatures::new_headless();
@@ -357,6 +361,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         initial_gui.settings_overridden_paths = services.config.overridden_paths();
         initial_gui.sync_wallpaper_favorites(services.config.wallpaper());
         initial_gui.apply_config(services.config.config().clone(), wallpaper);
+        initial_gui.sync_plugin_widgets(&live_features);
         if let Some(saved_preset) = load_layout_state_preset() {
             initial_gui.apply_layout_preset(&saved_preset, false, false);
         }
@@ -369,6 +374,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         ));
         initial_gui.sync_notifications_from_config(&mut services);
         initial_gui.sync_notifications_from_backend(&services);
+        initial_gui.sync_notification_unread_from_backend(&services);
         if !initial_gui.setup_wizard_checked {
             initial_gui.setup_wizard_checked = true;
             if services.config.should_run_setup_wizard()
@@ -437,7 +443,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         .map(|state| state.needs_system_monitor())
         .unwrap_or(false);
     monitor.set_active(initial_need_mon);
-    let mut monitor_updated = Instant::now();
+
     let mut hook_manager = build_hook_manager(backends.borrow().config.config());
     hook_manager.fire(kaze_hooks::HookKind::Started);
     let img_pipe = create_wakeup_pipe();
@@ -502,6 +508,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             None
         }
     };
+    let screenshots_available = aux_wayland.as_ref().is_some_and(|(_, shell, _)| {
+        shell.state.screencopy.manager.is_some()
+            || shell.state.image_capture.copy_capture_manager.is_some()
+    });
+    if let Ok(mut state) = gui.lock() {
+        state.screenshots_available = screenshots_available;
+    }
     let mut clipboard_thumbnailer: Option<
         kaze_wayland::shell_wl::clipboard_thumbnailer::ClipboardThumbnailer,
     > = None;
@@ -666,15 +679,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
-        let comp_idx = compositor.event_fd().map(|fd| {
-            let index = poll_fds.len();
-            poll_fds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            index
-        });
+        let comp_start = poll_fds.len();
+        poll_fds.extend(compositor.poll_sources());
+        let comp_range = comp_start..poll_fds.len();
         let power_idx = power_services.wakeup_fd().map(|fd| {
             let index = poll_fds.len();
             poll_fds.push(libc::pollfd {
@@ -708,6 +715,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
+        if let Ok(mut state) = gui.lock() {
+            state.sync_spectrum(&mut live_backends);
+        }
         let pw_plan = live_backends.prepare_pipewire(loop_now);
         let pw_start = poll_fds.len();
         let pw_count = pw_plan.fds.len();
@@ -745,6 +755,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
+        if let Some((_, shell, _)) = &aux_wayland {
+            compositor.flush_wayland(&shell.state.workspaces);
+        }
         let mut aux_wayland_broken = false;
         let (aux_wl_idx, clip_start, clip_count, clip_deadline) =
             if let Some((core, shell, _)) = aux_wayland.as_mut() {
@@ -803,6 +816,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Some(at) = notification_save_at {
             timeout_ms = timeout_ms.min(at.saturating_duration_since(loop_now).as_millis() as i32);
         }
+        if let Some(deadline) = compositor.deadline() {
+            timeout_ms = timeout_ms.min(
+                deadline
+                    .saturating_duration_since(loop_now)
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32,
+            );
+        }
         if let Some(deadline) = backends.borrow().notification_retention_deadline() {
             let remaining = deadline.saturating_sub(notification_wall_ms());
             timeout_ms = timeout_ms.min(remaining.clamp(0, i64::from(i32::MAX)) as i32);
@@ -827,14 +848,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 timeout_ms = timeout_ms.min(rem.min(i32::MAX as u128) as i32);
             }
             need_monitor = state.needs_system_monitor();
-            if compositor.event_fd().is_none() {
-                timeout_ms = timeout_ms.min(5000);
-            }
-            if state.spectrum_listening {
-                timeout_ms = timeout_ms.min(33);
-            } else if (state.panel_manager.active() == Some(&PanelId::ControlCenter)
-                && state.control_center.active_tab == ControlCenterTab::Media
-                && state.media_playing)
+
+            if state.bar_media_progress_active()
+                || (state.panel_manager.active() == Some(&PanelId::ControlCenter)
+                    && state.control_center.active_tab == ControlCenterTab::Media
+                    && state.media_playing)
                 || state.bluetooth_scanning
                 || state.network_scanning
             {
@@ -933,6 +951,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let rem = deadline_ms.saturating_sub(now_ms).max(1);
                     timeout_ms = timeout_ms.min(rem.min(i32::MAX as u64) as i32);
                 }
+            }
+            if state.bar_wants_second_ticks() {
+                timeout_ms = timeout_ms.min(ms_until_next_second());
             }
             if state.bar_has_active_marquee()
                 || state.has_bar_auto_hide_slide_animating()
@@ -1100,6 +1121,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
                 if let Ok(mut state) = gui.lock() {
                     state.all_output_rects = rects;
+                    state.sync_plugin_widgets(&live_features);
                     state.monitor_w = monitor_w;
                     state.monitor_h = monitor_h;
                     state.pending_monitor_refresh = true;
@@ -1108,8 +1130,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if presenter.take_wallpaper_redraw_needed() {
-                wallpaper_key = None;
                 if let Ok(mut state) = gui.lock() {
+                    state.wallpaper_pending = true;
                     state.mark_dirty("kaze-wallpaper");
                     for (name, _) in state.all_output_rects.clone() {
                         state.mark_dirty(&format!("kaze-wallpaper:{name}"));
@@ -1208,10 +1230,21 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     };
                     state.apply_lock_keys_state(next);
                 }
-                if !kb_layout.is_empty() && state.keyboard_layout != kb_layout {
+                let lock_keys_available = lock_keys_service.has_cached_sysfs_leds()
+                    || presenter.keyboard_layout_count() > 0;
+                if state.lock_keys_available != lock_keys_available {
+                    state.lock_keys_available = lock_keys_available;
+                    state.mark_bar_dirty();
+                }
+                if compositor.active_layout().is_none()
+                    && !kb_layout.is_empty()
+                    && (state.keyboard_layout != kb_layout
+                        || state.layout_count != presenter.keyboard_layout_count())
+                {
                     let was_initialized = state.layout_initialized;
                     state.layout_initialized = true;
                     state.keyboard_layout = kb_layout;
+                    state.layout_count = presenter.keyboard_layout_count();
                     if was_initialized {
                         state.show_osd(OsdKind::KeyboardLayout, 1.0, false);
                     }
@@ -1398,6 +1431,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if !aux_wayland_drop {
+                if (wl_dispatched || !shell.state.workspaces.events.is_empty())
+                    && compositor.sync_wayland(&mut shell.state)
+                {
+                    if let Ok(mut state) = gui.lock() {
+                        state.sync_from_compositor(&compositor);
+                    }
+                }
                 let clip_ready = clip_count > 0
                     && poll_fds
                         .get(clip_start..clip_start + clip_count)
@@ -1858,8 +1898,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
         }
-        if let Some(index) = comp_idx {
-            if poll_fds[index].revents != 0 && compositor.dispatch_events() {
+        {
+            if compositor.dispatch_ready(&poll_fds[comp_range], Instant::now()) {
                 let lock_keys_changed = compositor.take_lock_keys_dirty();
                 if lock_keys_changed {
                     lock_keys_service.rescan_and_refresh();
@@ -2687,12 +2727,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if let Some((ref panel_id, deadline)) = state.panel_keyboard_relax_at {
-                if state.panel_manager.active() != Some(panel_id) {
+                if !state.use_focus_grab || state.panel_manager.active() != Some(panel_id) {
                     state.panel_keyboard_relax_at = None;
                 } else if now >= deadline {
                     state.panel_keyboard_relax_at = None;
-                    state.panel_keyboard_relaxed = true;
-                    relax_panel_focus = true;
+                    state.panel_keyboard_relaxed = presenter.has_focus_grab();
+                    relax_panel_focus = state.panel_keyboard_relaxed;
                 }
             }
             let elapsed_ms = state.motion_elapsed_ms();
@@ -2733,7 +2773,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 state
                     .panel_manager
                     .active()
-                    .is_some_and(|id| panel_keyboard_mode(id) == KeyboardMode::OnDemand)
+                    .is_some_and(|id| relaxed_keyboard_mode(id).is_some())
             })
         {
             presenter.set_layer_keyboard_mode("kaze-panel", KeyboardMode::OnDemand);
@@ -2835,6 +2875,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         state.calendar.events = live_features.calendar_events().to_vec();
                         state.sync_wallpaper_favorites(services.config.wallpaper());
                         state.apply_config(cfg_clone, wallpaper);
+                        state.sync_plugin_widgets(&live_features);
                         state.sync_notifications_from_config(&mut services);
                         state.sync_notifications_from_backend(&services);
                         state.pending_gamma_sync = true;
@@ -3217,8 +3258,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             })
             .collect();
         if let Some(snap) = live_backends.dispatch_pipewire_snapshot(now, &pw_revents) {
+            let captures = live_backends.privacy_captures();
             if let Ok(mut state) = gui.lock() {
                 state.apply_audio_snapshot(snap);
+                state.apply_privacy_captures(captures);
             }
         }
         if gui
@@ -3227,9 +3270,24 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             .unwrap_or(false)
         {
             let spec = live_backends.spectrum_values();
-            if !spec.is_empty() {
-                if let Ok(mut state) = gui.lock() {
+            if let Ok(mut state) = gui.lock() {
+                let changed = if spec.is_empty() {
+                    if !state.media_spectrum.is_empty() {
+                        state.media_spectrum.clear();
+                        true
+                    } else {
+                        false
+                    }
+                } else if state.media_spectrum != spec {
                     state.media_spectrum = spec;
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    if state.bar_has_audio_visualizer() {
+                        state.mark_bar_dirty();
+                    }
                     state.mark_panel_dirty();
                 }
             }
@@ -3249,22 +3307,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 apply_system_stats(&mut state, &monitor);
             }
         }
-        if now.duration_since(monitor_updated) >= Duration::from_secs(5) {
-            monitor_updated = now;
-            if compositor.event_fd().is_none() {
-                let _ = compositor.maybe_reconnect(now);
-                compositor.refresh();
-            }
-            if let Ok(mut state) = gui.lock() {
-                state.refresh_clock();
-                if compositor.event_fd().is_none() {
-                    state.sync_from_compositor(&compositor);
-                }
-            }
-        } else if ready == 0 {
-            if let Ok(mut state) = gui.lock() {
-                state.refresh_clock();
-            }
+        if let Ok(mut state) = gui.lock() {
+            state.refresh_clock();
         }
         let ready_frames = presenter.drain_ready_frames();
         let has_pending_frames = presenter.has_pending_frames();
@@ -3367,7 +3411,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         || state.locked
                         || state.wallpaper_pending
                         || state.last_panel_scene.is_some()
-                        || state.last_wallpaper_scene.is_some()
+                        || !state.last_wallpaper_scenes.is_empty()
                         || !state.clipboard_tex_cache.is_empty()
                         || !state.switcher_thumbnails.is_empty()
                         || state.motion.has_panel_animations()
@@ -3790,6 +3834,14 @@ fn ms_until_next_minute() -> i32 {
         .map_or(0, |d| d.as_secs() % 60);
     let rem_secs = (60 - secs).clamp(1, 60);
     (rem_secs * 1000 + 50) as i32
+}
+
+fn ms_until_next_second() -> i32 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_millis() % 1000) as u64);
+    let rem = (1000 - ms).clamp(1, 1000);
+    (rem + 15) as i32
 }
 
 fn brightness_config_from(
@@ -4733,7 +4785,18 @@ fn reconcile_surfaces(
                 state.output_sizes.insert(name.clone(), (*w, *h));
             }
         }
-        let target_output: Option<String> = presenter_focused
+        state.prune_bar_instances();
+        let target_output: Option<String> = state
+            .panel_bar
+            .as_ref()
+            .map(|(o, _)| o.clone())
+            .or_else(|| {
+                state
+                    .native_overview
+                    .then(|| state.focused_output.clone())
+                    .flatten()
+            })
+            .or(presenter_focused)
             .filter(|name| output_rects.iter().any(|(n, _, _, _, _)| n == name))
             .or_else(|| {
                 state
@@ -4767,7 +4830,17 @@ fn reconcile_surfaces(
             || dirty_set
                 .iter()
                 .any(|id| id == "kaze-wallpaper" || id.starts_with("kaze-wallpaper:"));
-        let include_wallpaper = wallpaper_key.as_ref() != Some(&key)
+        let changed = wallpaper_key.as_ref() != Some(&key);
+        if changed {
+            state.motion.reset_wallpaper_batch(&output_rects);
+            state
+                .last_wallpaper_scenes
+                .retain(|out, _| output_rects.iter().any(|r| r.0 == *out));
+            state
+                .drawn_wallpaper_outputs
+                .retain(|out| output_rects.iter().any(|r| r.0 == *out));
+        }
+        let include_wallpaper = changed
             || state.motion.is_wallpaper_animating()
             || (state.wallpaper_pending && wallpaper_dirty);
         if include_wallpaper {
@@ -4841,7 +4914,22 @@ fn reconcile_surfaces(
                 m.output.clone(),
                 m.local_anchor_rect,
                 m.serial,
-                bar_cfg.position.clone(),
+                state
+                    .tray_bar
+                    .as_ref()
+                    .and_then(|(out, index)| {
+                        let (width, height) = state
+                            .output_sizes
+                            .get(out)
+                            .copied()
+                            .unwrap_or((target_w, target_h));
+                        state
+                            .matching_bars_for_output(Some(out), width, height)
+                            .into_iter()
+                            .find(|(idx, _)| idx == index)
+                            .map(|(idx, bar)| (idx, bar.position))
+                    })
+                    .unwrap_or_else(|| (0, bar_cfg.position.clone())),
                 state.settings.config.dock.position,
                 state.tray_submenu_path.clone(),
             )
@@ -4889,6 +4977,9 @@ fn reconcile_surfaces(
                 ime_en,
                 ime_pw,
                 ime_r,
+                state
+                    .ime_surrounding()
+                    .map(|(s, c, a)| (s.to_owned(), c, a)),
             ),
         )
     };
@@ -4903,6 +4994,7 @@ fn reconcile_surfaces(
         ime_enabled,
         ime_password,
         ime_rect,
+        surrounding,
     ) = blur_meta;
     let is_popup_surface = |id: &str| {
         id == "kaze-tray-menu" || id.starts_with("kaze-tray-submenu-") || id == "kaze-tooltip"
@@ -4935,10 +5027,13 @@ fn reconcile_surfaces(
         let popup_id = spec.id.clone();
         let positioned_spec: Option<PopupSpec> = if popup_id == "kaze-tray-menu" {
             tray_menu_meta.as_ref().and_then(
-                |(from_dock, out_opt, local_rect, serial, bar_pos, dock_edge, _)| {
+                |(from_dock, out_opt, local_rect, serial, (bar_index, bar_pos), dock_edge, _)| {
                     let p_out = out_opt.as_deref().or(primary_output_name.as_deref());
                     let parent_prefix = if *from_dock { "kaze-dock" } else { "kaze-bar" };
                     let parent_id = match p_out {
+                        out if !from_dock && *bar_index > 0 => {
+                            format!("kaze-bar:{}:{bar_index}", out.unwrap_or_default())
+                        }
                         Some(o) if multi_output && !o.is_empty() => format!("{parent_prefix}:{o}"),
                         _ => parent_prefix.to_owned(),
                     };
@@ -5112,11 +5207,13 @@ fn reconcile_surfaces(
     }
     let dirty_empty = dirty_set.is_empty();
     let supports_blur = presenter.supports_blur();
+    let shield_holes = shield_exclusions(&layer_entries);
     for (spec, output_name, scene) in layer_entries {
         let surface_id = spec.id.clone();
         let is_dirty = force_all
             || dirty_empty
             || dirty_set.contains(&surface_id)
+            || (spec.namespace == "kaze-bar" && dirty_set.contains("kaze-bar"))
             || !active_ids.contains(&surface_id)
             || cached_specs.get(&surface_id) != Some(&spec);
         let blur_rect_for_surface = if supports_blur {
@@ -5197,6 +5294,9 @@ fn reconcile_surfaces(
             )?;
             cached_specs.insert(surface_id.clone(), spec.clone());
         }
+        if let Some(holes) = shield_holes.get(&surface_id) {
+            presenter.set_input_exclusions(&surface_id, holes);
+        }
         if supports_blur && !blur_prepared_before_draw {
             if let Some(rect) = blur_rect_for_surface {
                 presenter.set_surface_blur_rect(&surface_id, rect);
@@ -5254,7 +5354,12 @@ fn reconcile_surfaces(
             presenter.clear_focus_grab();
         }
     }
-    presenter.set_text_input_state(ime_enabled, ime_password, ime_rect);
+    presenter.set_text_input_state_with_surrounding(
+        ime_enabled,
+        ime_password,
+        ime_rect,
+        surrounding.as_ref().map(|(s, c, a)| (s.as_str(), *c, *a)),
+    );
     if let Ok(mut state) = gui.lock() {
         state.render_telemetry = presenter.render_telemetry();
     }
@@ -5262,6 +5367,52 @@ fn reconcile_surfaces(
     *active_ids = desired_layer_ids;
     *active_popups = desired_popup_ids;
     presenter.flush()
+}
+
+pub(super) fn shield_exclusions(
+    entries: &[(SurfaceSpec, Option<String>, Scene)],
+) -> HashMap<String, Vec<(i32, i32, i32, i32)>> {
+    entries
+        .iter()
+        .filter(|(shield, _, _)| shield.namespace == "kaze-panel-shield")
+        .map(|(shield, output, _)| {
+            let holes = entries
+                .iter()
+                .filter(|(spec, out, _)| {
+                    output == out && (spec.namespace == "kaze-bar" || spec.id == "kaze-panel")
+                })
+                .map(|(spec, _, _)| surface_input_bounds(spec, shield.width, shield.height))
+                .collect();
+            (shield.id.clone(), holes)
+        })
+        .collect()
+}
+
+pub(super) fn surface_input_bounds(spec: &SurfaceSpec, w: u32, h: u32) -> (i32, i32, i32, i32) {
+    let (top, right, bottom, left) = spec.margins;
+    let pos = |extent: i32, start: bool, end: bool, a: i32, b: i32| match (start, end) {
+        (true, false) => a,
+        (false, true) => extent - b,
+        _ => (extent + a - b) / 2,
+    };
+    let x = pos(
+        w as i32 - spec.width as i32,
+        spec.anchor.contains(Anchor::LEFT),
+        spec.anchor.contains(Anchor::RIGHT),
+        left,
+        right,
+    );
+    let y = pos(
+        h as i32 - spec.height as i32,
+        spec.anchor.contains(Anchor::TOP),
+        spec.anchor.contains(Anchor::BOTTOM),
+        top,
+        bottom,
+    );
+    let (dx, dy, width, height) =
+        spec.input_rect
+            .unwrap_or((0, 0, spec.width as i32, spec.height as i32));
+    (x + dx, y + dy, width, height)
 }
 
 #[cfg(test)]

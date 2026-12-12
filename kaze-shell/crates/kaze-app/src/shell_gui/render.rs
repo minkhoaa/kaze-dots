@@ -104,18 +104,64 @@ impl ShellGuiState {
             .position(|tab| *tab == active)
     }
 
+    fn popup_origin_bar(
+        &self,
+        origin: Option<&(String, usize)>,
+        width: u32,
+        height: u32,
+    ) -> Option<(usize, kaze_config::config_types::BarConfig)> {
+        let output = self.primary_bar_output.as_deref();
+        let bars = self.matching_bars_for_output(output, width, height);
+        bars.iter()
+            .find(|(idx, cfg)| {
+                origin.map_or_else(
+                    || {
+                        !self.settings.config.shell.panel_anchor_bar.is_empty()
+                            && cfg.name == self.settings.config.shell.panel_anchor_bar
+                    },
+                    |(out, i)| out == output.unwrap_or("__primary__") && i == idx,
+                )
+            })
+            .or_else(|| bars.first())
+            .cloned()
+    }
+
+    fn popup_bar_geometry(&self, width: u32, height: u32) -> (String, BarGeometry) {
+        let (position, bar_height, bar_margin_edge) =
+            match self.popup_origin_bar(self.panel_bar.as_ref(), width, height) {
+                Some((_, cfg)) => {
+                    let thickness = kaze_config::schema::ranges::bar_thickness(cfg.thickness);
+                    let attached = self
+                        .panel_manager
+                        .active()
+                        .is_some_and(|id| self.panel_attaches_to_bar(id));
+                    let offset = if attached {
+                        cfg.panel_overlap + self.settings.config.shell.panel.floating_offset
+                    } else {
+                        0
+                    };
+                    let margin =
+                        kaze_shell_bar::auto_hide::edge_distance(&cfg) - thickness - offset;
+                    (cfg.position, thickness as u32, margin)
+                }
+                None => (
+                    String::new(),
+                    0,
+                    -self.settings.config.shell.panel.floating_offset,
+                ),
+            };
+        (
+            position,
+            BarGeometry {
+                bar_height,
+                bar_margin_edge,
+            },
+        )
+    }
+
     pub(super) fn panel_max_body_size(&self, monitor_w: u32, monitor_h: u32) -> (f32, f32) {
-        let bar = BarGeometry {
-            bar_height: self.bar_height,
-            bar_margin_edge: self.bar_margin_edge,
-        };
-        let bar_pos = self
-            .settings
-            .config
-            .bars
-            .first()
-            .map(|b| b.position.as_str())
-            .unwrap_or("top");
+        let (position, bar) = self.popup_bar_geometry(monitor_w, monitor_h);
+        let bar_pos = position.as_str();
         let direction = match self.settings.config.shell.shadow.direction {
             kaze_config::config_types::ShadowDirection::Center => {
                 kaze_render::core::styles::ShadowDirection::Center
@@ -155,10 +201,9 @@ impl ShellGuiState {
         );
         let bleed_v = bleed.top + bleed.bottom;
         let bleed_h = bleed.left + bleed.right;
-        let strip = self.bar_height as i32 + self.bar_margin_edge + 6;
+        let strip = bar.body_top_y(&self.settings.config).max(0);
         let reserved_v = if matches!(bar_pos, "top" | "bottom") {
-            let top_y = bar.body_top_y(&self.settings.config).max(strip);
-            (top_y - bleed.top).max(0) + bleed_v + 12
+            (strip - bleed.top).max(0) + bleed_v + 12
         } else {
             24 + bleed_v
         };
@@ -1166,10 +1211,7 @@ impl ShellGuiState {
             .as_ref()
             .filter(|t| t.surface_id == "kaze-panel")
             .map(|t| t.hit_id.clone());
-        let bar = BarGeometry {
-            bar_height: self.bar_height,
-            bar_margin_edge: self.bar_margin_edge,
-        };
+        let (_, bar) = self.popup_bar_geometry(monitor_w, monitor_h);
         let panel = match active {
             PanelId::Launcher => {
                 let categories = self.launcher_categories();
@@ -1200,14 +1242,7 @@ impl ShellGuiState {
                 };
                 let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
                 let display_query = self.launcher.display_query();
-                let mut search_input = TextInput::new(&display_query);
-                let cursor_chars = (self.launcher.cursor + self.launcher.preedit.chars().count())
-                    .min(display_query.chars().count());
-                let byte_pos = display_query
-                    .char_indices()
-                    .nth(cursor_chars)
-                    .map_or(display_query.len(), |(b, _)| b);
-                search_input.set_selection(byte_pos, byte_pos);
+                let mut search_input = self.launcher.text_input.clone();
                 search_input.focus(true, now_ms);
                 let mut overview_providers: Vec<(String, String, String, String, String)> = vec![
                     (
@@ -1581,7 +1616,7 @@ impl ShellGuiState {
                     } else {
                         (None, false, false, false)
                     };
-                parity_bridge::render_clipboard_panel_parity(
+                let (panel, metrics) = parity_bridge::render_clipboard_panel_parity(
                     &self.settings.config,
                     &self.style,
                     monitor_h,
@@ -1608,7 +1643,13 @@ impl ShellGuiState {
                         interaction: extra_input,
                         ..extras::ClipboardState::default()
                     },
-                )
+                );
+                self.clipboard_metrics = metrics;
+                self.clipboard_scroll = self
+                    .clipboard_scroll
+                    .clamp(0.0, metrics.history.max_offset());
+                self.clipboard_preview_scroll = metrics.preview.offset;
+                panel
             }
             PanelId::Calendar => {
                 let year = self.calendar.year;
@@ -1818,7 +1859,9 @@ impl ShellGuiState {
                 let current_fav =
                     active_wallpaper.is_some_and(|p| self.wallpaper_favorites.contains(p));
                 let wp_display_query = self.wallpaper_panel.display_query();
-                let wp_input = TextInput::new(&wp_display_query);
+                let mut wp_input = TextInput::new(&self.wallpaper_panel.query);
+                let (begin, end) = self.wallpaper_panel.preedit_range.unwrap_or((-1, -1));
+                wp_input.set_preedit_with_range(&self.wallpaper_panel.preedit, begin, end);
                 let connectors = self.wallpaper_connectors();
                 let mut monitor_opts: Vec<&str> = vec!["ALL"];
                 monitor_opts.extend(connectors.iter().map(String::as_str));
@@ -1968,6 +2011,11 @@ impl ShellGuiState {
                     confirm_storage: self.storage_confirm,
                     search_caret,
                     focused_text_caret,
+                    focused_input: if state.search_focused {
+                        Some(&self.settings_search_input)
+                    } else {
+                        self.settings_text_input.as_ref().map(|(_, ti)| ti)
+                    },
                     now_ms: self.motion_elapsed_ms(),
                     menu_open: self.settings_menu_open,
                     menu_progress,
@@ -2705,7 +2753,7 @@ impl ShellGuiState {
         let bar_h = if toast_out.is_none() {
             self.bar_height
         } else {
-            bar_cfg.thickness.clamp(28, 72) as u32
+            kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32
         };
         let bar_margin = if toast_out.is_none() {
             self.bar_margin_edge
@@ -3066,34 +3114,13 @@ impl ShellGuiState {
         self.render_surfaces(width, height, true, None)
     }
 
-    fn shield_input_rect(&self, monitor_w: u32, monitor_h: u32) -> Option<(i32, i32, i32, i32)> {
-        if !self.bar_visible {
-            return None;
-        }
-        let strip = (self.bar_margin_edge + self.bar_height as i32).max(0);
-        let pos = self
-            .settings
-            .config
-            .bars
-            .first()
-            .map(|bar| bar.position.as_str())
-            .unwrap_or("top");
-        let w = monitor_w as i32;
-        let h = monitor_h as i32;
-        Some(match pos {
-            "bottom" => (0, 0, w, (h - strip).max(0)),
-            "left" => (strip, 0, (w - strip).max(0), h),
-            "right" => (0, 0, (w - strip).max(0), h),
-            _ => (0, strip, w, (h - strip).max(0)),
-        })
-    }
-
     pub(super) fn output_smart_auto_hide_keep(&self, output_name: Option<&str>) -> bool {
         let snapshot = self.build_bar_snapshot_for_output(output_name);
-        let overview_open = matches!(
-            self.panel_manager.active(),
-            Some(PanelId::Overview | PanelId::Switcher)
-        );
+        let overview_open = self.native_overview
+            || matches!(
+                self.panel_manager.active(),
+                Some(PanelId::Overview | PanelId::Switcher)
+            );
         kaze_shell_bar::auto_hide::wants_pinned_visible(&snapshot, overview_open, output_name)
     }
 
@@ -3137,28 +3164,22 @@ impl ShellGuiState {
             Some(out) if !is_primary => format!("kaze-wallpaper:{out}"),
             _ => "kaze-wallpaper".to_owned(),
         };
-        if is_primary && self.motion.is_wallpaper_animating() {
-            if let Some(wallpaper) = self.motion.wallpaper_transition_scene(monitor_w, monitor_h) {
-                surfaces.push((
-                    SurfaceSpec {
-                        id: wp_id,
-                        namespace: "kaze-wallpaper".to_owned(),
-                        role: LayerRole::Background,
-                        anchor: Anchor::TOP | Anchor::LEFT,
-                        width: monitor_w,
-                        height: monitor_h,
-                        exclusive_zone: -1,
-                        margins: (0, 0, 0, 0),
-                        keyboard_mode: KeyboardMode::None,
-                        input_rect: None,
-                    },
-                    wallpaper,
-                ));
-            }
-        } else if include_wallpaper || (!is_primary && self.motion.is_wallpaper_animating()) {
-            let resolved_wp = self.wallpaper_for_output(output_name).map(str::to_owned);
+        let output = output_name.unwrap_or_default();
+        let resolved_wp = self
+            .wallpaper_for_output(output_name)
+            .filter(|_| wp_cfg.enabled)
+            .map(str::to_owned);
+        if include_wallpaper {
+            let animated = self.motion.wallpaper_transition_scene(
+                output,
+                resolved_wp.as_deref(),
+                monitor_w,
+                monitor_h,
+            );
             let mut pending = false;
-            let wallpaper = if wp_cfg.enabled {
+            let wallpaper = if let Some(scene) = animated {
+                scene
+            } else if wp_cfg.enabled {
                 let (scene, wp_pending) = wallpaper_scene_status(
                     monitor_w,
                     monitor_h,
@@ -3172,28 +3193,33 @@ impl ShellGuiState {
             } else {
                 Scene::new(monitor_w, monitor_h)
             };
-            let has_existing = (is_primary && self.last_wallpaper_scene.is_some())
-                || self.drawn_wallpaper_outputs.contains(&wp_id);
+            let has_existing = self.drawn_wallpaper_outputs.contains(output);
             if pending {
                 self.wallpaper_pending = true;
             } else {
-                self.drawn_wallpaper_outputs.insert(wp_id.clone());
+                self.drawn_wallpaper_outputs.insert(output.to_owned());
             }
             if !(pending && has_existing) {
-                let final_wallpaper = if is_primary {
-                    if !pending {
-                        self.motion.begin_wallpaper_transition(
-                            resolved_wp.as_deref(),
-                            self.last_wallpaper_scene.as_ref(),
-                            &wallpaper,
-                        );
-                        self.last_wallpaper_scene = Some(wallpaper.clone());
-                    }
-                    self.motion
-                        .wallpaper_transition_scene(monitor_w, monitor_h)
-                        .unwrap_or(wallpaper)
-                } else {
+                let final_wallpaper = if pending || wallpaper.transition.is_some() {
                     wallpaper
+                } else {
+                    self.motion.begin_wallpaper_transition(
+                        output,
+                        resolved_wp.as_deref(),
+                        self.last_wallpaper_scenes.get(output),
+                        &wallpaper,
+                        &wp_cfg,
+                    );
+                    self.last_wallpaper_scenes
+                        .insert(output.to_owned(), wallpaper.clone());
+                    self.motion
+                        .wallpaper_transition_scene(
+                            output,
+                            resolved_wp.as_deref(),
+                            monitor_w,
+                            monitor_h,
+                        )
+                        .unwrap_or(wallpaper)
                 };
                 surfaces.push((
                     SurfaceSpec {
@@ -3263,20 +3289,16 @@ impl ShellGuiState {
         surfaces: &mut Vec<(SurfaceSpec, Scene)>,
     ) -> LayerRole {
         let primary_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
-        let attached_panel_open = self
-            .panel_manager
-            .active()
-            .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
+        let attached_panel_open =
+            self.bar_held(&bar_cache_key(output_name.unwrap_or("__primary__"), 0));
         let host_layer = if resolve_bar_layer(&primary_cfg.layer, attached_panel_open) == "overlay"
         {
             LayerRole::Overlay
         } else {
             LayerRole::Top
         };
-        if !self.bar_visible
-            || self.locked
-            || output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
-        {
+        if self.locked {
+            self.bar_caches.clear();
             return host_layer;
         }
         let out_key = output_name
@@ -3285,17 +3307,14 @@ impl ShellGuiState {
             .to_owned();
         let bars = self.matching_bars_for_output(output_name, monitor_w, monitor_h);
         let smart_keep = self.output_smart_auto_hide_keep(output_name);
-        let panel_or_menu_open =
-            self.panel_manager.active().is_some() || self.active_tray_menu.is_some();
-        for (bar_idx, mut bar_cfg) in bars {
-            if only_bar.is_some_and(|index| index != bar_idx) || (!bar_cfg.enabled && bar_idx > 0) {
+        for (bar_idx, bar_cfg) in bars {
+            if only_bar.is_some_and(|index| index != bar_idx) {
                 continue;
             }
-            if is_primary && bar_idx == 0 {
-                bar_cfg.background_opacity = self.bar_bg_opacity;
-            }
+            let cache_key = bar_cache_key(&out_key, bar_idx);
+            let attached_panel_open = self.bar_held(&cache_key);
             let bar_position = bar_cfg.position.clone();
-            let reserve = bar_cfg.reserve_space;
+
             let bar_layer = if resolve_bar_layer(&bar_cfg.layer, attached_panel_open) == "overlay" {
                 LayerRole::Overlay
             } else {
@@ -3303,9 +3322,14 @@ impl ShellGuiState {
             };
             let auto_hide = bar_cfg.auto_hide || bar_cfg.smart_auto_hide;
             let bar_smart_keep = bar_cfg.smart_auto_hide && smart_keep;
-            let bar_panel_open = panel_or_menu_open || self.bar_peek_forced;
+            let bar_panel_open = attached_panel_open;
             let now_ms = self.motion_elapsed_ms();
-            let ctrl = self.bar_auto_hide_by_output.get(&out_key);
+            if auto_hide {
+                self.bar_auto_hide_by_output
+                    .entry(cache_key.clone())
+                    .or_insert_with(|| AutoHideController::new(bar_smart_keep || bar_panel_open));
+            }
+            let ctrl = self.bar_auto_hide_by_output.get(&cache_key);
             let target_visible = ctrl.map_or(!auto_hide || bar_smart_keep || bar_panel_open, |c| {
                 c.is_visible_at(now_ms, auto_hide, bar_smart_keep, bar_panel_open)
             });
@@ -3318,37 +3342,23 @@ impl ShellGuiState {
                 auto_hide && ctrl.is_some_and(|c| c.is_slide_animating(target_visible));
             let bar_hidden =
                 auto_hide && !target_visible && slide_progress <= 0.001 && !slide_animating;
-            let (thickness, margin_edge, margin_ends) = if is_primary && bar_idx == 0 {
-                (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
-            } else {
-                let extent = if matches!(bar_position.as_str(), "left" | "right") {
-                    monitor_h as i32
-                } else {
-                    monitor_w as i32
-                };
-                (
-                    bar_cfg.thickness.clamp(28, 72) as u32,
-                    bar_cfg.margin_edge.max(0),
-                    bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
-                )
-            };
-            let full_w = if is_primary && bar_idx == 0 {
-                self.bar_surface_width(monitor_w)
-            } else {
-                monitor_w
-                    .saturating_sub((margin_ends.max(0) as u32).saturating_mul(2))
-                    .max(320)
-            };
-            let full_h = monitor_h
-                .saturating_sub((margin_ends.max(0) as u32).saturating_mul(2))
-                .max(320);
+            let vertical = matches!(bar_position.as_str(), "left" | "right");
+            let thickness = kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32;
+            let margin_edge = bar_cfg.margin_edge.max(0);
+            let extent = if vertical { monitor_h } else { monitor_w };
+            let margin_ends = bar_cfg
+                .margin_ends
+                .resolve(extent as i32)
+                .clamp(0, (extent.saturating_sub(1) / 2) as i32);
+            let full_w = monitor_w.saturating_sub(2 * margin_ends as u32).max(1);
+            let full_h = monitor_h.saturating_sub(2 * margin_ends as u32).max(1);
             let slide_offset = if auto_hide && !bar_hidden {
                 ((1.0 - slide_progress) * (thickness as f32 + margin_edge as f32)).round() as i32
             } else {
                 0
             };
             let active_edge_margin = margin_edge - slide_offset;
-            let (anchor, bar_w, bar_h, margins, base_zone) = match bar_position.as_str() {
+            let (anchor, bar_w, bar_h, margins) = match bar_position.as_str() {
                 "bottom" => (
                     Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
                     full_w,
@@ -3358,7 +3368,6 @@ impl ShellGuiState {
                     } else {
                         (0, margin_ends, active_edge_margin, margin_ends)
                     },
-                    thickness as i32 + margin_edge,
                 ),
                 "left" => (
                     Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
@@ -3369,7 +3378,6 @@ impl ShellGuiState {
                     } else {
                         (margin_ends, 0, margin_ends, active_edge_margin)
                     },
-                    thickness as i32 + margin_edge,
                 ),
                 "right" => (
                     Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
@@ -3380,7 +3388,6 @@ impl ShellGuiState {
                     } else {
                         (margin_ends, active_edge_margin, margin_ends, 0)
                     },
-                    thickness as i32 + margin_edge,
                 ),
                 _ => (
                     Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
@@ -3391,16 +3398,13 @@ impl ShellGuiState {
                     } else {
                         (active_edge_margin, margin_ends, 0, margin_ends)
                     },
-                    thickness as i32 + margin_edge,
                 ),
             };
-            let exclusive_zone =
-                if (reserve && !auto_hide) || (bar_cfg.auto_hide_reserve_space && auto_hide) {
-                    base_zone
-                } else {
-                    0
-                };
-            let cache_key = bar_cache_key(&out_key, bar_idx);
+            let exclusive_zone = kaze_shell_bar::auto_hide::exclusive_zone(
+                &bar_cfg,
+                !bar_hidden,
+                if bar_hidden { 0 } else { active_edge_margin },
+            );
             let hover_pos = self.bar_hover_by_output.get(&cache_key).copied();
             let scene = if bar_hidden {
                 self.bar_caches.remove(&cache_key);
@@ -3455,10 +3459,7 @@ impl ShellGuiState {
         let mut bar_left = 0_u32;
         let mut bar_opacity = None;
         let sc = &self.settings.config.shell.screen_corners;
-        if sc.follow_bar_edge
-            && self.bar_visible
-            && !output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
-        {
+        if sc.follow_bar_edge {
             let bar_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
             let extent = if matches!(bar_cfg.position.as_str(), "left" | "right") {
                 monitor_h as i32
@@ -3469,7 +3470,7 @@ impl ShellGuiState {
                 (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
             } else {
                 (
-                    bar_cfg.thickness.clamp(28, 72) as u32,
+                    kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32,
                     bar_cfg.margin_edge.max(0),
                     bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
                 )
@@ -4062,7 +4063,44 @@ impl ShellGuiState {
             true,
             &mut surfaces,
         );
+        if self.overview_capture_enabled() {
+            surfaces.push((
+                SurfaceSpec {
+                    id: "kaze-overview-capture".into(),
+                    namespace: "kaze-overview-capture".into(),
+                    role: LayerRole::OverlayPassthrough,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: 1,
+                    height: 1,
+                    margins: (0, 0, 0, 0),
+                    exclusive_zone: -1,
+                    keyboard_mode: KeyboardMode::Exclusive,
+                    input_rect: None,
+                },
+                Scene::new(1, 1),
+            ));
+        }
         self.primary_bar_output.clone_from(&primary_out);
+        let origin = self.popup_origin_bar(self.panel_bar.as_ref(), monitor_w, monitor_h);
+        if self
+            .panel_manager
+            .active()
+            .is_some_and(|id| self.panel_attaches_to_bar(id))
+        {
+            self.panel_bar = origin.as_ref().map(|(idx, _)| {
+                (
+                    primary_out.as_deref().unwrap_or("__primary__").to_owned(),
+                    *idx,
+                )
+            });
+        }
+        let primary_bar =
+            origin
+                .map(|(_, cfg)| cfg)
+                .unwrap_or_else(|| kaze_config::config_types::BarConfig {
+                    enabled: false,
+                    ..Default::default()
+                });
         let host_bar_layer = self.append_bars_for_output(
             primary_out.as_deref(),
             monitor_w,
@@ -4124,8 +4162,6 @@ impl ShellGuiState {
 
         let panel_anchor_x = self.panel_manager.context().anchor_x;
         let panel_anchor_y = self.panel_manager.context().anchor_y;
-        let primary_bar =
-            self.primary_bar_config_for_output(primary_out.as_deref(), monitor_w, monitor_h);
         let bar_edge = primary_bar.position.as_str();
         let panel_palette = Palette::from_theme_style(&self.style);
         let outline = panel_palette.color(kaze_ui::ColorRole::OutlineVariant);
@@ -4209,7 +4245,7 @@ impl ShellGuiState {
                             exclusive_zone: -1,
                             margins: (0, 0, 0, 0),
                             keyboard_mode: fallback_shield_kb,
-                            input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                            input_rect: None,
                         },
                         Scene::new(monitor_w, monitor_h),
                     ));
@@ -4226,20 +4262,12 @@ impl ShellGuiState {
                         self.render_fallback_panel(&active, monitor_w)
                     };
                 self.last_panel_hits = panel.hits;
+                let panel_cfg = &self.settings.config.shell.panel;
+                let attached = primary_bar.enabled && self.panel_attaches_to_bar(&active);
                 let (panel_anchor, panel_margins) = if !is_settings_toplevel {
                     let has_bar_anchor = self.panel_manager.context().anchor_x.is_some()
                         || self.panel_manager.context().anchor_y.is_some();
-                    let is_dropdown = matches!(
-                        active,
-                        PanelId::ControlCenter | PanelId::Calendar | PanelId::Notifications
-                    ) || matches!(
-                        &active,
-                        PanelId::Custom(name)
-                            if matches!(name.as_str(), "wallpaper" | "session" | "color-picker")
-                                || (has_bar_anchor
-                                    && matches!(name.as_str(), "vm" | "theme-hub" | "keybinds"))
-                    );
-                    let panel_cfg = &self.settings.config.shell.panel;
+                    let is_dropdown = attached;
                     let (screen_pos, open_near_click) = match &active {
                         PanelId::Launcher => (
                             panel_cfg.launcher_position.as_str(),
@@ -4265,13 +4293,23 @@ impl ShellGuiState {
                         PanelId::Custom(name) if name == "polkit" => {
                             (panel_cfg.polkit_position.as_str(), false)
                         }
-                        _ => ("auto", false),
+                        _ => ("auto", has_bar_anchor),
                     };
                     let bar_pos = primary_bar.position.as_str();
-                    let strip = if primary_out.is_none() {
-                        self.bar_height as i32 + self.bar_margin_edge + 6
+                    let strip = if !primary_bar.enabled {
+                        0
                     } else {
-                        primary_bar.thickness.clamp(28, 72) + primary_bar.margin_edge.max(0) + 6
+                        kaze_shell_bar::auto_hide::edge_distance(&primary_bar)
+                            + if attached {
+                                -primary_bar.panel_overlap
+                            } else {
+                                panel_cfg.floating_offset
+                            }
+                    };
+                    let screen_pos = if self.dmenu_active && has_bar_anchor {
+                        "auto"
+                    } else {
+                        screen_pos
                     };
                     let anchor_x = self.panel_manager.context().anchor_x;
                     let anchor_y = self.panel_manager.context().anchor_y;
@@ -4326,6 +4364,25 @@ impl ShellGuiState {
                     },
                     role: if is_settings_toplevel {
                         LayerRole::Toplevel
+                    } else if is_instant_overlay
+                        || matches!(active, PanelId::Overview | PanelId::Switcher)
+                    {
+                        LayerRole::Overlay
+                    } else if attached {
+                        configured_layer(if primary_bar.layer == "auto" {
+                            "overlay"
+                        } else {
+                            &primary_bar.layer
+                        })
+                    } else if matches!(
+                        active,
+                        PanelId::Launcher
+                            | PanelId::Clipboard
+                            | PanelId::ControlCenter
+                            | PanelId::Notifications
+                    ) || matches!(&active,PanelId::Custom(name) if matches!(name.as_str(),"wallpaper"|"session"|"polkit"))
+                    {
+                        configured_layer(&panel_cfg.floating_layer)
                     } else {
                         LayerRole::Overlay
                     },
@@ -4374,7 +4431,7 @@ impl ShellGuiState {
                                 exclusive_zone: -1,
                                 margins: (0, 0, 0, 0),
                                 keyboard_mode: fallback_shield_kb,
-                                input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                                input_rect: None,
                             },
                             Scene::new(monitor_w, monitor_h),
                         ));
@@ -4401,6 +4458,7 @@ impl ShellGuiState {
             }
         }
 
+        let tray_origin = self.popup_origin_bar(self.tray_bar.as_ref(), monitor_w, monitor_h);
         let tray_sync_edge = if self.active_tray_menu.as_ref().is_some_and(|m| m.from_dock) {
             match self.settings.config.dock.position {
                 kaze_config::config_types::DockEdge::Top => "top",
@@ -4409,12 +4467,9 @@ impl ShellGuiState {
                 kaze_config::config_types::DockEdge::Bottom => "bottom",
             }
         } else {
-            match self
-                .settings
-                .config
-                .bars
-                .first()
-                .map(|bar| bar.position.as_str())
+            match tray_origin
+                .as_ref()
+                .map(|(_, bar)| bar.position.as_str())
                 .unwrap_or("top")
             {
                 "bottom" => "bottom",
@@ -4458,14 +4513,11 @@ impl ShellGuiState {
                     root_scroll,
                 );
                 let mut scene = menu.scene(&self.style);
-                let bar_pos = self
-                    .settings
-                    .config
-                    .bars
-                    .first()
-                    .map(|bar| bar.position.as_str())
-                    .unwrap_or("top");
-                let strip = self.bar_margin_edge + self.bar_height as i32 + 6;
+                let bar_pos = tray_sync_edge;
+                let strip = tray_origin.as_ref().map_or(0, |(_, bar)| {
+                    kaze_shell_bar::auto_hide::edge_distance(bar)
+                        + self.settings.config.shell.panel.floating_offset
+                });
                 let max_x = (monitor_w as i32 - menu.size.0 as i32 - 8).max(8);
                 let max_y = (monitor_h as i32 - menu.size.1 as i32 - 8).max(8);
                 let (left, top) = if active_menu.from_dock {
@@ -4519,7 +4571,7 @@ impl ShellGuiState {
                             exclusive_zone: -1,
                             margins: (0, 0, 0, 0),
                             keyboard_mode: fallback_shield_kb,
-                            input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                            input_rect: None,
                         },
                         Scene::new(monitor_w, monitor_h),
                     ));
@@ -4820,7 +4872,7 @@ impl ShellGuiState {
         {
             let bar_cfg =
                 self.primary_bar_config_for_output(Some(output_name), monitor_w, monitor_h);
-            let bar_h = bar_cfg.thickness.clamp(28, 72) as u32;
+            let bar_h = kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32;
             let bar_margin = bar_cfg.margin_edge.max(0);
             self.render_toasts_for(
                 Some(output_name),
@@ -4895,7 +4947,7 @@ impl ShellGuiState {
                     exclusive_zone: -1,
                     margins: (0, 0, 0, 0),
                     keyboard_mode: fallback_shield_kb,
-                    input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                    input_rect: None,
                 },
                 Scene::new(monitor_w, monitor_h),
             ));
@@ -4912,11 +4964,20 @@ impl ShellGuiState {
                     exclusive_zone: -1,
                     margins: (0, 0, 0, 0),
                     keyboard_mode: fallback_shield_kb,
-                    input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                    input_rect: None,
                 },
                 Scene::new(monitor_w, monitor_h),
             ));
         }
         surfaces
+    }
+}
+
+fn configured_layer(token: &str) -> LayerRole {
+    match token {
+        "top" => LayerRole::Top,
+        "bottom" => LayerRole::Bottom,
+        "background" => LayerRole::Background,
+        _ => LayerRole::Overlay,
     }
 }

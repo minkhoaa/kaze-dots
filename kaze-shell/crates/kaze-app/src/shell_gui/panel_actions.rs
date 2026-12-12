@@ -77,20 +77,12 @@ impl ShellGuiState {
                 }
             }
             PanelId::Clipboard => {
-                if track_rect.x >= 290.0 {
-                    Some((
-                        track_rect,
-                        track_rect.height + 4000.0,
-                        self.clipboard_preview_scroll,
-                    ))
-                } else {
-                    let max_scroll = self.clipboard_indices().len().saturating_sub(6) as f32 * 52.0;
-                    Some((
-                        track_rect,
-                        track_rect.height + max_scroll,
-                        self.clipboard_scroll,
-                    ))
-                }
+                let pane = match base_id {
+                    "preview-scrollbar" => self.clipboard_metrics.preview,
+                    "history-scrollbar" => self.clipboard_metrics.history,
+                    _ => return None,
+                };
+                Some((pane.viewport, pane.extent, pane.offset))
             }
             PanelId::Calendar => Some((
                 track_rect,
@@ -132,7 +124,7 @@ impl ShellGuiState {
     pub(super) fn apply_scrollbar_offset(
         &mut self,
         base_id: &str,
-        viewport_x: f32,
+        _viewport_x: f32,
         next_offset: f32,
     ) -> bool {
         let next = next_offset.max(0.0);
@@ -196,24 +188,23 @@ impl ShellGuiState {
                 }
             }
             Some(PanelId::Clipboard) => {
-                if viewport_x >= 290.0 {
-                    let clamped = next.clamp(0.0, 4000.0);
-                    let changed = (clamped - self.clipboard_preview_scroll).abs() > 0.05;
-                    self.clipboard_preview_scroll = clamped;
-                    if changed {
-                        self.mark_panel_dirty();
+                let (pane, offset) = match base_id {
+                    "preview-scrollbar" => (
+                        self.clipboard_metrics.preview,
+                        &mut self.clipboard_preview_scroll,
+                    ),
+                    "history-scrollbar" => {
+                        (self.clipboard_metrics.history, &mut self.clipboard_scroll)
                     }
-                    changed
-                } else {
-                    let max_scroll = self.clipboard_indices().len().saturating_sub(6) as f32 * 52.0;
-                    let clamped = next.clamp(0.0, max_scroll);
-                    let changed = (clamped - self.clipboard_scroll).abs() > 0.05;
-                    self.clipboard_scroll = clamped;
-                    if changed {
-                        self.mark_panel_dirty();
-                    }
-                    changed
+                    _ => return false,
+                };
+                let clamped = next.min(pane.max_offset());
+                let changed = (*offset - clamped).abs() > 0.05;
+                *offset = clamped;
+                if changed {
+                    self.mark_panel_dirty();
                 }
+                changed
             }
             Some(PanelId::Calendar) => {
                 let clamped = next.clamp(0.0, 1200.0);
@@ -277,7 +268,11 @@ impl ShellGuiState {
         else {
             return false;
         };
-        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let scale = if self.panel_manager.active() == Some(&PanelId::Clipboard) {
+            self.clipboard_metrics.scale
+        } else {
+            self.settings.config.accessibility.ui_scale.max(1.0)
+        };
         let reduced_motion = !self.settings.config.shell.animation.enabled;
         let mut sb = OverlayScrollbar::default();
         sb.set_hovered(true, true);
@@ -1874,6 +1869,39 @@ impl ShellGuiState {
         }
         let now_ms = self.motion_elapsed_ms();
         match event {
+            InputEvent::TextInput(TextEvent::PreeditRange {
+                text,
+                cursor_begin,
+                cursor_end,
+            }) => {
+                self.clipboard_preedit.clone_from(text);
+                self.clipboard_editor.preedit.clone_from(text);
+                self.clipboard_editor.search_input.set_preedit_with_range(
+                    text,
+                    *cursor_begin,
+                    *cursor_end,
+                );
+                self.mark_panel_dirty();
+            }
+            InputEvent::KeyPress { .. }
+                if self.settings.config.shell.readline_shortcuts && line_edit_event(event) =>
+            {
+                let input = &mut self.clipboard_editor.search_input;
+                if let Some(result) = drive_text_input(
+                    input,
+                    event,
+                    now_ms,
+                    self.settings.config.shell.readline_shortcuts,
+                ) {
+                    self.clipboard_query = input.value().to_owned();
+                    self.clipboard_cursor = input.cursor();
+                    if result.changed {
+                        self.clipboard_scroll = 0.0;
+                        self.clipboard_preview_scroll = 0.0;
+                    }
+                    self.mark_panel_dirty();
+                }
+            }
             InputEvent::TextInput(TextEvent::Preedit(text)) => {
                 self.clipboard_preedit = text.clone();
                 self.clipboard_editor.preedit = text.clone();
@@ -2148,16 +2176,15 @@ impl ShellGuiState {
                 }
             }
             InputEvent::Scroll { position, dy, .. } => {
-                let delta = Self::scroll_step_px(*dy, scroll_meta, 48.0);
-                if position.x >= 290.0 {
-                    self.clipboard_preview_scroll =
-                        (self.clipboard_preview_scroll + delta).clamp(0.0, 4000.0);
-                } else {
-                    let count = self.clipboard_indices().len();
-                    let max_scroll = count.saturating_sub(6) as f32 * 52.0;
-                    let list_delta = Self::scroll_step_px(*dy, scroll_meta, 52.0);
+                let metrics = self.clipboard_metrics;
+                if metrics.preview.viewport.contains(*position) {
+                    let delta = Self::scroll_step_px(*dy, scroll_meta, 48.0 * metrics.scale);
+                    self.clipboard_preview_scroll = (self.clipboard_preview_scroll + delta)
+                        .clamp(0.0, metrics.preview.max_offset());
+                } else if metrics.history.viewport.contains(*position) {
+                    let delta = Self::scroll_step_px(*dy, scroll_meta, metrics.stride);
                     self.clipboard_scroll =
-                        (self.clipboard_scroll + list_delta).clamp(0.0, max_scroll);
+                        (self.clipboard_scroll + delta).clamp(0.0, metrics.history.max_offset());
                 }
                 self.mark_panel_dirty();
             }
@@ -2190,15 +2217,35 @@ impl ShellGuiState {
                             self.mark_panel_dirty();
                         }
                     }
-                    "ArrowDown" | "Down" | "ArrowUp" | "Up" => {
-                        let position = if matches!(key.as_str(), "ArrowDown" | "Down") {
-                            (position + 1).min(indices.len().saturating_sub(1))
+                    "PageUp" | "Page_Up" | "PageDown" | "Page_Down" if modifiers.shift => {
+                        let pane = self.clipboard_metrics.preview;
+                        let sign = if key.ends_with("Up") { -1.0 } else { 1.0 };
+                        self.clipboard_preview_scroll = (self.clipboard_preview_scroll
+                            + sign * pane.viewport.height)
+                            .clamp(0.0, pane.max_offset());
+                    }
+                    "ArrowDown" | "Down" | "ArrowUp" | "Up" | "PageUp" | "Page_Up" | "PageDown"
+                    | "Page_Down" => {
+                        let step = if key.starts_with("Page") {
+                            (self.clipboard_metrics.history.viewport.height
+                                / self.clipboard_metrics.stride.max(1.0))
+                            .floor()
+                            .max(1.0) as usize
                         } else {
-                            position.saturating_sub(1)
+                            1
+                        };
+                        let position = if key.ends_with("Down") {
+                            position
+                                .saturating_add(step)
+                                .min(indices.len().saturating_sub(1))
+                        } else {
+                            position.saturating_sub(step)
                         };
                         self.clipboard.selected = *indices.get(position)?;
                         self.clipboard_confirm_delete = None;
-                        self.clipboard_scroll = position.saturating_sub(5) as f32 * 52.0;
+                        self.clipboard_scroll = self
+                            .clipboard_metrics
+                            .reveal_row(position, self.clipboard_scroll);
                         self.clipboard_preview_scroll = 0.0;
                     }
                     "Tab" | "ISO_Left_Tab" => {
@@ -2988,6 +3035,57 @@ impl ShellGuiState {
         self.pending_settings_clears.extend(paths);
     }
 
+    fn settings_keyboard_focus(&mut self, reverse: Option<bool>) -> bool {
+        let targets = self.with_settings_layout(parity_session::settings_focus_targets);
+        let count = targets.len();
+        if count == 0 {
+            return false;
+        }
+        let current = targets
+            .iter()
+            .position(|(hit, _)| Some(hit.id.as_str()) == self.settings_focus.as_deref());
+        let index = match reverse {
+            Some(true) => (current.unwrap_or(0) + count - 1) % count,
+            Some(false) => current.map_or(0, |i| (i + 1) % count),
+            None => match current {
+                Some(i) => i,
+                None => return false,
+            },
+        };
+        let (hit, viewport) = &targets[index];
+        if let Some(view) = viewport {
+            let offset = if hit.id.starts_with("tab:") {
+                &mut self.settings_sidebar_scroll
+            } else {
+                &mut self.settings_scroll
+            };
+            let top = (hit.rect.y - view.y).max(0.0);
+            *offset = offset.clamp((top + hit.rect.height - view.height).max(0.0).min(top), top);
+        }
+        if reverse.is_none() {
+            if hit.id == "close" {
+                self.close_active_panel_with_cleanup();
+                return true;
+            }
+            return self.parity_settings_press(
+                hit.clone(),
+                Point {
+                    x: hit.rect.x + hit.rect.width * 0.5,
+                    y: hit.rect.y + hit.rect.height * 0.5,
+                },
+            );
+        }
+        self.settings_text_input = None;
+        self.settings_focus = Some(hit.id.clone());
+        let text = hit_index(&hit.id, "setting:")
+            .and_then(|index| parity_session::setting_resolved_path(index, &self.settings.config))
+            .is_some_and(|path| parity_session::setting_is_text(&path));
+        if hit.id == "search" || text {
+            self.parity_settings_press(hit.clone(), Point::default());
+        }
+        true
+    }
+
     pub(super) fn parity_settings_input(
         &mut self,
         event: &InputEvent,
@@ -3045,11 +3143,38 @@ impl ShellGuiState {
                 }
             }
             InputEvent::KeyPress { key, modifiers }
-                if modifiers.control && matches!(key.as_str(), "f" | "F") =>
+                if modifiers.control
+                    && matches!(key.as_str(), "f" | "F")
+                    && !(self.settings.config.shell.readline_shortcuts
+                        && (self.settings_focus.as_deref() == Some("search")
+                            || self.settings_text_input.is_some())) =>
             {
+                self.settings_text_input = None;
                 self.settings_focus = Some("search".to_owned());
                 self.settings_search_input = TextInput::new(self.settings.query());
                 self.settings_search_input.focus(true, now_ms);
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.super_key
+                    && matches!(key.as_str(), "Tab" | "ISO_Left_Tab") =>
+            {
+                return self
+                    .settings_keyboard_focus(Some(modifiers.shift || key == "ISO_Left_Tab"));
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.super_key
+                    && matches!(
+                        key.as_str(),
+                        "Return" | "Enter" | "KP_Enter" | "Space" | "space" | " "
+                    )
+                    && self.settings_text_input.is_none()
+                    && self.settings_focus.as_deref() != Some("search") =>
+            {
+                return self.settings_keyboard_focus(None);
             }
             InputEvent::KeyPress { key, modifiers }
                 if modifiers.control
@@ -3083,18 +3208,6 @@ impl ShellGuiState {
                     && matches!(key.as_str(), "o" | "O") =>
             {
                 self.settings_overridden_only = !self.settings_overridden_only;
-                self.settings_scroll = 0.0;
-            }
-            InputEvent::KeyPress { key, modifiers }
-                if modifiers.control
-                    && !modifiers.alt
-                    && matches!(key.as_str(), "u" | "U")
-                    && self.settings_focus.as_deref() == Some("search") =>
-            {
-                self.settings_search_input = TextInput::new("");
-                self.settings_search_input.focus(true, now_ms);
-                self.settings_preedit.clear();
-                self.settings.set_query("");
                 self.settings_scroll = 0.0;
             }
             InputEvent::KeyPress { key, modifiers }
@@ -3144,7 +3257,12 @@ impl ShellGuiState {
                         f.starts_with("setting:") || f.starts_with("widget-setting:")
                     });
                     if focused_match {
-                        if let Some(result) = drive_text_input(ti, event, now_ms) {
+                        if let Some(result) = drive_text_input(
+                            ti,
+                            event,
+                            now_ms,
+                            self.settings.config.shell.readline_shortcuts,
+                        ) {
                             let update = result
                                 .changed
                                 .then(|| (path.clone(), ti.value().to_owned()));
@@ -3174,8 +3292,13 @@ impl ShellGuiState {
                             ti.focus(true, now_ms);
                             let end = ti.value().len();
                             ti.set_selection(end, end);
-                            let result =
-                                drive_text_input(&mut ti, event, now_ms).unwrap_or_default();
+                            let result = drive_text_input(
+                                &mut ti,
+                                event,
+                                now_ms,
+                                self.settings.config.shell.readline_shortcuts,
+                            )
+                            .unwrap_or_default();
                             if self.dispatch_text_edit(result) {
                                 self.settings
                                     .set(&path, serde_json::Value::String(ti.value().to_owned()));
@@ -3204,9 +3327,12 @@ impl ShellGuiState {
                         self.settings_search_input
                             .set_selection(search_end, search_end);
                     }
-                    if let Some(result) =
-                        drive_text_input(&mut self.settings_search_input, event, now_ms)
-                    {
+                    if let Some(result) = drive_text_input(
+                        &mut self.settings_search_input,
+                        event,
+                        now_ms,
+                        self.settings.config.shell.readline_shortcuts,
+                    ) {
                         if self.dispatch_text_edit(result) {
                             self.settings_preedit.clear();
                             self.settings.set_query(self.settings_search_input.value());

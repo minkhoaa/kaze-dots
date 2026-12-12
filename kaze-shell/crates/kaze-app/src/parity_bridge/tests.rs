@@ -75,7 +75,7 @@ fn oracle_surface_geometry() {
         (691, 40, 538, 550),
     );
     assert_oracle_position(
-        render_clipboard_panel_parity(&config, &style, 1080, &ClipboardState::default()),
+        render_clipboard_panel_parity(&config, &style, 1080, &ClipboardState::default()).0,
         (586, 246, 748, 590),
     );
     assert_oracle_position(
@@ -348,4 +348,71 @@ fn caelestia_config_activates_m3_on_session_parity_bridge_adapters() {
                 if r.width >= 350.0 && style.radii.tl == 0.0 && style.border_width >= 1.0
         )
     }));
+}
+
+#[test]
+fn wave2b_floating_position_and_attached_anchor_precedence() {
+    let place = |pos, near, attached| {
+        resolve_panel_anchor_and_margins(
+            (220, 120),
+            Some((10, 10, 200, 100)),
+            Anchor::TOP,
+            (0, 0, 0, 0),
+            (1000, 800),
+            "bottom",
+            65,
+            (0, 0, 0, 0),
+            (Some(300.), Some(790.)),
+            pos,
+            near,
+            attached,
+        )
+    };
+    assert_eq!(
+        place("center", true, false),
+        (Anchor::empty(), (0, 0, 0, 0))
+    );
+    assert_eq!(
+        place("top_right", true, false).0,
+        Anchor::TOP | Anchor::RIGHT
+    );
+    assert_eq!(place("bottom_right", true, true).1, (0, 0, 55, 190));
+    assert_eq!(place("bottom_right", false, true).1, (0, 0, 55, 780));
+    assert_eq!(place("top_left", false, true).0, Anchor::BOTTOM);
+}
+
+#[test]
+fn wave2b_launcher_icon_tint_follows_setting_and_palette() {
+    let mut config = oracle_config();
+    let palette = Palette::dark_default();
+    config.shell.launcher.colorize_icons = false;
+    assert!(resolve_launcher_app_icon_colorization(&config, &palette).is_none());
+    config.shell.launcher.colorize_icons = true;
+    for (spec, expected) in [
+        (
+            None,
+            ControlPalette(&palette).color(kaze_ui::ColorRole::Primary),
+        ),
+        (
+            Some(ColorSpec::Role(CfgColorRole::Tertiary)),
+            ControlPalette(&palette).color(kaze_ui::ColorRole::Tertiary),
+        ),
+        (
+            Some("#ff0000".parse().expect("red")),
+            ColorF {
+                r: 1.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+        ),
+    ] {
+        config.shell.app_icon_color = spec;
+        let tint = resolve_launcher_app_icon_colorization(&config, &palette).expect("tint");
+        assert_eq!(tint.tint, expected);
+        let mut style = kaze_render::core::styles::ImageStyle::default();
+        tint.apply(&mut style);
+        assert!(style.monochrome_tint && style.saturation == 0.);
+        assert_eq!(style.tint, expected);
+    }
 }
