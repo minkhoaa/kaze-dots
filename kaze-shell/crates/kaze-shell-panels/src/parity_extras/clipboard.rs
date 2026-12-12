@@ -104,6 +104,7 @@ pub struct ClipboardState<'a> {
     pub selected_url: bool,
     pub selected_path: bool,
     pub selected_multiline: bool,
+    pub has_image_action: bool,
     pub interaction: Interaction<'a>,
 }
 
@@ -583,7 +584,7 @@ pub fn render_clipboard_measured(
                 action_x += toolbar + gap;
             }
             if let (Some(i), Some(entry)) = (selected, entry) {
-                for (action, glyph, variant) in [
+                let mut actions: Vec<(&str, &str, ButtonVariant)> = vec![
                     ("delete", "trash", ButtonVariant::Danger),
                     (
                         "pin",
@@ -594,8 +595,12 @@ pub fn render_clipboard_measured(
                             ButtonVariant::Tonal
                         },
                     ),
-                    ("copy", "copy", ButtonVariant::Tonal),
-                ] {
+                ];
+                if state.has_image_action && entry.image_mime() {
+                    actions.push(("image-action", "photo", ButtonVariant::Tonal));
+                }
+                actions.push(("copy", "copy", ButtonVariant::Tonal));
+                for (action, glyph, variant) in actions {
                     action_x -= toolbar + gap;
                     draw.icon(
                         canvas,

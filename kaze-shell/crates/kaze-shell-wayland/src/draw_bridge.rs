@@ -158,6 +158,32 @@ pub fn ui_draw_list_to_scene(draw_list: &DrawList, width: u32, height: u32) -> S
                     });
                 }
             }
+            DrawCommand::TintedImage {
+                rect: bounds,
+                source,
+                tint,
+            } => {
+                let w = nonneg_finite(bounds.width).round().clamp(1.0, 4096.0) as u32;
+                let h = nonneg_finite(bounds.height).round().clamp(1.0, 4096.0) as u32;
+                if let Some(texture) = kaze_render::load_icon_texture(source, w, h) {
+                    let c = color(*tint);
+                    let mut pixels = (*texture.pixels).clone();
+                    for px in pixels.as_chunks_mut::<4>().0 {
+                        px[0] = c.r;
+                        px[1] = c.g;
+                        px[2] = c.b;
+                        px[3] = ((u16::from(px[3]) * u16::from(c.a) + 127) / 255) as u8;
+                    }
+                    if let Some(tinted) =
+                        kaze_render::core::Texture::new(texture.width, texture.height, pixels)
+                    {
+                        scene.push(RenderCommand::Image {
+                            rect: rect(*bounds),
+                            texture: tinted,
+                        });
+                    }
+                }
+            }
         }
     }
     scene

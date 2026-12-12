@@ -712,6 +712,7 @@ pub struct ShellMotion {
     hover_h: SpringAnimation,
     hover_alpha: SpringAnimation,
     bar_press: SpringAnimation,
+    bar_accordion: SpringAnimation,
 
     dock_hover_active: bool,
     dock_hover_strength: SpringAnimation,
@@ -880,6 +881,7 @@ impl ShellMotion {
             hover_h: px_spring(0.0, glide_k, glide_c),
             hover_alpha: SpringAnimation::new(0.0, hover_alpha_k, hover_alpha_c),
             bar_press: SpringAnimation::new(0.0, press_k, press_c),
+            bar_accordion: SpringAnimation::new(0.0, crit_k, crit_c),
             dock_hover_active: false,
             dock_hover_strength: SpringAnimation::new(0.0, hover_alpha_k, hover_alpha_c),
             dock_pointer_main: px_spring(0.0, glide_k, glide_c),
@@ -1100,6 +1102,7 @@ impl ShellMotion {
         self.hover_w.set_params(glide_k, glide_c);
         self.hover_h.set_params(glide_k, glide_c);
         self.bar_press.set_params(press_k, press_c);
+        self.bar_accordion.set_params(crit_k, crit_c);
         self.dock_pointer_main.set_params(glide_k, glide_c);
         self.osd_level.set_params(glide_k, glide_c);
         self.launcher_sel.set_params(glide_k, glide_c);
@@ -1186,6 +1189,7 @@ impl ShellMotion {
         self.hover_alpha
             .snap(if self.hover_active { 1.0 } else { 0.0 });
         self.bar_press.snap(0.0);
+        self.bar_accordion.snap(self.bar_accordion.target());
         self.dock_hover_strength
             .snap(if self.dock_hover_active { 1.0 } else { 0.0 });
         self.dock_pointer_main.snap(self.dock_pointer_main.target());
@@ -1431,6 +1435,18 @@ impl ShellMotion {
         }
     }
 
+    pub fn notify_bar_accordion(&mut self, expanded: bool) {
+        let target = if expanded { 1.0 } else { 0.0 };
+        if !self.is_active_mode() {
+            self.bar_accordion.snap(target);
+            return;
+        }
+        if (self.bar_accordion.target() - target).abs() > 0.01 {
+            self.bar_accordion.set_target(target);
+            self.last_tick = Instant::now();
+        }
+    }
+
     pub fn bar_motion(&self) -> BarMotion {
         if !self.is_active_mode() {
             return BarMotion::default();
@@ -1460,6 +1476,10 @@ impl ShellMotion {
             hover_stretch_x: stretch_x,
             hover_stretch_y: stretch_y,
             hover_scale,
+            accordion_progress: Some(self.bar_accordion.value().clamp(0.0, 1.0)),
+            shadow: None,
+            bar_outer: None,
+            shadow_exclusion: None,
         }
     }
 
@@ -3314,7 +3334,8 @@ impl ShellMotion {
                 || !self.hover_w.is_idle()
                 || !self.hover_h.is_idle()
                 || !self.hover_alpha.is_idle()
-                || !self.bar_press.is_idle())
+                || !self.bar_press.is_idle()
+                || !self.bar_accordion.is_idle())
     }
 
     pub fn has_panel_animations(&self) -> bool {
@@ -3511,6 +3532,7 @@ impl ShellMotion {
             self.hover_h.snap(self.hover_h.target());
         }
         self.bar_press.advance(dt);
+        self.bar_accordion.advance(dt);
 
         self.dock_hover_strength.advance(dt);
         self.dock_pointer_main.advance(dt);

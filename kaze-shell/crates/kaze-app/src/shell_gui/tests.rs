@@ -7262,7 +7262,9 @@ glyph = "presentation"
             .iter()
             .find(|(spec, _)| spec.id == "kaze-bar")
             .expect("caelestia bar surface");
-        assert_eq!(bar_spec.width, 48);
+        assert!(bar_spec.width >= 48);
+        assert_eq!(bar_spec.exclusive_zone, 48);
+        assert_eq!(bar_spec.input_rect, Some((0, 0, 48, mh as i32)));
         assert_eq!(bar_spec.height, mh);
         let paint = bar_scene.paint_scene.as_ref().expect("bar paint scene");
         assert!(paint.ops.len() > 10);
@@ -9375,6 +9377,269 @@ mod wave2b {
         assert!(
             s.clipboard_preview_scroll > 0. && s.clipboard_preview_scroll <= m.preview.max_offset()
         );
+        Ok(())
+    }
+}
+
+mod wave3b {
+    use super::*;
+    use kaze_config::config_types::{
+        BarConfig, ClipboardAutoPasteMode, DockMonitorOverride, PanelTransparencyMode,
+    };
+    use kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut;
+
+    #[test]
+    fn paste_shortcut_image_action_and_emoji_provider_parity() {
+        assert_eq!(
+            resolve_virtual_paste_shortcut(ClipboardAutoPasteMode::Auto, true),
+            Some(VirtualPasteShortcut::CtrlV)
+        );
+        assert_eq!(
+            resolve_virtual_paste_shortcut(ClipboardAutoPasteMode::Auto, false),
+            Some(VirtualPasteShortcut::CtrlShiftV)
+        );
+        assert_eq!(
+            crate::live_features::build_clipboard_image_action_command(
+                "satty -f {path}",
+                Path::new("/tmp/a b.png"),
+            ),
+            "satty -f '/tmp/a b.png'"
+        );
+        assert_eq!(
+            crate::live_features::build_clipboard_image_action_command(
+                "cat {stdin}",
+                Path::new("/tmp/x.png"),
+            ),
+            "cat -- '/tmp/x.png' | cat -"
+        );
+        let emojis = crate::live_features::search_emoji("fire");
+        assert!(!emojis.is_empty());
+        let hex = crate::live_features::search_emoji("u+2014");
+        assert!(hex.iter().any(|item| item.badge == "\u{2014}"));
+
+        let mut cfg = kaze_config::Config::default();
+        cfg.shell.launcher.provider_prefix = "/".to_owned();
+        let mut features = crate::live_features::LiveFeatures::new_headless();
+        let results = features.search_providers_with_config(
+            "/emoji smile",
+            &[],
+            &[],
+            &[],
+            &cfg.shell.launcher,
+        );
+        assert!(results
+            .iter()
+            .any(|r| r.provider_id.eq_ignore_ascii_case("emoji")));
+    }
+
+    #[test]
+    fn cc_shortcuts_power_reverse_cycle_and_calendar_spanning_events() -> Result<(), String> {
+        let mut s = ShellGuiState::new();
+        let initial_dark = s.dark_mode;
+        assert!(s.parity_control_action("shortcut:dark_mode").is_none());
+        assert_ne!(s.dark_mode, initial_dark);
+
+        s.handle_action("panel-open control-center")?;
+        s.render_surface_specs(1920, 1080);
+        let pp_hit = s
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == "toggle:5")
+            .expect("power profile hit")
+            .rect;
+        s.pending_power_commands.clear();
+        assert!(s.handle_input(
+            "kaze-panel",
+            InputEvent::Press {
+                position: center_point(pp_hit),
+                button: 3,
+            },
+        ));
+        assert!(matches!(
+            s.pending_power_commands.last(),
+            Some(LivePowerCommand::CyclePowerProfile(-1))
+        ));
+
+        let range = cc_event_day_range(1_704_067_200, 1_704_240_000, true);
+        let (start_ymd, end_ymd) = range.expect("valid day range");
+        assert!(end_ymd > start_ymd);
+        Ok(())
+    }
+
+    #[test]
+    fn switcher_scopes_empty_clear_modifier_release_and_dock_monitor_scoping() -> Result<(), String>
+    {
+        let mut s = ShellGuiState::new();
+        s.output_sizes.insert("DP-1".into(), (1920, 1080));
+        s.output_sizes.insert("HDMI-A-1".into(), (1920, 1080));
+        s.focused_output = Some("DP-1".into());
+        s.active_workspace = 1;
+        s.workspaces = vec![
+            Workspace {
+                id: 1,
+                name: "1".into(),
+                active: true,
+                occupied: true,
+                urgent: false,
+                selector: "1".into(),
+                coordinate: None,
+            },
+            Workspace {
+                id: 2,
+                name: "2".into(),
+                active: false,
+                occupied: true,
+                urgent: false,
+                selector: "2".into(),
+                coordinate: None,
+            },
+        ];
+        s.workspace_outputs.insert(1, "DP-1".into());
+        s.workspace_outputs.insert(2, "HDMI-A-1".into());
+        s.running_windows = vec![
+            LiveWindow {
+                id: "w1".into(),
+                title: "One".into(),
+                app_id: "foot".into(),
+                workspace: "1".into(),
+                focused: true,
+                urgent: false,
+            },
+            LiveWindow {
+                id: "w2".into(),
+                title: "Two".into(),
+                app_id: "firefox".into(),
+                workspace: "2".into(),
+                focused: false,
+                urgent: false,
+            },
+        ];
+        s.handle_action("window-switcher hold all")?;
+        assert_eq!(s.switcher.windows.len(), 2);
+        s.handle_action("window-switcher hold current")?;
+        assert_eq!(s.switcher.windows.len(), 1);
+        assert_eq!(s.switcher.windows[0].0, "w1");
+
+        s.switcher_shortcut.capture(8);
+        assert!(!s.switcher_handle_modifier_release(1));
+        assert!(s.switcher_handle_modifier_release(8));
+
+        s.running_windows.clear();
+        s.rebuild_switcher_windows();
+        assert!(s.switcher.windows.is_empty());
+
+        let mut cfg_empty_dock = s.settings.config.clone();
+        cfg_empty_dock.dock.pinned.clear();
+        s.apply_config(cfg_empty_dock, None);
+        let dock = s.build_dock_for_output(Some("DP-1"));
+        assert!(dock.state.apps.is_empty());
+
+        s.settings.config.dock.enabled = false;
+        s.settings
+            .config
+            .dock
+            .monitor_overrides
+            .push(DockMonitorOverride {
+                r#match: "HDMI-A-1".into(),
+                enabled: Some(true),
+                ..DockMonitorOverride::default()
+            });
+        let dp1 = s.render_surfaces(1920, 1080, false, Some("DP-1"));
+        assert!(!dp1.iter().any(|(spec, _)| spec.namespace == "kaze-dock"));
+        let hdmi = s.render_surfaces(1920, 1080, false, Some("HDMI-A-1"));
+        assert!(hdmi.iter().any(|(spec, _)| spec.namespace == "kaze-dock"));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_multibar_plugins_step_bounds_wizard_and_chrome_parity() -> Result<(), String> {
+        let mut s = ShellGuiState::new();
+        assert_eq!(
+            parity_session::setting_stepper_step("shell.launcher.width"),
+            10
+        );
+        assert_eq!(
+            parity_session::setting_stepper_bounds("shell.launcher.width"),
+            Some((560, 1100))
+        );
+        assert_eq!(
+            parity_session::setting_stepper_bounds("shell.screen_corners.size"),
+            Some((1, 100))
+        );
+        assert!(s.parity_settings_press(
+            HitRegion {
+                id: "bar:create".into(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        ));
+        assert_eq!(s.settings.config.bars.len(), 2);
+        assert!(s.settings_target_bar.is_some());
+
+        s.settings.config.plugins.enabled = vec!["clock-ext".into()];
+        assert!(s.parity_settings_press(
+            HitRegion {
+                id: "plugin:clock-ext:toggle".into(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        ));
+        assert!(s.settings.config.plugins.enabled.is_empty());
+        assert!(s.installed_plugins.iter().any(|p| p == "clock-ext"));
+
+        s.settings_error = Some("Invalid override".into());
+        assert!(s.parity_settings_press(
+            HitRegion {
+                id: "settings-error:dismiss".into(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        ));
+        assert!(s.settings_error.is_none());
+
+        assert!(
+            (kaze_config::config_types::panel_card_opacity_for_transparency_mode(
+                PanelTransparencyMode::Soft,
+                kaze_config::config_types::detached_panel_background_opacity_for_transparency_mode(
+                    PanelTransparencyMode::Soft,
+                ),
+            ) - 0.88)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (kaze_config::config_types::panel_card_opacity_for_transparency_mode(
+                PanelTransparencyMode::Glass,
+                kaze_config::config_types::detached_panel_background_opacity_for_transparency_mode(
+                    PanelTransparencyMode::Glass,
+                ),
+            ) - 0.65)
+                .abs()
+                < 0.001
+        );
+
+        let dir = std::env::temp_dir().join(format!("kaze-wp-ui-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("ui-state.toml");
+        crate::live_features::save_wallpaper_browser_state(&state_path, 2, true);
+        assert_eq!(
+            crate::live_features::load_wallpaper_browser_state(&state_path),
+            (2, true)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut hidden_bar_state = ShellGuiState::new();
+        hidden_bar_state.settings.config.bars = vec![BarConfig {
+            auto_hide: true,
+            ..BarConfig::default()
+        }];
+        let specs = hidden_bar_state.render_surfaces(1920, 1080, false, None);
+        let bar_spec = specs
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-bar")
+            .map(|(spec, _)| spec)
+            .expect("hidden bar spec");
+        assert_eq!(bar_spec.height, 3);
         Ok(())
     }
 }

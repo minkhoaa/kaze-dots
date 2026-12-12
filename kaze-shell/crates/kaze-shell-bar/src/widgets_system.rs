@@ -411,6 +411,19 @@ fn clock_format_needs_seconds(format: &str) -> bool {
     false
 }
 
+fn format_decimal_bps(bps: f64) -> String {
+    let rate = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
+    if rate < 1_000.0 {
+        format!("{rate:.0} B/s")
+    } else if rate < 1_000_000.0 {
+        format!("{:.1} KB/s", rate / 1_000.0)
+    } else if rate < 1_000_000_000.0 {
+        format!("{:.1} MB/s", rate / 1_000_000.0)
+    } else {
+        format!("{:.1} GB/s", rate / 1_000_000_000.0)
+    }
+}
+
 fn format_net_rate_pair(rx_kbps: f32, tx_kbps: f32) -> String {
     let rx = rx_kbps.max(0.0);
     let tx = tx_kbps.max(0.0);
@@ -808,11 +821,22 @@ impl BarWidget for SystemWidget {
                 if s.network_vpn {
                     v.badge = Some("VPN".into());
                 }
-                v.tooltip = if s.network_vpn {
+                let mut tooltip = if s.network_vpn {
                     format!("{} VPN", s.network_status)
                 } else {
                     s.network_status.clone()
                 };
+                if s.network_connected {
+                    if let (Some(rx), Some(tx)) = (s.net_rx_bps, s.net_tx_bps) {
+                        let dl = format_decimal_bps(rx);
+                        let ul = format_decimal_bps(tx);
+                        if !tooltip.is_empty() {
+                            tooltip.push('\n');
+                        }
+                        tooltip.push_str(&format!("Download: {dl}\nUpload: {ul}"));
+                    }
+                }
+                v.tooltip = tooltip;
             }
             "bluetooth" => {
                 let adapter_present =
@@ -1477,5 +1501,26 @@ mod tests {
             osd_view.sub_items.first().map(|item| &item.kind),
             Some(WidgetSubItemKind::ProgressBar { fraction, .. }) if *fraction == 0.0
         ));
+    }
+
+    #[test]
+    fn network_tooltip_includes_live_transfer_rates_only_when_sampled() {
+        let net = widget("network", None);
+        let without_rates = net.view(&BarSnapshot {
+            network_connected: true,
+            network_status: "Wi-Fi".into(),
+            ..BarSnapshot::default()
+        });
+        assert_eq!(without_rates.tooltip, "Wi-Fi");
+
+        let with_rates = net.view(&BarSnapshot {
+            network_connected: true,
+            network_status: "Wi-Fi".into(),
+            net_rx_bps: Some(1_500_000.0),
+            net_tx_bps: Some(250_000.0),
+            ..BarSnapshot::default()
+        });
+        assert!(with_rates.tooltip.contains("Download: 1.5 MB/s"));
+        assert!(with_rates.tooltip.contains("Upload: 250.0 KB/s"));
     }
 }

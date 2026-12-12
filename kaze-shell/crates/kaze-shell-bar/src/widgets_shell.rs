@@ -274,14 +274,13 @@ impl BarWidget for ShellWidget {
                     .collect();
             }
             "active_window" => {
-                let max_chars = config
+                let explicit_max_chars = config
                     .and_then(|c| {
                         c.find_setting("window_title_max_width")
                             .or_else(|| c.find_setting("max_chars"))
                     })
                     .and_then(|v| v.as_i64())
-                    .unwrap_or(48)
-                    .max(0) as usize;
+                    .map(|v| v.max(0) as usize);
                 let display_mode = config.map_or("icon_and_text", |c| {
                     let display = c.get_string("display", "");
                     if display.is_empty() {
@@ -303,7 +302,10 @@ impl BarWidget for ShellWidget {
                     }
                 });
                 let title = if title_scroll == "none" {
-                    truncate(&snapshot.active_window_title, max_chars)
+                    match explicit_max_chars {
+                        Some(max_chars) => truncate(&snapshot.active_window_title, max_chars),
+                        None => snapshot.active_window_title.clone(),
+                    }
                 } else {
                     snapshot.active_window_title.clone()
                 };
@@ -1068,7 +1070,7 @@ mod tests {
             active_window_title: "x".repeat(50),
             ..BarSnapshot::default()
         });
-        assert_eq!(active_view.label, Some(format!("{}...", "x".repeat(48))));
+        assert_eq!(active_view.label, Some("x".repeat(50)));
         assert!(!active.view(&BarSnapshot::default()).visible);
         let active_with_class = make(
             "active_window",

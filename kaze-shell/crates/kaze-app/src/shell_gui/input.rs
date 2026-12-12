@@ -645,15 +645,21 @@ impl ShellGuiState {
                         && self.output_smart_auto_hide_keep(
                             (!out_name.is_empty()).then_some(out_name),
                         );
+                    let popup_open = self.dock_has_open_popup(out_key);
                     let was_revealed =
                         self.dock_auto_hide_by_output.get(out_key).is_some_and(|c| {
-                            c.is_visible_at(now_ms, dock_auto, dock_smart_keep, false)
+                            c.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open)
                         });
+                    let reveal_delay_ms = if dock_auto {
+                        dock_cfg.auto_hide_reveal_delay_ms.max(0) as u64
+                    } else {
+                        0
+                    };
                     let entered = self
                         .dock_auto_hide_by_output
                         .entry(out_key.to_owned())
                         .or_default()
-                        .on_enter();
+                        .on_enter_with_delay(now_ms, reveal_delay_ms);
                     let prev_pos = self
                         .dock_hover_by_output
                         .insert(out_key.to_owned(), position);
@@ -716,13 +722,11 @@ impl ShellGuiState {
                         self.dock_drag_press = None;
                     }
                     let now_ms = self.motion_elapsed_ms();
-                    let delay_ms =
-                        self.settings.config.dock.auto_hide_reveal_delay_ms.max(0) as u64;
                     let left = self
                         .dock_auto_hide_by_output
                         .entry(out_key.to_owned())
                         .or_default()
-                        .on_leave(now_ms, delay_ms);
+                        .on_leave(now_ms, 0);
                     let hover_taken = self.dock_hover_by_output.remove(out_key).is_some();
                     self.motion.notify_dock_hover(None);
                     let changed = hover_taken || left || self.motion.has_dock_animations();
@@ -1188,12 +1192,22 @@ impl ShellGuiState {
                                 }
                                 _ => {}
                             }
+                            if hit.id.as_str() == "toggle:5" {
+                                self.pending_power_commands
+                                    .push(LivePowerCommand::CyclePowerProfile(-1));
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
                             let tab = match hit.id.as_str() {
                                 "toggle:0" | "wifi" => Some(ControlCenterTab::Network),
                                 "toggle:1" | "bluetooth" => Some(ControlCenterTab::Bluetooth),
                                 "toggle:2" | "dnd" => Some(ControlCenterTab::Notifications),
-                                "toggle:3" | "toggle:5" => Some(ControlCenterTab::Power),
+                                "toggle:3" => Some(ControlCenterTab::Power),
                                 "toggle:4" => Some(ControlCenterTab::Monitor),
+                                "shortcut:audio" | "shortcut:mic_mute" => {
+                                    Some(ControlCenterTab::Audio)
+                                }
                                 _ => None,
                             };
                             if let Some(tab) = tab {
@@ -1213,12 +1227,22 @@ impl ShellGuiState {
                                 if self.handle_notification_center_secondary_hit(&hit_id) {
                                     return true;
                                 }
+                                if hit_id == "toggle:5" {
+                                    self.pending_power_commands
+                                        .push(LivePowerCommand::CyclePowerProfile(-1));
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
                                 let tab = match hit_id.as_str() {
                                     "toggle:0" | "wifi" => Some(ControlCenterTab::Network),
                                     "toggle:1" | "bluetooth" => Some(ControlCenterTab::Bluetooth),
                                     "toggle:2" | "dnd" => Some(ControlCenterTab::Notifications),
-                                    "toggle:3" | "toggle:5" => Some(ControlCenterTab::Power),
+                                    "toggle:3" => Some(ControlCenterTab::Power),
                                     "toggle:4" => Some(ControlCenterTab::Monitor),
+                                    "shortcut:audio" | "shortcut:mic_mute" => {
+                                        Some(ControlCenterTab::Audio)
+                                    }
                                     _ => None,
                                 };
                                 if let Some(tab) = tab {
@@ -2234,12 +2258,16 @@ impl ShellGuiState {
                                         | "Control_R"
                                 ) =>
                             {
-                                if matches!(key.as_str(), "Control_L" | "Control_R")
-                                    && self.switcher_suppress_ctrl_release
-                                {
-                                    self.switcher_suppress_ctrl_release = false;
+                                let released_bit = match key.as_str() {
+                                    "Control_L" | "Control_R" => 2,
+                                    "Alt_L" | "Alt_R" | "Meta_L" | "Meta_R" => 4,
+                                    "Super_L" | "Super_R" => 8,
+                                    _ => 0,
+                                };
+                                if !self.switcher_handle_modifier_release(released_bit) {
                                     return true;
                                 }
+                                self.switcher_shortcut.reset();
                                 self.switcher
                                     .windows
                                     .get(self.switcher.selected)
@@ -3720,6 +3748,16 @@ impl ShellGuiState {
                                     }
                                     return true;
                                 }
+                                "grid" => {
+                                    self.avatar_dialog_grid = true;
+                                    self.dirty = true;
+                                    return true;
+                                }
+                                "list" => {
+                                    self.avatar_dialog_grid = false;
+                                    self.dirty = true;
+                                    return true;
+                                }
                                 "apply" => {
                                     if let Some(sel_idx) = self.avatar_dialog_selected {
                                         if let Some(dlg) = self.avatar_file_dialog.as_ref() {
@@ -3729,19 +3767,22 @@ impl ShellGuiState {
                                                         .join(entry)
                                                         .to_string_lossy()
                                                         .into_owned();
-                                                    self.settings.config.shell.avatar_path =
-                                                        chosen.clone();
-                                                    self.pending_settings_patches.push(
-                                                        SettingsPatch {
-                                                            path: "shell.avatar_path".to_owned(),
-                                                            value: serde_json::Value::String(
-                                                                chosen,
-                                                            ),
-                                                        },
-                                                    );
-                                                    self.persist_settings_patches();
-                                                    self.avatar_file_dialog = None;
-                                                    self.panel_manager.open(PanelId::ControlCenter);
+                                                    match self.apply_avatar_selection(&chosen) {
+                                                        Ok(_) => {
+                                                            self.avatar_file_dialog = None;
+                                                            self.panel_manager
+                                                                .open(PanelId::ControlCenter);
+                                                        }
+                                                        Err(err) => {
+                                                            self.push_transient_notification(
+                                                                9954,
+                                                                "Avatar".to_owned(),
+                                                                "Could not apply avatar".to_owned(),
+                                                                err,
+                                                                Duration::from_secs(5),
+                                                            );
+                                                        }
+                                                    }
                                                     self.dirty = true;
                                                 }
                                             }
@@ -3870,6 +3911,12 @@ impl ShellGuiState {
                                 "file-dialog:cancel" => {
                                     self.setup_file_dialog_open = false;
                                 }
+                                "file-dialog:grid" => {
+                                    self.setup_file_dialog_grid = true;
+                                }
+                                "file-dialog:list" => {
+                                    self.setup_file_dialog_grid = false;
+                                }
                                 "file-dialog:scrim" => {}
                                 "file-dialog:apply" => {
                                     if let Some(sel) = self.setup_file_dialog_selected {
@@ -3966,6 +4013,28 @@ impl ShellGuiState {
                                         path: "theme.source".to_owned(),
                                         value: serde_json::Value::String(src.to_owned()),
                                     });
+                                }
+                                id if id.starts_with("scheme:") => {
+                                    let scheme = id.trim_start_matches("scheme:").to_owned();
+                                    self.wizard_wallpaper_colors = true;
+                                    self.settings.config.theme.wallpaper_scheme = scheme.clone();
+                                    self.settings.config.theme.source =
+                                        kaze_config::config_types::PaletteSource::Wallpaper;
+                                    self.pending_settings_patches.push(SettingsPatch {
+                                        path: "theme.wallpaper_scheme".to_owned(),
+                                        value: serde_json::Value::String(scheme.clone()),
+                                    });
+                                    self.pending_settings_patches.push(SettingsPatch {
+                                        path: "theme.source".to_owned(),
+                                        value: serde_json::Value::String("wallpaper".to_owned()),
+                                    });
+                                    let (style, _, dark) =
+                                        LiveFeatures::resolve_theme_style_with_wallpaper(
+                                            &self.settings.config,
+                                            self.wallpaper_path.as_deref(),
+                                        );
+                                    self.style = style;
+                                    self.dark_mode = dark;
                                 }
                                 "apply" => {
                                     while !self.setup_wizard.completed() {
@@ -4672,7 +4741,7 @@ impl ShellGuiState {
                                     self.panel_manager.close();
                                 } else if let Some(result) = result.as_ref() {
                                     if let Some(glyph) = result.id.strip_prefix("emoji-") {
-                                        self.copy_launcher_result(provider, &id, glyph);
+                                        self.copy_launcher_result("Emoji", &id, glyph);
                                     } else {
                                         let text = if !result.badge.is_empty()
                                             && matches!(provider, "emoji" | "Emoji")
@@ -4681,8 +4750,21 @@ impl ShellGuiState {
                                         } else {
                                             result.title.strip_prefix("= ").unwrap_or(&result.title)
                                         };
-                                        if matches!(provider, "emoji" | "Emoji") {
-                                            self.copy_launcher_result(provider, &id, text);
+                                        let effective_provider = if provider.is_empty()
+                                            && result.title.starts_with("= ")
+                                        {
+                                            "Calculator"
+                                        } else {
+                                            provider
+                                        };
+                                        if crate::live_features::launcher_provider_supports_auto_paste(
+                                            effective_provider,
+                                        ) {
+                                            self.copy_launcher_result(
+                                                effective_provider,
+                                                &id,
+                                                text,
+                                            );
                                         } else {
                                             self.enqueue_copy_text(text.to_owned());
                                         }

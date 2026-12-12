@@ -30,6 +30,11 @@ impl AccountsService {
         property(&self.user(path).await?, "IconFile").await
     }
 
+    pub async fn set_icon_file(&self, path: &str, icon_file: &str) -> zbus::Result<()> {
+        let user = self.user(path).await?;
+        call(&user, "SetIconFile", &(icon_file,)).await
+    }
+
     pub async fn icon_changes(
         &self,
         path: &str,

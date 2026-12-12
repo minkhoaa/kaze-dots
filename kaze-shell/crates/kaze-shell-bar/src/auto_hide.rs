@@ -74,7 +74,10 @@ pub fn wants_pinned_visible(
 pub struct AutoHideController {
     pub hovered: bool,
     pub revealed: bool,
+    pub reveal_deadline_ms: Option<u64>,
     pub hide_deadline_ms: Option<u64>,
+    pub peek_debounce_until: Option<u64>,
+    pending_peek_duration_ms: u64,
     pub peek_until: Option<u64>,
     pub slide_progress: f32,
     slide_linear: f32,
@@ -85,7 +88,10 @@ impl Default for AutoHideController {
         Self {
             hovered: false,
             revealed: false,
+            reveal_deadline_ms: None,
             hide_deadline_ms: None,
+            peek_debounce_until: None,
+            pending_peek_duration_ms: 0,
             peek_until: None,
             slide_progress: 0.0,
             slide_linear: 0.0,
@@ -99,7 +105,10 @@ impl AutoHideController {
         Self {
             hovered: false,
             revealed,
+            reveal_deadline_ms: None,
             hide_deadline_ms: None,
+            peek_debounce_until: None,
+            pending_peek_duration_ms: 0,
             peek_until: None,
             slide_progress: progress,
             slide_linear: progress,
@@ -107,15 +116,29 @@ impl AutoHideController {
     }
 
     pub fn on_enter(&mut self) -> bool {
+        self.on_enter_with_delay(0, 0)
+    }
+
+    pub fn on_enter_with_delay(&mut self, now_ms: u64, reveal_delay_ms: u64) -> bool {
+        let was_hovered = self.hovered;
         self.hovered = true;
         self.hide_deadline_ms = None;
-        let changed = !self.revealed;
-        self.revealed = true;
-        changed
+        if self.revealed || reveal_delay_ms == 0 {
+            self.reveal_deadline_ms = None;
+            let changed = !self.revealed;
+            self.revealed = true;
+            changed
+        } else {
+            if !was_hovered && self.reveal_deadline_ms.is_none() {
+                self.reveal_deadline_ms = Some(now_ms.saturating_add(reveal_delay_ms));
+            }
+            false
+        }
     }
 
     pub fn on_leave(&mut self, now_ms: u64, delay_ms: u64) -> bool {
         self.hovered = false;
+        self.reveal_deadline_ms = None;
         if delay_ms == 0 {
             self.hide_deadline_ms = None;
             let changed = self.revealed;
@@ -131,10 +154,24 @@ impl AutoHideController {
         if duration_ms == 0 {
             return false;
         }
+        self.peek_debounce_until = None;
+        self.pending_peek_duration_ms = 0;
         let was_peeking = self.is_peeking(now_ms);
         let deadline = now_ms.saturating_add(duration_ms);
         self.peek_until = Some(self.peek_until.map_or(deadline, |prev| prev.max(deadline)));
         !was_peeking
+    }
+
+    pub fn schedule_peek(&mut self, now_ms: u64, debounce_ms: u64, duration_ms: u64) -> bool {
+        if duration_ms == 0 {
+            return false;
+        }
+        if debounce_ms == 0 || self.is_peeking(now_ms) {
+            return self.trigger_peek(now_ms, duration_ms);
+        }
+        self.peek_debounce_until = Some(now_ms.saturating_add(debounce_ms));
+        self.pending_peek_duration_ms = duration_ms;
+        false
     }
 
     pub fn is_peeking(&self, now_ms: u64) -> bool {
@@ -143,11 +180,25 @@ impl AutoHideController {
 
     pub fn poll_deadline(&mut self, now_ms: u64) -> bool {
         let mut changed = false;
+        if let Some(deadline) = self.reveal_deadline_ms {
+            if now_ms >= deadline && self.hovered {
+                self.reveal_deadline_ms = None;
+                changed |= !self.revealed;
+                self.revealed = true;
+            }
+        }
         if let Some(deadline) = self.hide_deadline_ms {
             if now_ms >= deadline && !self.hovered {
                 self.hide_deadline_ms = None;
                 changed |= self.revealed;
                 self.revealed = false;
+            }
+        }
+        if let Some(deadline) = self.peek_debounce_until {
+            if now_ms >= deadline {
+                self.peek_debounce_until = None;
+                let duration_ms = std::mem::take(&mut self.pending_peek_duration_ms);
+                changed |= self.trigger_peek(now_ms, duration_ms);
             }
         }
         if let Some(until) = self.peek_until {
@@ -160,10 +211,15 @@ impl AutoHideController {
     }
 
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        match (self.hide_deadline_ms, self.peek_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            self.reveal_deadline_ms,
+            self.hide_deadline_ms,
+            self.peek_debounce_until,
+            self.peek_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn is_visible(&self, auto_hide: bool, smart_keep: bool, panel_open: bool) -> bool {
@@ -286,5 +342,27 @@ mod tests {
             prev_hide = ctrl.slide_progress;
         }
         assert_eq!(ctrl.slide_progress, 0.0);
+    }
+
+    #[test]
+    fn enter_reveal_delay_and_debounced_workspace_peek_honor_deadlines() {
+        let mut ctrl = AutoHideController::default();
+        assert!(!ctrl.on_enter_with_delay(100, 120));
+        assert!(!ctrl.revealed);
+        assert_eq!(ctrl.next_deadline_ms(), Some(220));
+        assert!(!ctrl.poll_deadline(219));
+        assert!(ctrl.poll_deadline(220));
+        assert!(ctrl.revealed);
+        assert!(ctrl.on_leave(250, 0));
+        assert!(!ctrl.revealed);
+
+        assert!(!ctrl.schedule_peek(1_000, 80, 450));
+        assert!(!ctrl.is_peeking(1_050));
+        assert_eq!(ctrl.next_deadline_ms(), Some(1_080));
+        assert!(ctrl.poll_deadline(1_080));
+        assert!(ctrl.is_peeking(1_080));
+        assert_eq!(ctrl.next_deadline_ms(), Some(1_530));
+        assert!(ctrl.poll_deadline(1_530));
+        assert!(!ctrl.is_peeking(1_530));
     }
 }

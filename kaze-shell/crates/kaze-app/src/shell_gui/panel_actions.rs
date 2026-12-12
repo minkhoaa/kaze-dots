@@ -523,9 +523,11 @@ impl ShellGuiState {
                 else {
                     return false;
                 };
-                let Some(path) =
-                    parity_session::setting_resolved_path(index, &self.settings.config)
-                else {
+                let Some(path) = parity_session::setting_resolved_path_for_bar(
+                    index,
+                    &self.settings.config,
+                    self.settings_target_bar.as_deref(),
+                ) else {
                     return false;
                 };
                 if parity_session::setting_slider_bounds(&path).is_none() {
@@ -782,6 +784,7 @@ impl ShellGuiState {
                     self.cc_cal_month -= 1;
                 }
                 self.cc_cal_selected_day = None;
+                self.cc_cal_show_hidden_past = false;
                 self.dirty = true;
                 return None;
             }
@@ -793,6 +796,7 @@ impl ShellGuiState {
                     self.cc_cal_month += 1;
                 }
                 self.cc_cal_selected_day = None;
+                self.cc_cal_show_hidden_past = false;
                 self.dirty = true;
                 return None;
             }
@@ -802,6 +806,12 @@ impl ShellGuiState {
                 self.cc_cal_month = m;
                 self.cc_cal_today = Some(d);
                 self.cc_cal_selected_day = Some(d);
+                self.cc_cal_show_hidden_past = false;
+                self.dirty = true;
+                return None;
+            }
+            "cc-cal-toggle-past" => {
+                self.cc_cal_show_hidden_past = !self.cc_cal_show_hidden_past;
                 self.dirty = true;
                 return None;
             }
@@ -1202,6 +1212,7 @@ impl ShellGuiState {
                     } else {
                         Some(day)
                     };
+                    self.cc_cal_show_hidden_past = false;
                     self.dirty = true;
                     return None;
                 }
@@ -1212,6 +1223,64 @@ impl ShellGuiState {
                 }
                 if let Some(shortcut_type) = id.strip_prefix("shortcut:") {
                     match shortcut_type {
+                        "dark_mode" => {
+                            let next_mode = match self.settings.config.theme.mode {
+                                kaze_config::config_types::ThemeMode::Dark => {
+                                    kaze_config::config_types::ThemeMode::Light
+                                }
+                                kaze_config::config_types::ThemeMode::Light => {
+                                    kaze_config::config_types::ThemeMode::Auto
+                                }
+                                kaze_config::config_types::ThemeMode::Auto => {
+                                    kaze_config::config_types::ThemeMode::Dark
+                                }
+                            };
+                            let mode_str = match next_mode {
+                                kaze_config::config_types::ThemeMode::Dark => "dark",
+                                kaze_config::config_types::ThemeMode::Light => "light",
+                                kaze_config::config_types::ThemeMode::Auto => "auto",
+                            };
+                            self.settings.config.theme.mode = next_mode;
+                            self.settings
+                                .set("theme.mode", serde_json::Value::String(mode_str.to_owned()));
+                            self.persist_settings_patches();
+                            let (style, generated, dark) =
+                                LiveFeatures::resolve_theme_style_with_wallpaper(
+                                    &self.settings.config,
+                                    self.wallpaper_path.as_deref(),
+                                );
+                            let app_dark =
+                                LiveFeatures::resolve_app_theme_dark(&self.settings.config);
+                            self.style = style;
+                            self.dark_mode = dark;
+                            self.trigger_theme_templates(generated, app_dark);
+                        }
+                        "audio" => {
+                            self.apply_control_center_action(ControlCenterAction::ToggleMute);
+                        }
+                        "mic_mute" => {
+                            self.apply_control_center_action(ControlCenterAction::ToggleMicMute);
+                        }
+                        "weather" => {
+                            self.apply_control_center_action(ControlCenterAction::SwitchTab(
+                                ControlCenterTab::Weather,
+                            ));
+                        }
+                        "calendar" => {
+                            self.apply_control_center_action(ControlCenterAction::SwitchTab(
+                                ControlCenterTab::Calendar,
+                            ));
+                        }
+                        "clipboard" => {
+                            self.panel_manager.open(PanelId::Clipboard);
+                        }
+                        "session" | "power" => {
+                            self.apply_control_center_action(ControlCenterAction::OpenSession);
+                        }
+                        "lock" => {
+                            self.panel_manager.close();
+                            let _ = self.handle_action("lock");
+                        }
                         "wallpaper" => {
                             self.populate_wallpapers_if_needed();
                             self.panel_manager.open(PanelId::Custom("wallpaper".into()));
@@ -1694,33 +1763,24 @@ impl ShellGuiState {
             }
         }
         if let Some(prov_id) = id.strip_prefix("provider:") {
-            let prefix = match prov_id {
-                "window" | "windows" => "/win ",
-                "calc" | "calculator" => "/calc ",
-                "wallpaper" | "wallpapers" => "/wall ",
-                "panel" | "panels" => "/pan ",
-                "session" => "/session ",
-                "vm" | "vms" => "/vm ",
-                "projects" => "/p ",
-                "clipboard" => "/clip ",
-                "keybinds" => "/k ",
-                "theme" => "/theme ",
-                "ssh" => "/ssh ",
-                "kill" => "/kill ",
-                "services" => "/svc ",
-                other => {
-                    if let Some((_, _, pfx, _, _)) = self
-                        .launcher_dmenu_overview
-                        .iter()
-                        .find(|(pid, _, _, _, _)| pid == other)
-                    {
-                        self.launcher.search(format!("{pfx} "));
-                        self.launcher_section = 0;
-                        self.update_launcher_extras();
-                        self.dirty = true;
-                        return None;
-                    }
-                    "/"
+            let prefix = if let Some((_, _, pfx, _, _)) = self
+                .launcher_dmenu_overview
+                .iter()
+                .find(|(pid, _, _, _, _)| pid == prov_id)
+            {
+                format!("{pfx} ")
+            } else {
+                let resolved = crate::live_features::launcher_provider_prefix_for(
+                    &self.settings.config.shell.launcher,
+                    prov_id,
+                );
+                if resolved.is_empty() {
+                    crate::live_features::launcher_common_prefix(
+                        &self.settings.config.shell.launcher,
+                    )
+                    .to_owned()
+                } else {
+                    format!("{resolved} ")
                 }
             };
             self.launcher.search(prefix);
@@ -2537,6 +2597,28 @@ impl ShellGuiState {
             };
             return self.request_clipboard_delete(target, true);
         }
+        if id == "image-action" || id.starts_with("image-action:") {
+            let target = resolve_index(hit_index(id, "image-action:"), self)?;
+            let cmd = self
+                .settings
+                .config
+                .shell
+                .clipboard_image_action_command
+                .trim()
+                .to_owned();
+            let is_image = self
+                .clipboard_meta
+                .get(target)
+                .is_some_and(|meta| meta.mime.starts_with("image/"));
+            if !cmd.is_empty() && is_image {
+                let clip_id = self.clipboard_id(target);
+                self.pending_clipboard_ops
+                    .push(PendingClipboardOp::RunImageAction(clip_id, cmd));
+                self.panel_manager.close();
+                self.dirty = true;
+            }
+            return None;
+        }
         if id == "copy" || id.starts_with("copy:") {
             let target = resolve_index(hit_index(id, "copy:"), self)?;
             return Some(ClipboardAction::CopyOnly(target));
@@ -2677,6 +2759,7 @@ impl ShellGuiState {
                 if self.wallpaper_flatten {
                     self.wallpaper_subdir = None;
                 }
+                self.persist_wallpaper_browser_state();
                 self.wallpaper_panel.selected = 0;
                 self.wallpaper_panel.scroll_offset = 0;
                 self.wallpaper_panel.items.clear();
@@ -2687,40 +2770,8 @@ impl ShellGuiState {
             }
             "sort" => {
                 self.wallpaper_sort_mode = (self.wallpaper_sort_mode + 1) % 5;
-                let mtime = |path: &str| {
-                    fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(UNIX_EPOCH)
-                };
-                match self.wallpaper_sort_mode {
-                    0 => self
-                        .wallpaper_panel
-                        .items
-                        .sort_by_cached_key(|a| a.name.to_lowercase()),
-                    1 => self
-                        .wallpaper_panel
-                        .items
-                        .sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
-                    2 => self
-                        .wallpaper_panel
-                        .items
-                        .sort_by_cached_key(|a| std::cmp::Reverse(mtime(&a.path))),
-                    3 => self
-                        .wallpaper_panel
-                        .items
-                        .sort_by_cached_key(|a| mtime(&a.path)),
-                    _ => {
-                        let mut seed = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_or(1_u64, |d| u64::from(d.subsec_nanos()));
-                        let len = self.wallpaper_panel.items.len();
-                        for i in (1..len).rev() {
-                            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                            let j = (seed as usize) % (i + 1);
-                            self.wallpaper_panel.items.swap(i, j);
-                        }
-                    }
-                }
+                self.sort_wallpaper_items();
+                self.persist_wallpaper_browser_state();
                 self.dirty = true;
                 None
             }
@@ -2753,11 +2804,20 @@ impl ShellGuiState {
                 None
             }
             "theme-mode/0" | "theme-mode/1" | "theme-mode/2" => {
-                let mode = match id {
-                    "theme-mode/0" => "dark",
-                    "theme-mode/1" => "light",
-                    _ => "auto",
+                let (mode, mode_enum) = match id {
+                    "theme-mode/0" => ("dark", kaze_config::config_types::ThemeMode::Dark),
+                    "theme-mode/1" => ("light", kaze_config::config_types::ThemeMode::Light),
+                    _ => ("auto", kaze_config::config_types::ThemeMode::Auto),
                 };
+                if let Some(fav_path) = self
+                    .wallpaper_target_path()
+                    .filter(|p| self.wallpaper_favorites.contains(*p))
+                    .map(str::to_owned)
+                {
+                    self.pending_wallpaper_favorite_theme_ops.push(
+                        PendingWallpaperFavoriteThemeOp::ThemeMode(fav_path, mode_enum),
+                    );
+                }
                 self.settings
                     .set("theme.mode", serde_json::Value::String(mode.to_owned()));
                 self.persist_settings_patches();
@@ -2765,11 +2825,25 @@ impl ShellGuiState {
                 None
             }
             "palette-source/0" | "palette-source/1" | "palette-source/2" => {
-                let src = match id {
-                    "palette-source/0" => "builtin",
-                    "palette-source/1" => "wallpaper",
-                    _ => "custom",
+                let (src, src_enum) = match id {
+                    "palette-source/0" => {
+                        ("builtin", kaze_config::config_types::PaletteSource::Builtin)
+                    }
+                    "palette-source/1" => (
+                        "wallpaper",
+                        kaze_config::config_types::PaletteSource::Wallpaper,
+                    ),
+                    _ => ("custom", kaze_config::config_types::PaletteSource::Custom),
                 };
+                if let Some(fav_path) = self
+                    .wallpaper_target_path()
+                    .filter(|p| self.wallpaper_favorites.contains(*p))
+                    .map(str::to_owned)
+                {
+                    self.pending_wallpaper_favorite_theme_ops.push(
+                        PendingWallpaperFavoriteThemeOp::PaletteSource(fav_path, src_enum),
+                    );
+                }
                 self.settings
                     .set("theme.source", serde_json::Value::String(src.to_owned()));
                 self.persist_settings_patches();
@@ -2787,6 +2861,18 @@ impl ShellGuiState {
                     return None;
                 }
                 if let Some(palette_name) = id.strip_prefix("palette-select:") {
+                    if let Some(fav_path) = self
+                        .wallpaper_target_path()
+                        .filter(|p| self.wallpaper_favorites.contains(*p))
+                        .map(str::to_owned)
+                    {
+                        self.pending_wallpaper_favorite_theme_ops.push(
+                            PendingWallpaperFavoriteThemeOp::PaletteSelection(
+                                fav_path,
+                                palette_name.to_owned(),
+                            ),
+                        );
+                    }
                     self.settings.config.theme.builtin_palette = palette_name.to_owned();
                     self.settings.config.theme.source =
                         kaze_config::config_types::PaletteSource::Builtin;
@@ -3019,9 +3105,11 @@ impl ShellGuiState {
         self.settings_menu_open = false;
         self.settings_text_input = None;
         let paths = match scope {
-            PendingSettingsReset::Page(page) => {
-                parity_session::settings_tab_paths(page, &self.settings.config)
-            }
+            PendingSettingsReset::Page(page) => parity_session::settings_tab_paths_for_bar(
+                page,
+                &self.settings.config,
+                self.settings_target_bar.as_deref(),
+            ),
             PendingSettingsReset::All => {
                 let mut roots: Vec<_> = self
                     .settings_overridden_paths
@@ -3079,7 +3167,13 @@ impl ShellGuiState {
         self.settings_text_input = None;
         self.settings_focus = Some(hit.id.clone());
         let text = hit_index(&hit.id, "setting:")
-            .and_then(|index| parity_session::setting_resolved_path(index, &self.settings.config))
+            .and_then(|index| {
+                parity_session::setting_resolved_path_for_bar(
+                    index,
+                    &self.settings.config,
+                    self.settings_target_bar.as_deref(),
+                )
+            })
             .is_some_and(|path| parity_session::setting_is_text(&path));
         if hit.id == "search" || text {
             self.parity_settings_press(hit.clone(), Point::default());
@@ -3255,7 +3349,9 @@ impl ShellGuiState {
             InputEvent::KeyPress { .. } | InputEvent::TextInput(_) => {
                 if let Some((ref path, ref mut ti)) = self.settings_text_input {
                     let focused_match = self.settings_focus.as_deref().is_some_and(|f| {
-                        f.starts_with("setting:") || f.starts_with("widget-setting:")
+                        f.starts_with("setting:")
+                            || f.starts_with("widget-setting:")
+                            || f == "bar:rename"
                     });
                     if focused_match {
                         if let Some(result) = drive_text_input(
@@ -3267,11 +3363,17 @@ impl ShellGuiState {
                             let update = result
                                 .changed
                                 .then(|| (path.clone(), ti.value().to_owned()));
+                            let submitted = result.submit;
+                            let cur_val = ti.value().to_owned();
+                            let cur_path = path.clone();
                             self.dispatch_text_edit(result);
-                            if let Some((target_path, next_val)) = update {
-                                self.settings
-                                    .set(&target_path, serde_json::Value::String(next_val));
-                                self.persist_settings_patches();
+                            if cur_path == "__bar_rename__" {
+                                if submitted {
+                                    self.commit_settings_text_value(&cur_path, cur_val);
+                                    self.settings_text_input = None;
+                                }
+                            } else if let Some((target_path, next_val)) = update {
+                                self.commit_settings_text_value(&target_path, next_val);
                             }
                             self.mark_panel_dirty();
                             return true;
@@ -3284,9 +3386,11 @@ impl ShellGuiState {
                     .and_then(|f| f.strip_prefix("setting:"))
                     .and_then(|s| s.parse::<usize>().ok())
                 {
-                    if let Some(path) =
-                        parity_session::setting_resolved_path(index, &self.settings.config)
-                    {
+                    if let Some(path) = parity_session::setting_resolved_path_for_bar(
+                        index,
+                        &self.settings.config,
+                        self.settings_target_bar.as_deref(),
+                    ) {
                         if parity_session::setting_is_text(&path) {
                             let cur = self.read_config_string_at(&path);
                             let mut ti = TextInput::new(&cur);
@@ -3301,9 +3405,7 @@ impl ShellGuiState {
                             )
                             .unwrap_or_default();
                             if self.dispatch_text_edit(result) {
-                                self.settings
-                                    .set(&path, serde_json::Value::String(ti.value().to_owned()));
-                                self.persist_settings_patches();
+                                self.commit_settings_text_value(&path, ti.value().to_owned());
                             }
                             self.settings_text_input = Some((path, ti));
                             return true;
@@ -3349,19 +3451,97 @@ impl ShellGuiState {
         true
     }
 
+    fn commit_settings_text_value(&mut self, path: &str, raw: String) {
+        if path == "__bar_rename__" {
+            let next_name = raw.trim().to_owned();
+            let valid = !next_name.is_empty()
+                && next_name != "order"
+                && next_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !valid {
+                self.settings_error =
+                    Some("Bar name must be non-empty ASCII letters, digits, '-' or '_'".to_owned());
+                return;
+            }
+            let current_name = self
+                .settings_target_bar
+                .clone()
+                .or_else(|| self.settings.config.bars.first().map(|b| b.name.clone()))
+                .unwrap_or_else(|| "default".to_owned());
+            if next_name == current_name {
+                self.settings_error = None;
+                return;
+            }
+            if self
+                .settings
+                .config
+                .bars
+                .iter()
+                .any(|b| b.name == next_name)
+            {
+                self.settings_error = Some(format!("Bar '{next_name}' already exists"));
+                return;
+            }
+            if let Some(bar) = self
+                .settings
+                .config
+                .bars
+                .iter_mut()
+                .find(|b| b.name == current_name)
+            {
+                bar.name = next_name.clone();
+                if let Ok(bar_json) = serde_json::to_value(bar.clone()) {
+                    self.settings.set(format!("bar.{next_name}"), bar_json);
+                }
+                self.pending_settings_clears
+                    .push(format!("bar.{current_name}"));
+                let order: Vec<serde_json::Value> = self
+                    .settings
+                    .config
+                    .bars
+                    .iter()
+                    .map(|b| serde_json::Value::String(b.name.clone()))
+                    .collect();
+                self.settings
+                    .set("bar.order", serde_json::Value::Array(order));
+                self.persist_settings_patches();
+                self.settings_target_bar = Some(next_name);
+                self.settings_error = None;
+            }
+            return;
+        }
+        if parity_session::setting_is_string_list(path) {
+            let items: Vec<serde_json::Value> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| serde_json::Value::String(item.to_owned()))
+                .collect();
+            self.settings.set(path, serde_json::Value::Array(items));
+        } else {
+            self.settings.set(path, serde_json::Value::String(raw));
+        }
+        self.persist_settings_patches();
+    }
+
     fn read_config_string_at(&self, path: &str) -> String {
         let Ok(config) = serde_json::to_value(&self.settings.config) else {
             return String::new();
         };
-        path.split('.')
-            .try_fold(&config, |value, key| {
-                value
-                    .get(key)
-                    .or_else(|| key.parse::<usize>().ok().and_then(|idx| value.get(idx)))
-            })
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
+        match path.split('.').try_fold(&config, |value, key| {
+            value
+                .get(key)
+                .or_else(|| key.parse::<usize>().ok().and_then(|idx| value.get(idx)))
+        }) {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => String::new(),
+        }
     }
 
     pub(super) fn parity_settings_press(&mut self, hit: HitRegion, position: Point) -> bool {
@@ -3468,10 +3648,74 @@ impl ShellGuiState {
             self.settings_text_input = None;
             return true;
         }
+        if id == "settings-error:dismiss" {
+            self.settings_error = None;
+            return true;
+        }
+        if let Some(bar_name) = id.strip_prefix("bar:select:") {
+            self.settings_target_bar = Some(bar_name.to_owned());
+            self.settings_text_input = None;
+            self.settings_scroll = 0.0;
+            return true;
+        }
+        if id == "bar:create" {
+            let mut next_idx = self.settings.config.bars.len() + 1;
+            let mut candidate = format!("bar-{next_idx}");
+            while self
+                .settings
+                .config
+                .bars
+                .iter()
+                .any(|b| b.name == candidate)
+            {
+                next_idx += 1;
+                candidate = format!("bar-{next_idx}");
+            }
+            let new_bar = kaze_config::config_types::BarConfig {
+                name: candidate.clone(),
+                ..kaze_config::config_types::BarConfig::default()
+            };
+            if let Ok(bar_json) = serde_json::to_value(&new_bar) {
+                self.settings.set(format!("bar.{candidate}"), bar_json);
+            }
+            self.settings.config.bars.push(new_bar);
+            let order: Vec<serde_json::Value> = self
+                .settings
+                .config
+                .bars
+                .iter()
+                .map(|b| serde_json::Value::String(b.name.clone()))
+                .collect();
+            self.settings
+                .set("bar.order", serde_json::Value::Array(order));
+            self.persist_settings_patches();
+            self.settings_target_bar = Some(candidate);
+            self.settings_error = None;
+            return true;
+        }
+        if id == "bar:rename" {
+            let cur = self
+                .settings_target_bar
+                .clone()
+                .or_else(|| self.settings.config.bars.first().map(|b| b.name.clone()))
+                .unwrap_or_else(|| "default".to_owned());
+            let mut ti = TextInput::new(&cur);
+            ti.focus(true, now_ms);
+            let end = ti.value().len();
+            ti.set_selection(end, end);
+            self.settings_text_input = Some(("__bar_rename__".to_owned(), ti));
+            self.settings_focus = Some("bar:rename".to_owned());
+            return true;
+        }
         if let Some(plugin_id) = id
             .strip_prefix("plugin:")
             .and_then(|s| s.strip_suffix(":toggle"))
         {
+            if !self.installed_plugins.iter().any(|p| p == plugin_id) {
+                self.installed_plugins.push(plugin_id.to_owned());
+                self.installed_plugins.sort();
+                self.installed_plugins.dedup();
+            }
             let currently = self
                 .settings
                 .config
@@ -3710,16 +3954,22 @@ impl ShellGuiState {
             self.settings_overridden_only = !self.settings_overridden_only;
             self.settings_scroll = 0.0;
         } else if let Some(index) = hit_index(id, "reset:") {
-            if let Some(path) = parity_session::setting_resolved_path(index, &self.settings.config)
-            {
+            if let Some(path) = parity_session::setting_resolved_path_for_bar(
+                index,
+                &self.settings.config,
+                self.settings_target_bar.as_deref(),
+            ) {
                 self.pending_settings_clears.push(path);
             }
         } else if let Some(index) = id
             .strip_prefix("setting:")
             .and_then(|suffix| suffix.split(['-', ':']).next()?.parse().ok())
         {
-            if let Some(path) = parity_session::setting_resolved_path(index, &self.settings.config)
-            {
+            if let Some(path) = parity_session::setting_resolved_path_for_bar(
+                index,
+                &self.settings.config,
+                self.settings_target_bar.as_deref(),
+            ) {
                 if parity_session::setting_is_text(&path) {
                     let cur = self.read_config_string_at(&path);
                     let mut ti = TextInput::new(&cur);
@@ -3787,7 +4037,12 @@ impl ShellGuiState {
                 let Some(value) = number.as_i64() else {
                     return;
                 };
-                let step = if id.ends_with("-dec") { -1 } else { 1 };
+                let stride = parity_session::setting_stepper_step(path);
+                let step = if id.ends_with("-dec") {
+                    -stride
+                } else {
+                    stride
+                };
                 let raw = value.saturating_add(step);
                 let clamped = parity_session::setting_stepper_bounds(path)
                     .map_or(raw, |(min, max)| raw.clamp(min, max));

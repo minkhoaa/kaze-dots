@@ -580,14 +580,7 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
 
     for index in 0..256 {
         if let Some(path) = setting_path(index) {
-            for forbidden in [
-                "offline_mode",
-                "telemetry",
-                "external_ip",
-                "community_palette",
-                "enable_community_templates",
-                "setup_wizard",
-            ] {
+            for forbidden in ["offline_mode", "telemetry", "external_ip", "setup_wizard"] {
                 assert!(!path.contains(forbidden), "unexpected removed path {path}");
             }
         } else if setting_action_title(index).is_none() {

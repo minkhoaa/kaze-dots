@@ -1,5 +1,12 @@
 use kaze_config::{
-    schema::ranges::{ANIMATION_SPEED, BAR_THICKNESS},
+    schema::ranges::{
+        ANIMATION_SPEED, BAR_AUTO_HIDE_DELAY_MS, BAR_FONT_SCALE, BAR_THICKNESS,
+        CLIPBOARD_HISTORY_MAX_ENTRIES, CONTROL_CENTER_WIDTH, DOCK_AUTO_HIDE_REVEAL_DELAY_MS,
+        DOCK_ICON_SIZE, DOCK_ITEM_SPACING, DOCK_MAGNIFICATION_SCALE, DOCK_RADIUS,
+        HOT_CORNERS_DELAY_MS, LAUNCHER_WIDTH, NOTIFICATION_WIDTH, OSD_HIDE_DELAY_MS,
+        PAST_EVENTS_THRESHOLD_MINUTES, SCREEN_CORNERS_SIZE, SCREEN_FRAME_THICKNESS,
+        SESSION_GRID_COLUMNS, WALLPAPER_AUTOMATION_INTERVAL, WALLPAPER_TRANSITION_DURATION,
+    },
     Config,
 };
 use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
@@ -92,8 +99,81 @@ const HOT_CORNER_ACTIONS: Choices = &[
 const SOURCE: Choices = &[
     ("builtin", "Built-In"),
     ("wallpaper", "Wallpaper"),
+    ("community", "Community"),
     ("custom", "Custom"),
 ];
+pub const WALLPAPER_SCHEMES: Choices = &[
+    ("m3-content", "Material Content"),
+    ("m3-tonal-spot", "Tonal Spot"),
+    ("m3-fruit-salad", "Fruit Salad"),
+    ("m3-rainbow", "Rainbow"),
+    ("m3-monochrome", "Monochrome"),
+    ("vibrant", "Vibrant"),
+    ("faithful", "Faithful"),
+    ("soft", "Soft"),
+    ("dysfunctional", "Dysfunctional"),
+    ("muted", "Muted"),
+];
+const BAR_POSITIONS: Choices = &[
+    ("top", "Top"),
+    ("bottom", "Bottom"),
+    ("left", "Left"),
+    ("right", "Right"),
+];
+const BAR_LAYERS: Choices = &[("top", "Top"), ("overlay", "Overlay"), ("auto", "Auto")];
+const DOCK_LAYERS: Choices = &[("top", "Top"), ("overlay", "Overlay")];
+const DOCK_LAUNCHER_POSITIONS: Choices = &[("none", "Hidden"), ("start", "Start"), ("end", "End")];
+const LAUNCHER_LAYOUTS: Choices = &[("full", "Full"), ("simple", "Simple")];
+const LAUNCHER_SEARCH_POSITIONS: Choices = &[("top", "Top"), ("bottom", "Bottom")];
+const LAUNCHER_DEFAULT_VIEWS: Choices = &[
+    ("recent", "Recent"),
+    ("pinned", "Pinned"),
+    ("all", "All"),
+    ("categories", "Categories"),
+];
+const SIDEBAR_MODES: Choices = &[("compact", "Compact"), ("full", "Full"), ("none", "Hidden")];
+const PANEL_PLACEMENTS: Choices = &[("floating", "Floating"), ("attached", "Attached")];
+const TRANSPARENCY_MODES: Choices = &[("opaque", "Opaque"), ("soft", "Soft"), ("glass", "Glass")];
+const SWITCHER_STYLES: Choices = &[
+    ("carousel", "Carousel"),
+    ("compact", "Compact"),
+    ("icons", "Icons"),
+    ("grid", "Grid"),
+];
+const AUTO_PASTE_MODES: Choices = &[
+    ("off", "Off"),
+    ("auto", "Auto"),
+    ("ctrl_v", "Ctrl+V"),
+    ("ctrl_shift_v", "Ctrl+Shift+V"),
+    ("shift_insert", "Shift+Insert"),
+];
+const WALLPAPER_FILL_MODES: Choices = &[
+    ("crop", "Crop"),
+    ("fit", "Fit"),
+    ("stretch", "Stretch"),
+    ("center", "Center"),
+    ("repeat", "Repeat"),
+    ("span", "Span"),
+];
+const WALLPAPER_ORDERS: Choices = &[("random", "Random"), ("alphabetical", "Alphabetical")];
+const TERMINAL_COLORS: Choices = &[("palette", "Palette"), ("standard", "Standard")];
+const CORNER_POSITIONS: Choices = &[
+    ("top_right", "Top Right"),
+    ("top_left", "Top Left"),
+    ("top_center", "Top Center"),
+    ("bottom_right", "Bottom Right"),
+    ("bottom_left", "Bottom Left"),
+    ("bottom_center", "Bottom Center"),
+    ("center", "Center"),
+];
+const OSD_ORIENTATIONS: Choices = &[("horizontal", "Horizontal"), ("vertical", "Vertical")];
+
+const fn opt_f64(value: Option<f64>, fallback: f64) -> f64 {
+    match value {
+        Some(v) => v,
+        None => fallback,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -103,8 +183,9 @@ enum Kind {
     Action(&'static str, &'static str, &'static str),
     Toggle,
     Slider(f64, f64, f64),
-    Stepper(i64, i64),
+    Stepper(i64, i64, i64),
     Text(&'static str),
+    StringList(&'static str),
 }
 
 struct Descriptor {
@@ -211,18 +292,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         "theme.wallpaper_scheme",
         "Wallpaper Generation Scheme",
         "Choose how colors are derived from the wallpaper",
-        Select(&[
-            ("m3-content", "Material Content"),
-            ("m3-tonal-spot", "Tonal Spot"),
-            ("m3-fruit-salad", "Fruit Salad"),
-            ("m3-rainbow", "Rainbow"),
-            ("m3-monochrome", "Monochrome"),
-            ("vibrant", "Vibrant"),
-            ("faithful", "Faithful"),
-            ("soft", "Soft"),
-            ("dysfunctional", "Dysfunctional"),
-            ("muted", "Muted")
-        ]),
+        Select(WALLPAPER_SCHEMES),
         source = Some("wallpaper")
     ),
     row!(
@@ -400,7 +470,8 @@ const DESCRIPTORS: &[Descriptor] = &[
         "Height or width of the bar in pixels",
         Stepper(
             BAR_THICKNESS.min.expect("bar min") as i64,
-            BAR_THICKNESS.max.expect("bar max") as i64
+            BAR_THICKNESS.max.expect("bar max") as i64,
+            opt_f64(BAR_THICKNESS.step, 1.0) as i64
         )
     ),
     row!(
@@ -409,7 +480,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         "bar.default.margin_edge",
         "Edge Margin",
         "Gap between the bar and screen edge in pixels",
-        Stepper(0, 48)
+        Stepper(0, 48, 1)
     ),
     row!(
         2,
@@ -425,7 +496,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "bar.default.font_scale",
         "Font Scale",
         "Scale text on the default bar",
-        Slider(0.5, 3.0, 0.05)
+        Slider(
+            BAR_FONT_SCALE.min.expect("bar font min"),
+            BAR_FONT_SCALE.max.expect("bar font max"),
+            opt_f64(BAR_FONT_SCALE.step, 0.01)
+        )
     ),
     row!(
         2,
@@ -497,7 +572,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.screen_corners.size",
         "Screen Corner Radius",
         "Corner radius in pixels",
-        Stepper(4, 128)
+        Stepper(
+            SCREEN_CORNERS_SIZE.min.expect("corner min") as i64,
+            SCREEN_CORNERS_SIZE.max.expect("corner max") as i64,
+            opt_f64(SCREEN_CORNERS_SIZE.step, 1.0) as i64
+        )
     ),
     row!(
         3,
@@ -505,7 +584,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.screen_corners.frame_thickness",
         "Screen Frame Thickness",
         "Outer desktop frame width in pixels (0 disables frame strips)",
-        Stepper(0, 64)
+        Stepper(
+            SCREEN_FRAME_THICKNESS.min.expect("frame min") as i64,
+            SCREEN_FRAME_THICKNESS.max.expect("frame max") as i64,
+            opt_f64(SCREEN_FRAME_THICKNESS.step, 1.0) as i64
+        )
     ),
     row!(
         3,
@@ -537,7 +620,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "hot_corners.delay_ms",
         "Activation Delay",
         "Wait before triggering a corner action (ms)",
-        Stepper(0, 5000)
+        Stepper(
+            HOT_CORNERS_DELAY_MS.min.expect("hc min") as i64,
+            HOT_CORNERS_DELAY_MS.max.expect("hc max") as i64,
+            opt_f64(HOT_CORNERS_DELAY_MS.step, 50.0) as i64
+        )
     ),
     row!(
         3,
@@ -577,7 +664,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.launcher.width",
         "Launcher Width",
         "Set the width of the launcher in pixels",
-        Stepper(320, 1600)
+        Stepper(
+            LAUNCHER_WIDTH.min.expect("launcher min") as i64,
+            LAUNCHER_WIDTH.max.expect("launcher max") as i64,
+            opt_f64(LAUNCHER_WIDTH.step, 10.0) as i64
+        )
     ),
     row!(
         4,
@@ -609,7 +700,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "control_center.width",
         "Panel Width",
         "Set the width of the control center in pixels",
-        Stepper(600, 1600)
+        Stepper(
+            CONTROL_CENTER_WIDTH.min.expect("cc min") as i64,
+            CONTROL_CENTER_WIDTH.max.expect("cc max") as i64,
+            opt_f64(CONTROL_CENTER_WIDTH.step, 10.0) as i64
+        )
     ),
     row!(
         4,
@@ -649,7 +744,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.panel.floating_offset",
         "Floating Offset",
         "Gap between floating panels and screen edge in pixels",
-        Stepper(0, 64)
+        Stepper(0, 100, 1)
     ),
     row!(
         5,
@@ -673,7 +768,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "notification.width",
         "Notification Width",
         "Set the width of notification popups in pixels",
-        Stepper(240, 1000)
+        Stepper(
+            NOTIFICATION_WIDTH.min.expect("notif min") as i64,
+            NOTIFICATION_WIDTH.max.expect("notif max") as i64,
+            opt_f64(NOTIFICATION_WIDTH.step, 10.0) as i64
+        )
     ),
     row!(
         5,
@@ -713,7 +812,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         "nightlight.temperature_day",
         "Day Temperature",
         "Color temperature during daytime (Kelvin)",
-        Stepper(2500, 10000)
+        Stepper(2500, 10000, 100)
     ),
     row!(
         6,
@@ -721,7 +820,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         "nightlight.temperature_night",
         "Night Temperature",
         "Color temperature during nighttime (Kelvin)",
-        Stepper(1500, 6500)
+        Stepper(1500, 6500, 100)
     ),
     row!(
         7,
@@ -753,7 +852,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.session.grid_columns",
         "Session Columns",
         "Number of action cards per row",
-        Stepper(1, 12)
+        Stepper(
+            SESSION_GRID_COLUMNS.min.expect("session min") as i64,
+            SESSION_GRID_COLUMNS.max.expect("session max") as i64,
+            opt_f64(SESSION_GRID_COLUMNS.step, 1.0) as i64
+        )
     ),
     row!(
         7,
@@ -793,7 +896,11 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.clipboard_history_max_entries",
         "Clipboard Max Entries",
         "Maximum unpinned items kept in clipboard history",
-        Stepper(10, 10000)
+        Stepper(
+            CLIPBOARD_HISTORY_MAX_ENTRIES.min.expect("clip min") as i64,
+            CLIPBOARD_HISTORY_MAX_ENTRIES.max.expect("clip max") as i64,
+            opt_f64(CLIPBOARD_HISTORY_MAX_ENTRIES.step, 10.0) as i64
+        )
     ),
     row!(
         8,
@@ -891,6 +998,1119 @@ const DESCRIPTORS: &[Descriptor] = &[
         "Back up encrypted files and clear history",
         Action("Reset", "refresh", "action:clipboard-reset")
     ),
+    row!(
+        0,
+        0,
+        "theme.community_palette",
+        "Community Palette",
+        "Select a community palette from the installed catalog",
+        Text("Community palette"),
+        source = Some("community")
+    ),
+    row!(
+        0,
+        0,
+        "theme.terminal_colors",
+        "Terminal Colors",
+        "Use generated palette or standard ANSI colors for terminal templates",
+        Segmented(TERMINAL_COLORS)
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.fill_mode",
+        "Wallpaper Fill Mode",
+        "How wallpapers scale to fit display geometry",
+        Select(WALLPAPER_FILL_MODES)
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.directory_light",
+        "Light Mode Directory",
+        "Optional wallpaper directory used in light mode",
+        Text("Light wallpapers")
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.directory_dark",
+        "Dark Mode Directory",
+        "Optional wallpaper directory used in dark mode",
+        Text("Dark wallpapers")
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.per_monitor_directories",
+        "Per-Monitor Directories",
+        "Allow each monitor to scan its own wallpaper directory",
+        Toggle
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.transition_duration",
+        "Transition Duration (ms)",
+        "Wallpaper transition animation duration in milliseconds",
+        Slider(
+            WALLPAPER_TRANSITION_DURATION.min.expect("wp dur min"),
+            WALLPAPER_TRANSITION_DURATION.max.expect("wp dur max"),
+            opt_f64(WALLPAPER_TRANSITION_DURATION.step, 100.0)
+        )
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.edge_smoothness",
+        "Transition Smoothness",
+        "Softness of wallpaper transition edges",
+        Slider(0.0, 1.0, 0.05)
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.transition_on_startup",
+        "Transition On Startup",
+        "Animate the initial wallpaper fade when the shell starts",
+        Toggle
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.sync_transitions",
+        "Sync Output Transitions",
+        "Synchronize wallpaper transitions across displays",
+        Toggle
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.automation.enabled",
+        "Wallpaper Slideshow",
+        "Automatically rotate wallpapers on a timer",
+        Toggle
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.automation.interval_seconds",
+        "Slideshow Interval (s)",
+        "Seconds between automatic wallpaper rotations",
+        Stepper(
+            WALLPAPER_AUTOMATION_INTERVAL.min.expect("wp auto min") as i64,
+            WALLPAPER_AUTOMATION_INTERVAL.max.expect("wp auto max") as i64,
+            60
+        )
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.automation.order",
+        "Slideshow Order",
+        "Choose random or alphabetical wallpaper rotation",
+        Segmented(WALLPAPER_ORDERS)
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.automation.recursive",
+        "Scan Subfolders",
+        "Include nested directories during slideshow scans",
+        Toggle
+    ),
+    row!(
+        1,
+        0,
+        "wallpaper.automation.pause_on_fullscreen",
+        "Pause On Fullscreen",
+        "Pause automatic wallpaper changes while a window is fullscreen",
+        Toggle
+    ),
+    row!(
+        1,
+        1,
+        "theme.templates.builtin_ids",
+        "Built-In Template IDs",
+        "Comma-separated built-in template IDs (empty applies all)",
+        StringList("foot, hyprland, gtk4")
+    ),
+    row!(
+        1,
+        1,
+        "theme.templates.enable_community_templates",
+        "Community Templates",
+        "Apply installed community color templates",
+        Toggle
+    ),
+    row!(
+        1,
+        1,
+        "theme.templates.community_ids",
+        "Community Template IDs",
+        "Comma-separated community template IDs",
+        StringList("template-id")
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.position",
+        "Bar Edge",
+        "Screen edge where the selected bar attaches",
+        Segmented(BAR_POSITIONS)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.layer",
+        "Bar Layer",
+        "Wayland layer-shell layer for the selected bar",
+        Segmented(BAR_LAYERS)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.radius",
+        "Bar Corner Radius",
+        "Corner radius of the bar container in pixels",
+        Stepper(0, 80, 1)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.concave_edge_corners",
+        "Concave Edge Corners",
+        "Draw inward concave joins along docked bar edges",
+        Toggle
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.margin_opposite_edge",
+        "Opposite Edge Margin",
+        "Reserved clearance on the inner edge of the bar in pixels",
+        Stepper(0, 64, 1)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.padding",
+        "Bar Padding",
+        "Inner main-axis padding of the bar in pixels",
+        Stepper(0, 48, 1)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.widget_spacing",
+        "Widget Spacing",
+        "Gap between adjacent widgets on the bar in pixels",
+        Stepper(0, 32, 1)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.border_width",
+        "Bar Border Width",
+        "Stroke thickness of the bar border",
+        Slider(0.0, 8.0, 0.5)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.shadow",
+        "Bar Shadow",
+        "Render elevation shadow behind the bar",
+        Toggle
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.contact_shadow",
+        "Contact Shadow",
+        "Render subtle seam shadow along docked bar edges",
+        Toggle
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.compositor_blur",
+        "Compositor Blur",
+        "Enable compositor background blur behind translucent bars",
+        Toggle
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.capsule",
+        "Widget Capsules",
+        "Wrap individual widgets in capsule backgrounds",
+        Toggle
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.capsule_thickness",
+        "Capsule Thickness",
+        "Cross-axis ratio of widget capsules",
+        Slider(0.1, 1.0, 0.05)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.panel_overlap",
+        "Attached Panel Overlap",
+        "Pixel overlap between attached panels and bar seam",
+        Stepper(-2, 3, 1)
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.auto_hide_delay_ms",
+        "Auto-Hide Delay (ms)",
+        "Delay before hiding the bar after pointer leaves",
+        Stepper(
+            BAR_AUTO_HIDE_DELAY_MS.min.expect("ah min") as i64,
+            10000,
+            250
+        )
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.auto_hide_reserve_space",
+        "Collapse Exclusive Zone",
+        "Release exclusive space while auto-hidden bar is collapsed",
+        Toggle
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.show_on_workspace_switch",
+        "Peek On Workspace Switch",
+        "Briefly reveal auto-hidden bar when switching workspaces",
+        Toggle
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.start",
+        "Start Lane Widgets",
+        "Comma-separated widgets in the start lane",
+        StringList("launcher, wallpaper, workspaces")
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.center",
+        "Center Lane Widgets",
+        "Comma-separated widgets in the center lane",
+        StringList("clock")
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.end",
+        "End Lane Widgets",
+        "Comma-separated widgets in the end lane",
+        StringList("media, tray, notifications, volume, battery, control-center")
+    ),
+    row!(
+        3,
+        0,
+        "dock.position",
+        "Dock Position",
+        "Screen edge where the dock attaches",
+        Segmented(BAR_POSITIONS)
+    ),
+    row!(
+        3,
+        0,
+        "dock.active_monitor_only",
+        "Active Monitor Only",
+        "Show only windows and dock on the active output",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.smart_auto_hide",
+        "Smart Auto-Hide Dock",
+        "Keep dock visible on empty workspaces",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.auto_hide_reveal_delay_ms",
+        "Dock Reveal Delay (ms)",
+        "Pointer dwell before auto-hidden dock reveals",
+        Stepper(
+            DOCK_AUTO_HIDE_REVEAL_DELAY_MS.min.expect("dock rev min") as i64,
+            DOCK_AUTO_HIDE_REVEAL_DELAY_MS.max.expect("dock rev max") as i64,
+            opt_f64(DOCK_AUTO_HIDE_REVEAL_DELAY_MS.step, 50.0) as i64
+        )
+    ),
+    row!(
+        3,
+        0,
+        "dock.layer",
+        "Dock Layer",
+        "Wayland layer-shell layer for the dock",
+        Segmented(DOCK_LAYERS)
+    ),
+    row!(
+        3,
+        0,
+        "dock.reserve_space",
+        "Dock Exclusive Zone",
+        "Reserve screen space for the dock",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.icon_size",
+        "Dock Icon Size",
+        "Icon size on the dock in pixels",
+        Stepper(
+            DOCK_ICON_SIZE.min.expect("dock icon min") as i64,
+            DOCK_ICON_SIZE.max.expect("dock icon max") as i64,
+            2
+        )
+    ),
+    row!(
+        3,
+        0,
+        "dock.item_spacing",
+        "Dock Item Spacing",
+        "Gap between dock icons in pixels",
+        Stepper(
+            DOCK_ITEM_SPACING.min.expect("dock sp min") as i64,
+            DOCK_ITEM_SPACING.max.expect("dock sp max") as i64,
+            1
+        )
+    ),
+    row!(
+        3,
+        0,
+        "dock.radius",
+        "Dock Corner Radius",
+        "Corner radius of the dock pill in pixels",
+        Stepper(
+            DOCK_RADIUS.min.expect("dock r min") as i64,
+            DOCK_RADIUS.max.expect("dock r max") as i64,
+            1
+        )
+    ),
+    row!(
+        3,
+        0,
+        "dock.background_opacity",
+        "Dock Opacity",
+        "Background opacity of the dock surface",
+        Slider(0.0, 1.0, 0.05)
+    ),
+    row!(
+        3,
+        0,
+        "dock.magnification",
+        "Dock Magnification",
+        "Magnify dock icons under the pointer",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.magnification_scale",
+        "Magnification Scale",
+        "Peak scale factor for magnified dock icons",
+        Slider(
+            DOCK_MAGNIFICATION_SCALE.min.expect("dock mag min"),
+            DOCK_MAGNIFICATION_SCALE.max.expect("dock mag max"),
+            opt_f64(DOCK_MAGNIFICATION_SCALE.step, 0.05)
+        )
+    ),
+    row!(
+        3,
+        0,
+        "dock.show_dots",
+        "Running Indicators",
+        "Show dots next to running dock applications",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.show_instance_count",
+        "Instance Count Badges",
+        "Show badge when an application has multiple open windows",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.launcher_position",
+        "Dock Launcher Button",
+        "Place an app launcher button on the dock",
+        Segmented(DOCK_LAUNCHER_POSITIONS)
+    ),
+    row!(
+        3,
+        0,
+        "dock.launcher_icon",
+        "Dock Launcher Glyph",
+        "Glyph name for the dock launcher button",
+        Text("grid-dots")
+    ),
+    row!(
+        3,
+        0,
+        "dock.launcher_custom_image",
+        "Dock Launcher Image",
+        "Optional custom image file for the dock launcher button",
+        Text("~/.config/kaze-shell/logo.svg")
+    ),
+    row!(
+        3,
+        0,
+        "dock.launcher_custom_image_colorize",
+        "Colorize Launcher Image",
+        "Tint custom dock launcher image with theme foreground",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.pinned",
+        "Pinned Dock Apps",
+        "Comma-separated desktop IDs pinned to the dock",
+        StringList("foot, firefox")
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.layout",
+        "Launcher Layout",
+        "Switch between full tabbed browser and simple single-column launcher",
+        Segmented(LAUNCHER_LAYOUTS)
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.search_position",
+        "Search Bar Position",
+        "Place launcher search input at top or bottom",
+        Segmented(LAUNCHER_SEARCH_POSITIONS)
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.default_view",
+        "Default Launcher View",
+        "Initial section shown when opening launcher",
+        Select(LAUNCHER_DEFAULT_VIEWS)
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.app_grid",
+        "Application Grid",
+        "Show launcher applications in a grid layout",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.show_app_actions",
+        "Show Desktop Actions",
+        "Include secondary desktop entry actions in search results",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.colorize_icons",
+        "Colorize Launcher Icons",
+        "Tint monochrome icons in the launcher with theme palette",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.track_usage",
+        "Track Launcher Usage",
+        "Record launch frequency to rank frequent results higher",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.sort_by_usage",
+        "Sort By Usage",
+        "Prioritize frequently launched applications",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.ignore_mouse",
+        "Ignore Pointer Hover",
+        "Prevent pointer motion from changing launcher keyboard selection",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.provider_prefix",
+        "Provider Prefix",
+        "Common trigger prefix for built-in launcher providers",
+        Text("/")
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.auto_paste",
+        "Launcher Auto-Paste",
+        "Automatically paste copied calculator or emoji results",
+        Select(AUTO_PASTE_MODES)
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.show_navigation_labels",
+        "Navigation Labels",
+        "Show text labels on launcher navigation tabs",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.show_settings_button",
+        "Settings Shortcut",
+        "Show Settings button in launcher chrome",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "shell.launcher.show_session_button",
+        "Session Shortcut",
+        "Show Session button in launcher chrome",
+        Toggle
+    ),
+    row!(
+        4,
+        1,
+        "control_center.sidebar",
+        "Sidebar Mode",
+        "Sidebar layout on Control Center home tab",
+        Segmented(SIDEBAR_MODES)
+    ),
+    row!(
+        4,
+        1,
+        "control_center.sidebar_section",
+        "Section Sidebar Mode",
+        "Sidebar layout on Control Center detail tabs",
+        Segmented(SIDEBAR_MODES)
+    ),
+    row!(
+        4,
+        1,
+        "control_center.show_session_button",
+        "Show Power Button",
+        "Display session menu button in Control Center header",
+        Toggle
+    ),
+    row!(
+        4,
+        1,
+        "control_center.calendar.show_events_card",
+        "Show Calendar Events",
+        "Display agenda card inside Calendar tab",
+        Toggle
+    ),
+    row!(
+        4,
+        1,
+        "control_center.calendar.show_week_numbers",
+        "Show Week Numbers",
+        "Display ISO week numbers in Calendar grid",
+        Toggle
+    ),
+    row!(
+        4,
+        1,
+        "control_center.calendar.show_events_location",
+        "Show Event Locations",
+        "Include location text on agenda event rows",
+        Toggle
+    ),
+    row!(
+        4,
+        1,
+        "control_center.calendar.hide_past_events",
+        "Hide Past Events",
+        "Collapse finished events from today's agenda",
+        Toggle
+    ),
+    row!(
+        4,
+        1,
+        "control_center.calendar.past_events_threshold_minutes",
+        "Past Event Grace (min)",
+        "Minutes after an event ends before hiding it",
+        Stepper(
+            PAST_EVENTS_THRESHOLD_MINUTES.min.expect("cal past min") as i64,
+            PAST_EVENTS_THRESHOLD_MINUTES.max.expect("cal past max") as i64,
+            opt_f64(PAST_EVENTS_THRESHOLD_MINUTES.step, 5.0) as i64
+        )
+    ),
+    row!(
+        4,
+        1,
+        "control_center.media.show_visualizer",
+        "Media Visualizer",
+        "Show audio spectrum bars in Control Center Media tab",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.transparency_mode",
+        "Panel Transparency",
+        "Surface translucency preset for panels and cards",
+        Segmented(TRANSPARENCY_MODES)
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.launcher_placement",
+        "Launcher Placement",
+        "Attach launcher to bar or float it",
+        Segmented(PANEL_PLACEMENTS)
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.control_center_placement",
+        "Control Center Placement",
+        "Attach Control Center to bar or float it",
+        Segmented(PANEL_PLACEMENTS)
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.clipboard_placement",
+        "Clipboard Placement",
+        "Attach Clipboard panel to bar or float it",
+        Segmented(PANEL_PLACEMENTS)
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.wallpaper_placement",
+        "Wallpaper Placement",
+        "Attach Wallpaper panel to bar or float it",
+        Segmented(PANEL_PLACEMENTS)
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.open_near_click_control_center",
+        "Open CC Near Click",
+        "Anchor floating Control Center near clicked bar widget",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.open_near_click_launcher",
+        "Open Launcher Near Click",
+        "Anchor floating Launcher near clicked bar widget",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.open_near_click_clipboard",
+        "Open Clipboard Near Click",
+        "Anchor floating Clipboard near clicked bar widget",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.window_switcher.style",
+        "Switcher Style",
+        "Visual presentation of the window switcher",
+        Select(SWITCHER_STYLES)
+    ),
+    row!(
+        4,
+        2,
+        "shell.window_switcher.mru",
+        "Switcher MRU Order",
+        "Sort switcher windows by most recently focused",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.window_switcher.show_caption",
+        "Switcher Captions",
+        "Display window title captions in switcher",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.window_switcher.show_count",
+        "Switcher Window Count",
+        "Display total window count badge in switcher",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.window_switcher.show_all_outputs",
+        "Switcher All Outputs",
+        "Include windows from every display by default",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.window_switcher.current_workspace_only",
+        "Current Workspace Only",
+        "Restrict default window switcher to active workspaces",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "notification.position",
+        "Toast Position",
+        "Screen corner for notification toasts",
+        Select(CORNER_POSITIONS)
+    ),
+    row!(
+        5,
+        0,
+        "notification.layer",
+        "Toast Layer",
+        "Wayland layer for notification popups",
+        Segmented(DOCK_LAYERS)
+    ),
+    row!(
+        5,
+        0,
+        "notification.follow_focused_output",
+        "Follow Focused Monitor",
+        "Show toasts on the currently focused output",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "notification.monitors",
+        "Toast Monitors",
+        "Comma-separated output selectors for notifications",
+        StringList("DP-1, HDMI-A-1")
+    ),
+    row!(
+        5,
+        0,
+        "notification.show_actions",
+        "Notification Actions",
+        "Show action buttons on notification toasts",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "notification.show_progress_bar",
+        "Timeout Progress Bar",
+        "Display remaining-time bar on notification toasts",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "notification.group_by_app",
+        "Group By Application",
+        "Collapse multiple notifications from the same application",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "notification.keep_dismissed_in_history",
+        "Keep Dismissed History",
+        "Retain dismissed toasts in notification history",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "notification.history_retention_hours",
+        "History Retention (hrs)",
+        "Hours to keep notifications before expiry (0 = unlimited)",
+        Stepper(0, 8760, 24)
+    ),
+    row!(
+        5,
+        0,
+        "notification.max_visible",
+        "Max Visible Toasts",
+        "Maximum notification toasts stacked on screen at once",
+        Stepper(1, 20, 1)
+    ),
+    row!(
+        5,
+        1,
+        "osd.position",
+        "OSD Position",
+        "Screen anchor for on-screen display popups",
+        Select(CORNER_POSITIONS)
+    ),
+    row!(
+        5,
+        1,
+        "osd.orientation",
+        "OSD Orientation",
+        "Horizontal or vertical OSD meter layout",
+        Segmented(OSD_ORIENTATIONS)
+    ),
+    row!(
+        5,
+        1,
+        "osd.hide_delay_ms",
+        "OSD Hide Delay (ms)",
+        "How long OSD popups remain visible",
+        Stepper(
+            OSD_HIDE_DELAY_MS.min.expect("osd min") as i64,
+            OSD_HIDE_DELAY_MS.max.expect("osd max") as i64,
+            opt_f64(OSD_HIDE_DELAY_MS.step, 50.0) as i64
+        )
+    ),
+    row!(
+        5,
+        1,
+        "osd.follow_focused_output",
+        "OSD Follow Focused Monitor",
+        "Show OSD popups on the currently focused output",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.monitors",
+        "OSD Monitors",
+        "Comma-separated output selectors for OSD popups",
+        StringList("DP-1, HDMI-A-1")
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.volume",
+        "Volume OSD",
+        "Show OSD when audio volume changes",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.brightness",
+        "Brightness OSD",
+        "Show OSD when display brightness changes",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.lock_keys",
+        "Lock Keys OSD",
+        "Show OSD when Caps, Num, or Scroll Lock toggles",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.keyboard_layout",
+        "Keyboard Layout OSD",
+        "Show OSD when keyboard layout switches",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.power_profile",
+        "Power Profile OSD",
+        "Show OSD when power profile changes",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.media",
+        "Media OSD",
+        "Show OSD on media playback changes",
+        Toggle
+    ),
+    row!(
+        5,
+        1,
+        "osd.kinds.privacy",
+        "Privacy OSD",
+        "Show OSD when microphone, camera, or screen capture toggles",
+        Toggle
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.auto_dnd",
+        "Auto Do Not Disturb",
+        "Automatically enable Do Not Disturb while locked",
+        Toggle
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.grace_period_seconds",
+        "Grace Period (s)",
+        "Seconds after lock where motion unlocks without password",
+        Stepper(0, 60, 1)
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.fingerprint",
+        "Fingerprint Unlock",
+        "Allow fprintd fingerprint authentication on lock screen",
+        Toggle
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.blurred_desktop",
+        "Blurred Background",
+        "Blur lock screen background imagery",
+        Toggle
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.wallpaper",
+        "Lock Screen Wallpaper",
+        "Optional dedicated wallpaper path for the lock screen",
+        Text("~/.config/kaze-shell/lock.jpg")
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.monitors",
+        "Interactive Lock Monitors",
+        "Comma-separated output selectors allowed to show lock UI",
+        StringList("DP-1")
+    ),
+    row!(
+        7,
+        1,
+        "shell.session.power.suspend",
+        "Suspend Command Override",
+        "Custom shell command for Suspend (empty uses logind)",
+        Text("systemctl suspend")
+    ),
+    row!(
+        7,
+        1,
+        "shell.session.power.reboot",
+        "Reboot Command Override",
+        "Custom shell command for Reboot (empty uses logind)",
+        Text("systemctl reboot")
+    ),
+    row!(
+        7,
+        1,
+        "shell.session.power.shutdown",
+        "Shutdown Command Override",
+        "Custom shell command for Shutdown (empty uses logind)",
+        Text("systemctl poweroff")
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_keep_from_closed_apps",
+        "Keep From Closed Apps",
+        "Retain clipboard contents after the source application exits",
+        Toggle
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_confirm_clear_history",
+        "Confirm Clear History",
+        "Require confirmation before clearing clipboard history",
+        Toggle
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_auto_paste",
+        "Clipboard Auto-Paste",
+        "Shortcut mode sent after selecting a clipboard entry",
+        Select(AUTO_PASTE_MODES)
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_image_action_command",
+        "Image Action Command",
+        "External tool command for clipboard images ({path} or {stdin})",
+        Text("swappy -f {path}")
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_text_archive_path",
+        "Clipboard Archive Path",
+        "Optional custom path for plaintext JSONL text archive",
+        Text("~/.local/state/kaze-shell/clipboard-archive.jsonl")
+    ),
+    row!(
+        9,
+        1,
+        "keybinds.validate",
+        "Confirm Keybind",
+        "Key chord used to activate focused shell items",
+        Text("Return")
+    ),
+    row!(
+        9,
+        1,
+        "keybinds.cancel",
+        "Cancel Keybind",
+        "Key chord used to close panels and dialogs",
+        Text("Escape")
+    ),
+    row!(
+        9,
+        1,
+        "keybinds.delete",
+        "Delete Keybind",
+        "Key chord used to delete selected list entries",
+        Text("Delete")
+    ),
+    row!(
+        9,
+        1,
+        "keybinds.copy",
+        "Copy Keybind",
+        "Key chord used to copy selected entries",
+        Text("Ctrl+C")
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -904,6 +2124,7 @@ pub struct SettingsParity<'a> {
     pub pending_reset: Option<PendingSettingsReset>,
     pub tab: usize,
     pub active_subtab: usize,
+    pub active_bar: Option<&'a str>,
     pub expanded_groups: Option<&'a [usize]>,
     pub advanced: Option<bool>,
     pub overridden_only: bool,
@@ -939,7 +2160,15 @@ pub fn setting_path(index: usize) -> Option<&'static str> {
 }
 
 pub fn settings_tab_paths(tab: usize, config: &Config) -> Vec<String> {
-    let bar_name = primary_bar_name(config);
+    settings_tab_paths_for_bar(tab, config, None)
+}
+
+pub fn settings_tab_paths_for_bar(
+    tab: usize,
+    config: &Config,
+    active_bar: Option<&str>,
+) -> Vec<String> {
+    let bar_name = selected_bar_name(config, active_bar);
     DESCRIPTORS
         .iter()
         .filter(|d| d.tab == tab && !d.path.is_empty())
@@ -948,8 +2177,28 @@ pub fn settings_tab_paths(tab: usize, config: &Config) -> Vec<String> {
 }
 
 pub fn setting_resolved_path(index: usize, config: &Config) -> Option<String> {
+    setting_resolved_path_for_bar(index, config, None)
+}
+
+pub fn setting_resolved_path_for_bar(
+    index: usize,
+    config: &Config,
+    active_bar: Option<&str>,
+) -> Option<String> {
     let raw = setting_path(index)?;
-    Some(resolve_descriptor_path(raw, primary_bar_name(config)))
+    Some(resolve_descriptor_path(
+        raw,
+        selected_bar_name(config, active_bar),
+    ))
+}
+
+fn selected_bar_name<'a>(config: &'a Config, active_bar: Option<&str>) -> &'a str {
+    if let Some(name) = active_bar.filter(|n| !n.is_empty()) {
+        if let Some(bar) = config.bars.iter().find(|b| b.name == name) {
+            return bar.name.as_str();
+        }
+    }
+    primary_bar_name(config)
 }
 
 fn primary_bar_name(config: &Config) -> &str {
@@ -984,6 +2233,8 @@ pub struct SettingsParityExtras<'a> {
     pub clipboard_storage: &'a str,
     pub notification_storage: &'a str,
     pub confirm_storage: Option<&'a str>,
+    pub installed_plugins: &'a [&'a str],
+    pub validation_error: Option<&'a str>,
     pub search_caret: Option<usize>,
     pub focused_text_caret: Option<usize>,
     pub focused_input: Option<&'a TextInput>,
@@ -1005,6 +2256,8 @@ impl Default for SettingsParityExtras<'_> {
             clipboard_storage: "Unavailable",
             notification_storage: "Unavailable",
             confirm_storage: None,
+            installed_plugins: &[],
+            validation_error: None,
             search_caret: None,
             focused_text_caret: None,
             focused_input: None,
@@ -1137,23 +2390,69 @@ pub fn setting_slider_value_for_x(path: &str, x: f32, bounds: Rect, rtl: bool) -
 }
 
 pub fn widget_inspector_fields(config: &Config, widget_name: &str) -> Vec<(String, Value)> {
-    let mut fields = Vec::new();
+    let mut fields: Vec<(String, Value)> = match widget_name {
+        "clock" => vec![
+            ("format".to_owned(), Value::String("{:%H:%M}".to_owned())),
+            ("timezone".to_owned(), Value::String(String::new())),
+            ("tooltip".to_owned(), Value::Bool(true)),
+        ],
+        "workspaces" => vec![
+            ("show_empty".to_owned(), Value::Bool(false)),
+            ("show_window_icons".to_owned(), Value::Bool(false)),
+            ("all_monitors".to_owned(), Value::Bool(false)),
+        ],
+        "active_window" | "active-window" => vec![
+            ("max_width".to_owned(), Value::from(240_i64)),
+            ("show_icon".to_owned(), Value::Bool(true)),
+            ("title_scroll".to_owned(), Value::String("off".to_owned())),
+        ],
+        "battery" => vec![
+            ("show_percentage".to_owned(), Value::Bool(true)),
+            ("warning_threshold".to_owned(), Value::from(20_i64)),
+        ],
+        "volume" | "audio" => vec![
+            ("show_percentage".to_owned(), Value::Bool(false)),
+            ("scroll_step".to_owned(), Value::from(5_i64)),
+        ],
+        "brightness" => vec![
+            ("show_percentage".to_owned(), Value::Bool(false)),
+            ("scroll_step".to_owned(), Value::from(5_i64)),
+        ],
+        "media" => vec![
+            ("max_width".to_owned(), Value::from(180_i64)),
+            ("show_icon".to_owned(), Value::Bool(true)),
+        ],
+        "lock_keys" | "lock-keys" => vec![
+            ("show_caps".to_owned(), Value::Bool(true)),
+            ("show_num".to_owned(), Value::Bool(true)),
+            ("show_scroll".to_owned(), Value::Bool(false)),
+        ],
+        "privacy" => vec![
+            ("show_mic".to_owned(), Value::Bool(true)),
+            ("show_camera".to_owned(), Value::Bool(true)),
+            ("show_screen".to_owned(), Value::Bool(true)),
+        ],
+        "tray" => vec![
+            ("icon_size".to_owned(), Value::from(16_i64)),
+            ("spacing".to_owned(), Value::from(6_i64)),
+        ],
+        "notifications" => vec![
+            ("show_count".to_owned(), Value::Bool(true)),
+            ("hide_when_empty".to_owned(), Value::Bool(false)),
+        ],
+        _ => vec![
+            ("compact".to_owned(), Value::Bool(false)),
+            ("capsule".to_owned(), Value::Bool(false)),
+        ],
+    };
     if let Some(widget) = config.widgets.get(widget_name) {
         for (key, val) in &widget.settings {
             if let Ok(json_val) = serde_json::to_value(val) {
-                fields.push((key.clone(), json_val));
-            }
-        }
-    }
-    if fields.is_empty() {
-        match widget_name {
-            "clock" => {
-                fields.push(("format".to_owned(), Value::String("{:%H:%M}".to_owned())));
-                fields.push(("tooltip".to_owned(), Value::Bool(true)));
-            }
-            _ => {
-                fields.push(("compact".to_owned(), Value::Bool(false)));
-                fields.push(("capsule".to_owned(), Value::Bool(false)));
+                if let Some(existing) = fields.iter_mut().find(|(k, _)| k == key) {
+                    existing.1 = json_val;
+                } else {
+                    fields.push((key.clone(), json_val));
+                }
             }
         }
     }
@@ -1162,9 +2461,16 @@ pub fn widget_inspector_fields(config: &Config, widget_name: &str) -> Vec<(Strin
 
 pub fn setting_is_text(path: &str) -> bool {
     let normalized = normalize_bar_descriptor_path(path);
+    DESCRIPTORS.iter().any(|descriptor| {
+        descriptor.path == normalized && matches!(descriptor.kind, Text(_) | StringList(_))
+    })
+}
+
+pub fn setting_is_string_list(path: &str) -> bool {
+    let normalized = normalize_bar_descriptor_path(path);
     DESCRIPTORS
         .iter()
-        .any(|descriptor| descriptor.path == normalized && matches!(descriptor.kind, Text(_)))
+        .any(|descriptor| descriptor.path == normalized && matches!(descriptor.kind, StringList(_)))
 }
 
 pub fn setting_slider_bounds(path: &str) -> Option<(f64, f64, f64)> {
@@ -1205,13 +2511,30 @@ pub fn setting_stepper_bounds(path: &str) -> Option<(i64, i64)> {
     DESCRIPTORS.iter().find_map(|descriptor| {
         if descriptor.path == normalized {
             match descriptor.kind {
-                Stepper(min, max) => Some((min, max)),
+                Stepper(min, max, _) => Some((min, max)),
                 _ => None,
             }
         } else {
             None
         }
     })
+}
+
+pub fn setting_stepper_step(path: &str) -> i64 {
+    let normalized = normalize_bar_descriptor_path(path);
+    DESCRIPTORS
+        .iter()
+        .find_map(|descriptor| {
+            if descriptor.path == normalized {
+                match descriptor.kind {
+                    Stepper(_, _, step) => Some(step.max(1)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1)
 }
 
 fn normalize_bar_descriptor_path(path: &str) -> String {
@@ -1540,7 +2863,7 @@ fn row_width(kind: Kind) -> f32 {
     match kind {
         Segmented(options) => options.iter().map(|(_, title)| segment_width(title)).sum(),
         Palette => 228.0,
-        Select(_) | Text(_) => 216.0,
+        Select(_) | Text(_) | StringList(_) => 216.0,
         Action(text, _, _) => 56.0 + text.len() as f32 * 8.0,
         Toggle => 40.0,
         Slider(..) => 176.0,
@@ -1573,7 +2896,16 @@ fn draw_row(
     let control_state = state.control_state(&id);
     let resolved_path = resolve_descriptor_path(desc.path, bar_name);
     let value = get_value(config, &resolved_path);
-    let text = value.as_str().unwrap_or_default();
+    let owned_text = match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    };
+    let text = owned_text.as_str();
     let is_overridden = !resolved_path.is_empty()
         && state
             .overridden_paths
@@ -1730,9 +3062,9 @@ fn draw_row(
             value.as_f64().unwrap_or(min),
         )
         .draw(canvas, &id, control, control_state),
-        Stepper(min, max) => {
+        Stepper(min, max, step) => {
             let old = canvas.hits.len();
-            StepperControl::new(min, max, 1, value.as_i64().unwrap_or(min)).draw(
+            StepperControl::new(min, max, step.max(1), value.as_i64().unwrap_or(min)).draw(
                 canvas,
                 &id,
                 control,
@@ -1751,7 +3083,7 @@ fn draw_row(
                 hit.id = format!("{id}{suffix}");
             }
         }
-        Text(placeholder) => input(
+        Text(placeholder) | StringList(placeholder) => input(
             canvas,
             &id,
             control,
@@ -2173,7 +3505,7 @@ fn prepare_settings_layout<'a>(
         vec!["Search Results"]
     };
     let mut raw_groups: Vec<Vec<(usize, &Descriptor)>> = vec![Vec::new(); head_titles.len()];
-    let bar_name = primary_bar_name(config);
+    let bar_name = selected_bar_name(config, state.active_bar);
     let source = get_value(&value, "theme.source").as_str();
     for (index, desc) in DESCRIPTORS.iter().enumerate() {
         let resolved_path = resolve_descriptor_path(desc.path, bar_name);
@@ -2206,7 +3538,10 @@ fn prepare_settings_layout<'a>(
 
     let has_subview = !matches!(extras.subview, SettingsSubview::None);
     let subtabs = tab == 0 && query.is_empty() && !has_subview;
-    let vp_y = if subtabs { 166.0 } else { 122.0 };
+    let bar_strip = tab == SETTINGS_BAR_TAB && query.is_empty() && !has_subview;
+    let has_error = extras.validation_error.is_some_and(|e| !e.is_empty());
+    let vp_y =
+        if subtabs || bar_strip { 166.0 } else { 122.0 } + if has_error { 44.0 } else { 0.0 };
     let viewport = rect(
         SETTINGS_RAIL_WIDTH + 24.0,
         vp_y,
@@ -2301,7 +3636,13 @@ fn compute_content_extent(
             24.0 + count as f32 * 56.0 + 64.0
         }
         SettingsSubview::Plugins => {
-            let count = config.plugins.enabled.len().max(1);
+            let mut ids: Vec<&str> = extras.installed_plugins.to_vec();
+            for enabled in &config.plugins.enabled {
+                if !ids.contains(&enabled.as_str()) {
+                    ids.push(enabled.as_str());
+                }
+            }
+            let count = ids.len().max(1);
             24.0 + count as f32 * 64.0 + 16.0
         }
         SettingsSubview::WidgetInspector(widget_name) => {
@@ -2609,6 +3950,100 @@ pub fn render_settings_parity_with_extras(
                         x += pill_w + 6.0;
                     }
                 }
+                if layout.tab == SETTINGS_BAR_TAB && layout.query.is_empty() {
+                    let mut x = layout.viewport.x;
+                    for bar_item in &config.bars {
+                        let name = if bar_item.name.is_empty() {
+                            "default"
+                        } else {
+                            bar_item.name.as_str()
+                        };
+                        let pill_w = (28.0 + name.len() as f32 * 7.4).clamp(64.0, 180.0);
+                        let bid = format!("bar:select:{name}");
+                        let ctrl = state.control_state(&bid);
+                        let variant = if name == layout.bar_name {
+                            ButtonVariant::TabActive
+                        } else {
+                            ButtonVariant::Tonal
+                        };
+                        let paint = variant.colors(canvas.palette, canvas.theme, ctrl, None);
+                        let area = rect(x, 120.0, pill_w, 34.0);
+                        let sub_r = if m3 { 17.0 } else { scaled_r(config, 8.0) };
+                        canvas.frame(
+                            area,
+                            Radii::uniform(sub_r),
+                            paint.fill,
+                            (paint.border_width > 0.0)
+                                .then_some((paint.border, paint.border_width)),
+                        );
+                        label(name, 12.5, paint.content, 600, TextAlign::Center).draw(canvas, area);
+                        canvas.hit(&bid, area, ctrl);
+                        x += pill_w + 6.0;
+                    }
+                    let create_area = rect(x, 120.0, 92.0, 34.0);
+                    button(
+                        canvas,
+                        create_area,
+                        Button {
+                            leading: Some("plus"),
+                            glyph_size: Some(13.0),
+                            radii: m3.then_some(Radii::uniform(17.0)),
+                            border: m3.then_some(false),
+                            state: state.control_state("bar:create"),
+                            ..Button::new("bar:create", "New Bar", ButtonVariant::Tonal)
+                        },
+                    );
+                    let rename_area = rect(x + 98.0, 120.0, 92.0, 34.0);
+                    button(
+                        canvas,
+                        rename_area,
+                        Button {
+                            radii: m3.then_some(Radii::uniform(17.0)),
+                            border: m3.then_some(false),
+                            state: state.control_state("bar:rename"),
+                            ..Button::new("bar:rename", "Rename", ButtonVariant::Tonal)
+                        },
+                    );
+                }
+                if let Some(err_msg) = extras.validation_error.filter(|e| !e.is_empty()) {
+                    let banner_y = layout.viewport.y - 42.0;
+                    let banner = rect(layout.viewport.x, banner_y, layout.viewport.width, 36.0);
+                    canvas.frame(
+                        banner,
+                        Radii::uniform(if m3 { 14.0 } else { scaled_r(config, 8.0) }),
+                        canvas.color(ColorRole::ErrorContainer),
+                        None,
+                    );
+                    let mut err_lbl = label(
+                        err_msg,
+                        12.5,
+                        canvas.color(ColorRole::OnErrorContainer),
+                        600,
+                        TextAlign::Start,
+                    );
+                    err_lbl.ellipsis = true;
+                    err_lbl.draw(
+                        canvas,
+                        rect(
+                            banner.x + 12.0,
+                            banner.y,
+                            (banner.width - 52.0).max(60.0),
+                            36.0,
+                        ),
+                    );
+                    button(
+                        canvas,
+                        rect(banner.x + banner.width - 34.0, banner.y + 4.0, 28.0, 28.0),
+                        Button {
+                            leading: Some("x"),
+                            glyph_size: Some(13.0),
+                            radii: m3.then_some(Radii::uniform(14.0)),
+                            border: m3.then_some(false),
+                            state: state.control_state("settings-error:dismiss"),
+                            ..Button::new("settings-error:dismiss", "", ButtonVariant::Ghost)
+                        },
+                    );
+                }
                 let card_r = if m3 {
                     scaled_r(config, 14.0).min(24.0)
                 } else {
@@ -2714,7 +4149,7 @@ pub fn render_settings_parity_with_extras(
                 draw_hooks_subview(canvas, state, config, layout.viewport, offset, w);
             }
             SettingsSubview::Plugins => {
-                draw_plugins_subview(canvas, state, config, layout.viewport, offset, w);
+                draw_plugins_subview(canvas, state, extras, config, layout.viewport, offset, w);
             }
             SettingsSubview::WidgetInspector(widget_name) => {
                 draw_widget_inspector_subview(
@@ -3091,6 +4526,7 @@ fn draw_hooks_subview(
 fn draw_plugins_subview(
     canvas: &mut ControlCanvas<'_>,
     state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
     config: &Config,
     viewport: Rect,
     offset: f32,
@@ -3107,13 +4543,21 @@ fn draw_plugins_subview(
     let m3 = is_m3_expressive(canvas.theme);
     let card_r = if m3 { 16.0 } else { scaled_r(config, 10.0) };
     let card_role = ColorRole::SurfaceContainerLow;
+    let mut plugins: Vec<&str> = extras.installed_plugins.to_vec();
+    for enabled in &config.plugins.enabled {
+        if !plugins.contains(&enabled.as_str()) {
+            plugins.push(enabled.as_str());
+        }
+    }
+    plugins.sort_unstable();
+    plugins.dedup();
     canvas.clipped(viewport, 0.0, |canvas| {
         let mut y = viewport.y + 8.0 - offset;
-        if config.plugins.enabled.is_empty() {
+        if plugins.is_empty() {
             let empty = rect(viewport.x, y, viewport.width, 64.0);
             card_frame(canvas, empty, card_r, card_role);
             label(
-                "No local plugins enabled. Use kaze-shell plugin enable <id> to enable one.",
+                "No local plugins installed. Place plugins in ~/.config/kaze-shell/plugins.",
                 13.0,
                 canvas.color(ColorRole::OnSurfaceVariant),
                 400,
@@ -3122,7 +4566,8 @@ fn draw_plugins_subview(
             .draw(canvas, empty);
             return;
         }
-        for plugin_id in &config.plugins.enabled {
+        for plugin_id in plugins {
+            let is_enabled = config.plugins.enabled.iter().any(|p| p == plugin_id);
             let row = rect(viewport.x, y, viewport.width, 56.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
                 card_frame(canvas, row, card_r, card_role);
@@ -3139,7 +4584,7 @@ fn draw_plugins_subview(
                     canvas,
                     &toggle_id,
                     rect(row.x + row.width - 52.0, row.y + 16.0, 40.0, 24.0),
-                    true,
+                    is_enabled,
                     state.control_state(&toggle_id),
                 );
             }

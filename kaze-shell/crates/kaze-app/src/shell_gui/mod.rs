@@ -276,6 +276,48 @@ fn cc_local_ymd_of(unix_secs: i64) -> Option<(i32, u8, u8)> {
     ))
 }
 
+fn cc_local_hms_of(unix_secs: i64) -> Option<(i32, i32, i32)> {
+    let secs = unix_secs as libc::time_t;
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return None;
+    }
+    Some((tm.tm_hour, tm.tm_min, tm.tm_sec))
+}
+
+type LocalYmd = (i32, u8, u8);
+
+fn cc_event_day_range(start: i64, end: i64, all_day: bool) -> Option<(LocalYmd, LocalYmd)> {
+    let start_ymd = cc_local_ymd_of(start)?;
+    let effective_end = if end > start {
+        if all_day || cc_local_hms_of(end) == Some((0, 0, 0)) {
+            end.saturating_sub(1)
+        } else {
+            end
+        }
+    } else {
+        start
+    };
+    let end_ymd = cc_local_ymd_of(effective_end).unwrap_or(start_ymd);
+    Some((start_ymd, end_ymd.max(start_ymd)))
+}
+
+fn wallpaper_favorite_from_theme(
+    path: &str,
+    theme: &kaze_config::config_types::ThemeConfig,
+) -> kaze_config::config_types::WallpaperFavorite {
+    kaze_config::config_types::WallpaperFavorite {
+        path: path.to_owned(),
+        configured_path: path.to_owned(),
+        theme_mode: Some(theme.mode),
+        palette_source: Some(theme.source),
+        builtin_palette: theme.builtin_palette.clone(),
+        community_palette: theme.community_palette.clone(),
+        custom_palette: theme.custom_palette.clone(),
+        wallpaper_scheme: theme.wallpaper_scheme.clone(),
+    }
+}
+
 fn format_rate_bps(bps: f64) -> String {
     if bps >= 1_048_576.0 {
         format!("{:.1} MB/s", bps / 1_048_576.0)
@@ -520,6 +562,26 @@ fn copy_for_auto_paste<T>(entry: Option<T>, copy_entry: impl FnOnce(T) -> bool) 
     entry.is_some_and(copy_entry)
 }
 
+pub(super) fn resolve_virtual_paste_shortcut(
+    mode: kaze_config::config_types::ClipboardAutoPasteMode,
+    is_image: bool,
+) -> Option<kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut> {
+    use kaze_config::config_types::ClipboardAutoPasteMode;
+    use kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut;
+
+    match mode {
+        ClipboardAutoPasteMode::Off => None,
+        ClipboardAutoPasteMode::Auto => Some(if is_image {
+            VirtualPasteShortcut::CtrlV
+        } else {
+            VirtualPasteShortcut::CtrlShiftV
+        }),
+        ClipboardAutoPasteMode::CtrlV => Some(VirtualPasteShortcut::CtrlV),
+        ClipboardAutoPasteMode::CtrlShiftV => Some(VirtualPasteShortcut::CtrlShiftV),
+        ClipboardAutoPasteMode::ShiftInsert => Some(VirtualPasteShortcut::ShiftInsert),
+    }
+}
+
 type ClipboardClassifyCache = (usize, u64, Option<[u8; 4]>, bool, bool, bool);
 
 struct WallpaperSelection {
@@ -551,12 +613,21 @@ enum PendingClipboardOp {
         std::sync::mpsc::Sender<String>,
     ),
     CopyText(String),
+    CopyLauncherText(String),
     CopyImagePng(Vec<u8>),
+    RunImageAction(ClipboardId, String),
     TogglePin(ClipboardId),
     Delete(ClipboardId),
     ClearUnpinned,
     ClearAll,
     SetPaused(bool),
+}
+
+#[derive(Clone, Debug)]
+enum PendingWallpaperFavoriteThemeOp {
+    ThemeMode(String, kaze_config::config_types::ThemeMode),
+    PaletteSource(String, kaze_config::config_types::PaletteSource),
+    PaletteSelection(String, String),
 }
 
 fn expand_safe_local_clipboard_path(raw: &str) -> Option<PathBuf> {
@@ -756,6 +827,7 @@ pub struct ShellGuiState {
     workspaces: Vec<Workspace>,
     active_window_title: String,
     running_windows: Vec<LiveWindow>,
+    compositor_windows_synced: bool,
     tray_items: Vec<String>,
     network_status: String,
     wifi_enabled: bool,
@@ -777,6 +849,8 @@ pub struct ShellGuiState {
     pub dark_mode: bool,
     pub settings_target_widget: Option<String>,
     pub settings_target_bar: Option<String>,
+    pub settings_error: Option<String>,
+    installed_plugins: Vec<String>,
     configurable_plugins: HashSet<String>,
     workspace_alerts: Vec<String>,
     pending_power_commands: Vec<LivePowerCommand>,
@@ -804,6 +878,7 @@ pub struct ShellGuiState {
     hostname: String,
     wallpaper_sort_mode: usize,
     wallpaper_flatten: bool,
+    wallpaper_state_path: Option<PathBuf>,
     wallpaper_favorites: HashSet<String>,
     wallpaper_favorites_only: bool,
     wallpaper_keyboard_selected: bool,
@@ -834,6 +909,9 @@ pub struct ShellGuiState {
     pending_settings_patches: Vec<SettingsPatch>,
     pending_wallpaper_selections: Vec<WallpaperSelection>,
     pending_wallpaper_favorite_ops: Vec<(String, bool)>,
+    pending_wallpaper_favorite_theme_ops: Vec<PendingWallpaperFavoriteThemeOp>,
+    pending_accounts_avatar_sync: Option<String>,
+    avatar_cache_dir_override: Option<PathBuf>,
     pending_notification_ops: Vec<NotificationSyncOp>,
     managed_notifications: HashSet<u32>,
     pending_workspace_switch: Option<String>,
@@ -989,6 +1067,7 @@ pub struct ShellGuiState {
     setup_file_dialog_dir: String,
     setup_file_dialog_entries: Vec<String>,
     setup_file_dialog_selected: Option<usize>,
+    setup_file_dialog_grid: bool,
     setup_file_dialog_scroll: f32,
     pending_eyedropper_capture: bool,
     eyedropper_overlay: Option<EyedropperOverlayState>,
@@ -1099,6 +1178,7 @@ pub struct ShellGuiState {
     cc_cal_month: u8,
     cc_cal_today: Option<u8>,
     cc_cal_selected_day: Option<u8>,
+    cc_cal_show_hidden_past: bool,
     cc_weather_forecast_mode: usize,
     cc_weather_refresh_requested: bool,
     cc_weather_location: String,
@@ -1150,6 +1230,9 @@ pub struct ShellGuiState {
     load_avg: String,
     net_rx_rate: String,
     net_tx_rate: String,
+    net_rx_bps: Option<f64>,
+    net_tx_bps: Option<f64>,
+    active_workspace_by_output: HashMap<String, i32>,
     sys_disks: Vec<(String, f32, String)>,
     top_processes: Vec<(u32, String, f32, u64)>,
     process_sort_ram: bool,
@@ -1193,6 +1276,7 @@ pub struct ShellGuiState {
     cc_screen_time_synced_app: Option<(String, String)>,
     avatar_dialog_query: String,
     avatar_dialog_selected: Option<usize>,
+    avatar_dialog_grid: bool,
     avatar_dialog_scroll: f32,
     cc_keyboard_focused_hit: Option<String>,
     clipboard_generation: u64,
@@ -1405,6 +1489,7 @@ impl ShellGuiState {
             workspaces: Vec::new(),
             active_window_title: String::new(),
             running_windows: Vec::new(),
+            compositor_windows_synced: false,
             tray_items: Vec::new(),
             network_status: String::new(),
             wifi_enabled: false,
@@ -1427,6 +1512,8 @@ impl ShellGuiState {
             theme_initialized: false,
             settings_target_widget: None,
             settings_target_bar: None,
+            settings_error: None,
+            installed_plugins: Vec::new(),
             configurable_plugins: HashSet::new(),
             workspace_alerts: Vec::new(),
             pending_power_commands: Vec::new(),
@@ -1454,6 +1541,7 @@ impl ShellGuiState {
             hostname,
             wallpaper_sort_mode: 0,
             wallpaper_flatten: false,
+            wallpaper_state_path: None,
             wallpaper_favorites,
             wallpaper_favorites_only: false,
             wallpaper_keyboard_selected: false,
@@ -1484,6 +1572,9 @@ impl ShellGuiState {
             pending_settings_patches: Vec::new(),
             pending_wallpaper_selections: Vec::new(),
             pending_wallpaper_favorite_ops: Vec::new(),
+            pending_wallpaper_favorite_theme_ops: Vec::new(),
+            pending_accounts_avatar_sync: None,
+            avatar_cache_dir_override: None,
             pending_notification_ops: Vec::new(),
             managed_notifications: HashSet::new(),
             pending_workspace_switch: None,
@@ -1586,7 +1677,7 @@ impl ShellGuiState {
             owned_clipboard_selection: None,
             clipboard_selected_classify: None,
             switcher_shortcut: WindowSwitcherShortcutState::default(),
-            switcher_scope: "all".to_owned(),
+            switcher_scope: String::new(),
             switcher_suppress_ctrl_release: false,
             window_mru: Vec::new(),
             ui_started_at: Instant::now(),
@@ -1636,6 +1727,7 @@ impl ShellGuiState {
             setup_file_dialog_dir: String::new(),
             setup_file_dialog_entries: Vec::new(),
             setup_file_dialog_selected: None,
+            setup_file_dialog_grid: true,
             setup_file_dialog_scroll: 0.0,
             pending_eyedropper_capture: false,
             eyedropper_overlay: None,
@@ -1745,6 +1837,7 @@ impl ShellGuiState {
             cc_cal_month: current_local_ymd().1,
             cc_cal_today: Some(current_local_ymd().2),
             cc_cal_selected_day: None,
+            cc_cal_show_hidden_past: false,
             cc_weather_forecast_mode: 0,
             cc_weather_refresh_requested: false,
             cc_weather_location: String::new(),
@@ -1796,6 +1889,9 @@ impl ShellGuiState {
             load_avg: String::new(),
             net_rx_rate: String::new(),
             net_tx_rate: String::new(),
+            net_rx_bps: None,
+            net_tx_bps: None,
+            active_workspace_by_output: HashMap::new(),
             sys_disks: Vec::new(),
             top_processes: Vec::new(),
             process_sort_ram: false,
@@ -1839,6 +1935,7 @@ impl ShellGuiState {
             cc_screen_time_synced_app: None,
             avatar_dialog_query: String::new(),
             avatar_dialog_selected: None,
+            avatar_dialog_grid: true,
             avatar_dialog_scroll: 0.0,
             cc_keyboard_focused_hit: None,
             clipboard_generation: 0,
@@ -2325,9 +2422,25 @@ impl ShellGuiState {
     ) {
         let favorite_ops = std::mem::take(&mut self.pending_wallpaper_favorite_ops);
         if !favorite_ops.is_empty() {
+            let active_target = self
+                .wallpaper_target_path()
+                .map(|p| {
+                    kaze_config::expand_config_path(p)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
             for (path, added) in favorite_ops {
                 let res = if added {
-                    services.config.add_wallpaper_favorite(&path, None)
+                    let norm = kaze_config::expand_config_path(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let preset = (!active_target.is_empty() && norm == active_target).then(|| {
+                        wallpaper_favorite_from_theme(&path, &services.config.config().theme)
+                    });
+                    services
+                        .config
+                        .add_wallpaper_favorite(&path, preset.as_ref())
                 } else {
                     services.config.remove_wallpaper_favorite(&path)
                 };
@@ -2338,6 +2451,32 @@ impl ShellGuiState {
             self.sync_wallpaper_favorites(services.config.wallpaper());
             self.settings_overridden_paths = services.config.overridden_paths();
         }
+        let favorite_theme_ops = std::mem::take(&mut self.pending_wallpaper_favorite_theme_ops);
+        if !favorite_theme_ops.is_empty() {
+            for op in favorite_theme_ops {
+                let res = match op {
+                    PendingWallpaperFavoriteThemeOp::ThemeMode(path, mode) => services
+                        .config
+                        .set_wallpaper_favorite_theme_mode(&path, mode),
+                    PendingWallpaperFavoriteThemeOp::PaletteSource(path, source) => services
+                        .config
+                        .set_wallpaper_favorite_palette_source(&path, Some(source)),
+                    PendingWallpaperFavoriteThemeOp::PaletteSelection(path, selection) => services
+                        .config
+                        .set_wallpaper_favorite_palette_selection(&path, &selection),
+                };
+                if let Err(err) = res {
+                    eprintln!("[kaze-shell] failed to update wallpaper favorite theme: {err}");
+                }
+            }
+            self.sync_wallpaper_favorites(services.config.wallpaper());
+            self.settings_overridden_paths = services.config.overridden_paths();
+        }
+        if let Some(icon_path) = self.pending_accounts_avatar_sync.take() {
+            if let Some(backends) = live_backends {
+                backends.set_account_avatar(icon_path);
+            }
+        }
         for selection in std::mem::take(&mut self.pending_wallpaper_selections) {
             self.commit_wallpaper_selection(&mut services.config, selection);
         }
@@ -2346,6 +2485,7 @@ impl ShellGuiState {
         let clears = std::mem::take(&mut self.pending_settings_clears);
         if !patches.is_empty() || !clears.is_empty() {
             let mut applied = false;
+            let mut mutation_error: Option<String> = None;
             if !clears.is_empty() {
                 let paths: Vec<Vec<_>> = clears
                     .iter()
@@ -2356,6 +2496,7 @@ impl ShellGuiState {
                     Ok(changed) => applied = changed,
                     Err(err) => {
                         eprintln!("[kaze-shell] failed to clear settings: {err}");
+                        mutation_error = Some(format!("Reset failed: {err}"));
                         self.push_transient_notification(
                             9952,
                             "Settings".into(),
@@ -2387,6 +2528,7 @@ impl ShellGuiState {
                                 "[kaze-shell] failed to persist setting override '{}': {err}",
                                 patch.path
                             );
+                            mutation_error = Some(format!("{}: {err}", patch.path));
                         }
                     },
                     None => {
@@ -2394,10 +2536,18 @@ impl ShellGuiState {
                             "[kaze-shell] skipped unsupported setting override value for '{}'",
                             patch.path
                         );
+                        mutation_error = Some(format!("{}: unsupported value", patch.path));
                     }
                 }
             }
             self.settings_overridden_paths = services.config.overridden_paths();
+            if let Some(err_msg) = mutation_error {
+                self.settings_error = Some(err_msg);
+                self.settings.config = services.config.config().clone();
+                self.mark_panel_dirty();
+            } else {
+                self.settings_error = None;
+            }
             if applied {
                 let current = services.config.config();
                 let previous = &self.settings.config;
@@ -2544,6 +2694,8 @@ impl ShellGuiState {
         self.pending_usage_record.is_some()
             || !self.pending_wallpaper_selections.is_empty()
             || !self.pending_wallpaper_favorite_ops.is_empty()
+            || !self.pending_wallpaper_favorite_theme_ops.is_empty()
+            || self.pending_accounts_avatar_sync.is_some()
             || !self.pending_settings_patches.is_empty()
             || !self.pending_settings_clears.is_empty()
             || self.pending_mark_setup_complete
@@ -3416,47 +3568,128 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn switcher_scope_predicates(&self) -> (bool, bool) {
+        let sw_cfg = &self.settings.config.shell.window_switcher;
+        match self.switcher_scope.as_str() {
+            "all" => (true, false),
+            "output" => (false, false),
+            "workspace" => (true, true),
+            "current" => (false, true),
+            _ => (sw_cfg.show_all_outputs, sw_cfg.current_workspace_only),
+        }
+    }
+
+    pub(super) fn switcher_scope_label(&self) -> &'static str {
+        match self.switcher_scope_predicates() {
+            (true, false) => "All",
+            (false, false) => "Output",
+            (true, true) => "Workspace",
+            (false, true) => "Current",
+        }
+    }
+
+    pub(super) fn switcher_current_mod_bits(&self) -> u32 {
+        (u32::from(self.current_modifiers.control) << 1)
+            | (u32::from(self.current_modifiers.alt) << 2)
+            | (u32::from(self.current_modifiers.super_key) << 3)
+    }
+
+    pub(super) fn switcher_handle_modifier_release(&mut self, released_bit: u32) -> bool {
+        if released_bit == 0 {
+            return false;
+        }
+        if released_bit == 2 && self.switcher_suppress_ctrl_release {
+            self.switcher_suppress_ctrl_release = false;
+            return false;
+        }
+        let current_bits = self.switcher_current_mod_bits() & !released_bit;
+        if self.switcher_shortcut.modifiers() != 0 {
+            if self.switcher_shortcut.modifiers() & released_bit == 0 {
+                return false;
+            }
+            if !self
+                .switcher_shortcut
+                .note_release(released_bit, current_bits)
+            {
+                return false;
+            }
+            self.switcher_shortcut.begin_release_check();
+            return self.switcher_shortcut.complete_release_check(current_bits);
+        }
+        if self
+            .switcher_shortcut
+            .note_release(released_bit, current_bits)
+        {
+            self.switcher_shortcut.begin_release_check();
+            return self.switcher_shortcut.complete_release_check(current_bits);
+        }
+        false
+    }
+
+    pub(super) fn window_output_name(&self, win: &LiveWindow) -> Option<&str> {
+        self.workspaces
+            .iter()
+            .find(|w| w.name == win.workspace || w.id.to_string() == win.workspace)
+            .and_then(|w| self.workspace_outputs.get(&w.id))
+            .map(String::as_str)
+    }
+
     fn rebuild_switcher_windows(&mut self) {
+        let prev_selected = self.switcher.selected;
+        let prev_selected_id = self
+            .switcher
+            .windows
+            .get(prev_selected)
+            .map(|(id, _)| id.clone());
+        if !self.running_windows.is_empty() {
+            self.compositor_windows_synced = true;
+        }
         if self.running_windows.is_empty() {
+            if self.compositor_windows_synced {
+                self.switcher.set_windows(Vec::new());
+                self.switcher.selected = 0;
+                self.switcher_grid_row = 0;
+            }
             return;
         }
         let sw_cfg = &self.settings.config.shell.window_switcher;
+        let (all_outputs, current_workspace_only) = self.switcher_scope_predicates();
         let active_ws_id = self.active_workspace;
-        let active_ws_name = self
+        let active_ws_id_str = active_ws_id.to_string();
+        let focused_out = self.focused_output.clone();
+        let active_ws_keys: HashSet<String> = self
+            .workspaces
+            .iter()
+            .filter(|w| {
+                w.active
+                    && (all_outputs
+                        || focused_out.as_deref().is_none_or(|fo| {
+                            self.workspace_outputs.get(&w.id).is_none_or(|wo| wo == fo)
+                        }))
+            })
+            .flat_map(|w| [w.name.clone(), w.id.to_string()])
+            .collect();
+        let fallback_active_name = self
             .workspaces
             .iter()
             .find(|w| w.active)
             .map(|w| w.name.clone())
-            .unwrap_or_else(|| active_ws_id.to_string());
-        let active_ws_id_str = active_ws_id.to_string();
-        let focused_out = self.focused_output.clone();
-        let ws_output_for = |win: &LiveWindow| -> Option<&str> {
-            self.workspaces
-                .iter()
-                .find(|w| w.name == win.workspace || w.id.to_string() == win.workspace)
-                .and_then(|w| self.workspace_outputs.get(&w.id))
-                .map(String::as_str)
-        };
+            .unwrap_or_else(|| active_ws_id_str.clone());
         let mut filtered: Vec<&LiveWindow> = self
             .running_windows
             .iter()
-            .filter(|w| match self.switcher_scope.as_str() {
-                "workspace" | "current" => {
-                    w.workspace == active_ws_name || w.workspace == active_ws_id_str
-                }
-                "output" => focused_out
-                    .as_deref()
-                    .is_none_or(|fo| ws_output_for(w).is_none_or(|wo| wo == fo)),
-                _ => {
-                    let ws_ok = !sw_cfg.current_workspace_only
-                        || w.workspace == active_ws_name
-                        || w.workspace == active_ws_id_str;
-                    let out_ok = sw_cfg.show_all_outputs
-                        || focused_out
-                            .as_deref()
-                            .is_none_or(|fo| ws_output_for(w).is_none_or(|wo| wo == fo));
-                    ws_ok && out_ok
-                }
+            .filter(|w| {
+                let out_ok = all_outputs
+                    || focused_out
+                        .as_deref()
+                        .is_none_or(|fo| self.window_output_name(w).is_none_or(|wo| wo == fo));
+                let ws_ok = !current_workspace_only
+                    || if !active_ws_keys.is_empty() {
+                        active_ws_keys.contains(&w.workspace)
+                    } else {
+                        w.workspace == fallback_active_name || w.workspace == active_ws_id_str
+                    };
+                out_ok && ws_ok
             })
             .collect();
         if sw_cfg.mru {
@@ -3467,14 +3700,16 @@ impl ShellGuiState {
                     .unwrap_or(usize::MAX)
             });
         }
-        let prev_selected = self.switcher.selected;
         let ordered: Vec<(String, String)> = filtered
             .into_iter()
             .map(|w| (w.id.clone(), w.title.clone()))
             .collect();
         let len = ordered.len();
+        let preserved = prev_selected_id
+            .and_then(|target_id| ordered.iter().position(|(id, _)| id == &target_id));
         self.switcher.set_windows(ordered);
-        self.switcher.selected = prev_selected.min(len.saturating_sub(1));
+        self.switcher.selected =
+            preserved.unwrap_or_else(|| prev_selected.min(len.saturating_sub(1)));
         self.switcher_grid_row = 0;
     }
 
@@ -3646,17 +3881,37 @@ impl ShellGuiState {
             || alerts != self.workspace_alerts
         {
             self.workspace_alerts = alerts;
+            let mut next_active_by_output: HashMap<String, i32> = HashMap::new();
+            for ws in workspaces.iter().filter(|w| w.active) {
+                let out_key = self
+                    .workspace_outputs
+                    .get(&ws.id)
+                    .cloned()
+                    .or_else(|| self.focused_output.clone())
+                    .unwrap_or_else(|| "__primary__".to_owned());
+                next_active_by_output.insert(out_key, ws.id);
+            }
+            let mut changed_outputs = Vec::new();
+            if !self.active_workspace_by_output.is_empty() {
+                for (out_key, ws_id) in &next_active_by_output {
+                    if self.active_workspace_by_output.get(out_key) != Some(ws_id) {
+                        changed_outputs.push(out_key.clone());
+                    }
+                }
+            }
+            if !next_active_by_output.is_empty() {
+                self.active_workspace_by_output = next_active_by_output;
+            }
             if let Some(ws) = workspaces
                 .iter()
                 .filter(|w| w.active)
                 .max_by_key(|ws| self.workspace_outputs.get(&ws.id) == self.focused_output.as_ref())
             {
-                let ws_changed = ws.id != self.active_workspace;
                 self.active_workspace = ws.id;
                 self.motion.notify_workspace(ws.id);
-                if ws_changed {
-                    self.trigger_bar_workspace_peek();
-                }
+            }
+            if !changed_outputs.is_empty() {
+                self.trigger_bar_workspace_peek_for_outputs(&changed_outputs);
             }
             if let Some(focused) = windows.iter().find(|w| w.focused) {
                 self.window_mru.retain(|id| id != &focused.id);
@@ -3670,6 +3925,7 @@ impl ShellGuiState {
             self.workspaces = workspaces;
             self.active_window_title = title;
             self.running_windows = windows;
+            self.compositor_windows_synced = true;
             self.rebuild_switcher_windows();
             self.mark_bar_dirty();
             self.mark_dock_dirty();
@@ -3983,7 +4239,10 @@ impl ShellGuiState {
                 let extras = if query.is_empty() && self.launcher_section != 2 {
                     Vec::new()
                 } else {
-                    let mut combined = backends.search_launcher_extras(&query);
+                    let mut combined = backends.search_launcher_extras_with_config(
+                        &query,
+                        &self.settings.config.shell.launcher,
+                    );
                     let win_pairs: Vec<(String, String)> = self
                         .running_windows
                         .iter()
@@ -4007,11 +4266,12 @@ impl ShellGuiState {
                         })
                         .map(|(idx, e)| (idx, e.text.clone(), e.pinned))
                         .collect();
-                    combined.extend(features.search_providers(
+                    combined.extend(features.search_providers_with_config(
                         &query,
                         &win_pairs,
                         &wallpapers,
                         &clip_entries,
+                        &self.settings.config.shell.launcher,
                     ));
                     combined
                 };
@@ -4174,31 +4434,101 @@ impl ShellGuiState {
         }
     }
 
+    pub fn lock_output_is_interactive(&self, output_name: &str) -> bool {
+        let selected = &self.settings.config.lockscreen.monitors;
+        if selected.is_empty() || output_name.is_empty() {
+            return true;
+        }
+        let known_outputs: Vec<&str> = self
+            .output_sizes
+            .keys()
+            .map(String::as_str)
+            .chain(self.lock_output_sizes.keys().map(String::as_str))
+            .chain(std::iter::once(output_name))
+            .collect();
+        let any_present = known_outputs.iter().any(|candidate| {
+            let ident = Self::output_identity(candidate);
+            selected
+                .iter()
+                .any(|matcher| kaze_config::config_types::output_matches_selector(matcher, &ident))
+        });
+        if !any_present {
+            return true;
+        }
+        let ident = Self::output_identity(output_name);
+        selected
+            .iter()
+            .any(|matcher| kaze_config::config_types::output_matches_selector(matcher, &ident))
+    }
+
+    pub fn lock_wallpaper_path_for_output(&self, output_name: Option<&str>) -> Option<String> {
+        let dedicated = self.settings.config.lockscreen.wallpaper.trim();
+        if !dedicated.is_empty() {
+            return Some(
+                kaze_config::expand_config_path(dedicated)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if !self.settings.config.wallpaper.enabled {
+            return None;
+        }
+        if let Some(name) = output_name.filter(|name| !name.is_empty()) {
+            if let Some(path) = self.per_monitor_wallpapers.get(name) {
+                if !path.is_empty() {
+                    return Some(path.clone());
+                }
+            }
+        }
+        self.wallpaper_path.clone()
+    }
+
     pub fn render_lock_scene_for(&mut self, width: u32, height: u32) -> Scene {
+        self.render_lock_scene_for_output(None, width, height)
+    }
+
+    pub fn render_lock_scene_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Scene {
         let monitor_w = width.max(640);
         let monitor_h = height.max(480);
         self.sync_lockscreen_status();
-        let wallpaper = self.wallpaper_path.as_deref().and_then(|path| {
-            if self.live_mode {
-                kaze_render::load_scaled_image_texture(path, monitor_w, monitor_h)
-            } else {
-                kaze_render::load_scaled_image_texture_sync(path, monitor_w, monitor_h)
-            }
-        });
-        let avatar = if self.live_mode {
-            kaze_render::load_scaled_image_texture(
-                &self.settings.config.shell.avatar_path,
-                128,
-                128,
-            )
-        } else {
-            kaze_render::load_scaled_image_texture_sync(
-                &self.settings.config.shell.avatar_path,
-                128,
-                128,
-            )
-        };
+        let interactive = output_name.is_none_or(|name| self.lock_output_is_interactive(name));
         let mut state = self.lock_parity_state(monitor_w, monitor_h);
+        state.blackout = !interactive;
+        let wallpaper = if interactive {
+            self.lock_wallpaper_path_for_output(output_name)
+                .as_deref()
+                .and_then(|path| {
+                    if self.live_mode {
+                        kaze_render::load_scaled_image_texture(path, monitor_w, monitor_h)
+                    } else {
+                        kaze_render::load_scaled_image_texture_sync(path, monitor_w, monitor_h)
+                    }
+                })
+        } else {
+            None
+        };
+        let avatar = if interactive {
+            if self.live_mode {
+                kaze_render::load_scaled_image_texture(
+                    &self.settings.config.shell.avatar_path,
+                    128,
+                    128,
+                )
+            } else {
+                kaze_render::load_scaled_image_texture_sync(
+                    &self.settings.config.shell.avatar_path,
+                    128,
+                    128,
+                )
+            }
+        } else {
+            None
+        };
         state.wallpaper = wallpaper.as_ref();
         state.avatar = avatar.as_ref();
         let mut scene = parity_bridge::render_lockscreen_scene_parity(&self.style, &state);
@@ -4527,7 +4857,7 @@ impl ShellGuiState {
                     .is_none_or(|(cand, cand_rect, _)| cand != &text || *cand_rect != rect)
                 {
                     self.tooltip_candidate =
-                        Some((text, rect, Instant::now() + Duration::from_millis(180)));
+                        Some((text, rect, Instant::now() + Duration::from_millis(500)));
                 }
             }
             _ => {
@@ -4666,7 +4996,101 @@ impl ShellGuiState {
     fn copy_launcher_result(&mut self, provider: &str, id: &str, text: &str) {
         self.launcher_copy = (!text.is_empty() && self.launcher_tracks_usage(provider))
             .then(|| (provider.to_owned(), id.to_owned(), text.to_owned()));
-        self.enqueue_copy_text(text.to_owned());
+        if crate::live_features::launcher_provider_supports_auto_paste(provider) {
+            self.pending_clipboard_ops
+                .push(PendingClipboardOp::CopyLauncherText(text.to_owned()));
+        } else {
+            self.enqueue_copy_text(text.to_owned());
+        }
+    }
+
+    pub(super) fn should_pause_wallpaper_automation(&self) -> bool {
+        self.locked
+            || (self
+                .settings
+                .config
+                .wallpaper
+                .automation
+                .pause_on_fullscreen
+                && self.fullscreen_active)
+    }
+
+    pub(super) fn load_persisted_wallpaper_browser_state(&mut self, path: Option<PathBuf>) {
+        self.wallpaper_state_path = path;
+        if let Some(ref p) = self.wallpaper_state_path {
+            let (sort, flatten) = crate::live_features::load_wallpaper_browser_state(p);
+            self.wallpaper_sort_mode = sort;
+            self.wallpaper_flatten = flatten;
+        }
+    }
+
+    pub(super) fn persist_wallpaper_browser_state(&self) {
+        if let Some(ref path) = self.wallpaper_state_path {
+            crate::live_features::save_wallpaper_browser_state(
+                path,
+                self.wallpaper_sort_mode,
+                self.wallpaper_flatten,
+            );
+        }
+    }
+
+    pub(super) fn sort_wallpaper_items(&mut self) {
+        let mtime = |path: &str| {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH)
+        };
+        match self.wallpaper_sort_mode % 5 {
+            0 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| a.name.to_lowercase()),
+            1 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+            2 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| std::cmp::Reverse(mtime(&a.path))),
+            3 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| mtime(&a.path)),
+            _ => {
+                let mut seed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(1_u64, |d| u64::from(d.subsec_nanos()));
+                let len = self.wallpaper_panel.items.len();
+                for i in (1..len).rev() {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let j = (seed as usize) % (i + 1);
+                    self.wallpaper_panel.items.swap(i, j);
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_avatar_selection(&mut self, raw_path: &str) -> Result<String, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Avatar path is empty".to_owned());
+        }
+        let expanded_path = kaze_config::expand_config_path(trimmed);
+        let prepared = crate::live_features::prepare_avatar_for_accounts(
+            &expanded_path,
+            self.avatar_cache_dir_override.as_deref(),
+        )?;
+        let expanded = expanded_path.to_string_lossy().into_owned();
+        self.pending_accounts_avatar_sync = Some(prepared.to_string_lossy().into_owned());
+        self.settings.config.shell.avatar_path = expanded.clone();
+        self.pending_settings_patches.push(SettingsPatch {
+            path: "shell.avatar_path".to_owned(),
+            value: serde_json::Value::String(expanded.clone()),
+        });
+        self.persist_settings_patches();
+        self.dirty = true;
+        Ok(expanded)
     }
 
     fn sync_launcher_from_config(&mut self) {
@@ -4863,7 +5287,7 @@ impl ShellGuiState {
         }
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();
-            self.switcher_scope = "all".to_owned();
+            self.switcher_scope.clear();
             self.switcher_suppress_ctrl_release = false;
             self.switcher_thumbnails.clear();
             self.pending_switcher_capture = false;
@@ -5800,6 +6224,9 @@ impl ShellGuiState {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         self.wallpaper_panel.set_items(entries);
+        if self.wallpaper_sort_mode != 0 {
+            self.sort_wallpaper_items();
+        }
         if matches!(
             self.panel_manager.active(),
             Some(PanelId::Custom(name)) if name == "wallpaper"
@@ -6380,6 +6807,13 @@ impl ShellGuiState {
 
     pub fn sync_plugin_widgets(&mut self, features: &LiveFeatures) {
         self.configurable_plugins = features.configurable_plugins().map(str::to_owned).collect();
+        for id in features.installed_plugin_ids(&self.settings.config) {
+            if !self.installed_plugins.contains(&id) {
+                self.installed_plugins.push(id);
+            }
+        }
+        self.installed_plugins.sort();
+        self.installed_plugins.dedup();
         let specs = features.plugin_widget_specs(&self.settings.config);
         let mut outputs = std::collections::BTreeMap::new();
         if !specs.is_empty() {

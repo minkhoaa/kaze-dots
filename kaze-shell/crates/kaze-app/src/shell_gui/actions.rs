@@ -166,6 +166,7 @@ impl ShellGuiState {
             "dock-show" => {
                 self.dock_visible = true;
                 self.settings.config.dock.enabled = true;
+                self.settings.config.dock.enabled = true;
                 self.pending_settings_patches.push(SettingsPatch {
                     path: "dock.enabled".to_owned(),
                     value: serde_json::Value::Bool(true),
@@ -174,6 +175,7 @@ impl ShellGuiState {
             }
             "dock-hide" => {
                 self.dock_visible = false;
+                self.settings.config.dock.enabled = false;
                 self.settings.config.dock.enabled = false;
                 self.pending_settings_patches.push(SettingsPatch {
                     path: "dock.enabled".to_owned(),
@@ -341,7 +343,7 @@ impl ShellGuiState {
                     self.dirty = true;
                 } else if parts.first() == Some(&"hold") {
                     let mut reverse = false;
-                    let mut scope = "all";
+                    let mut scope = "";
                     for token in &parts[1..] {
                         match *token {
                             "all" | "output" | "workspace" | "current" => scope = *token,
@@ -355,9 +357,18 @@ impl ShellGuiState {
                     if self.panel_manager.active() == Some(&PanelId::Switcher) {
                         self.switcher.cycle(!reverse);
                     } else {
+                        let first_is_focused = if self.running_windows.is_empty() {
+                            true
+                        } else {
+                            self.switcher.windows.first().is_some_and(|(front_id, _)| {
+                                self.running_windows
+                                    .iter()
+                                    .any(|w| w.focused && &w.id == front_id)
+                            })
+                        };
                         self.switcher.selected = 0;
                         self.panel_manager.open(PanelId::Switcher);
-                        if self.switcher.windows.len() > 1 {
+                        if self.switcher.windows.len() > 1 && first_is_focused {
                             self.switcher.cycle(!reverse);
                         }
                     }

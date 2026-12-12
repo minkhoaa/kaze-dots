@@ -8,7 +8,7 @@ use kaze_config::config_types::{
 };
 use kaze_render::core::styles::{
     ColorF, CornerShape, CornerShapes, FillStyle, ImageFitMode, ImageStyle, Mat3, Radii,
-    RectInsets, RectStyle,
+    RectCutout, RectInsets, RectStyle, ShadowStyle, SurfaceShadowBleed,
 };
 use kaze_render::core::Texture;
 use kaze_render::scene::graph::{GlyphPayload, TextBaselineMode, TextPayload};
@@ -42,6 +42,10 @@ pub struct BarMotion {
     pub hover_stretch_x: f32,
     pub hover_stretch_y: f32,
     pub hover_scale: f32,
+    pub accordion_progress: Option<f32>,
+    pub shadow: Option<ShadowStyle>,
+    pub bar_outer: Option<Rect>,
+    pub shadow_exclusion: Option<RectCutout>,
 }
 
 impl Default for BarMotion {
@@ -54,8 +58,271 @@ impl Default for BarMotion {
             hover_stretch_x: 0.0,
             hover_stretch_y: 0.0,
             hover_scale: 1.0,
+            accordion_progress: None,
+            shadow: None,
+            bar_outer: None,
+            shadow_exclusion: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarSurfaceChrome {
+    pub surface_width: u32,
+    pub surface_height: u32,
+    pub margins: (i32, i32, i32, i32),
+    pub outer_rect: Rect,
+    pub body_rect: Rect,
+    pub bleed: SurfaceShadowBleed,
+    pub concave_bulge: i32,
+    pub layer_edge_margin: i32,
+    pub input_rect: Option<(i32, i32, i32, i32)>,
+}
+
+pub fn compute_bar_surface_chrome(
+    config: &BarConfig,
+    shadow: ShadowStyle,
+    monitor_w: u32,
+    monitor_h: u32,
+    slide_offset: i32,
+) -> BarSurfaceChrome {
+    let vertical = matches!(config.position.as_str(), "left" | "right");
+    let is_bottom = config.position == "bottom";
+    let is_right = config.position == "right";
+    let thickness = kaze_config::schema::ranges::bar_thickness(config.thickness);
+    let m_edge = config.margin_edge.max(0);
+    let extent = if vertical { monitor_h } else { monitor_w } as i32;
+    let m_ends = config
+        .margin_ends
+        .resolve(extent)
+        .clamp(0, (extent - 1).max(0) / 2);
+    let logical_span = (extent - 2 * m_ends).max(1);
+    let shadow_enabled = config.shadow && config.background_opacity > 0.0 && shadow.alpha > 0.0;
+    let sb = SurfaceShadowBleed::compute(shadow, shadow_enabled, 0);
+
+    let r = |v: i32| v.max(0) as f32;
+    let radii = [
+        r(config.radius_top_left),
+        r(config.radius_top_right),
+        r(config.radius_bottom_right),
+        r(config.radius_bottom_left),
+    ];
+    let (concave_bulge, inset_before, inset_after) = if config.concave_edge_corners && m_edge <= 0 {
+        let half = (thickness as f32) * 0.5;
+        if m_ends == 0 {
+            let inner = match config.position.as_str() {
+                "bottom" => [0, 1],
+                "left" => [1, 2],
+                "right" => [0, 3],
+                _ => [3, 2],
+            };
+            let bulge = radii[inner[0]].max(radii[inner[1]]).min(half).round() as i32;
+            (bulge, 0, 0)
+        } else {
+            let indices = match config.position.as_str() {
+                "bottom" => [3, 2],
+                "left" => [0, 3],
+                "right" => [1, 2],
+                _ => [0, 1],
+            };
+            let limit = half.min(m_ends as f32).min((logical_span as f32) * 0.5);
+            let before = radii[indices[0]].min(limit).ceil() as i32;
+            let after = radii[indices[1]].min(limit).ceil() as i32;
+            (0, before, after)
+        }
+    } else {
+        (0, 0, 0)
+    };
+
+    let (surface_width, surface_height, margins, outer_rect, body_rect, layer_edge_margin) =
+        if !vertical {
+            let bleed_l = sb.left.min((m_ends - inset_before).max(0));
+            let bleed_r = sb.right.min((m_ends - inset_after).max(0));
+            let margin_left = (m_ends - inset_before - bleed_l).max(0);
+            let margin_right = (m_ends - inset_after - bleed_r).max(0);
+            let outer_w = logical_span + inset_before + inset_after;
+            let sw = (bleed_l + outer_w + bleed_r).max(1) as u32;
+            let outer_x = bleed_l as f32;
+            let body_x = (bleed_l + inset_before) as f32;
+            let body_w = logical_span as f32;
+            if is_bottom {
+                let bleed_edge = sb.bottom.min(m_edge);
+                let bleed_inner = sb.top;
+                let edge_m = m_edge - bleed_edge - slide_offset;
+                let outer_h = thickness + concave_bulge;
+                let sh = (bleed_inner + outer_h + bleed_edge).max(1) as u32;
+                (
+                    sw,
+                    sh,
+                    (0, margin_right, edge_m, margin_left),
+                    Rect {
+                        x: outer_x,
+                        y: bleed_inner as f32,
+                        width: outer_w as f32,
+                        height: outer_h as f32,
+                    },
+                    Rect {
+                        x: body_x,
+                        y: (bleed_inner + concave_bulge) as f32,
+                        width: body_w,
+                        height: thickness as f32,
+                    },
+                    edge_m,
+                )
+            } else {
+                let bleed_edge = sb.top.min(m_edge);
+                let bleed_inner = sb.bottom;
+                let edge_m = m_edge - bleed_edge - slide_offset;
+                let outer_h = thickness + concave_bulge;
+                let sh = (bleed_edge + outer_h + bleed_inner).max(1) as u32;
+                (
+                    sw,
+                    sh,
+                    (edge_m, margin_right, 0, margin_left),
+                    Rect {
+                        x: outer_x,
+                        y: bleed_edge as f32,
+                        width: outer_w as f32,
+                        height: outer_h as f32,
+                    },
+                    Rect {
+                        x: body_x,
+                        y: bleed_edge as f32,
+                        width: body_w,
+                        height: thickness as f32,
+                    },
+                    edge_m,
+                )
+            }
+        } else {
+            let bleed_t = sb.top.min((m_ends - inset_before).max(0));
+            let bleed_b = sb.bottom.min((m_ends - inset_after).max(0));
+            let margin_top = (m_ends - inset_before - bleed_t).max(0);
+            let margin_bottom = (m_ends - inset_after - bleed_b).max(0);
+            let outer_h = logical_span + inset_before + inset_after;
+            let sh = (bleed_t + outer_h + bleed_b).max(1) as u32;
+            let outer_y = bleed_t as f32;
+            let body_y = (bleed_t + inset_before) as f32;
+            let body_h = logical_span as f32;
+            if is_right {
+                let bleed_edge = sb.right.min(m_edge);
+                let bleed_inner = sb.left;
+                let edge_m = m_edge - bleed_edge - slide_offset;
+                let outer_w = thickness + concave_bulge;
+                let sw = (bleed_inner + outer_w + bleed_edge).max(1) as u32;
+                (
+                    sw,
+                    sh,
+                    (margin_top, edge_m, margin_bottom, 0),
+                    Rect {
+                        x: bleed_inner as f32,
+                        y: outer_y,
+                        width: outer_w as f32,
+                        height: outer_h as f32,
+                    },
+                    Rect {
+                        x: (bleed_inner + concave_bulge) as f32,
+                        y: body_y,
+                        width: thickness as f32,
+                        height: body_h,
+                    },
+                    edge_m,
+                )
+            } else {
+                let bleed_edge = sb.left.min(m_edge);
+                let bleed_inner = sb.right;
+                let edge_m = m_edge - bleed_edge - slide_offset;
+                let outer_w = thickness + concave_bulge;
+                let sw = (bleed_edge + outer_w + bleed_inner).max(1) as u32;
+                (
+                    sw,
+                    sh,
+                    (margin_top, 0, margin_bottom, edge_m),
+                    Rect {
+                        x: bleed_edge as f32,
+                        y: outer_y,
+                        width: outer_w as f32,
+                        height: outer_h as f32,
+                    },
+                    Rect {
+                        x: bleed_edge as f32,
+                        y: body_y,
+                        width: thickness as f32,
+                        height: body_h,
+                    },
+                    edge_m,
+                )
+            }
+        };
+
+    let bx = body_rect.x.round() as i32;
+    let by = body_rect.y.round() as i32;
+    let bw = body_rect.width.round().max(1.0) as i32;
+    let bh = body_rect.height.round().max(1.0) as i32;
+    let input_rect =
+        if bx != 0 || by != 0 || bw != surface_width as i32 || bh != surface_height as i32 {
+            Some((bx, by, bw, bh))
+        } else {
+            None
+        };
+
+    BarSurfaceChrome {
+        surface_width,
+        surface_height,
+        margins,
+        outer_rect,
+        body_rect,
+        bleed: sb,
+        concave_bulge,
+        layer_edge_margin,
+        input_rect,
+    }
+}
+
+fn emit_bar_shadow(
+    ops: &mut Vec<PaintOp>,
+    outer: Rect,
+    chrome: &RectStyle,
+    shadow: ShadowStyle,
+    background_opacity: f32,
+    exclusion: Option<RectCutout>,
+) {
+    let alpha = shadow.alpha.clamp(0.0, 1.0) * background_opacity.clamp(0.0, 1.0);
+    if alpha <= 0.001 || outer.width <= 0.0 || outer.height <= 0.0 {
+        return;
+    }
+    let shape = RectCutout {
+        rect: render_rect(outer),
+        radii: chrome.radii,
+        corners: chrome.corners,
+        insets: chrome.insets,
+    };
+    let (dx, dy) = shadow.direction.offset();
+    let shadow_rect = Rect {
+        x: outer.x + dx as f32,
+        y: outer.y + dy as f32,
+        width: outer.width,
+        height: outer.height,
+    };
+    let relative = |mut cutout: RectCutout| {
+        cutout.rect.x -= shadow_rect.x;
+        cutout.rect.y -= shadow_rect.y;
+        cutout
+    };
+    rect_op(
+        ops,
+        shadow_rect,
+        RectStyle {
+            fill: FillStyle::Solid(ColorF::black().with_alpha(alpha)),
+            radii: shape.radii,
+            corners: shape.corners,
+            insets: shape.insets,
+            softness: Style::SURFACE_SHADOW_BLUR,
+            cutout: Some(relative(shape)),
+            exclusion: exclusion.map(relative),
+            ..RectStyle::default()
+        },
+    );
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +431,10 @@ pub struct ParityBarCache {
     font_family: String,
     prev_workspace: Option<i32>,
     workspace_progress: f32,
+    accordion_progress: Option<f32>,
+    shadow: Option<ShadowStyle>,
+    bar_outer: Option<Rect>,
+    shadow_exclusion: Option<RectCutout>,
     hovered: Option<(usize, Option<String>)>,
     hover_pill_active: bool,
     hover_alpha: f32,
@@ -211,13 +482,21 @@ impl ParityBarCache {
                 && (!self.hover_pill_active || hovered.is_none())
                 && (self.hover_alpha - motion.hover_alpha).abs() < 0.0001
         };
+        let accordion_eq = match (self.accordion_progress, motion.accordion_progress) {
+            (Some(a), Some(b)) => (a - b).abs() < 0.0001,
+            (None, None) => true,
+            _ => false,
+        };
         self.has_icon_lookup == has_icon_lookup
-            && (!self.has_accordion || hovered_eq)
+            && (!self.has_accordion || (hovered_eq && accordion_eq))
             && hover_matches
             && self.size == size
             && self.font_family == font_family
             && self.prev_workspace == motion.prev_workspace
             && (self.workspace_progress - motion.workspace_progress).abs() < 0.0001
+            && self.shadow == motion.shadow
+            && self.bar_outer == motion.bar_outer
+            && self.shadow_exclusion == motion.shadow_exclusion
             && &self.config == config
             && &self.widget_configs == widget_configs
             && &self.snapshot == snapshot
@@ -359,20 +638,31 @@ fn build_cached_bar_layout(
     let axes = Axes {
         vertical: matches!(config.position.as_str(), "left" | "right"),
     };
-    let outer = Rect {
+    let outer = motion.bar_outer.unwrap_or(Rect {
         x: 0.0,
         y: 0.0,
         width: width as f32,
         height: height as f32,
-    };
+    });
     let (chrome, body) = bar_geometry(config, resources.palette, outer);
-    if config.enabled
-        && width > 0
-        && height > 0
-        && (config.background_opacity > 0.0
-            || chrome.border_width > 0.0 && chrome.border_color.a > 0.0)
-    {
-        rect_op(&mut bg_ops, outer, chrome);
+    if config.enabled && width > 0 && height > 0 {
+        if let Some(shadow_style) = motion.shadow {
+            if config.shadow && config.background_opacity > 0.0 {
+                emit_bar_shadow(
+                    &mut bg_ops,
+                    outer,
+                    &chrome,
+                    shadow_style,
+                    config.background_opacity,
+                    motion.shadow_exclusion,
+                );
+            }
+        }
+        if config.background_opacity > 0.0
+            || chrome.border_width > 0.0 && chrome.border_color.a > 0.0
+        {
+            rect_op(&mut bg_ops, outer, chrome);
+        }
     }
     let mut has_accordion = false;
     let mut has_hover_title_scroll = false;
@@ -442,7 +732,13 @@ fn build_cached_bar_layout(
                     r,
                 ));
             }
-            Lane::new(members, spacing, hovered, resources.palette)
+            Lane::new(
+                members,
+                spacing,
+                hovered,
+                motion.accordion_progress,
+                resources.palette,
+            )
         };
         let mut start_lane = build(start, &config.start_widgets, 0);
         let mut center_lane = build(center, &config.center_widgets, start.len());
@@ -589,6 +885,10 @@ fn build_cached_bar_layout(
         font_family: resources.font_family.to_owned(),
         prev_workspace: motion.prev_workspace,
         workspace_progress: motion.workspace_progress,
+        accordion_progress: motion.accordion_progress,
+        shadow: motion.shadow,
+        bar_outer: motion.bar_outer,
+        shadow_exclusion: motion.shadow_exclusion,
         hovered: hovered.cloned(),
         hover_pill_active: motion.hover_pill.is_some(),
         hover_alpha: motion.hover_alpha,
@@ -708,13 +1008,25 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
     let axes = Axes {
         vertical: matches!(config.position.as_str(), "left" | "right"),
     };
-    let outer = Rect {
+    let outer = motion.bar_outer.unwrap_or(Rect {
         x: 0.0,
         y: 0.0,
         width: width as f32,
         height: height as f32,
-    };
+    });
     let (chrome, body) = bar_geometry(config, resources.palette, outer);
+    if let Some(shadow_style) = motion.shadow {
+        if config.shadow && config.background_opacity > 0.0 {
+            emit_bar_shadow(
+                &mut scene.ops,
+                outer,
+                &chrome,
+                shadow_style,
+                config.background_opacity,
+                motion.shadow_exclusion,
+            );
+        }
+    }
     if config.background_opacity > 0.0 || chrome.border_width > 0.0 && chrome.border_color.a > 0.0 {
         rect_op(&mut scene.ops, outer, chrome);
     }
@@ -763,7 +1075,13 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
                 )
             })
             .collect();
-        Lane::new(members, spacing, hovered, resources.palette)
+        Lane::new(
+            members,
+            spacing,
+            hovered,
+            motion.accordion_progress,
+            resources.palette,
+        )
     };
     let mut start_lane = build(start, &config.start_widgets, 0);
     let mut center_lane = build(center, &config.center_widgets, start.len());
@@ -1548,7 +1866,7 @@ struct Member<'a> {
 enum Content<'a> {
     #[default]
     Empty,
-    Workspaces(workspaces::Layout<'a>),
+    Workspaces(Box<workspaces::Layout<'a>>),
     Inline(Vec<Slot<'a>>),
 }
 
@@ -1857,7 +2175,7 @@ impl<'a> Member<'a> {
             );
             let len = axes.main(layout.size());
             let cross = axes.cross(layout.size());
-            (Content::Workspaces(layout), len, cross, false)
+            (Content::Workspaces(Box::new(layout)), len, cross, false)
         } else if visible {
             let mut slots = Vec::new();
             let icon_size = if kind == "active_window" {
@@ -2298,9 +2616,20 @@ impl<'a> Member<'a> {
                     WidgetSubItemKind::Workspace { .. } => {}
                 }
             }
-            let len = slots
+            let raw_len = slots
                 .last()
                 .map_or(0.0, |last| last.start + axes.main(last.size) + stack_pad);
+            let len = if kind == "active_window" && !axes.vertical {
+                let max_l = effective_max_len.unwrap_or(f32::INFINITY);
+                let min_l = config
+                    .and_then(|c| c.find_setting("min_length"))
+                    .and_then(|v| v.as_f64())
+                    .map_or(0.0, |v| (v as f32).max(0.0) * scale)
+                    .min(max_l);
+                raw_len.clamp(min_l, max_l)
+            } else {
+                raw_len
+            };
             let cross = slots
                 .iter()
                 .map(|slot| axes.cross(slot.size))
@@ -2435,6 +2764,10 @@ struct Run<'a> {
     cap: WidgetBarCapsuleSpec,
     scale: f32,
     ink: bool,
+    accordion: bool,
+    accordion_expanded: bool,
+    reveal_len: f32,
+    content_offset: f32,
 }
 
 impl<'a> Run<'a> {
@@ -2442,6 +2775,7 @@ impl<'a> Run<'a> {
         mut members: Vec<Member<'a>>,
         spacing: f32,
         hovered: Option<&(usize, Option<String>)>,
+        accordion_progress: Option<f32>,
         palette: &Palette,
     ) -> Option<Self> {
         let first = members.first()?;
@@ -2462,13 +2796,13 @@ impl<'a> Run<'a> {
         if members.is_empty() {
             return None;
         }
-        if ink && grouped && cap.accordion {
-            if !hovered.is_some_and(|(index, _)| members.iter().any(|m| *index == m.index)) {
-                members.truncate(1);
-            } else if cap.accordion_direction == BarAccordionDirection::Start {
-                members.rotate_left(1);
-            }
+        let accordion = ink && grouped && cap.accordion && members.len() > 1;
+        let accordion_start = accordion && cap.accordion_direction == BarAccordionDirection::Start;
+        if accordion_start {
+            members.rotate_left(1);
         }
+        let accordion_expanded = accordion
+            && hovered.is_some_and(|(index, _)| members.iter().any(|m| *index == m.index));
         let inner_gap = cap.widget_spacing.unwrap_or(spacing).max(0.0);
         let mut cursor = 0.0;
         let mut cross: f32 = 0.0;
@@ -2485,15 +2819,41 @@ impl<'a> Run<'a> {
             cross = cross.max(member.cross);
             laid_out.push((start, member));
         }
+        let full_main = cursor;
+        let (reveal_len, width, content_offset) = if accordion {
+            let visible_idx = if accordion_start {
+                laid_out.len() - 1
+            } else {
+                0
+            };
+            let vis_main = laid_out[visible_idx].1.len;
+            let progress = accordion_progress
+                .unwrap_or(if accordion_expanded { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0);
+            let reveal = (vis_main + (full_main - vis_main) * progress).ceil();
+            let shell_w = reveal + 2.0 * padding;
+            let offset = if accordion_start {
+                shell_w - padding - full_main
+            } else {
+                padding
+            };
+            (reveal, shell_w, offset)
+        } else {
+            (full_main, full_main + 2.0 * padding, padding)
+        };
         Some(Self {
             members: laid_out,
             padding,
-            width: cursor + 2.0 * padding,
+            width,
             cross,
             cap,
             scale,
             grouped,
             ink,
+            accordion,
+            accordion_expanded,
+            reveal_len,
+            content_offset,
         })
     }
 
@@ -2515,6 +2875,7 @@ impl<'a> Lane<'a> {
         members: Vec<Member<'a>>,
         spacing: f32,
         hovered: Option<&(usize, Option<String>)>,
+        accordion_progress: Option<f32>,
         palette: &Palette,
     ) -> Self {
         let mut members = members.into_iter().peekable();
@@ -2536,7 +2897,7 @@ impl<'a> Lane<'a> {
                     same.push(next);
                 }
             }
-            if let Some(run) = Run::new(same, spacing, hovered, palette) {
+            if let Some(run) = Run::new(same, spacing, hovered, accordion_progress, palette) {
                 if runs
                     .last()
                     .is_some_and(|(_, last)| !last.no_gap() && !run.no_gap())
@@ -2749,6 +3110,26 @@ impl<'a> Lane<'a> {
                 });
                 pill(ops, shell, radius, fill, border);
             }
+            let reveal_window = if run.accordion {
+                clip_rect(
+                    axes.rect(
+                        shell_main + run.padding,
+                        shell_cross_start,
+                        run.reveal_len,
+                        shell_cross,
+                    ),
+                    clip,
+                )
+            } else {
+                None
+            };
+            let member_clip = reveal_window.unwrap_or(clip);
+            if let Some(rclip) = reveal_window {
+                ops.push(PaintOp::PushClip {
+                    rect: render_rect(rclip),
+                    radius: 0.0,
+                });
+            }
             let interactive: Vec<_> = run
                 .members
                 .iter()
@@ -2757,8 +3138,12 @@ impl<'a> Lane<'a> {
                 .collect();
             let mut hit_index = 0_usize;
             for (member_index, (member_offset, member)) in run.members.iter().enumerate() {
-                let main = shell_main + run.padding + member_offset.round();
+                let main = shell_main + run.content_offset + member_offset.round();
                 let end = main + member.len;
+                let accordion_pointer_allowed = !run.accordion
+                    || run.accordion_expanded
+                    || (main >= shell_main + run.padding - 0.5
+                        && end <= shell_main + run.padding + run.reveal_len + 0.5);
                 let inner_cross = if run.ink {
                     (shell_cross - run.cross) * 0.5
                 } else {
@@ -2777,7 +3162,7 @@ impl<'a> Lane<'a> {
                 let mut hit_end = end + ghost_pad;
                 if run.grouped && member.interactive && member.has_ink() {
                     let pad = state.config.widget_capsule_padding * member.scale;
-                    let to_main = |offset: f32| shell_main + run.padding + offset.round();
+                    let to_main = |offset: f32| shell_main + run.content_offset + offset.round();
                     let prev = hit_index
                         .checked_sub(1_usize)
                         .and_then(|i| interactive.get(i));
@@ -2820,10 +3205,10 @@ impl<'a> Lane<'a> {
                 {
                     hit_end = clip_end;
                 }
-                if member.interactive && member.has_ink() {
+                if member.interactive && member.has_ink() && accordion_pointer_allowed {
                     if let Some(rect) = clip_rect(
                         axes.rect(hit_start, cross, hit_end - hit_start, thickness),
-                        clip,
+                        member_clip,
                     ) {
                         hits.push(ParityBarHit {
                             rect,
@@ -2835,6 +3220,7 @@ impl<'a> Lane<'a> {
                     }
                 }
                 if state.motion.hover_pill.is_none()
+                    && accordion_pointer_allowed
                     && member.hover
                     && member.cap.hover_highlight
                     && state.config.hover_highlight
@@ -2879,7 +3265,15 @@ impl<'a> Lane<'a> {
                         None,
                     );
                 }
-                member.paint(ops, hits, state, rect, clip);
+                if accordion_pointer_allowed {
+                    member.paint(ops, hits, state, rect, member_clip);
+                } else {
+                    let mut dummy_hits = Vec::new();
+                    member.paint(ops, &mut dummy_hits, state, rect, member_clip);
+                }
+            }
+            if reveal_window.is_some() {
+                ops.push(PaintOp::PopClip);
             }
         }
     }
@@ -3783,5 +4177,156 @@ mod tests {
             idle_h <= 125 && hovered_h > idle_h + 60,
             "expected idle vertical title ellipsized ({idle_h}) and hovered full length ({hovered_h})"
         );
+    }
+
+    #[test]
+    fn accordion_preserves_layout_clips_reveal_and_suppresses_hidden_hits() {
+        let config = BarConfig {
+            thickness: 38,
+            padding: 8,
+            background_opacity: 0.0,
+            capsule_thickness: 0.76,
+            start_widgets: vec![make_capsule_group_token("acc")],
+            widget_capsule_groups: vec![BarCapsuleGroupStyle {
+                id: "acc".into(),
+                members: vec!["a".into(), "b".into(), "c".into()],
+                padding: 6.0,
+                accordion: true,
+                accordion_direction: BarAccordionDirection::Start,
+                ..BarCapsuleGroupStyle::default()
+            }],
+            ..BarConfig::default()
+        };
+        let start = [
+            button(&config, "a", "search", true),
+            button(&config, "b", "wifi", true),
+            button(&config, "c", "power", true),
+        ];
+        let theme = ThemeStyle::dark_default();
+        let palette = Palette::dark_default();
+        let resources = BarPaintResources {
+            palette: &palette,
+            font_family: "",
+            icon: None,
+        };
+        let (collapsed_scene, collapsed_hits) =
+            paint_configured_bar_scene_with_resources_and_motion(
+                &config,
+                (400, 38),
+                &start,
+                &[],
+                &[],
+                &BarSnapshot::default(),
+                &theme,
+                None,
+                &BTreeMap::new(),
+                &resources,
+                BarMotion {
+                    accordion_progress: Some(0.0),
+                    ..BarMotion::default()
+                },
+            );
+        let (mid_scene, mid_hits) = paint_configured_bar_scene_with_resources_and_motion(
+            &config,
+            (400, 38),
+            &start,
+            &[],
+            &[],
+            &BarSnapshot::default(),
+            &theme,
+            Some(&(0, None)),
+            &BTreeMap::new(),
+            &resources,
+            BarMotion {
+                accordion_progress: Some(0.5),
+                ..BarMotion::default()
+            },
+        );
+        let (expanded_scene, expanded_hits) = paint_configured_bar_scene_with_resources_and_motion(
+            &config,
+            (400, 38),
+            &start,
+            &[],
+            &[],
+            &BarSnapshot::default(),
+            &theme,
+            Some(&(0, None)),
+            &BTreeMap::new(),
+            &resources,
+            BarMotion {
+                accordion_progress: Some(1.0),
+                ..BarMotion::default()
+            },
+        );
+        assert_eq!(collapsed_hits.len(), 1);
+        assert_eq!(collapsed_hits[0].widget, 0);
+        assert!(expanded_hits.len() == 3);
+        let collapsed_w = rects(&collapsed_scene)[0].0.width;
+        let mid_w = rects(&mid_scene)[0].0.width;
+        let expanded_w = rects(&expanded_scene)[0].0.width;
+        assert!(collapsed_w < mid_w && mid_w < expanded_w);
+        assert!(!mid_hits.is_empty());
+        assert!(collapsed_scene
+            .paint_scene
+            .as_ref()
+            .expect("collapsed scene")
+            .ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::PushClip { .. })));
+    }
+
+    #[test]
+    fn bar_surface_chrome_reserves_concave_bulge_and_shadow_bleed_with_body_input_rect() {
+        let config = BarConfig {
+            position: "top".into(),
+            thickness: 34,
+            margin_edge: 0,
+            margin_ends: kaze_config::config_types::LengthSpec::from_pixels(0),
+            concave_edge_corners: true,
+            radius_top_left: 12,
+            radius_top_right: 12,
+            radius_bottom_left: 12,
+            radius_bottom_right: 12,
+            shadow: true,
+            background_opacity: 1.0,
+            ..BarConfig::default()
+        };
+        let shadow = ShadowStyle::default();
+        let chrome = compute_bar_surface_chrome(&config, shadow, 1920, 1080, 0);
+        assert_eq!(chrome.concave_bulge, 12);
+        assert_eq!(chrome.surface_width, 1920);
+        assert_eq!(
+            chrome.surface_height,
+            (34 + 12 + chrome.bleed.bottom) as u32
+        );
+        assert_eq!(chrome.input_rect, Some((0, 0, 1920, 34)));
+        let palette = Palette::dark_default();
+        let resources = BarPaintResources {
+            palette: &palette,
+            font_family: "",
+            icon: None,
+        };
+        let (scene, _) = paint_configured_bar_scene_with_resources_and_motion(
+            &config,
+            (chrome.surface_width, chrome.surface_height),
+            &[],
+            &[],
+            &[],
+            &BarSnapshot::default(),
+            &ThemeStyle::dark_default(),
+            None,
+            &BTreeMap::new(),
+            &resources,
+            BarMotion {
+                bar_outer: Some(chrome.outer_rect),
+                shadow: Some(shadow),
+                ..BarMotion::default()
+            },
+        );
+        let box_ops = rects(&scene);
+        assert_eq!(box_ops.len(), 2);
+        assert_eq!(box_ops[0].1.softness, Style::SURFACE_SHADOW_BLUR);
+        assert!(box_ops[0].1.cutout.is_some());
+        assert_eq!(box_ops[1].1.insets.bottom, 12.0);
     }
 }

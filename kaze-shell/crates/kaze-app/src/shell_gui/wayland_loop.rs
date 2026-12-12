@@ -298,6 +298,9 @@ pub fn run_live_wayland_shell_with_ready(
 
     let mut initial_gui = ShellGuiState::new();
     initial_gui.live_mode = true;
+    initial_gui.load_persisted_wallpaper_browser_state(
+        crate::live_features::wallpaper_browser_state_path(),
+    );
     initial_gui.lock_supported = presenter.supports_session_lock();
     initial_gui.click_on_release = true;
     initial_gui.use_focus_grab = presenter.supports_focus_grab();
@@ -1209,11 +1212,11 @@ pub fn run_live_wayland_shell_with_ready(
                     }
                     let fast_tap_released =
                         state.switcher_shortcut.complete_release_check(mod_bits);
-                    if fast_tap_released
-                        || (dropped_mods != 0
-                            && (state.switcher_shortcut.modifiers() & dropped_mods != 0
-                                || state.switcher_shortcut.has_pending_focus_check()))
-                    {
+                    let matching_drop = dropped_mods != 0
+                        && (state.switcher_shortcut.modifiers() & dropped_mods != 0
+                            || (state.switcher_shortcut.modifiers() == 0
+                                && state.switcher_shortcut.has_pending_focus_check()));
+                    if fast_tap_released || matching_drop {
                         if let Some((win_id, _)) =
                             state.switcher.windows.get(state.switcher.selected).cloned()
                         {
@@ -1465,7 +1468,7 @@ pub fn run_live_wayland_shell_with_ready(
                         state.take_clipboard_ops(shell.state.clipboard.change_serial())
                     })
                     .unwrap_or_default();
-                let mut do_auto_paste = false;
+                let mut pending_auto_paste: Option<(bool, bool)> = None;
                 if !clip_ops.is_empty() {
                     let qh = shell.queue_handle();
                     let globals = &shell.state.clipboard_globals;
@@ -1475,9 +1478,17 @@ pub fn run_live_wayland_shell_with_ready(
                                 let entry = id.resolve(&shell.state.clipboard).and_then(|idx| {
                                     shell.state.clipboard.history().get(idx).cloned()
                                 });
-                                do_auto_paste = copy_for_auto_paste(entry, |entry| {
+                                let is_image = entry
+                                    .as_ref()
+                                    .is_some_and(|e| e.mime_type.starts_with("image/"));
+                                if copy_for_auto_paste(entry, |entry| {
                                     shell.state.clipboard.copy_entry(globals, entry, &qh)
-                                }) && paste;
+                                }) && paste
+                                {
+                                    pending_auto_paste = Some((false, is_image));
+                                } else {
+                                    pending_auto_paste = None;
+                                }
                             }
                             PendingClipboardOp::Ipc(request, reply) => {
                                 use crate::application_ui::ClipboardRequest;
@@ -1486,7 +1497,7 @@ pub fn run_live_wayland_shell_with_ready(
                                 } else {
                                     match request {
                                         ClipboardRequest::Copy(text) => {
-                                            do_auto_paste = false;
+                                            pending_auto_paste = None;
                                             clipboard_publication_reply(
                                                 shell.state.clipboard.copy_text(globals, text, &qh),
                                             )
@@ -1505,12 +1516,43 @@ pub fn run_live_wayland_shell_with_ready(
                                 let _ = reply.send(result);
                             }
                             PendingClipboardOp::CopyText(text) => {
-                                do_auto_paste = false;
+                                pending_auto_paste = None;
                                 let _ = shell.state.clipboard.copy_text(globals, text, &qh);
                             }
+                            PendingClipboardOp::CopyLauncherText(text) => {
+                                let copied = shell.state.clipboard.copy_text(globals, text, &qh);
+                                pending_auto_paste = copied.then_some((true, false));
+                            }
                             PendingClipboardOp::CopyImagePng(png) => {
-                                do_auto_paste = false;
+                                pending_auto_paste = None;
                                 let _ = shell.state.clipboard.copy_image_png(globals, png, &qh);
+                            }
+                            PendingClipboardOp::RunImageAction(id, command) => {
+                                pending_auto_paste = None;
+                                let entry = id.resolve(&shell.state.clipboard).and_then(|idx| {
+                                    shell.state.clipboard.history().get(idx).cloned()
+                                });
+                                if let Some(entry) = entry {
+                                    match crate::live_features::export_clipboard_image_temp(
+                                        &entry.mime_type,
+                                        &entry.data,
+                                    ) {
+                                        Ok(exported) => {
+                                            let full_cmd = crate::live_features::build_clipboard_image_action_command(
+                                                &command,
+                                                &exported,
+                                            );
+                                            if !full_cmd.is_empty() {
+                                                let _ = crate::live_features::spawn_detached_shell_command(&full_cmd);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[kaze-shell] clipboard image action failed: {err}"
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             PendingClipboardOp::TogglePin(id) => {
                                 let Some(idx) = id.resolve(&shell.state.clipboard) else {
@@ -1555,55 +1597,36 @@ pub fn run_live_wayland_shell_with_ready(
                             shell.state.clipboard.owned_clipboard_text();
                     }
                 }
-                if do_auto_paste {
-                    let _ = reconcile_surfaces(
-                        &mut presenter,
-                        &gui,
-                        &mut active_ids,
-                        &mut active_popups,
-                        &mut cached_specs,
-                        &mut wallpaper_key,
-                        monitor_w,
-                        monitor_h,
-                    );
-                    let paste_shortcut = gui.lock().map_or(
-                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
-                    |mut s| {
+                if let Some((from_launcher, is_image)) = pending_auto_paste {
+                    let paste_shortcut = gui.lock().ok().and_then(|mut s| {
                         s.pending_clipboard_auto_paste = false;
-                        match s.settings.config.shell.clipboard_auto_paste {
-                            kaze_config::config_types::ClipboardAutoPasteMode::CtrlShiftV => {
-                                kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlShiftV
-                            }
-                            kaze_config::config_types::ClipboardAutoPasteMode::ShiftInsert => {
-                                kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::ShiftInsert
-                            }
-                            kaze_config::config_types::ClipboardAutoPasteMode::Auto => {
-                                let app = s
-                                    .cc_last_focused_app
-                                    .as_ref()
-                                    .map(|(a, _)| a.to_ascii_lowercase())
-                                    .unwrap_or_default();
-                                if matches!(
-                                    app.as_str(),
-                                    "foot" | "kitty" | "alacritty" | "wezterm" | "ghostty" | "konsole"
-                                ) {
-                                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlShiftV
-                                } else {
-                                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV
-                                }
-                            }
-                            _ => kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
-                        }
-                    },
-                );
-                    if let Some(conn) = core.live_connection() {
-                        let qh = shell.queue_handle();
-                        let _ = shell.state.virtual_keyboard.send_paste_shortcut(
-                            paste_shortcut,
-                            conn,
-                            &qh,
+                        let mode = if from_launcher {
+                            s.settings.config.shell.launcher.auto_paste
+                        } else {
+                            s.settings.config.shell.clipboard_auto_paste
+                        };
+                        resolve_virtual_paste_shortcut(mode, is_image)
+                    });
+                    if let Some(paste_shortcut) = paste_shortcut {
+                        let _ = reconcile_surfaces(
+                            &mut presenter,
+                            &gui,
+                            &mut active_ids,
+                            &mut active_popups,
+                            &mut cached_specs,
+                            &mut wallpaper_key,
+                            monitor_w,
+                            monitor_h,
                         );
-                        let _ = conn.flush();
+                        if let Some(conn) = core.live_connection() {
+                            let qh = shell.queue_handle();
+                            let _ = shell.state.virtual_keyboard.send_paste_shortcut(
+                                paste_shortcut,
+                                conn,
+                                &qh,
+                            );
+                            let _ = conn.flush();
+                        }
                     }
                 }
                 let serial = shell.state.clipboard.change_serial();
@@ -2707,17 +2730,7 @@ pub fn run_live_wayland_shell_with_ready(
             }
             if let Some(slide_at) = state.wallpaper_next_slide_at {
                 if now >= slide_at {
-                    let paused = state
-                        .settings
-                        .config
-                        .wallpaper
-                        .automation
-                        .pause_on_fullscreen
-                        && (state.output_smart_auto_hide_keep(None)
-                            || state
-                                .output_sizes
-                                .keys()
-                                .any(|o| state.output_smart_auto_hide_keep(Some(o))));
+                    let paused = state.should_pause_wallpaper_automation();
                     if paused {
                         let secs = state.settings.config.wallpaper.automation.interval_seconds;
                         state.wallpaper_next_slide_at =
@@ -3068,11 +3081,42 @@ pub fn run_live_wayland_shell_with_ready(
                     if core.roundtrip().is_err() || shell.dispatch_pending().is_err() {
                         aux_capture_broken = true;
                     } else {
-                        let windows: Vec<LiveWindow> = gui
+                        let (windows, selected, ui_scale) = gui
                             .lock()
-                            .map(|state| state.running_windows.clone())
-                            .unwrap_or_default();
-                        let thumbs = capture_switcher_thumbnails(core, &shell.state, &windows);
+                            .map(|state| {
+                                let filtered: Vec<LiveWindow> = if state.switcher.windows.is_empty()
+                                {
+                                    state.running_windows.clone()
+                                } else {
+                                    state
+                                        .switcher
+                                        .windows
+                                        .iter()
+                                        .filter_map(|(id, _)| {
+                                            state
+                                                .running_windows
+                                                .iter()
+                                                .find(|w| &w.id == id)
+                                                .cloned()
+                                        })
+                                        .collect()
+                                };
+                                (
+                                    filtered,
+                                    state.switcher.selected,
+                                    state.settings.config.accessibility.ui_scale,
+                                )
+                            })
+                            .unwrap_or_else(|_| (Vec::new(), 0, 1.0));
+                        let ordered = prioritize_switcher_capture_windows(&windows, selected);
+                        let target_w = (320.0 * ui_scale.clamp(0.75, 2.5)).round() as u32;
+                        let target_h = (200.0 * ui_scale.clamp(0.75, 2.5)).round() as u32;
+                        let thumbs = capture_switcher_thumbnails(
+                            core,
+                            &shell.state,
+                            &ordered,
+                            (target_w.max(160), target_h.max(100)),
+                        );
                         if core.flush_nonblocking().is_err() {
                             aux_capture_broken = true;
                         }
@@ -4252,10 +4296,61 @@ pub(super) fn capture_toplevel_frame_with_retry<
     None
 }
 
+pub(super) fn prioritize_switcher_capture_windows(
+    windows: &[LiveWindow],
+    selected: usize,
+) -> Vec<LiveWindow> {
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    let len = windows.len();
+    let mut queued = vec![false; len];
+    let mut ordered = Vec::with_capacity(len);
+    let mut push = |idx: usize| {
+        if idx < len && !queued[idx] {
+            queued[idx] = true;
+            ordered.push(windows[idx].clone());
+        }
+    };
+    let sel = selected.min(len - 1);
+    push(sel);
+    let visible_count = len.min(5);
+    let center_slot = visible_count / 2;
+    let start = (sel + len - center_slot) % len;
+    for slot in 0..visible_count {
+        push((start + slot) % len);
+    }
+    for idx in 0..len {
+        push(idx);
+    }
+    ordered
+}
+
+pub(super) fn match_switcher_capture_handle<'a>(
+    win: &LiveWindow,
+    ext_windows: &'a [(String, String, String)],
+    used_ids: &HashSet<String>,
+) -> Option<&'a str> {
+    ext_windows
+        .iter()
+        .find(|(ident, _, _)| ident == &win.id && !used_ids.contains(ident))
+        .or_else(|| {
+            (!win.title.is_empty()).then(|| {
+                ext_windows.iter().find(|(ident, app_id, title)| {
+                    !used_ids.contains(ident)
+                        && app_id.eq_ignore_ascii_case(&win.app_id)
+                        && title == &win.title
+                })
+            })?
+        })
+        .map(|(ident, _, _)| ident.as_str())
+}
+
 fn capture_switcher_thumbnails(
     core: &WaylandConnection,
     shell_state: &kaze_wayland::shell_wl::state::ShellState,
     windows: &[LiveWindow],
+    target_size: (u32, u32),
 ) -> HashMap<String, kaze_render::core::Texture> {
     use kaze_capture::screencopy_util::Transform;
     use kaze_capture::screenshot_capture::ProtocolBackend;
@@ -4285,29 +4380,14 @@ fn capture_switcher_thumbnails(
     }
     let batch_deadline = Instant::now() + SWITCHER_THUMBNAIL_BATCH_BUDGET;
     let mut used_ids: HashSet<String> = HashSet::new();
-    for win in windows.iter().take(8) {
+    for win in windows {
         if Instant::now() >= batch_deadline {
             break;
         }
-        let matched = ext_windows
-            .iter()
-            .find(|(ident, _, _)| ident == &win.id && !used_ids.contains(ident))
-            .or_else(|| {
-                ext_windows.iter().find(|(ident, app_id, title)| {
-                    !used_ids.contains(ident)
-                        && app_id.eq_ignore_ascii_case(&win.app_id)
-                        && title == &win.title
-                })
-            })
-            .or_else(|| {
-                ext_windows.iter().find(|(ident, app_id, _)| {
-                    !used_ids.contains(ident) && app_id.eq_ignore_ascii_case(&win.app_id)
-                })
-            });
-        let Some((handle, _, _)) = matched else {
+        let Some(handle) = match_switcher_capture_handle(win, &ext_windows, &used_ids) else {
             continue;
         };
-        used_ids.insert(handle.clone());
+        used_ids.insert(handle.to_owned());
         if let Some(frame) = capture_toplevel_frame_with_retry(
             &mut backend,
             handle,
@@ -4315,7 +4395,8 @@ fn capture_switcher_thumbnails(
             SWITCHER_THUMBNAIL_ATTEMPT_TIMEOUT,
             SWITCHER_THUMBNAIL_MAX_ATTEMPTS,
         ) {
-            if let Ok(thumb) = make_toplevel_thumbnail(frame, Transform::Normal, Some((320, 200))) {
+            if let Ok(thumb) = make_toplevel_thumbnail(frame, Transform::Normal, Some(target_size))
+            {
                 if let Some(tex) =
                     kaze_render::core::Texture::new(thumb.width(), thumb.height(), thumb.into_raw())
                 {
@@ -4608,7 +4689,10 @@ fn reconcile_surfaces(
                             },
                         ));
                         state.lock_output_sizes.insert(output.name.clone(), (w, h));
-                        (output.name.clone(), state.render_lock_scene_for(w, h))
+                        (
+                            output.name.clone(),
+                            state.render_lock_scene_for_output(Some(&output.name), w, h),
+                        )
                     })
                     .collect()
             }
@@ -4636,7 +4720,7 @@ fn reconcile_surfaces(
                 gui.lock()
                     .map(|mut state| {
                         state.lock_output_sizes.insert(output.name.clone(), (w, h));
-                        state.render_lock_scene_for(w, h)
+                        state.render_lock_scene_for_output(Some(&output.name), w, h)
                     })
                     .unwrap_or_else(|_| Scene::new(w, h))
             });

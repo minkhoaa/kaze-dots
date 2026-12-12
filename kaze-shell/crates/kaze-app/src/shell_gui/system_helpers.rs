@@ -137,6 +137,7 @@ impl ShellGuiState {
             .iter()
             .map(String::as_str)
             .collect();
+        let installed_refs: Vec<&str> = self.installed_plugins.iter().map(String::as_str).collect();
         let state = SettingsParity {
             pending_reset: self.pending_settings_reset,
             tab: page.map_or_else(|| settings_page(active_tab), |(_, index)| index),
@@ -145,6 +146,7 @@ impl ShellGuiState {
             } else {
                 0
             },
+            active_bar: self.settings_target_bar.as_deref(),
             expanded_groups: self.settings_expanded_groups.as_deref(),
             query: self.settings.query(),
             advanced: self.settings_advanced,
@@ -171,6 +173,8 @@ impl ShellGuiState {
         let extras = parity_session::SettingsParityExtras {
             subview,
             menu_open: self.settings_menu_open,
+            installed_plugins: &installed_refs,
+            validation_error: self.settings_error.as_deref(),
             ..parity_session::SettingsParityExtras::default()
         };
         action(&self.settings.config, &state, &extras, w, h)
@@ -570,6 +574,8 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
     );
     state.net_rx_rate = format_rate_bps(stats.net_rx_bytes_per_sec);
     state.net_tx_rate = format_rate_bps(stats.net_tx_bytes_per_sec);
+    state.net_rx_bps = Some(stats.net_rx_bytes_per_sec);
+    state.net_tx_bps = Some(stats.net_tx_bytes_per_sec);
     let mut disks = Vec::new();
     for mount in distinct_disk_mounts() {
         let p = Path::new(mount);

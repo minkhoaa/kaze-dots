@@ -346,6 +346,8 @@ pub struct ControlCenterRenderState<'a> {
     pub calendar_today: Option<u8>,
     pub calendar_selected_day: Option<u8>,
     pub calendar_event_days: &'a [u8],
+    pub calendar_hidden_past_count: usize,
+    pub calendar_show_hidden_past: bool,
     pub network_available: bool,
     pub network_details: &'a str,
     pub network_scanning: bool,
@@ -6278,13 +6280,43 @@ fn extra_tab(
                 }
                 let ev_y = bottom(grid_card) + pad;
                 let avail_h = (bottom(body) - ev_y).max(2.0 * side + pad);
-                let rest = section(
+                let mut rest = section(
                     canvas,
                     painter,
                     "Events",
                     rect(body.x, ev_y, body.width, avail_h),
                     avail_h,
                 );
+                if state.calendar_hidden_past_count > 0 {
+                    let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                    let toggle_gap = painter.px(Style::SPACE_XS);
+                    let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
+                    painter.nested_row(canvas, toggle_row);
+                    let toggle_label = if state.calendar_show_hidden_past {
+                        format!("Hide {} past events", state.calendar_hidden_past_count)
+                    } else {
+                        format!("Show {} past events", state.calendar_hidden_past_count)
+                    };
+                    line_label(
+                        canvas,
+                        painter,
+                        &toggle_label,
+                        inset(toggle_row, pad * 0.75, 0.0),
+                        ColorRole::Primary,
+                    );
+                    canvas.hit(
+                        "cc-cal-toggle-past",
+                        toggle_row,
+                        painter.interaction.state("cc-cal-toggle-past"),
+                    );
+                    let used = toggle_h + toggle_gap;
+                    rest = rect(
+                        rest.x,
+                        rest.y + used,
+                        rest.width,
+                        (rest.height - used).max(0.0),
+                    );
+                }
                 if state.calendar_events.is_empty() {
                     line_label(
                         canvas,
@@ -6331,13 +6363,43 @@ fn extra_tab(
                 );
                 let y = body.y + 2.0 * side + 2.0 * pad;
                 let avail_h = (bottom(body) - y).max(2.0 * side + pad);
-                let rest = section(
+                let mut rest = section(
                     canvas,
                     painter,
                     "Events",
                     rect(body.x, y, body.width, avail_h),
                     avail_h,
                 );
+                if state.calendar_hidden_past_count > 0 {
+                    let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                    let toggle_gap = painter.px(Style::SPACE_XS);
+                    let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
+                    painter.nested_row(canvas, toggle_row);
+                    let toggle_label = if state.calendar_show_hidden_past {
+                        format!("Hide {} past events", state.calendar_hidden_past_count)
+                    } else {
+                        format!("Show {} past events", state.calendar_hidden_past_count)
+                    };
+                    line_label(
+                        canvas,
+                        painter,
+                        &toggle_label,
+                        inset(toggle_row, pad * 0.75, 0.0),
+                        ColorRole::Primary,
+                    );
+                    canvas.hit(
+                        "cc-cal-toggle-past",
+                        toggle_row,
+                        painter.interaction.state("cc-cal-toggle-past"),
+                    );
+                    let used = toggle_h + toggle_gap;
+                    rest = rect(
+                        rest.x,
+                        rest.y + used,
+                        rest.width,
+                        (rest.height - used).max(0.0),
+                    );
+                }
                 if state.calendar_events.is_empty() {
                     line_label(
                         canvas,

@@ -214,12 +214,15 @@ fn shell_gui_panel_shield_closes_active_panel() {
 fn bar_open_session_opens_session_menu() {
     let (_env, mut gui) = isolated_shell_gui();
     gui.settings.config.bars = vec![kaze_config::config_types::BarConfig::default()];
-    let bar_w = gui
+    let (body_x, body_w) = gui
         .render_surface_specs(1920, 1080)
         .into_iter()
         .find(|(spec, _)| spec.id == "kaze-bar")
-        .map_or(1720, |(spec, _)| spec.width);
-    let session_x = (bar_w as f32) - 34.0;
+        .map_or((0, 1720), |(spec, _)| {
+            spec.input_rect
+                .map_or((0, spec.width as i32), |(x, _, w, _)| (x, w))
+        });
+    let session_x = (body_x + body_w) as f32 - 22.0;
     assert!(gui.handle_input(
         "kaze-bar",
         InputEvent::Press {
@@ -274,10 +277,19 @@ fn control_center_power_profile_toggle_preserves_theme_and_cycles_profile() {
 fn shell_gui_bar_click_switches_workspace_and_toggles_launcher() {
     let (_env, mut gui) = isolated_shell_gui();
     gui.settings.config.bars = vec![kaze_config::config_types::BarConfig::default()];
+    let launcher_x = gui
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-bar")
+        .and_then(|(spec, _)| spec.input_rect)
+        .map_or(28.0, |(x, _, _, _)| x as f32 + 22.0);
     let clicked = gui.handle_input(
         "kaze-bar",
         InputEvent::Press {
-            position: Point { x: 28.0, y: 19.0 },
+            position: Point {
+                x: launcher_x,
+                y: 19.0,
+            },
             button: 1,
         },
     );

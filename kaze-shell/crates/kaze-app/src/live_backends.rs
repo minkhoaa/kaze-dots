@@ -239,6 +239,8 @@ pub struct LiveBackends {
     events: Receiver<LiveBackendEvent>,
     notif_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<LiveNotifCommand>>,
     tray_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<LiveTrayCommand>>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    buses: Option<SharedBuses>,
     wake_read: Option<OwnedFd>,
     audio: PipeWireService,
     last_audio: (u8, bool),
@@ -279,6 +281,8 @@ impl LiveBackends {
             events,
             notif_cmd_tx: Some(notif_cmd_tx),
             tray_cmd_tx: Some(tray_cmd_tx),
+            runtime_handle: None,
+            buses: None,
             wake_read,
             audio: PipeWireService::new(),
             last_audio: (0, false),
@@ -295,8 +299,9 @@ impl LiveBackends {
         let (wake_read, wake_write) = notification_pipe();
         let wake_write = wake_write.map(Arc::new);
         let buses = runtime.buses();
+        let runtime_handle = runtime.handle().clone();
         runtime.handle().spawn(run_dbus(
-            buses,
+            buses.clone(),
             Some(enable_daemon),
             sender,
             notif_cmd_rx,
@@ -311,6 +316,8 @@ impl LiveBackends {
             events,
             notif_cmd_tx: Some(notif_cmd_tx),
             tray_cmd_tx: Some(tray_cmd_tx),
+            runtime_handle: Some(runtime_handle),
+            buses: Some(buses),
             wake_read,
             audio: PipeWireService::new(),
             last_audio: (0, false),
@@ -754,13 +761,52 @@ impl LiveBackends {
         .then_some(path)
     }
 
+    pub fn set_account_avatar(&self, icon_path: String) {
+        if icon_path.trim().is_empty() {
+            return;
+        }
+        let (Some(handle), Some(buses)) = (self.runtime_handle.clone(), self.buses.clone()) else {
+            return;
+        };
+        let username = std::env::var("USER").unwrap_or_default();
+        if username.is_empty() {
+            return;
+        }
+        handle.spawn(async move {
+            let Some(bus) = buses.system().await else {
+                return;
+            };
+            let accounts = kaze_dbus::accounts::AccountsService::new(bus);
+            if let Ok(user_path) = accounts.user_path(&username).await {
+                if let Err(err) = accounts.set_icon_file(user_path.as_str(), &icon_path).await {
+                    eprintln!(
+                        "[kaze-shell] AccountsService SetIconFile failed for '{icon_path}': {err}"
+                    );
+                }
+            }
+        });
+    }
+
     pub fn search_launcher_extras(&mut self, query: &str) -> Vec<LauncherResult> {
+        self.search_launcher_extras_with_config(
+            query,
+            &kaze_config::config_types::LauncherConfig::default(),
+        )
+    }
+
+    pub fn search_launcher_extras_with_config(
+        &mut self,
+        query: &str,
+        config: &kaze_config::config_types::LauncherConfig,
+    ) -> Vec<LauncherResult> {
         let trimmed = query.trim();
-        let expression = if trimmed == "/calc" {
-            ""
-        } else if let Some(rest) = trimmed.strip_prefix("/calc ") {
-            rest.trim()
-        } else if trimmed.starts_with('/') {
+        let common_prefix = crate::live_features::launcher_common_prefix(config);
+        let calc_prefix = crate::live_features::launcher_provider_prefix_for(config, "calc");
+        let expression = if let Some(rest) =
+            crate::live_features::strip_launcher_prefix(trimmed, &calc_prefix)
+        {
+            rest
+        } else if !common_prefix.is_empty() && trimmed.starts_with(common_prefix) {
             return Vec::new();
         } else if let Some(eq) = trimmed.strip_prefix('=') {
             let eq_trim = eq.trim();
@@ -779,8 +825,10 @@ impl LiveBackends {
                 return Vec::new();
             }
             eq_trim
-        } else {
+        } else if crate::live_features::launcher_provider_global_for(config, "calc") {
             trimmed
+        } else {
+            return Vec::new();
         };
         if expression.is_empty() {
             return Vec::new();
@@ -2263,6 +2311,8 @@ mod tests {
             events: mpsc::channel().1,
             notif_cmd_tx: None,
             tray_cmd_tx: None,
+            runtime_handle: None,
+            buses: None,
             wake_read: notification_pipe().0,
             audio: PipeWireService::new(),
             last_audio: (0, false),

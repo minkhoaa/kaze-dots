@@ -160,6 +160,8 @@ pub struct BarSnapshot {
     pub gpu_percent: Option<f32>,
     pub net_rx_kbps: f32,
     pub net_tx_kbps: f32,
+    pub net_rx_bps: Option<f64>,
+    pub net_tx_bps: Option<f64>,
     pub volume_percent: u8,
     pub volume_muted: bool,
     pub mic_percent: u8,

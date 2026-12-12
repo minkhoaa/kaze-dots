@@ -253,6 +253,10 @@ impl ShellGuiState {
             clock_utc_offset_secs: self.clock_utc_offset_secs,
             cpu_percent: self.cpu_percent,
             ram_percent: self.ram_percent,
+            net_rx_kbps: self.net_rx_bps.map_or(0.0, |bps| (bps / 1000.0) as f32),
+            net_tx_kbps: self.net_tx_bps.map_or(0.0, |bps| (bps / 1000.0) as f32),
+            net_rx_bps: self.net_rx_bps,
+            net_tx_bps: self.net_tx_bps,
             volume_percent: self.audio_volume,
             volume_muted: self.audio_muted,
             mic_percent: (self.control_center.mic_volume * 100.0)
@@ -825,6 +829,7 @@ impl ShellGuiState {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bar_cache_hit_and_render(
         &mut self,
         cache_key: &str,
@@ -833,6 +838,8 @@ impl ShellGuiState {
         width: u32,
         height: u32,
         hover_pos: Option<Point>,
+        bar_outer: Option<Rect>,
+        shadow: Option<kaze_render::core::styles::ShadowStyle>,
     ) -> Scene {
         let size = (width.max(1), height.max(1));
         let mut snapshot = self.build_bar_snapshot_for_output(output_name);
@@ -876,20 +883,42 @@ impl ShellGuiState {
                 },
             );
         }
-        let motion = self.motion.bar_motion();
+        let next_hovered = self.bar_caches.get(cache_key).and_then(|entry| {
+            hover_pos.and_then(|pos| {
+                entry
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|hit| hit.rect.contains(pos))
+                    .map(|hit| (hit.widget, hit.sub_item.clone()))
+            })
+        });
+        let accordion_hovered = next_hovered.as_ref().is_some_and(|(w_idx, _)| {
+            self.bar_caches.get(cache_key).is_some_and(|entry| {
+                entry
+                    .bar
+                    .start
+                    .iter()
+                    .chain(&entry.bar.center)
+                    .chain(&entry.bar.end)
+                    .nth(*w_idx)
+                    .is_some_and(|w| {
+                        bar_cfg
+                            .widget_capsule_groups
+                            .iter()
+                            .any(|g| g.accordion && g.members.iter().any(|m| m == w.config_name()))
+                    })
+            })
+        });
+        self.motion.notify_bar_accordion(accordion_hovered);
+        let mut motion = self.motion.bar_motion();
+        motion.bar_outer = bar_outer;
+        motion.shadow = shadow;
         let entry = self
             .bar_caches
             .get_mut(cache_key)
             .expect("cached bar entry inserted");
         entry.bar.set_motion(motion);
-        let next_hovered = hover_pos.and_then(|pos| {
-            entry
-                .hits
-                .iter()
-                .rev()
-                .find(|hit| hit.rect.contains(pos))
-                .map(|hit| (hit.widget, hit.sub_item.clone()))
-        });
         entry.hovered = next_hovered;
         render_cached_bar_entry(
             entry,
@@ -963,18 +992,30 @@ impl ShellGuiState {
     }
 
     pub(super) fn trigger_bar_workspace_peek(&mut self) {
+        if let Some(out) = self.focused_output.clone() {
+            self.trigger_bar_workspace_peek_for_outputs(&[out]);
+        } else if self.output_sizes.is_empty() {
+            self.trigger_bar_workspace_peek_for_outputs(&["__primary__".to_owned()]);
+        }
+    }
+
+    pub(super) fn trigger_bar_workspace_peek_for_outputs(&mut self, affected_outputs: &[String]) {
+        if affected_outputs.is_empty() {
+            return;
+        }
         let now_ms = self.motion_elapsed_ms();
         let mut changed = false;
         for (key, out, cfg) in self.bar_instances() {
+            let out_key = out.as_deref().unwrap_or("__primary__");
             if (cfg.auto_hide || cfg.smart_auto_hide)
                 && cfg.show_on_workspace_switch
-                && (self.focused_output.is_none() || out == self.focused_output)
+                && affected_outputs.iter().any(|o| o == out_key)
             {
                 changed |= self
                     .bar_auto_hide_by_output
                     .entry(key)
                     .or_default()
-                    .trigger_peek(now_ms, 1500);
+                    .schedule_peek(now_ms, 80, 450);
             }
         }
         if changed {
@@ -994,6 +1035,18 @@ impl ShellGuiState {
         })
     }
 
+    pub(super) fn dock_has_open_popup(&self, out_key: &str) -> bool {
+        self.active_tray_menu.as_ref().is_some_and(|menu| {
+            menu.from_dock
+                && match menu.output.as_deref() {
+                    Some(out) => out == out_key,
+                    None => out_key == "__primary__",
+                }
+        }) || (self.dock_context_menu.is_some()
+            && self.active_tray_menu.is_none()
+            && out_key == "__primary__")
+    }
+
     pub(super) fn has_dock_auto_hide_slide_animating(&self) -> bool {
         let now_ms = self.motion_elapsed_ms();
         self.dock_auto_hide_by_output.iter().any(|(out_key, ctrl)| {
@@ -1008,7 +1061,8 @@ impl ShellGuiState {
             let dock_auto = dock_cfg.auto_hide || dock_cfg.smart_auto_hide;
             let dock_smart_keep =
                 dock_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(out_opt);
-            let target = ctrl.is_visible_at(now_ms, dock_auto, dock_smart_keep, false);
+            let popup_open = self.dock_has_open_popup(out_key);
+            let target = ctrl.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open);
             dock_auto && ctrl.is_slide_animating(target)
         })
     }
@@ -1061,12 +1115,13 @@ impl ShellGuiState {
             }
             let dock_smart_keep =
                 dock_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(out_opt);
+            let popup_open = self.dock_has_open_popup(&out_key);
             let (ticked, animating) = {
                 let ctrl = self
                     .dock_auto_hide_by_output
                     .entry(out_key)
                     .or_insert_with(|| AutoHideController::new(!dock_auto));
-                let target = ctrl.is_visible_at(now_ms, dock_auto, dock_smart_keep, false);
+                let target = ctrl.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open);
                 (
                     ctrl.tick_slide(target, dt_ms, duration_ms),
                     ctrl.is_slide_animating(target),
@@ -1135,13 +1190,29 @@ impl ShellGuiState {
     }
 
     pub(super) fn build_dock_for_output(&self, output_key: Option<&str>) -> Dock {
-        let dock_cfg = match output_key.filter(|k| !k.is_empty() && *k != "__primary__") {
-            Some(out) => ConfigService::resolve_dock_for_output(
-                &self.settings.config.dock,
-                &Self::output_identity(out),
-            ),
-            None => self.settings.config.dock.clone(),
+        let out_name = output_key.filter(|k| !k.is_empty() && *k != "__primary__");
+        let mut base_dock = self.settings.config.dock.clone();
+        if base_dock.pinned != self.pinned_apps {
+            base_dock.pinned = self.pinned_apps.clone();
+        }
+        let dock_cfg = match out_name {
+            Some(out) => {
+                ConfigService::resolve_dock_for_output(&base_dock, &Self::output_identity(out))
+            }
+            None => base_dock,
         };
+        let target_output = out_name.or(self.focused_output.as_deref());
+        let scoped_windows: Vec<&LiveWindow> = self
+            .running_windows
+            .iter()
+            .filter(|w| {
+                if !dock_cfg.active_monitor_only {
+                    return true;
+                }
+                target_output
+                    .is_none_or(|out| self.window_output_name(w).is_none_or(|wo| wo == out))
+            })
+            .collect();
         let window_matches_entry = |w: &LiveWindow, entry: &DesktopEntry| {
             w.app_id.eq_ignore_ascii_case(&entry.id)
                 || w.app_id.eq_ignore_ascii_case(&entry.name)
@@ -1149,49 +1220,29 @@ impl ShellGuiState {
                     && w.app_id.eq_ignore_ascii_case(&entry.startup_wm_class))
                 || w.title.eq_ignore_ascii_case(&entry.name)
         };
-        let mut apps: Vec<DockApp> = if self.pinned_apps.is_empty() {
-            self.desktop_entries
-                .iter()
-                .filter(|entry| !entry.no_display)
-                .take(5)
-                .map(|entry| {
-                    let running = self
-                        .running_windows
-                        .iter()
-                        .any(|w| window_matches_entry(w, entry));
-                    DockApp {
-                        id: entry.path.to_string_lossy().into_owned(),
-                        title: entry.name.clone(),
-                        running,
-                        pinned: true,
-                    }
-                })
-                .collect()
-        } else {
-            self.pinned_apps
-                .iter()
-                .filter_map(|pinned| {
-                    self.desktop_entries
-                        .iter()
-                        .find(|entry| entry.id == *pinned || entry.name == *pinned)
-                        .map(|entry| {
-                            let running = self
-                                .running_windows
-                                .iter()
-                                .any(|w| window_matches_entry(w, entry));
-                            DockApp {
-                                id: entry.path.to_string_lossy().into_owned(),
-                                title: entry.name.clone(),
-                                running,
-                                pinned: true,
-                            }
-                        })
-                })
-                .collect()
-        };
+        let mut apps: Vec<DockApp> = dock_cfg
+            .pinned
+            .iter()
+            .filter_map(|pinned| {
+                self.desktop_entries
+                    .iter()
+                    .find(|entry| entry.id == *pinned || entry.name == *pinned)
+                    .map(|entry| {
+                        let running = scoped_windows
+                            .iter()
+                            .any(|w| window_matches_entry(w, entry));
+                        DockApp {
+                            id: entry.path.to_string_lossy().into_owned(),
+                            title: entry.name.clone(),
+                            running,
+                            pinned: true,
+                        }
+                    })
+            })
+            .collect();
         if dock_cfg.show_running {
             let mut seen_ids: HashSet<String> = apps.iter().map(|a| a.id.clone()).collect();
-            for win in &self.running_windows {
+            for win in &scoped_windows {
                 if win.app_id.is_empty() {
                     continue;
                 }
@@ -1240,7 +1291,7 @@ impl ShellGuiState {
             let mut windows = Vec::new();
             let mut desktop_actions = Vec::new();
             if let Some(app_id) = app.id.strip_prefix("app:") {
-                for w in &self.running_windows {
+                for w in &scoped_windows {
                     if w.app_id.eq_ignore_ascii_case(app_id) {
                         windows.push(DockWindowInfo {
                             id: w.id.clone(),
@@ -1255,7 +1306,7 @@ impl ShellGuiState {
                 .iter()
                 .find(|e| e.path == Path::new(&app.id))
             {
-                for w in &self.running_windows {
+                for w in &scoped_windows {
                     if window_matches_entry(w, entry) {
                         windows.push(DockWindowInfo {
                             id: w.id.clone(),
@@ -1448,7 +1499,7 @@ mod cycle5c_tests {
 
         state.active_window_title = "Long window title ".repeat(45);
         state.settings.config.bars = vec![bar_cfg.clone()];
-        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, None);
+        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, None, None, None);
         let hit = state.bar_caches["__primary__"]
             .hits
             .iter()
@@ -1458,9 +1509,18 @@ mod cycle5c_tests {
             x: hit.rect.x + 1.0,
             y: hit.rect.y + 1.0,
         };
-        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, Some(pos));
+        state.bar_cache_hit_and_render(
+            "__primary__",
+            None,
+            &bar_cfg,
+            1280,
+            38,
+            Some(pos),
+            None,
+            None,
+        );
         assert!(state.bar_has_active_marquee());
-        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, None);
+        state.bar_cache_hit_and_render("__primary__", None, &bar_cfg, 1280, 38, None, None, None);
         assert!(!state.bar_has_active_marquee());
     }
 }
