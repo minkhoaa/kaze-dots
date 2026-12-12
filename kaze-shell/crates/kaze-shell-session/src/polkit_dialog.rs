@@ -32,6 +32,7 @@ enum PolkitHit {
 #[derive(Default)]
 pub struct PolkitDialog {
     pub action_message: String,
+    pub echo: bool,
     pub identities: Vec<String>,
     selected: usize,
     password: SecretString,
@@ -60,7 +61,11 @@ impl PolkitDialog {
         self.password.set(value);
     }
     pub fn password_mask(&self) -> String {
-        "*".repeat(self.password.chars_count())
+        if self.echo {
+            self.password.as_str().to_owned()
+        } else {
+            "*".repeat(self.password.chars_count())
+        }
     }
     pub fn key(&mut self, key: &str) -> Option<PolkitAction> {
         match key {

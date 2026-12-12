@@ -18,6 +18,23 @@ impl UiSurfaceHost for SharedGuiHost {
         }
     }
 
+    fn request_lock(&self) -> Result<(), String> {
+        let mut state = self
+            .gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned")?;
+        state.handle_action("session lock")?;
+        if !state.lock_confirmed {
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.lock_replies.push(tx);
+            state
+                .lock_reply_deadline
+                .get_or_insert(Instant::now() + Duration::from_secs(3));
+            kaze_ipc::defer_current_reply(rx);
+        }
+        Ok(())
+    }
+
     fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
         let mut state = self
             .gui
@@ -36,11 +53,23 @@ impl UiSurfaceHost for SharedGuiHost {
         Ok(rx)
     }
 
-    fn owned_clipboard_selection(&self) -> Option<Option<String>> {
-        self.gui
+    fn clipboard_request(
+        &self,
+        request: crate::application_ui::ClipboardRequest,
+    ) -> Result<String, String> {
+        let mut state = self
+            .gui
             .lock()
-            .ok()
-            .and_then(|state| state.owned_clipboard_selection.clone())
+            .map_err(|_| "shell GUI state lock poisoned")?;
+        if state.locked {
+            return Err("clipboard unavailable while locked".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        state
+            .pending_clipboard_ops
+            .push(PendingClipboardOp::Ipc(request, tx));
+        kaze_ipc::defer_current_reply(rx);
+        Ok(String::new())
     }
 
     fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
@@ -207,6 +236,36 @@ impl UiSurfaceHost for SharedGuiHost {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LockPhase {
+    #[default]
+    Unlocked,
+    Requested,
+    Locked,
+    Unlocking,
+    Finished,
+}
+
+impl LockPhase {
+    fn next(requested: bool, confirmed: bool, finished: bool) -> Self {
+        match (requested, confirmed, finished) {
+            (_, _, true) => Self::Finished,
+            (true, true, _) => Self::Locked,
+            (false, true, _) => Self::Unlocking,
+            (true, false, _) => Self::Requested,
+            _ => Self::Unlocked,
+        }
+    }
+
+    fn sleep_ready(self, frames_ready: bool, deadline: &mut Option<Instant>, now: Instant) -> bool {
+        if self != Self::Locked {
+            *deadline = None;
+            return false;
+        }
+        frames_ready || now >= *deadline.get_or_insert(now + Duration::from_secs(3))
+    }
+}
+
 pub fn run_live_wayland_shell() -> Result<(), String> {
     crate::shell_identity::shell_application_identity();
     SIGNAL_STOP.store(false, Ordering::Release);
@@ -231,6 +290,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
 
     let mut initial_gui = ShellGuiState::new();
     initial_gui.live_mode = true;
+    initial_gui.lock_supported = presenter.supports_session_lock();
     initial_gui.click_on_release = true;
     initial_gui.use_focus_grab = presenter.supports_focus_grab();
     initial_gui.monitor_w = monitor_w;
@@ -252,7 +312,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         })
         .collect();
     let live_runtime = crate::live_runtime::LiveRuntime::new()?;
-    let mut live_backends = LiveBackends::new_with_runtime(&live_runtime);
+    let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
+    let mut live_backends = LiveBackends::new_with_runtime(
+        &live_runtime,
+        backends.borrow().config.config().notification.enable_daemon,
+    );
     initial_gui.init_from_live_backends(&mut live_backends);
     let mut compositor = LiveCompositor::new();
     initial_gui.sync_from_compositor(&compositor);
@@ -265,7 +329,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     if let Err(err) = live_features.start_dmenu() {
         eprintln!("kaze-shell: failed to start dmenu ipc: {err}");
     }
-    let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
     {
         let mut services = backends.borrow_mut();
         if services.needs_storage_key() {
@@ -283,6 +346,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
         live_features.sync_theme(services.config.config(), wallpaper.as_deref());
         live_features.reload_calendar(services.config.config());
+        live_features.request_calendar_credentials(
+            services.config.config(),
+            services.calendar_credentials(),
+        );
         live_features.reload_weather(services.config.config(), false);
         live_features.reload_launcher_providers(services.config.config());
         let _ = live_features.reload_plugins(services.config.config());
@@ -344,13 +411,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         Arc::clone(&shutdown),
     )?;
     let mut dbus_to_mgr: HashMap<u32, u32> = HashMap::new();
+    let mut notification_save_at: Option<Instant> = None;
 
     let mut active_ids: HashSet<String> = HashSet::new();
     let mut active_popups: HashSet<String> = HashSet::new();
     let mut cached_specs: HashMap<String, SurfaceSpec> = HashMap::new();
     let mut wallpaper_key: Option<WallpaperKey> = None;
     let mut session_lock_active = false;
-    let mut locked_hint_sent = false;
+    let mut sleep_deadline = None;
     let mut pending_sleep_cycle: Option<u64> = None;
     let mut preparing_for_sleep = false;
     let mut lock_auth =
@@ -476,6 +544,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             services.idle.reload(behaviors, fade, &mut notifier);
         }
     }
+    if let (Ok(mut state), Ok(services)) = (gui.lock(), backends.try_borrow()) {
+        state.sync_storage_status(
+            &services,
+            aux_wayland
+                .as_ref()
+                .map(|(_, shell, _)| &shell.state.clipboard),
+        );
+    }
     let mut prev_mod_bits: u32 = 0;
     let mut prev_presenter_caps_lock: Option<bool> = None;
     let mut idle_trim_needed = true;
@@ -486,16 +562,84 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         &mut active_popups,
         &mut cached_specs,
         &mut wallpaper_key,
-        &mut session_lock_active,
-        &mut locked_hint_sent,
-        &mut pending_sleep_cycle,
-        &power_services,
         monitor_w,
         monitor_h,
     )?;
 
     while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         let loop_now = Instant::now();
+        let finished = presenter.take_lock_finished();
+        if let Ok(mut state) = gui.lock() {
+            state.lock_supported = presenter.supports_session_lock();
+            let phase = LockPhase::next(state.locked, presenter.is_session_locked(), finished);
+            if finished {
+                state.finish_unlock_cleanup();
+                state.lockscreen.reset_for_lock();
+                state.dirty = true;
+            }
+            let confirmed = phase == LockPhase::Locked;
+            if phase != LockPhase::Unlocking && confirmed != session_lock_active {
+                session_lock_active = confirmed;
+                state.lock_confirmed = confirmed;
+                power_services.send_command(LivePowerCommand::SetLockedHint(confirmed));
+                hook_manager.fire(if confirmed {
+                    kaze_hooks::HookKind::SessionLocked
+                } else {
+                    kaze_hooks::HookKind::SessionUnlocked
+                });
+                if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    let mut services = backends.borrow_mut();
+                    services.aux_wayland_idle = true;
+                    let mut notifier = AuxIdleNotifier {
+                        core,
+                        shell,
+                        tags: &mut idle_tags,
+                        reverse: &mut idle_rev,
+                        next_tag: &mut next_idle_tag,
+                    };
+                    services.idle.set_locked(confirmed, &mut notifier);
+                }
+                lock_auth.bump_generation();
+                if confirmed && state.settings.config.lockscreen.fingerprint {
+                    lock_auth.start_fingerprint(preparing_for_sleep);
+                }
+            }
+            if confirmed {
+                state.resolve_lock_requests("ok\n");
+            } else if !state.locked || state.lock_reply_deadline.is_some_and(|at| at <= loop_now) {
+                state.resolve_lock_requests("error: lock was not confirmed\n");
+            }
+            if !state.locked {
+                pending_sleep_cycle = None;
+                state.pending_suspend_after_lock = false;
+                state.pending_suspend_action = None;
+            }
+            if pending_sleep_cycle.is_none() && !state.pending_suspend_after_lock {
+                sleep_deadline = None;
+            } else if phase.sleep_ready(
+                presenter.lock_ready_for_sleep(),
+                &mut sleep_deadline,
+                loop_now,
+            ) {
+                sleep_deadline = None;
+                if let Some(id) = pending_sleep_cycle.take() {
+                    power_services.send_command(LivePowerCommand::AckSleepPrepared(id));
+                }
+                if std::mem::take(&mut state.pending_suspend_after_lock) {
+                    let suspend = state.pending_suspend_action.take().map_or_else(
+                        || (state.session_runner)(SessionAction::Suspend),
+                        |action| (state.session_executor)(action),
+                    );
+                    if suspend.is_err()
+                        && !preparing_for_sleep
+                        && state.settings.config.lockscreen.fingerprint
+                    {
+                        lock_auth.start_fingerprint(false);
+                    }
+                }
+            }
+        }
+        ipc.flush_deferred();
         let mut poll_fds = vec![libc::pollfd {
             fd: presenter.wayland_fd(),
             events: libc::POLLIN,
@@ -632,6 +776,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             idle_rev.clear();
             if let Ok(mut state) = gui.lock() {
                 state.owned_clipboard_selection = None;
+                state.sync_clipboard_storage_status(None);
             }
             if let Ok(mut services) = backends.try_borrow_mut() {
                 services.aux_wayland_idle = false;
@@ -652,13 +797,35 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         let mut need_monitor = false;
         let mut animating = false;
         let mut timeout_ms = ms_until_next_minute();
+        if backends.borrow().notification_history_changed() {
+            notification_save_at.get_or_insert(loop_now + Duration::from_millis(150));
+        }
+        if let Some(at) = notification_save_at {
+            timeout_ms = timeout_ms.min(at.saturating_duration_since(loop_now).as_millis() as i32);
+        }
         if let Some(deadline) = backends.borrow().notification_retention_deadline() {
             let remaining = deadline.saturating_sub(notification_wall_ms());
             timeout_ms = timeout_ms.min(remaining.clamp(0, i64::from(i32::MAX)) as i32);
         }
         let has_osd_surface = has_active_osd_surface(&active_ids);
         if let Ok(mut state) = gui.lock() {
+            for deadline in [state.lock_reply_deadline, sleep_deadline]
+                .into_iter()
+                .flatten()
+            {
+                timeout_ms = timeout_ms.min(
+                    deadline
+                        .saturating_duration_since(loop_now)
+                        .as_nanos()
+                        .div_ceil(1_000_000) as i32,
+                );
+            }
             state.expire_notifications(loop_now);
+            state.sync_toast_deadlines(&mut backends.borrow_mut(), loop_now);
+            if let Some(deadline) = backends.borrow().notifications.next_expiry() {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                timeout_ms = timeout_ms.min(rem.min(i32::MAX as u128) as i32);
+            }
             need_monitor = state.needs_system_monitor();
             if compositor.event_fd().is_none() {
                 timeout_ms = timeout_ms.min(5000);
@@ -677,6 +844,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if !state.pending_clipboard_ops.is_empty()
                 || state.pending_config_reload
                 || state.pending_theme_templates.is_some()
+                || state.storage_action.is_some()
                 || !state.pending_notification_ops.is_empty()
                 || state.pending_eyedropper_capture
                 || state.pending_region_capture
@@ -773,7 +941,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 timeout_ms = timeout_ms.min(16);
             }
             for item in &state.notifications.items {
-                if state.is_toast_interaction_paused(item.id)
+                if state.managed_notifications.contains(&item.id)
+                    || state.is_toast_interaction_paused(item.id)
                     || state.toast_paused_remaining.contains_key(&item.id)
                 {
                     continue;
@@ -905,63 +1074,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &media_net,
                         &power_services,
                     );
-                }
-            }
-            if presenter.take_lock_finished() {
-                let was_locked = session_lock_active;
-                session_lock_active = false;
-                if locked_hint_sent {
-                    power_services.send_command(LivePowerCommand::SetLockedHint(false));
-                    locked_hint_sent = false;
-                }
-                pending_sleep_cycle = None;
-                lock_auth.bump_generation();
-                if let Ok(mut state) = gui.lock() {
-                    state.locked = false;
-                    state.lock_confirmed = false;
-                    state.pending_suspend_after_lock = false;
-                    state.lockscreen.reset_for_lock();
-                    state.dirty = true;
-                }
-                if was_locked {
-                    hook_manager.fire(kaze_hooks::HookKind::SessionUnlocked);
-                    if let Ok(mut services) = backends.try_borrow_mut() {
-                        services.aux_wayland_idle = aux_wayland.is_some();
-                    }
-                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                        if let Ok(mut services) = backends.try_borrow_mut() {
-                            let mut notifier = AuxIdleNotifier {
-                                core,
-                                shell,
-                                tags: &mut idle_tags,
-                                reverse: &mut idle_rev,
-                                next_tag: &mut next_idle_tag,
-                            };
-                            services.idle.set_locked(false, &mut notifier);
-                        }
-                    }
-                }
-            }
-            if presenter.is_session_locked() {
-                if !locked_hint_sent {
-                    power_services.send_command(LivePowerCommand::SetLockedHint(true));
-                    locked_hint_sent = true;
-                }
-                if let Some(cycle_id) = pending_sleep_cycle.take() {
-                    power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
-                }
-                let mut suspend_now = false;
-                if let Ok(mut state) = gui.lock() {
-                    state.lock_confirmed = true;
-                    if state.pending_suspend_after_lock {
-                        state.pending_suspend_after_lock = false;
-                        suspend_now = true;
-                    }
-                }
-                if suspend_now {
-                    if let Ok(state) = gui.lock() {
-                        let _ = (state.session_runner)(SessionAction::Suspend);
-                    }
                 }
             }
             if presenter.outputs_changed() {
@@ -1173,10 +1285,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &mut active_popups,
                         &mut cached_specs,
                         &mut wallpaper_key,
-                        &mut session_lock_active,
-                        &mut locked_hint_sent,
-                        &mut pending_sleep_cycle,
-                        &power_services,
                         monitor_w,
                         monitor_h,
                     );
@@ -1315,31 +1423,51 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let globals = &shell.state.clipboard_globals;
                     for op in clip_ops {
                         match op {
-                            PendingClipboardOp::CopyIndex(idx) => {
-                                if let Some(entry) =
+                            PendingClipboardOp::Copy(id, paste) => {
+                                let entry = id.resolve(&shell.state.clipboard).and_then(|idx| {
                                     shell.state.clipboard.history().get(idx).cloned()
-                                {
-                                    let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
-                                }
+                                });
+                                do_auto_paste = copy_for_auto_paste(entry, |entry| {
+                                    shell.state.clipboard.copy_entry(globals, entry, &qh)
+                                }) && paste;
                             }
-                            PendingClipboardOp::CopyIndexAndPaste(idx) => {
-                                do_auto_paste = copy_for_auto_paste(
-                                    shell.state.clipboard.history().get(idx).cloned(),
-                                    |entry| shell.state.clipboard.copy_entry(globals, entry, &qh),
-                                );
-                                if !do_auto_paste {
-                                    if let Ok(mut state) = gui.lock() {
-                                        state.pending_clipboard_auto_paste = false;
+                            PendingClipboardOp::Ipc(request, reply) => {
+                                use crate::application_ui::ClipboardRequest;
+                                let result = if gui.lock().map_or(true, |s| s.locked) {
+                                    "error: clipboard unavailable while locked\n".into()
+                                } else {
+                                    match request {
+                                        ClipboardRequest::Copy(text) => {
+                                            do_auto_paste = false;
+                                            clipboard_publication_reply(
+                                                shell.state.clipboard.copy_text(globals, text, &qh),
+                                            )
+                                        }
+                                        ClipboardRequest::Text => shell
+                                            .state
+                                            .clipboard
+                                            .clipboard_text()
+                                            .unwrap_or_default(),
+                                        ClipboardRequest::Clear => {
+                                            shell.state.clipboard.clear_unpinned_history();
+                                            "ok\n".into()
+                                        }
                                     }
-                                }
+                                };
+                                let _ = reply.send(result);
                             }
                             PendingClipboardOp::CopyText(text) => {
+                                do_auto_paste = false;
                                 let _ = shell.state.clipboard.copy_text(globals, text, &qh);
                             }
                             PendingClipboardOp::CopyImagePng(png) => {
+                                do_auto_paste = false;
                                 let _ = shell.state.clipboard.copy_image_png(globals, png, &qh);
                             }
-                            PendingClipboardOp::TogglePin(idx) => {
+                            PendingClipboardOp::TogglePin(id) => {
+                                let Some(idx) = id.resolve(&shell.state.clipboard) else {
+                                    continue;
+                                };
                                 let current = shell
                                     .state
                                     .clipboard
@@ -1351,8 +1479,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     let _ = shell.state.clipboard.promote_entry(idx);
                                 }
                             }
-                            PendingClipboardOp::Delete(idx) => {
-                                let _ = shell.state.clipboard.remove_history_entry(idx);
+                            PendingClipboardOp::Delete(id) => {
+                                if let Some(idx) = id.resolve(&shell.state.clipboard) {
+                                    shell.state.clipboard.remove_history_entry(idx);
+                                }
                             }
                             PendingClipboardOp::ClearUnpinned => {
                                 shell.state.clipboard.clear_unpinned_history();
@@ -1388,10 +1518,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &mut active_popups,
                         &mut cached_specs,
                         &mut wallpaper_key,
-                        &mut session_lock_active,
-                        &mut locked_hint_sent,
-                        &mut pending_sleep_cycle,
-                        &power_services,
                         monitor_w,
                         monitor_h,
                     );
@@ -1494,6 +1620,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             idle_rev.clear();
             if let Ok(mut state) = gui.lock() {
                 state.owned_clipboard_selection = None;
+                state.sync_clipboard_storage_status(None);
             }
             if let Ok(mut services) = backends.try_borrow_mut() {
                 services.aux_wayland_idle = false;
@@ -1502,6 +1629,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if storage_key_idx.is_some_and(|index| poll_fds[index].revents != 0) {
             if let Ok(mut services) = backends.try_borrow_mut() {
                 services.dispatch_storage_key_poll();
+                live_features.apply_calendar_credentials();
                 if let Some(provider) = services.storage_key_provider() {
                     live_features.set_storage_key_provider(provider);
                 }
@@ -1530,9 +1658,21 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if unlocked_now {
                 lock_auth.bump_generation();
                 retry_storage_key_if_needed(&backends);
-            } else if restart_fp {
-                let sleeping = preparing_for_sleep || pending_sleep_cycle.is_some();
-                lock_auth.start_fingerprint(sleeping);
+                let services = backends.borrow();
+                live_features.request_calendar_credentials(
+                    services.config.config(),
+                    services.calendar_credentials(),
+                );
+                if let Ok(mut state) = gui.lock() {
+                    state.sync_storage_status(
+                        &services,
+                        aux_wayland
+                            .as_ref()
+                            .map(|(_, shell, _)| &shell.state.clipboard),
+                    );
+                }
+            } else if restart_fp && presenter.is_session_locked() {
+                lock_auth.start_fingerprint(preparing_for_sleep);
             }
         }
         if img_idx.is_some_and(|index| poll_fds[index].revents != 0) {
@@ -1623,7 +1763,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
             if let Ok(mut state) = gui.lock() {
                 if aux_wayland.is_none() {
-                    state.pending_clipboard_ops.clear();
+                    for op in state.pending_clipboard_ops.drain(..) {
+                        if let PendingClipboardOp::Ipc(_, reply) = op {
+                            let _ = reply.send("error: clipboard unavailable\n".into());
+                        }
+                    }
                     state.owned_clipboard_selection = None;
                 }
             }
@@ -1649,6 +1793,19 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if let Ok(mut state) = gui.lock() {
+            if state.storage_action.is_some() {
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
+                        state.apply_storage_action(&mut services, Some(&mut shell.state.clipboard));
+                        *last_clip_serial = shell.state.clipboard.change_serial();
+                    } else {
+                        state.apply_storage_action(&mut services, None);
+                    }
+                    if let Some(provider) = services.storage_key_provider() {
+                        live_features.set_storage_key_provider(provider);
+                    }
+                }
+            }
             if state.has_pending_backend_work() {
                 if let Ok(mut services) = backends.try_borrow_mut() {
                     state.flush_backend_services(
@@ -1679,13 +1836,25 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 if let Ok(mut state) = gui.lock() {
                     if let Ok(mut services) = backends.try_borrow_mut() {
                         state.apply_live_events(events, Some(&mut services), &mut dbus_to_mgr);
-                        let _ = services.notifications.take_events();
                     } else {
                         state.apply_live_events(events, None, &mut dbus_to_mgr);
                     }
                 }
                 if secret_service_changed {
                     retry_storage_key_if_needed(&backends);
+                    let services = backends.borrow();
+                    live_features.request_calendar_credentials(
+                        services.config.config(),
+                        services.calendar_credentials(),
+                    );
+                    if let Ok(mut state) = gui.lock() {
+                        state.sync_storage_status(
+                            &services,
+                            aux_wayland
+                                .as_ref()
+                                .map(|(_, shell, _)| &shell.state.clipboard),
+                        );
+                    }
                 }
             }
         }
@@ -1725,7 +1894,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 let mut cancel_dmenu_now = false;
                 if let Ok(mut state) = gui.lock() {
                     if displays_updated {
-                        state.monitor_displays = power_services.brightness.displays().to_vec();
+                        state.update_displays(power_services.brightness.displays());
                         state.mark_bar_dirty();
                         if state.panel_manager.active().is_some() {
                             state.mark_panel_dirty();
@@ -1764,6 +1933,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 sleeping: false, ..
                             } => {
                                 sleep_state_change = Some(false);
+                                sleep_cycle_to_lock = None;
                                 pending_sleep_cycle = None;
                                 state.revoke_lock_grace();
                                 state.refresh_clock();
@@ -1904,10 +2074,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 }
                             }
                             LivePowerEvent::BrightnessChanged(percent) => {
-                                state.brightness_percent = percent;
-                                if let Some(value) = percent {
-                                    state.control_center.brightness = f32::from(value) / 100.0;
-                                }
+                                state.passive_brightness(percent);
                                 state.mark_bar_dirty();
                                 state.mark_osd_dirty();
                                 if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
@@ -1974,7 +2141,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     live_features.finish_dmenu(None);
                 }
                 if let Some(cycle_id) = sleep_cycle_to_lock {
-                    let was_locked_sleep = session_lock_active;
                     pending_sleep_cycle = Some(cycle_id);
                     let _ = reconcile_surfaces(
                         &mut presenter,
@@ -1983,39 +2149,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &mut active_popups,
                         &mut cached_specs,
                         &mut wallpaper_key,
-                        &mut session_lock_active,
-                        &mut locked_hint_sent,
-                        &mut pending_sleep_cycle,
-                        &power_services,
                         monitor_w,
                         monitor_h,
                     );
-                    if session_lock_active && !was_locked_sleep {
-                        hook_manager.fire(kaze_hooks::HookKind::SessionLocked);
-                        if let Ok(mut services) = backends.try_borrow_mut() {
-                            services.aux_wayland_idle = aux_wayland.is_some();
-                        }
-                        if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                            if let Ok(mut services) = backends.try_borrow_mut() {
-                                let mut notifier = AuxIdleNotifier {
-                                    core,
-                                    shell,
-                                    tags: &mut idle_tags,
-                                    reverse: &mut idle_rev,
-                                    next_tag: &mut next_idle_tag,
-                                };
-                                services.idle.set_locked(true, &mut notifier);
-                            }
-                        }
-                        lock_auth.bump_generation();
-                        let enable_fp = gui
-                            .lock()
-                            .map(|state| state.settings.config.lockscreen.fingerprint)
-                            .unwrap_or(false);
-                        if enable_fp {
-                            lock_auth.start_fingerprint(true);
-                        }
-                    }
                 }
             }
         }
@@ -2139,11 +2275,21 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     cancel_dmenu_now = true;
                                 }
                             }
-                            LiveMediaNetEvent::PolkitPrompt { cookie, prompt } => {
-                                if state.polkit_cookie.as_deref() == Some(cookie.as_str())
-                                    && !prompt.trim().is_empty()
-                                {
-                                    state.polkit_prompt = prompt;
+                            LiveMediaNetEvent::PolkitPrompt {
+                                cookie,
+                                prompt,
+                                echo,
+                            } => {
+                                if state.polkit_cookie.as_deref() == Some(cookie.as_str()) {
+                                    state.polkit_authenticating = false;
+                                    state.polkit.set_password("");
+                                    state.polkit.echo = echo;
+                                    state.polkit_challenge = if prompt.trim().is_empty() {
+                                        "Response:".into()
+                                    } else {
+                                        prompt
+                                    };
+                                    state.refresh_polkit_prompt();
                                     state.mark_panel_dirty();
                                 }
                             }
@@ -2152,6 +2298,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     state.polkit_authenticating = false;
                                     state.polkit.error_message = error;
                                     state.polkit.set_password("");
+                                    if !state.polkit_challenge.is_empty() {
+                                        state.begin_polkit_attempt();
+                                    }
                                     state.mark_panel_dirty();
                                 }
                             }
@@ -2446,50 +2595,33 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         let mut relax_panel_focus = false;
-        let mut expired_dbus_ids: Vec<u32> = Vec::new();
         if let Ok(mut state) = gui.lock() {
             let expired_ui = state.expire_notifications(now);
             if !expired_ui.is_empty() {
                 idle_trim_needed = true;
             }
             if let Ok(mut services) = backends.try_borrow_mut() {
-                for mgr_id in &expired_ui {
-                    let _ = services.notifications.close(*mgr_id, CloseReason::Expired);
-                }
+                state.sync_toast_deadlines(&mut services, now);
+                let count = services.notifications.all().len();
+                let serial = services.notifications.history().change_serial;
                 services.notifications.expire(now);
                 services.prune_notification_history(notification_wall_ms());
-                if services.notification_history_changed() {
+                if count != services.notifications.all().len()
+                    || serial != services.notifications.history().change_serial
+                {
+                    state.sync_notifications_from_backend(&services);
+                    idle_trim_needed = true;
+                }
+                if notification_save_at.is_some_and(|deadline| now >= deadline) {
+                    notification_save_at = None;
                     let _ = services.sync_encrypted_notification_history();
-                    state.load_notification_snapshot(services.notifications.history());
-                    state.mark_panel_dirty();
-                    state.mark_bar_dirty();
+                    state.sync_notification_storage_status(&services);
                 }
-                let _ = services.notifications.take_events();
-                if !dbus_to_mgr.is_empty() {
-                    let live_mgr_ids: HashSet<u32> =
-                        services.notifications.all().iter().map(|n| n.id).collect();
-                    let stale_dbus: Vec<u32> = dbus_to_mgr
-                        .iter()
-                        .filter_map(|(&dbus_id, &mgr_id)| {
-                            (!live_mgr_ids.contains(&mgr_id)).then_some(dbus_id)
-                        })
-                        .collect();
-                    for dbus_id in stale_dbus {
-                        dbus_to_mgr.remove(&dbus_id);
-                        expired_dbus_ids.push(dbus_id);
-                    }
-                }
-            } else {
-                for mgr_id in expired_ui {
-                    let matched: Vec<u32> = dbus_to_mgr
-                        .iter()
-                        .filter_map(|(&dbus_id, &m)| (m == mgr_id).then_some(dbus_id))
-                        .collect();
-                    for dbus_id in matched {
-                        dbus_to_mgr.remove(&dbus_id);
-                        expired_dbus_ids.push(dbus_id);
-                    }
-                }
+                ShellGuiState::forward_notification_events(
+                    &mut services,
+                    &mut dbus_to_mgr,
+                    &live_backends,
+                );
             }
             state.tick_tooltip(now);
             state.tick_session_countdown(now);
@@ -2524,9 +2656,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         ..NotificationRequest::default()
                     };
                     let _ = services.notifications.add_or_replace(req, now, wall_ms);
-                    if services.notification_history_changed() {
-                        let _ = services.sync_encrypted_notification_history();
-                    }
                     state.sync_notifications_from_backend(&services);
                     state.mark_toast_dirty();
                 }
@@ -2599,9 +2728,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
         }
-        for dbus_id in expired_dbus_ids {
-            live_backends.close_notification(dbus_id);
-        }
         if relax_panel_focus
             && gui.lock().is_ok_and(|state| {
                 state
@@ -2636,6 +2762,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         services.config.dispatch_deadline(now);
                     }
                     let cfg_clone = services.config.config().clone();
+                    live_backends.set_notification_daemon(cfg_clone.notification.enable_daemon);
                     services.reconfigure_storage_key_provider();
                     if services.storage_key_provider().is_none() && services.needs_storage_key() {
                         let provider = services.ensure_storage_key_provider();
@@ -2654,6 +2781,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
                     live_features.sync_theme(&cfg_clone, wallpaper.as_deref());
                     live_features.reload_calendar(&cfg_clone);
+                    live_features
+                        .request_calendar_credentials(&cfg_clone, services.calendar_credentials());
                     live_features.reload_weather(&cfg_clone, false);
                     live_features.reload_launcher_providers(&cfg_clone);
                     let _ = live_features.reload_plugins(&cfg_clone);
@@ -2815,6 +2944,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 power_services
                     .brightness
                     .reload(b_cfg, LocationConfig::default(), b_now, b_wall);
+                if let Ok(mut state) = gui.lock() {
+                    state.brightness_outputs.clone_from(&b_outputs);
+                }
                 power_services
                     .brightness
                     .on_outputs_changed(b_outputs, b_now, b_wall);
@@ -2827,12 +2959,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if let Some(job) = power_services.brightness.take_job(b_now) {
                 power_services.submit_brightness_job(job);
             }
-            let displays = power_services.brightness.displays().to_vec();
             if let Ok(mut state) = gui.lock() {
-                if state.monitor_displays != displays {
-                    state.monitor_displays = displays;
-                    state.dirty = true;
-                }
+                state.update_displays(power_services.brightness.displays());
             }
         }
         for (kind, pairs) in hooks_to_fire {
@@ -2852,7 +2980,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             let _ = hook_manager.fire_blocking(kind);
             if let Ok(mut state) = gui.lock() {
                 state.close_panel_and_sync();
-                let _ = (state.session_runner)(sa);
+                let _ = (state.session_executor)(sa);
             }
         }
         process_screen_captures(
@@ -3252,8 +3380,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if had_heavy_state {
                 idle_trim_needed = true;
             }
-            let was_locked = session_lock_active;
-            let fp_initially_sleeping = preparing_for_sleep || pending_sleep_cycle.is_some();
             reconcile_surfaces(
                 &mut presenter,
                 &gui,
@@ -3261,57 +3387,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 &mut active_popups,
                 &mut cached_specs,
                 &mut wallpaper_key,
-                &mut session_lock_active,
-                &mut locked_hint_sent,
-                &mut pending_sleep_cycle,
-                &power_services,
                 monitor_w,
                 monitor_h,
             )?;
-            if session_lock_active && !was_locked {
-                hook_manager.fire(kaze_hooks::HookKind::SessionLocked);
-                if let Ok(mut services) = backends.try_borrow_mut() {
-                    services.aux_wayland_idle = aux_wayland.is_some();
-                }
-                if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                    if let Ok(mut services) = backends.try_borrow_mut() {
-                        let mut notifier = AuxIdleNotifier {
-                            core,
-                            shell,
-                            tags: &mut idle_tags,
-                            reverse: &mut idle_rev,
-                            next_tag: &mut next_idle_tag,
-                        };
-                        services.idle.set_locked(true, &mut notifier);
-                    }
-                }
-                lock_auth.bump_generation();
-                let enable_fp = gui
-                    .lock()
-                    .map(|state| state.settings.config.lockscreen.fingerprint)
-                    .unwrap_or(false);
-                if enable_fp {
-                    lock_auth.start_fingerprint(fp_initially_sleeping);
-                }
-            } else if !session_lock_active && was_locked {
-                hook_manager.fire(kaze_hooks::HookKind::SessionUnlocked);
-                if let Ok(mut services) = backends.try_borrow_mut() {
-                    services.aux_wayland_idle = aux_wayland.is_some();
-                }
-                if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                    if let Ok(mut services) = backends.try_borrow_mut() {
-                        let mut notifier = AuxIdleNotifier {
-                            core,
-                            shell,
-                            tags: &mut idle_tags,
-                            reverse: &mut idle_rev,
-                            next_tag: &mut next_idle_tag,
-                        };
-                        services.idle.set_locked(false, &mut notifier);
-                    }
-                }
-                lock_auth.bump_generation();
-            }
             let still_animating = gui
                 .lock()
                 .map(|state| state.motion.has_active_animations())
@@ -3379,6 +3457,15 @@ fn notification_wall_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+fn clipboard_publication_reply(published: bool) -> String {
+    if published {
+        "ok\n"
+    } else {
+        "error: clipboard publication failed\n"
+    }
+    .into()
 }
 
 fn seed_clipboard_archive(
@@ -3569,6 +3656,7 @@ pub(super) fn apply_polkit_requested(
     state.polkit.identities = identities.into_iter().map(resolve_uid_username).collect();
     state.polkit.select_identity(0);
     state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+    state.begin_polkit_attempt();
     state.mark_panel_dirty();
     cancel_dmenu
 }
@@ -4395,10 +4483,6 @@ fn reconcile_surfaces(
     active_popups: &mut HashSet<String>,
     cached_specs: &mut HashMap<String, SurfaceSpec>,
     wallpaper_key: &mut Option<WallpaperKey>,
-    session_lock_active: &mut bool,
-    locked_hint_sent: &mut bool,
-    pending_sleep_cycle: &mut Option<u64>,
-    power_services: &LivePowerServices,
     monitor_w: u32,
     monitor_h: u32,
 ) -> Result<(), String> {
@@ -4418,15 +4502,14 @@ fn reconcile_surfaces(
     if let Ok(mut state) = gui.lock() {
         state.motion.set_gpu_transitions(gpu_transitions);
     }
-    if locked && !presenter.supports_session_lock() {
-        *pending_sleep_cycle = None;
+    if locked && !presenter.supports_session_lock() && !presenter.has_lock_state() {
         if let Ok(mut state) = gui.lock() {
             state.locked = false;
             state.lock_confirmed = false;
             state.pending_suspend_after_lock = false;
             state.dirty = true;
         }
-    } else if locked && presenter.supports_session_lock() {
+    } else if locked {
         let outputs: Vec<OutputInfo> = presenter.outputs();
         let configured_lock_sizes: HashMap<String, (u32, u32)> = presenter
             .lock_surface_sizes()
@@ -4468,45 +4551,14 @@ fn reconcile_surfaces(
                     .collect()
             }
         };
-        if !*session_lock_active {
-            if presenter.lock_session(&scenes)? {
-                *session_lock_active = presenter.has_lock_state();
-                let confirmed = presenter.is_session_locked();
-                let mut suspend_now = false;
+        if !presenter.has_lock_state() {
+            if !matches!(presenter.lock_session(&scenes), Ok(true)) {
                 if let Ok(mut state) = gui.lock() {
-                    state.lock_confirmed = confirmed;
-                    state.render_telemetry = presenter.render_telemetry();
-                    if confirmed && state.pending_suspend_after_lock {
-                        state.pending_suspend_after_lock = false;
-                        suspend_now = true;
-                    }
+                    state.resolve_lock_requests("error: compositor rejected lock\n");
+                    state.finish_unlock_cleanup();
                 }
-                if confirmed {
-                    if !*locked_hint_sent {
-                        power_services.send_command(LivePowerCommand::SetLockedHint(true));
-                        *locked_hint_sent = true;
-                    }
-                    if let Some(cycle_id) = pending_sleep_cycle.take() {
-                        power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
-                    }
-                    if suspend_now {
-                        if let Ok(state) = gui.lock() {
-                            let _ = (state.session_runner)(SessionAction::Suspend);
-                        }
-                    }
-                }
-                return Ok(());
-            } else {
-                *pending_sleep_cycle = None;
-                if let Ok(mut state) = gui.lock() {
-                    state.locked = false;
-                    state.lock_confirmed = false;
-                    state.pending_suspend_after_lock = false;
-                    state.dirty = true;
-                    state.render_telemetry = presenter.render_telemetry();
-                }
-                return Ok(());
             }
+            return Ok(());
         } else {
             let _ = presenter.ensure_lock_surfaces(|output| {
                 let w = if output.width > 0 {
@@ -4529,44 +4581,17 @@ fn reconcile_surfaces(
             for (name, scene) in &scenes {
                 let _ = presenter.update_lock_scene(name, scene);
             }
-            if presenter.is_session_locked() {
-                let mut suspend_now = false;
-                if let Ok(mut state) = gui.lock() {
-                    state.lock_confirmed = true;
-                    if state.pending_suspend_after_lock {
-                        state.pending_suspend_after_lock = false;
-                        suspend_now = true;
-                    }
-                }
-                if !*locked_hint_sent {
-                    power_services.send_command(LivePowerCommand::SetLockedHint(true));
-                    *locked_hint_sent = true;
-                }
-                if let Some(cycle_id) = pending_sleep_cycle.take() {
-                    power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
-                }
-                if suspend_now {
-                    if let Ok(state) = gui.lock() {
-                        let _ = (state.session_runner)(SessionAction::Suspend);
-                    }
-                }
-            }
             if let Ok(mut state) = gui.lock() {
                 state.render_telemetry = presenter.render_telemetry();
             }
             return Ok(());
         }
     }
-    if !locked && *session_lock_active {
+    if !locked && presenter.has_lock_state() {
         presenter.unlock_session()?;
-        *session_lock_active = false;
         if let Ok(mut state) = gui.lock() {
             state.lock_confirmed = false;
             state.dirty_all = true;
-        }
-        if *locked_hint_sent {
-            power_services.send_command(LivePowerCommand::SetLockedHint(false));
-            *locked_hint_sent = false;
         }
     }
     let mut live_outputs: Vec<OutputInfo> = presenter
@@ -4782,6 +4807,13 @@ fn reconcile_surfaces(
                     state.render_secondary_output_surfaces(name, *ow, *oh, include_wallpaper)
                 {
                     desired.push((spec, Some(name.clone()), scene));
+                }
+            }
+        }
+        if state.osd_content.is_some() {
+            for (spec, _, scene) in &mut desired {
+                if spec.namespace == "kaze-osd" {
+                    state.present_osd_content(spec, scene);
                 }
             }
         }
@@ -5238,6 +5270,132 @@ mod tests {
     use kaze_shell_panels::osd::{Osd, OsdKind};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn requested_lock_and_unlock_never_ack_sleep_and_frame_fallback_is_bounded() {
+        use super::LockPhase;
+        let now = Instant::now();
+        let mut deadline = None;
+        assert_eq!(LockPhase::next(true, false, false), LockPhase::Requested);
+        assert_eq!(LockPhase::next(true, false, true), LockPhase::Finished);
+        assert!(!LockPhase::Requested.sleep_ready(true, &mut deadline, now));
+        assert!(!LockPhase::Locked.sleep_ready(false, &mut deadline, now));
+        assert!(LockPhase::Locked.sleep_ready(false, &mut deadline, now + Duration::from_secs(3)));
+        assert!(!LockPhase::Unlocking.sleep_ready(true, &mut deadline, now));
+        assert!(LockPhase::Locked.sleep_ready(true, &mut deadline, now));
+    }
+
+    #[test]
+    fn clipboard_reply_follows_publication() {
+        assert!(super::clipboard_publication_reply(false).starts_with("error:"));
+        assert_eq!(super::clipboard_publication_reply(true), "ok\n");
+    }
+
+    #[test]
+    fn lock_lifecycle_only_unlocks_after_confirmed_lock_and_rejects_unavailable_lock() {
+        use super::{LockPhase, ShellGuiState};
+
+        let mut active = false;
+        let mut locked_hooks = 0usize;
+        let mut unlocked_hooks = 0usize;
+        let mut step = |requested: bool, confirmed: bool, finished: bool| {
+            let phase = LockPhase::next(requested, confirmed, finished);
+            let is_locked = phase == LockPhase::Locked;
+            if phase != LockPhase::Unlocking && is_locked != active {
+                active = is_locked;
+                if is_locked {
+                    locked_hooks += 1;
+                } else {
+                    unlocked_hooks += 1;
+                }
+            }
+            (phase, locked_hooks, unlocked_hooks)
+        };
+
+        assert_eq!(step(true, false, false), (LockPhase::Requested, 0, 0));
+        assert_eq!(step(true, false, true), (LockPhase::Finished, 0, 0));
+
+        assert_eq!(step(true, true, false), (LockPhase::Locked, 1, 0));
+        assert_eq!(step(false, true, false), (LockPhase::Unlocking, 1, 0));
+        assert_eq!(step(false, false, false), (LockPhase::Unlocked, 1, 1));
+
+        assert_eq!(step(true, true, false), (LockPhase::Locked, 2, 1));
+        assert_eq!(step(true, true, true), (LockPhase::Finished, 2, 2));
+
+        let mut state = ShellGuiState::new();
+        state.live_mode = true;
+        state.lock_supported = false;
+        assert!(state.handle_action("session lock").is_err());
+        assert!(!state.locked);
+
+        state.lock_supported = true;
+        state.settings.config.lockscreen.enabled = false;
+        assert!(state.handle_action("session lock").is_err());
+        assert!(!state.locked);
+
+        state.settings.config.lockscreen.enabled = true;
+        assert!(state.begin_lock(true));
+        assert!(state.lock_grace_revoked);
+        assert!(state.locked);
+    }
+
+    #[test]
+    fn clipboard_deferred_copy_resolves_by_id_and_gates_auto_paste_on_publication() {
+        use super::{copy_for_auto_paste, ShellGuiState};
+        use kaze_wayland::shell_wl::clipboard_service::{
+            ClipboardEntry, ClipboardPersistence, ClipboardPersistenceState, ClipboardService,
+        };
+        use std::collections::VecDeque;
+        use std::time::SystemTime;
+
+        struct Seed;
+        impl ClipboardPersistence for Seed {
+            fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
+                Ok(["second", "first"]
+                    .into_iter()
+                    .map(|text| ClipboardEntry {
+                        mime_type: "text/plain;charset=utf-8".into(),
+                        mime_types: vec!["text/plain;charset=utf-8".into()],
+                        data: text.as_bytes().into(),
+                        captured_at: SystemTime::now(),
+                        pinned: false,
+                    })
+                    .collect())
+            }
+            fn save(
+                &mut self,
+                _entries: &VecDeque<ClipboardEntry>,
+            ) -> Result<(), ClipboardPersistenceState> {
+                Ok(())
+            }
+        }
+
+        let mut service = ClipboardService::default();
+        service.set_history_retention(true);
+        service.set_persistence(Box::new(Seed));
+
+        let mut state = ShellGuiState::new();
+        state.sync_clipboard_from_wayland(&service);
+        let first_id = state.clipboard_id(1);
+        assert_eq!(first_id.resolve(&service), Some(1));
+
+        assert!(service.promote_entry(1));
+        assert_eq!(first_id.resolve(&service), Some(0));
+        let moved_entry = first_id
+            .resolve(&service)
+            .and_then(|idx| service.history().get(idx).cloned());
+        assert_eq!(
+            moved_entry.as_ref().and_then(|e| e.plain_text()).as_deref(),
+            Some("first")
+        );
+
+        assert!(!copy_for_auto_paste(moved_entry.clone(), |_| false));
+        assert!(!copy_for_auto_paste(None::<ClipboardEntry>, |_| true));
+        assert!(copy_for_auto_paste(moved_entry, |_| true));
+
+        service.remove_history_entry(0);
+        assert_eq!(first_id.resolve(&service), None);
+    }
 
     #[test]
     fn disabled_clipboard_neither_restores_nor_seeds_and_clears_gui_until_reenabled(

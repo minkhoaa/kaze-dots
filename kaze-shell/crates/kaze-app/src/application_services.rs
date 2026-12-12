@@ -31,18 +31,24 @@ use kaze_wayland::shell_wl::clipboard_service::{
     ClipboardEntry, ClipboardPersistence, ClipboardPersistenceState,
 };
 
+mod legacy;
+pub(crate) mod storage;
+
 const MAX_CLIPBOARD_PERSIST_BYTES: usize = 80 * 1024 * 1024;
 
 pub struct EncryptedClipboardPersistence {
     path: PathBuf,
+    legacy_path: PathBuf,
     provider: Arc<StorageKeyProvider>,
     authenticated_generation: Option<u64>,
 }
 
 impl EncryptedClipboardPersistence {
     pub fn new(path: impl Into<PathBuf>, provider: Arc<StorageKeyProvider>) -> Self {
+        let path = path.into();
         Self {
-            path: path.into(),
+            legacy_path: path.with_file_name("clipboard.json"),
+            path,
             provider,
             authenticated_generation: None,
         }
@@ -84,6 +90,14 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
             .provider
             .derive_key(StorageKeyPurpose::ClipboardHistory)
             .ok_or(ClipboardPersistenceState::MissingKey)?;
+        if matches!(self.path.try_exists(), Ok(false))
+            && !self.path.is_symlink()
+            && !matches!(self.legacy_path.try_exists(), Ok(false))
+        {
+            legacy::migrate(&self.path, &self.legacy_path, &key)
+                .map_err(|_| ClipboardPersistenceState::RecoveryRequired)?;
+            self.provider.note_encrypted_data_exists();
+        }
         let result = read_encrypted_file(
             &self.path,
             &key,
@@ -242,16 +256,20 @@ impl ClipboardPersistence for LazyEncryptedClipboardPersistence {
         let provider = match existing_provider {
             Some(provider) => provider,
             None => {
-                if matches!(self.path.try_exists(), Ok(false)) && !self.legacy_path.is_file() {
+                if matches!(self.path.try_exists(), Ok(false))
+                    && matches!(self.legacy_path.try_exists(), Ok(false))
+                {
                     return Ok(Vec::new());
                 }
                 self.ensure_provider()
                     .ok_or(ClipboardPersistenceState::BackendError)?
             }
         };
-        self.store
-            .insert(EncryptedClipboardPersistence::new(&self.path, provider))
-            .load()
+        let store = self
+            .store
+            .insert(EncryptedClipboardPersistence::new(&self.path, provider));
+        store.legacy_path.clone_from(&self.legacy_path);
+        store.load()
     }
 
     fn save(
@@ -279,6 +297,7 @@ pub struct BackendServices {
     pub notifications: kaze_notification::NotificationManager,
     notification_persistence: NotificationPersistence,
     notification_dirty: bool,
+    notification_error: Option<String>,
     notification_serial: u64,
     pub idle: kaze_idle::idle_manager::IdleManager,
     pub aux_wayland_idle: bool,
@@ -341,6 +360,7 @@ impl BackendServices {
             notifications: kaze_notification::NotificationManager::default(),
             notification_persistence: NotificationPersistence::Pending,
             notification_dirty: false,
+            notification_error: None,
             notification_serial: 0,
             idle: kaze_idle::idle_manager::IdleManager::default(),
             aux_wayland_idle: false,
@@ -417,7 +437,8 @@ impl BackendServices {
                 .with_extension("json")
                 .is_file()
             || self.calendar_cache_path().is_file()
-            || !self.config.config().calendar.accounts.is_empty()
+            || (self.config.config().calendar.enabled
+                && !self.config.config().calendar.accounts.is_empty())
     }
 
     pub fn storage_key_default_path(&self) -> PathBuf {
@@ -493,6 +514,13 @@ impl BackendServices {
     pub fn derive_storage_key(&self, purpose: StorageKeyPurpose) -> Option<SecureKey> {
         self.storage_key_provider()
             .and_then(|provider| provider.derive_key(purpose))
+    }
+
+    pub fn calendar_credentials(
+        &self,
+    ) -> Option<kaze_calendar::calendar_credential_store::CalendarCredentialStore> {
+        let store = self.storage_key_slot.lock().ok()?.secret_store.clone()?;
+        Some(kaze_calendar::calendar_credential_store::CalendarCredentialStore::new(store))
     }
 
     pub fn storage_key_poll_fd(&self) -> Option<RawFd> {
@@ -590,6 +618,19 @@ impl BackendServices {
     }
 
     pub fn sync_encrypted_notification_history(&mut self) -> io::Result<bool> {
+        let result = self.sync_notification_store();
+        if let Err(error) = &result {
+            self.notification_error = Some(error.to_string());
+        } else if matches!(
+            self.notification_persistence,
+            NotificationPersistence::Ready(_)
+        ) {
+            self.notification_error = None;
+        }
+        result
+    }
+
+    fn sync_notification_store(&mut self) -> io::Result<bool> {
         self.notification_dirty |= self.notification_history_changed();
         self.notification_serial = self.notifications.history().change_serial;
         let provider = if self.notification_dirty {
@@ -681,6 +722,85 @@ mod tests {
             captured_at: SystemTime::now(),
             pinned: false,
         }
+    }
+
+    #[test]
+    fn storage_retry_and_reset_keep_private_recovery_copies() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use storage::{HistoryKind, StorageAction};
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("active.key"), "ab".repeat(32))?;
+        let mut services = file_services(root.path());
+        fs::create_dir_all(services.state_dir())?;
+        let mut clipboard = kaze_wayland::shell_wl::clipboard_service::ClipboardService::default();
+        for (kind, path) in [
+            (HistoryKind::Clipboard, services.clipboard_history_path()),
+            (
+                HistoryKind::Notifications,
+                services.notification_history_path(),
+            ),
+        ] {
+            fs::write(&path, b"damaged")?;
+            if kind == HistoryKind::Clipboard {
+                clipboard.set_persistence(services.encrypted_clipboard_persistence());
+                assert_eq!(
+                    clipboard.persistence_state(),
+                    ClipboardPersistenceState::RecoveryRequired
+                );
+            } else {
+                assert!(services.sync_encrypted_notification_history().is_err());
+                assert!(services
+                    .notification_status()
+                    .starts_with("Recovery required"));
+            }
+            let _ = services.storage_action(StorageAction::Retry(kind), Some(&mut clipboard));
+            assert_eq!(fs::read(&path)?, b"damaged");
+            services.storage_action(StorageAction::Reset(kind), Some(&mut clipboard))?;
+            let copy = fs::read_dir(services.state_dir())?
+                .flatten()
+                .map(|entry| entry.path().join(path.file_name().expect("name")))
+                .find(|file| file.is_file())
+                .expect("backup");
+            assert_eq!(fs::read(&copy)?, b"damaged");
+            assert_eq!(copy.metadata()?.permissions().mode() & 0o777, 0o600);
+            assert_ne!(fs::read(path)?, b"damaged");
+        }
+        assert!(services.notification_status().starts_with("Ready"));
+        assert_eq!(
+            clipboard.persistence_state(),
+            ClipboardPersistenceState::Ready
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_manifest_is_removed_only_after_authenticated_migration() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("active.key"), "ab".repeat(32))?;
+        let mut services = file_services(root.path());
+        let entries = services.state_dir().join("entries");
+        fs::create_dir_all(&entries)?;
+        let path = services.state_dir().join("clipboard.json");
+        let payload = entries.join("a.bin");
+        let mut store = services.encrypted_clipboard_persistence();
+        fs::write(
+            &path,
+            r#"{"entries":[{"id":"a","mime_types":["text/plain"],"data_mime_type":"text/plain","byte_size":3,"pinned":true}]}"#,
+        )?;
+        fs::write(&payload, b"hi")?;
+        assert!(store.load().is_err());
+        assert!(path.exists() && payload.exists() && !services.clipboard_history_path().exists());
+        fs::write(&payload, b"abc")?;
+        let loaded = store.load().expect("migrate");
+        assert!(loaded[0].pinned);
+        assert!(!path.exists() && !payload.exists());
+        fs::write(&path, "broken")?;
+        assert_eq!(
+            store.load().expect("reload")[0].plain_text().as_deref(),
+            Some("abc")
+        );
+        assert!(path.exists());
+        Ok(())
     }
 
     #[test]

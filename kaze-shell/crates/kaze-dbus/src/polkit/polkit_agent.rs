@@ -119,19 +119,19 @@ impl Interface {
                     "Polkit authentication library unavailable".into(),
                 ));
             };
+            let mut awaiting_response = false;
             let attempt = loop {
                 tokio::select! {
                     result = &mut conversation.completed => break result == Ok(true),
                     Some(event) = conversation.events.recv() => {
+                        awaiting_response |= matches!(event, ConversationEvent::Prompt { .. });
                         if events.try_send(event).is_err() {
                             return Err(Error::Cancelled("Authentication UI unavailable".into()));
                         }
                     },
                     answer = answers.recv() => {
-                        let Some(answer) = answer else {
-                            return Err(Error::Cancelled("Authentication UI closed".into()));
-                        };
-                        if !conversation.respond(answer) {
+                        let Some(answer) = answer else { break false };
+                        if !std::mem::take(&mut awaiting_response) || !conversation.respond(answer) {
                             break false;
                         }
                     }

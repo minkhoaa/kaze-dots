@@ -243,19 +243,6 @@ pub(super) fn resolve_uid_username(uid: u32) -> String {
     format!("uid:{uid}")
 }
 
-pub(super) fn parse_percent_strict(arg: &str) -> Option<u8> {
-    let cleaned = arg.trim().trim_end_matches('%');
-    let value = cleaned.parse::<f32>().ok()?;
-    if !value.is_finite() {
-        return None;
-    }
-    if value <= 1.0 && cleaned.contains('.') {
-        Some((value.clamp(0.0, 1.0) * 100.0).round() as u8)
-    } else {
-        Some(value.clamp(0.0, 100.0).round() as u8)
-    }
-}
-
 pub(super) fn parse_percent_arg_capped(arg: &str, default: u8, max_percent: u8) -> u8 {
     let cleaned = arg.trim().trim_end_matches('%');
     if let Ok(value) = cleaned.parse::<f32>() {
@@ -326,30 +313,6 @@ pub(super) fn copy_to_clipboard(text: &str) -> bool {
         let _ = child.wait();
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-pub(super) fn clear_clipboard() -> bool {
-    let Ok(mut child) = std::process::Command::new("wl-copy")
-        .arg("--clear")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         match child.try_wait() {

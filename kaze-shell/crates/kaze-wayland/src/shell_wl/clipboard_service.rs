@@ -43,6 +43,7 @@ const SENSITIVE_MIMES: &[&str] = &[
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DESERIALIZE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BACKUP_BYTES: usize = 200 * 1024 * 1024;
 const MAX_ARCHIVE_QUEUE: usize = 256;
 const MAX_WRITES: usize = 16;
 const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
@@ -182,6 +183,10 @@ fn deserialize_data<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ClipboardEntry {
+    pub fn valid_for_history(&self) -> bool {
+        valid_payload(&self.mime_type, &self.data)
+    }
+
     fn fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         (&self.mime_type, &self.data).hash(&mut hasher);
@@ -317,11 +322,33 @@ struct Transfer {
     fd: File,
     deadline: Instant,
 }
+#[derive(Default)]
+struct SecretText(Vec<u8>);
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        scrub(&mut self.0);
+    }
+}
+
+fn scrub(bytes: &mut [u8]) {
+    for byte in bytes {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+}
+
+fn receive_mime(mimes: &[String], sensitive: bool) -> Option<&'static str> {
+    TEXT.iter()
+        .chain(IMAGE.iter().filter(|_| !sensitive))
+        .copied()
+        .find(|mime| mimes.iter().any(|offered| offered == mime))
+}
+
 struct Incoming {
     transfer: Transfer,
     _offer: Offer,
     mime: String,
-    data: Vec<u8>,
+    data: SecretText,
     sensitive: bool,
 }
 struct Outgoing {
@@ -388,6 +415,7 @@ pub struct ClipboardService {
     revision: u64,
     next_transfer: u64,
     selection: Option<ClipboardEntry>,
+    sensitive_selection: Option<SecretText>,
     backup: Option<ClipboardEntry>,
     orphan: bool,
     retain: bool,
@@ -422,6 +450,7 @@ impl Default for ClipboardService {
             revision: 0,
             next_transfer: 0,
             selection: None,
+            sensitive_selection: None,
             backup: None,
             orphan: false,
             retain: true,
@@ -475,6 +504,7 @@ impl ClipboardService {
         self.device = None;
         self.seat = None;
         self.manager = None;
+        self.sensitive_selection = None;
         self.backup = None;
         self.orphan = false;
         if self.selection.take().is_some() {
@@ -495,6 +525,12 @@ impl ClipboardService {
         &self.history
     }
     pub fn clipboard_text(&self) -> Option<String> {
+        if let Some(secret) = &self.sensitive_selection {
+            return std::str::from_utf8(&secret.0)
+                .ok()
+                .filter(|s| !s.contains('\0'))
+                .map(str::to_owned);
+        }
         self.selection.as_ref().and_then(entry_plain_text)
     }
     pub fn owns_selection(&self) -> bool {
@@ -630,6 +666,7 @@ impl ClipboardService {
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if paused {
+            self.sensitive_selection = None;
             self.read = None;
             self.orphan = false;
             self.backup = None;
@@ -752,7 +789,12 @@ impl ClipboardService {
         queue: &QueueHandle<S>,
         record_archive: bool,
     ) -> bool {
-        if !valid_payload(&entry.mime_type, &entry.data) || !self.is_available() {
+        if !valid_selection(
+            &entry.mime_type,
+            &entry.data,
+            !record_archive && self.keep_from_closed_apps,
+        ) || !self.is_available()
+        {
             return false;
         }
         let entry = make_entry(&entry.mime_type, entry.data);
@@ -790,6 +832,7 @@ impl ClipboardService {
         self.read = None;
         self.orphan = false;
         self.backup = None;
+        self.sensitive_selection = None;
         self.source = Some((source, entry.clone()));
         self.selection = Some(entry.clone());
         if !self.paused {
@@ -855,14 +898,15 @@ impl ClipboardService {
 
     fn select(&mut self, id: Option<ObjectId>) -> bool {
         self.read = None;
+        self.sensitive_selection = None;
+        if self.selection.take().is_some() {
+            self.revision += 1;
+        }
         if self.paused {
             let claimed = id.is_some_and(|id| self.offers.remove(&id).is_some());
             self.orphan = false;
             self.backup = None;
             return claimed;
-        }
-        if self.selection.take().is_some() {
-            self.revision += 1;
         }
         let Some(id) = id else {
             self.orphan = self.keep_from_closed_apps && self.backup.is_some();
@@ -878,22 +922,22 @@ impl ClipboardService {
         else {
             return false;
         };
-        let Some(mime) = TEXT
-            .iter()
-            .chain(IMAGE)
-            .find(|mime| mimes.iter().any(|offered| offered == **mime))
-        else {
+        let Some(mime) = receive_mime(&mimes, sensitive) else {
             return true;
         };
         let Ok((read, write)) = receive_pipe() else {
             return true;
         };
-        offer.receive((*mime).to_owned(), write.as_fd());
+        offer.receive(mime.to_owned(), write.as_fd());
         self.read = Some(Incoming {
             transfer: self.transfer(read),
             _offer: offer,
-            mime: (*mime).to_owned(),
-            data: Vec::new(),
+            mime: mime.to_owned(),
+            data: SecretText(Vec::with_capacity(if sensitive {
+                MAX_CLIPBOARD_TEXT_BYTES
+            } else {
+                0
+            })),
             sensitive,
         });
         true
@@ -987,28 +1031,22 @@ impl ClipboardService {
             }
             let mut buffer = [0; 16384];
             let mut budget = IO_BUDGET;
+            let backup = self.keep_from_closed_apps && !item.sensitive;
             while budget > 0 {
                 match item.transfer.fd.read(&mut buffer) {
                     Ok(0) => {
-                        if valid_payload(&item.mime, &item.data) {
-                            let entry = make_entry(&item.mime, item.data);
-                            if self.keep_from_closed_apps && !item.sensitive {
-                                self.backup = Some(entry.clone());
-                            }
-                            if !item.sensitive {
-                                self.record_text_for_archive(&entry);
-                                self.add_history(entry.clone());
-                            }
-                            self.selection = Some(entry);
-                            self.revision += 1;
-                        }
+                        self.finish_selection(&item.mime, item.data, item.sensitive);
                         return;
                     }
                     Ok(count) => {
-                        if item.data.len() + count > limit(&item.mime) {
+                        if item.data.0.len() + count > selection_limit(&item.mime, backup) {
+                            scrub(&mut buffer[..count]);
                             return;
                         }
-                        item.data.extend_from_slice(&buffer[..count]);
+                        item.data.0.extend_from_slice(&buffer[..count]);
+                        if item.sensitive {
+                            scrub(&mut buffer[..count]);
+                        }
                         budget -= count.min(budget);
                     }
                     Err(error)
@@ -1040,6 +1078,28 @@ impl ClipboardService {
                 }
             }
         }
+    }
+
+    fn finish_selection(&mut self, mime: &str, mut data: SecretText, sensitive: bool) {
+        let backup = self.keep_from_closed_apps && !sensitive;
+        if !valid_selection(mime, &data.0, backup) || (sensitive && !TEXT.contains(&mime)) {
+            return;
+        }
+        self.selection = None;
+        self.sensitive_selection = None;
+        self.backup = None;
+        if sensitive {
+            self.sensitive_selection = Some(data);
+        } else {
+            let entry = make_entry(mime, std::mem::take(&mut data.0));
+            self.backup = backup.then(|| entry.clone());
+            if entry.valid_for_history() {
+                self.record_text_for_archive(&entry);
+                self.add_history(entry.clone());
+            }
+            self.selection = Some(entry);
+        }
+        self.revision += 1;
     }
 
     fn record_text_for_archive(&mut self, entry: &ClipboardEntry) {
@@ -1179,7 +1239,19 @@ fn limit(mime: &str) -> usize {
 }
 
 fn valid_payload(mime: &str, data: &[u8]) -> bool {
-    data.len() <= limit(mime)
+    valid_selection(mime, data, false)
+}
+
+fn selection_limit(mime: &str, backup: bool) -> usize {
+    if backup {
+        MAX_BACKUP_BYTES
+    } else {
+        limit(mime)
+    }
+}
+
+fn valid_selection(mime: &str, data: &[u8], backup: bool) -> bool {
+    data.len() <= selection_limit(mime, backup)
         && (TEXT.contains(&mime) || IMAGE.contains(&mime))
         && match mime {
             "image/png" => data.ends_with(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"),
@@ -1264,6 +1336,31 @@ dispatch_data_control!(WlrDevice, wlr_device, WlrOffer, wlr_offer, WlrSource, wl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_app_backup_and_sensitive_text_are_never_archived() {
+        let mut svc = ClipboardService::default();
+        svc.set_keep_from_closed_apps(true);
+        svc.set_archive_capture_enabled(true);
+        assert_eq!(selection_limit(TEXT[0], true), 200 * 1024 * 1024);
+        for mime in [TEXT[0], "image/webp"] {
+            let data = SecretText(vec![1; limit(mime) + 1]);
+            svc.finish_selection(mime, data, false);
+            assert!(svc.backup.as_ref().is_some_and(|e| !e.valid_for_history()));
+            svc.select(None);
+            assert!(svc.has_pending_orphan_adopt());
+        }
+        assert_eq!(receive_mime(&["image/png".into()], true), None);
+        svc.finish_selection(TEXT[0], SecretText(b"secret".to_vec()), true);
+        assert!(svc.selection.is_none() && svc.backup.is_none());
+        assert_eq!(svc.clipboard_text().as_deref(), Some("secret"));
+        svc.select(None);
+        assert!(svc.sensitive_selection.is_none());
+        assert!(svc.history().is_empty() && svc.drain_archived_texts().is_empty());
+        let mut bytes = *b"password";
+        scrub(&mut bytes);
+        assert_eq!(bytes, [0; 8]);
+    }
 
     #[test]
     fn history_deduplicates_and_preserves_pins_when_trimming() {

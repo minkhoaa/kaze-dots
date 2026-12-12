@@ -407,7 +407,15 @@ impl ShellGuiState {
                 self.mark_lock_dirty();
             }
             "session" if target == "lock" => {
-                self.begin_lock(false);
+                if !self.settings.config.lockscreen.enabled {
+                    return Err("lockscreen disabled".into());
+                }
+                if self.live_mode && !self.lock_supported {
+                    return Err("session lock protocol unavailable".into());
+                }
+                if !self.begin_lock(false) {
+                    return Err("lock request failed".into());
+                }
             }
             "session" if target == "lock_and_suspend" => {
                 self.execute_session_entry("lock_and_suspend", None);
@@ -871,49 +879,42 @@ impl ShellGuiState {
                     self.control_center.mic_muted,
                 );
             }
-            "mic-volume-osd" => {
-                self.show_osd(
-                    OsdKind::MicVolume,
-                    self.control_center.mic_volume,
-                    self.control_center.mic_muted,
-                );
-            }
-            "audio-volume-osd" => {
-                let val = rest
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v / 100.0).clamp(0.0, 1.5))
-                    .unwrap_or_else(|| f32::from(self.audio_volume) / 100.0);
-                self.show_osd(OsdKind::Volume, val, self.audio_muted);
-            }
-            "brightness-osd" => {
-                let val = rest
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v / 100.0).clamp(0.0, 1.0))
-                    .unwrap_or_else(|| f32::from(self.brightness_percent.unwrap_or(70)) / 100.0);
-                self.show_osd(OsdKind::Brightness, val, false);
-            }
-            "keyboard-backlight-osd" => {
-                let val = rest
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v / 100.0).clamp(0.0, 1.0))
-                    .unwrap_or_else(|| {
-                        if self.keyboard_backlight_max > 0 {
-                            self.keyboard_backlight_level as f32
-                                / self.keyboard_backlight_max as f32
-                        } else {
-                            0.0
-                        }
-                    });
-                self.show_osd(OsdKind::KeyboardBacklight, val, false);
+            "audio-volume-osd" | "mic-volume-osd" | "brightness-osd" | "keyboard-backlight-osd" => {
+                let (kind, current, muted) = match verb {
+                    "audio-volume-osd" => (
+                        OsdKind::Volume,
+                        f32::from(self.audio_volume) / 100.0,
+                        self.audio_muted,
+                    ),
+                    "mic-volume-osd" => (
+                        OsdKind::MicVolume,
+                        self.control_center.mic_volume,
+                        self.control_center.mic_muted,
+                    ),
+                    "brightness-osd" => {
+                        (OsdKind::Brightness, self.control_center.brightness, false)
+                    }
+                    _ => (
+                        OsdKind::KeyboardBacklight,
+                        self.keyboard_backlight_level as f32
+                            / self.keyboard_backlight_max.max(1) as f32,
+                        false,
+                    ),
+                };
+                let max = if verb.ends_with("volume-osd")
+                    && self.settings.config.audio.enable_overdrive
+                {
+                    150.0
+                } else {
+                    100.0
+                };
+                let value = if rest.is_empty() {
+                    current
+                } else {
+                    crate::application_ipc::normalized_or_percent(rest, max)
+                        .ok_or("invalid OSD value")?
+                };
+                self.show_osd(kind, value, muted);
             }
             "keyboard-backlight-up" | "keyboard-backlight-down" => {
                 let step = parse_percent_arg(target, 10) as i32;
@@ -969,16 +970,31 @@ impl ShellGuiState {
                     "media" => OsdKind::Media,
                     "privacy" => OsdKind::Privacy,
                     "power" | "power-profile" => OsdKind::PowerProfile,
-                    "wifi" => OsdKind::Wifi,
+                    "wifi" | "network" => OsdKind::Wifi,
+                    "kbd" | "keyboard-backlight" => OsdKind::KeyboardBacklight,
                     "bluetooth" => OsdKind::Bluetooth,
                     "caffeine" => OsdKind::Caffeine,
                     "nightlight" => OsdKind::NightLight,
                     "dnd" => OsdKind::Dnd,
-                    _ => OsdKind::Volume,
+                    "volume" => OsdKind::Volume,
+                    _ => {
+                        let content = OsdContent::parse(rest)?;
+                        self.show_osd_content(
+                            OsdKind::Media,
+                            content.progress.unwrap_or_default(),
+                            content.inactive,
+                            Some(content),
+                        );
+                        return Ok(());
+                    }
                 };
                 let val = match kind {
                     OsdKind::Brightness => f32::from(self.brightness_percent.unwrap_or(70)) / 100.0,
                     OsdKind::Microphone => self.control_center.mic_volume,
+                    OsdKind::KeyboardBacklight => {
+                        self.keyboard_backlight_level as f32
+                            / self.keyboard_backlight_max.max(1) as f32
+                    }
                     OsdKind::CapsLock => f32::from(u8::from(self.caps_lock)),
                     OsdKind::LockKeys => match self.osd_lock_key {
                         kaze_shell_panels::parity_extras::LockKey::Caps => {
@@ -1034,66 +1050,26 @@ impl ShellGuiState {
                 }
             }
             "notification-invoke-latest" => {
-                if let Some(latest) = self.notifications.items.last().cloned() {
-                    let action_key = latest
-                        .data
-                        .actions
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .find(|[k, _]| k == "default")
-                        .or_else(|| latest.data.actions.as_chunks::<2>().0.first())
-                        .map(|[k, _]| k.clone());
-                    if let Some(key) = action_key {
-                        self.pending_notif_actions.push((
-                            latest.id,
-                            key,
-                            String::new(),
-                            String::new(),
-                        ));
+                if let Some(latest) = self
+                    .notifications
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| item.has_action("default"))
+                {
+                    self.pending_notif_actions.push((
+                        latest.id,
+                        "default".into(),
+                        String::new(),
+                        String::new(),
+                    ));
+                    if !latest.data.resident {
+                        self.dismiss_notification(latest.id);
                     }
-                    self.dismiss_notification(latest.id);
                 }
             }
-            "brightness-set" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                let raw_value = match parts.as_slice() {
-                    [val] => *val,
-                    [_target, val] => *val,
-                    [] => return Err("brightness-set requires <value>".to_owned()),
-                    _ => return Err("usage: brightness-set [target] <value>".to_owned()),
-                };
-                let parsed = parse_percent_strict(raw_value)
-                    .ok_or_else(|| format!("invalid brightness value: {raw_value}"))?;
-                let min_b = min_brightness_percent(&self.settings.config.brightness);
-                let value = parsed.clamp(min_b, 100);
-                self.brightness_percent = Some(value);
-                self.control_center.brightness = f32::from(value) / 100.0;
-                self.pending_power_commands
-                    .push(LivePowerCommand::SetBrightness(value));
-                self.show_osd(OsdKind::Brightness, f32::from(value) / 100.0, false);
-            }
-            "brightness-up" | "brightness-down" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                let step = match parts.as_slice() {
-                    [] => 5,
-                    [one] => parse_percent_strict(one).unwrap_or(5),
-                    [_target, step_arg] => parse_percent_strict(step_arg).unwrap_or(5),
-                    _ => 5,
-                };
-                let current = self.brightness_percent.unwrap_or(70);
-                let min_b = min_brightness_percent(&self.settings.config.brightness);
-                let value = if verb == "brightness-up" {
-                    current.saturating_add(step).clamp(min_b, 100)
-                } else {
-                    current.saturating_sub(step).clamp(min_b, 100)
-                };
-                self.brightness_percent = Some(value);
-                self.control_center.brightness = f32::from(value) / 100.0;
-                let delta = i32::from(step) * if verb == "brightness-up" { 1 } else { -1 };
-                self.pending_power_commands
-                    .push(LivePowerCommand::AdjustBrightness(delta));
-                self.show_osd(OsdKind::Brightness, f32::from(value) / 100.0, false);
+            "brightness-set" | "brightness-up" | "brightness-down" => {
+                self.brightness_command(verb, rest)?
             }
             "workspace-switch" => {
                 let parts: Vec<_> = rest.split_whitespace().collect();
@@ -1733,7 +1709,9 @@ impl ShellGuiState {
                 self.pending_workspace_alerts.push(trimmed.to_owned());
             }
             "clipboard-copy" => {
-                if !rest.is_empty() {
+                if rest.is_empty() {
+                    return Err("clipboard-copy requires text".into());
+                } else {
                     if self.live_mode {
                         self.enqueue_copy_text(rest.to_owned());
                     } else if !copy_to_clipboard(rest) {
@@ -1751,13 +1729,9 @@ impl ShellGuiState {
                 }
             }
             "clipboard-clear" => {
-                self.owned_clipboard_selection = None;
                 if self.live_mode {
-                    spawn_detached_wl_copy_clear();
                     self.pending_clipboard_ops
                         .push(PendingClipboardOp::ClearUnpinned);
-                } else if !clear_clipboard() {
-                    return Err("failed to clear the clipboard selection".to_owned());
                 }
                 let mut kept_entries = Vec::new();
                 let mut kept_meta = Vec::new();

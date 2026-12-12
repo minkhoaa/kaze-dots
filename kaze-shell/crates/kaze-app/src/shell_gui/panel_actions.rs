@@ -2322,6 +2322,7 @@ impl ShellGuiState {
             });
             return None;
         }
+        let id = self.clipboard_id(index);
         self.clipboard.entries.remove(index);
         if index < self.clipboard_meta.len() {
             self.clipboard_meta.remove(index);
@@ -2329,11 +2330,12 @@ impl ShellGuiState {
         self.clipboard.selected = index.min(self.clipboard.entries.len().saturating_sub(1));
         self.clipboard_history_changed();
         self.pending_clipboard_ops
-            .push(PendingClipboardOp::Delete(index));
+            .push(PendingClipboardOp::Delete(id));
         Some(ClipboardAction::Delete(index))
     }
 
     pub(super) fn toggle_pin_clipboard_entry(&mut self, target: usize) -> Option<ClipboardAction> {
+        let id = self.clipboard_id(target);
         if let Some(entry) = self.clipboard.entries.get_mut(target) {
             entry.pinned = !entry.pinned;
             let new_pinned = entry.pinned;
@@ -2355,7 +2357,7 @@ impl ShellGuiState {
             }
             self.clipboard_history_changed();
             self.pending_clipboard_ops
-                .push(PendingClipboardOp::TogglePin(target));
+                .push(PendingClipboardOp::TogglePin(id));
             self.dirty = true;
             self.mark_panel_dirty();
             return Some(ClipboardAction::Pin(target));
@@ -2857,6 +2859,7 @@ impl ShellGuiState {
                 5.0
             };
             self.session_pending_entry = Some(entry.clone());
+            self.session_pending_power = Some(self.settings.config.shell.session.power.clone());
             self.session_countdown = Some((
                 index,
                 Instant::now() + Duration::from_secs_f64(duration),
@@ -2941,6 +2944,7 @@ impl ShellGuiState {
 
     fn select_settings_page(&mut self, index: usize) {
         self.pending_settings_reset = None;
+        self.storage_confirm = None;
         let clamped = index.min(parity_session::SETTINGS_TABS.len().saturating_sub(1));
         if let Some(tab) = SettingsTab::ALL
             .into_iter()
@@ -3239,6 +3243,33 @@ impl ShellGuiState {
         }
         let id = hit.id.as_str();
         let now_ms = self.motion_elapsed_ms();
+        let previous = self.storage_confirm.take();
+        let storage = match id {
+            "action:clipboard-retry" => Some((HistoryKind::Clipboard, None)),
+            "action:notifications-retry" => Some((HistoryKind::Notifications, None)),
+            "action:clipboard-reset" => {
+                Some((HistoryKind::Clipboard, Some("action:clipboard-reset")))
+            }
+            "action:notifications-reset" => Some((
+                HistoryKind::Notifications,
+                Some("action:notifications-reset"),
+            )),
+            _ => None,
+        };
+        if let Some((target, reset)) = storage {
+            self.pending_settings_reset = None;
+            if reset.is_some() && reset != previous {
+                self.storage_confirm = reset;
+            } else {
+                self.storage_action = Some(if reset.is_some() {
+                    StorageAction::Reset(target)
+                } else {
+                    StorageAction::Retry(target)
+                });
+            }
+            self.mark_panel_dirty();
+            return true;
+        }
         if id == "menu:reset-defaults" {
             self.request_settings_reset(PendingSettingsReset::All);
             return true;
@@ -3573,7 +3604,20 @@ impl ShellGuiState {
                 }
                 self.settings_text_input = None;
                 self.patch_parity_setting(&path, &hit, position);
-            } else if let Some(action_title) = parity_session::setting_action_title(index) {
+            } else if let Some(action) = parity_session::setting_action_id(index) {
+                if action.starts_with("action:clipboard-")
+                    || action.starts_with("action:notifications-")
+                {
+                    self.storage_confirm = previous;
+                    return self.parity_settings_press(
+                        HitRegion {
+                            id: action.into(),
+                            ..hit
+                        },
+                        position,
+                    );
+                }
+                let action_title = parity_session::setting_action_title(index).unwrap_or_default();
                 self.settings_scroll = 0.0;
                 match action_title {
                     "Palette Inspector" => {
@@ -3891,11 +3935,13 @@ mod cycle5c_tests {
             state.clipboard_meta = vec![
                 ClipboardItemMeta {
                     mime: "text/plain".to_owned(),
+                    id: ClipboardId::default(),
                     metadata: "txt".to_owned(),
                     image_bytes: None,
                 },
                 ClipboardItemMeta {
                     mime: "image/png".to_owned(),
+                    id: ClipboardId::default(),
                     metadata: "64x64".to_owned(),
                     image_bytes: Some(Arc::from([1u8, 2, 3, 4])),
                 },
@@ -4368,5 +4414,177 @@ mod cycle5c_tests {
         assert!(state.parity_settings_input(&InputEvent::Leave, None));
         assert!(state.settings_scrollbar_drag.active_id.is_none());
         assert!(state.settings_sidebar_drag.active_id.is_none());
+    }
+
+    #[test]
+    fn session_countdown_executes_captured_action_and_power_override_across_config_reload() {
+        thread_local! {
+            static RECORDED: std::cell::RefCell<Vec<SessionAction>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn record_action(action: SessionAction) -> Result<(), String> {
+            RECORDED.with(|slot| slot.borrow_mut().push(action));
+            Ok(())
+        }
+        RECORDED.with(|slot| slot.borrow_mut().clear());
+
+        let mut state = ShellGuiState::new();
+        state.session_executor = record_action;
+        state.session_menu.require_confirmation = true;
+        state.settings.config.shell.session.power.reboot = Some("custom-reboot-old".into());
+        state.settings.config.shell.session.actions = vec![
+            SessionPanelActionConfig {
+                action: "lock".into(),
+                enabled: true,
+                countdown_seconds: 5.0,
+                ..SessionPanelActionConfig::default()
+            },
+            SessionPanelActionConfig {
+                action: "reboot".into(),
+                enabled: true,
+                countdown_seconds: 5.0,
+                ..SessionPanelActionConfig::default()
+            },
+            SessionPanelActionConfig {
+                action: "shutdown".into(),
+                enabled: true,
+                countdown_seconds: 5.0,
+                ..SessionPanelActionConfig::default()
+            },
+        ];
+        state.open_panel_and_sync(PanelId::Custom("session".into()));
+        assert!(state.activate_session_entry_at(1));
+        assert!(state.session_countdown.is_some());
+
+        let mut reloaded = state.settings.config.clone();
+        reloaded.shell.session.power.reboot = Some("custom-reboot-new".into());
+        reloaded.shell.session.actions = vec![
+            SessionPanelActionConfig {
+                action: "lock".into(),
+                enabled: true,
+                countdown_seconds: 5.0,
+                ..SessionPanelActionConfig::default()
+            },
+            SessionPanelActionConfig {
+                action: "shutdown".into(),
+                enabled: true,
+                countdown_seconds: 5.0,
+                ..SessionPanelActionConfig::default()
+            },
+            SessionPanelActionConfig {
+                action: "reboot".into(),
+                enabled: true,
+                countdown_seconds: 5.0,
+                ..SessionPanelActionConfig::default()
+            },
+        ];
+        state.apply_config(reloaded, None);
+
+        let future = Instant::now() + Duration::from_secs(10);
+        assert!(state.tick_session_countdown(future));
+        RECORDED.with(|slot| {
+            assert_eq!(
+                slot.borrow().as_slice(),
+                &[SessionAction::Shell("custom-reboot-old".into())]
+            );
+        });
+        assert_eq!(
+            state.settings.config.shell.session.actions[1].action,
+            "shutdown"
+        );
+        assert_eq!(
+            state.settings.config.shell.session.power.reboot.as_deref(),
+            Some("custom-reboot-new")
+        );
+    }
+
+    #[test]
+    fn settings_storage_rows_require_confirmation_before_reset_and_refresh_status(
+    ) -> std::io::Result<()> {
+        use kaze_wayland::shell_wl::clipboard_service::{
+            ClipboardPersistenceState, ClipboardService,
+        };
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("active.key"), "ef".repeat(32))?;
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!(
+                "[storage]\nkey_source = 'file'\nkey_file = '{}'\n",
+                root.path().join("active.key").display()
+            ),
+        )?;
+        let mut services =
+            BackendServices::new_headless(root.path()).map_err(std::io::Error::other)?;
+        services.ensure_storage_key_provider();
+        std::fs::create_dir_all(services.state_dir())?;
+        std::fs::write(services.clipboard_history_path(), b"corrupt-clip")?;
+        std::fs::write(services.notification_history_path(), b"corrupt-notif")?;
+
+        let mut clipboard = ClipboardService::default();
+        clipboard.set_persistence(services.encrypted_clipboard_persistence());
+        assert_eq!(
+            clipboard.persistence_state(),
+            ClipboardPersistenceState::RecoveryRequired
+        );
+        assert!(services.sync_encrypted_notification_history().is_err());
+
+        let mut state = ShellGuiState::new();
+        state.sync_storage_status(&services, Some(&clipboard));
+        assert!(state.clipboard_storage.starts_with("Recovery required"));
+        assert!(state.notification_storage.starts_with("Recovery required"));
+
+        let click = Point { x: 10.0, y: 10.0 };
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 28.0,
+        };
+        assert!(state.parity_settings_press(
+            HitRegion {
+                id: "action:notifications-reset".into(),
+                rect,
+            },
+            click,
+        ));
+        assert_eq!(state.storage_confirm, Some("action:notifications-reset"));
+        assert!(state.storage_action.is_none());
+
+        state.select_settings_page(0);
+        assert!(state.storage_confirm.is_none());
+
+        for (action_id, expected) in [
+            (
+                "action:notifications-reset",
+                StorageAction::Reset(HistoryKind::Notifications),
+            ),
+            (
+                "action:clipboard-reset",
+                StorageAction::Reset(HistoryKind::Clipboard),
+            ),
+        ] {
+            assert!(state.parity_settings_press(
+                HitRegion {
+                    id: action_id.into(),
+                    rect,
+                },
+                click,
+            ));
+            assert_eq!(state.storage_confirm, Some(action_id));
+            assert!(state.storage_action.is_none());
+            assert!(state.parity_settings_press(
+                HitRegion {
+                    id: action_id.into(),
+                    rect,
+                },
+                click,
+            ));
+            assert!(state.storage_confirm.is_none());
+            assert_eq!(state.storage_action, Some(expected));
+            state.apply_storage_action(&mut services, Some(&mut clipboard));
+        }
+
+        assert!(state.notification_storage.starts_with("Ready"));
+        assert!(state.clipboard_storage.starts_with("Ready"));
+        Ok(())
     }
 }

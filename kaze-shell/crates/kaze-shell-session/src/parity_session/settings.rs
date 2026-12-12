@@ -850,6 +850,38 @@ const DESCRIPTORS: &[Descriptor] = &[
         "Inspect and toggle installed local plugins",
         Action("Manage Plugins", "puzzle", "action:plugins")
     ),
+    row!(
+        5,
+        0,
+        "",
+        "Encrypted Notification History",
+        "Notification storage status",
+        Action("Retry", "refresh", "action:notifications-retry")
+    ),
+    row!(
+        5,
+        0,
+        "",
+        "Reset Notification Storage",
+        "Back up encrypted files and clear history",
+        Action("Reset", "refresh", "action:notifications-reset")
+    ),
+    row!(
+        8,
+        1,
+        "",
+        "Encrypted Clipboard History",
+        "Clipboard storage status",
+        Action("Retry", "refresh", "action:clipboard-retry")
+    ),
+    row!(
+        8,
+        1,
+        "",
+        "Reset Clipboard Storage",
+        "Back up encrypted files and clear history",
+        Action("Reset", "refresh", "action:clipboard-reset")
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -925,6 +957,9 @@ pub enum SettingsSubview<'a> {
 
 #[derive(Clone, Debug)]
 pub struct SettingsParityExtras<'a> {
+    pub clipboard_storage: &'a str,
+    pub notification_storage: &'a str,
+    pub confirm_storage: Option<&'a str>,
     pub search_caret: Option<usize>,
     pub focused_text_caret: Option<usize>,
     pub now_ms: u64,
@@ -942,6 +977,9 @@ pub struct SettingsParityExtras<'a> {
 impl Default for SettingsParityExtras<'_> {
     fn default() -> Self {
         Self {
+            clipboard_storage: "Unavailable",
+            notification_storage: "Unavailable",
+            confirm_storage: None,
             search_caret: None,
             focused_text_caret: None,
             now_ms: 0,
@@ -1549,7 +1587,14 @@ fn draw_row(
     )
     .draw(canvas, rect(title_x, area.y + 8.0, title_w, 22.0));
     let hint = label(
-        desc.description,
+        match desc.kind {
+            Action(_, _, "action:clipboard-retry") => extras.clipboard_storage,
+            Action(_, _, "action:notifications-retry") => extras.notification_storage,
+            Action(_, _, id) if extras.confirm_storage == Some(id) => {
+                "Confirm to erase current history after backup"
+            }
+            _ => desc.description,
+        },
         12.0,
         canvas.color(OnSurfaceVariant),
         400,
@@ -1583,6 +1628,11 @@ fn draw_row(
             select(canvas, config_raw, &id, control, title, None, control_state);
         }
         Action(text, glyph, action_id) => {
+            let text = if extras.confirm_storage == Some(action_id) {
+                "Confirm"
+            } else {
+                text
+            };
             let m3 = is_m3_expressive(canvas.theme);
             let action_state = state.control_state(action_id);
             if m3 {

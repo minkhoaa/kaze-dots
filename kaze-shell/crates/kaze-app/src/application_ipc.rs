@@ -211,7 +211,6 @@ impl ApplicationIpc {
             "plugins",
             "session",
         ];
-        let clipboard_text = Arc::new(std::sync::Mutex::new(String::new()));
         let search_wake = Rc::new(RefCell::new(None));
         for name in names {
             if let Some(command) = find_msg_command(name) {
@@ -219,7 +218,6 @@ impl ApplicationIpc {
                 let backends = Rc::clone(&backends);
                 let ui = ui.clone();
                 let shutdown = Arc::clone(&shutdown);
-                let clipboard_text = Arc::clone(&clipboard_text);
                 service.bind(command, move |args| {
                     let is_locked = || {
                         ui.as_deref().is_some_and(|host| {
@@ -464,9 +462,10 @@ impl ApplicationIpc {
                                     Err("UI action requested without a UI delegate".to_owned())
                                 }
                             }
+                            "lock" if backends.try_borrow().is_ok_and(|s| !s.config.config().lockscreen.enabled) => Err("lockscreen disabled".into()),
                             "lock" => match ui.as_deref() {
                                 Some(host) => host
-                                    .dispatch_action("session lock")
+                                    .request_lock()
                                     .map(|_| json!({"action": "lock", "message": "action dispatched"})),
                                 None => Err("UI action requested without a UI delegate".to_owned()),
                             },
@@ -573,22 +572,9 @@ impl ApplicationIpc {
                             Ok(mut services) => {
                                 match parse_notification_show_args(args) {
                                     Err(error) => Err(error),
-                                    Ok((app_name, summary, body, urgency, timeout)) => {
-                                        let id = services.notifications.add_or_replace(kaze_notification::NotificationRequest {
-                                            origin: kaze_notification::Origin::Internal,
-                                            app_name,
-                                            summary: summary.clone(),
-                                            body: body.clone(),
-                                            urgency,
-                                            timeout,
-                                            persist_in_history: true,
-                                            ..Default::default()
-                                        }, Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
-                                        let response = json!({"id": id});
-                                        match ui.as_deref() {
-                                            Some(host) => host.dispatch_action(&format!("notification-add {id}\t{summary}\t{body}")).map(|_| response),
-                                            None => Ok(response),
-                                        }
+                                    Ok(request) => {
+                                        let id = services.notifications.add_or_replace(request, Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
+                                        Ok(json!({"id": id}))
                                     }
                                 }
                             }
@@ -611,12 +597,10 @@ impl ApplicationIpc {
                             if is_locked() {
                                 Err("notification-invoke-latest refused while session is locked".to_owned())
                             } else {
-                                match ui.as_deref() {
-                                    Some(host) => host
-                                        .dispatch_action("notification-invoke-latest")
-                                        .map(|_| json!({})),
-                                    None => Ok(json!({})),
-                                }
+                                backends.try_borrow_mut().map(|mut services| {
+                                    services.notifications.invoke_latest_default();
+                                    json!({})
+                                }).map_err(|_| "backend services busy".to_owned())
                             }
                         }
                         "notification-dismiss" => {
@@ -1311,45 +1295,28 @@ impl ApplicationIpc {
                                 }
                             }
                         }
-                        "volume-osd" => {
+                        "volume-osd" | "mic-volume-osd" => {
                             let parts: Vec<_> = args.split_whitespace().collect();
                             if parts.len() > 1 {
                                 Err("volume-osd accepts at most one optional [value]".to_owned())
                             } else if parts
                                 .first()
-                                .is_some_and(|value| {
-                                    !value
-                                        .parse::<f32>()
-                                        .is_ok_and(|n| n.is_finite() && (0.0..=150.0).contains(&n))
-                                })
+                                .is_some_and(|value| normalized_or_percent(value, 150.0).is_none())
                             {
                                 Err("invalid volume value".to_owned())
                             } else if let Some(host) = ui.as_deref() {
-                                let act = if args.trim().is_empty() {
-                                    "audio-volume-osd".to_owned()
-                                } else {
-                                    format!("audio-volume-osd {}", args.trim())
-                                };
+                                let command = if name == "volume-osd" { "audio-volume-osd" } else { name };
+                                let act = format!("{command} {args}").trim_end().to_owned();
                                 host.dispatch_action(&act).map(|_| json!({}))
                             } else {
                                 Ok(json!({}))
                             }
                         }
-                        "brightness-osd" => {
-                            let parts: Vec<_> = args.split_whitespace().collect();
-                            if parts.len() > 1 {
-                                Err("brightness-osd accepts at most one optional [value]".to_owned())
-                            } else if parts
-                                .first()
-                                .is_some_and(|v| !v.parse::<f32>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
-                            {
-                                Err("invalid brightness value".to_owned())
+                        "brightness-osd" | "keyboard-backlight-osd" => {
+                            if normalized_or_percent(args.trim(), 100.0).is_none() {
+                                Err(format!("invalid {name} value"))
                             } else if let Some(host) = ui.as_deref() {
-                                let act = if args.trim().is_empty() {
-                                    "brightness-osd".to_owned()
-                                } else {
-                                    format!("brightness-osd {}", args.trim())
-                                };
+                                let act = format!("{name} {}", args.trim());
                                 host.dispatch_action(&act).map(|_| json!({}))
                             } else {
                                 Ok(json!({}))
@@ -1467,41 +1434,23 @@ impl ApplicationIpc {
                                     .map(|p| json!({"path": p.to_string_lossy()}))
                             }
                         }
-                        "clipboard-copy" => {
+                        "clipboard-copy" | "clipboard-clear" | "clipboard-text" => {
+                            use crate::application_ui::ClipboardRequest;
                             if is_locked() {
-                                Err("clipboard-copy refused while session is locked".to_owned())
+                                Err(format!("{name} refused while session is locked"))
+                            } else if name == "clipboard-copy" && args.is_empty() {
+                                Err("clipboard-copy requires text".to_owned())
+                            } else if let Some(host) = ui.as_deref() {
+                                let request = match name {
+                                    "clipboard-copy" => ClipboardRequest::Copy(args.into()),
+                                    "clipboard-clear" => ClipboardRequest::Clear,
+                                    _ => ClipboardRequest::Text,
+                                };
+                                host.clipboard_request(request).map(|text| json!({"text":text}))
                             } else {
-                                match ui.as_deref() {
-                                    Some(host) => host.dispatch_action(&format!("clipboard-copy {args}")).map(|_| {
-                                        if let Ok(mut text) = clipboard_text.lock() {
-                                            *text = args.to_owned();
-                                        }
-                                        json!({})
-                                    }),
-                                    None => Err("UI action requested without a UI delegate".to_owned()),
-                                }
+                                Err("clipboard unavailable".into())
                             }
                         }
-                        "keyboard-backlight-osd" => {
-                            let parts: Vec<_> = args.split_whitespace().collect();
-                            if parts.len() > 1 {
-                                Err("keyboard-backlight-osd accepts at most one optional [value]".to_owned())
-                            } else if parts
-                                .first()
-                                .is_some_and(|v| !v.parse::<f32>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
-                            {
-                                Err("invalid keyboard backlight value".to_owned())
-                            } else if let Some(host) = ui.as_deref() {
-                                let act = if args.trim().is_empty() {
-                                    "keyboard-backlight-osd".to_owned()
-                                } else {
-                                    format!("keyboard-backlight-osd {}", args.trim())
-                                };
-                                host.dispatch_action(&act).map(|_| json!({}))
-                            } else {
-                                Ok(json!({}))
-                            }
-                        },
                         "clipboard-search" => {
                             if is_locked() {
                                 Err("clipboard-search refused while session is locked".to_owned())
@@ -1514,36 +1463,6 @@ impl ApplicationIpc {
                                         Ok(search.run())
                                     }
                                 })
-                            }
-                        },
-                        "clipboard-text" => {
-                            if is_locked() {
-                                Err("clipboard-text refused while session is locked".to_owned())
-                            } else if let Some(owned) = ui
-                                .as_deref()
-                                .and_then(crate::application_ui::UiSurfaceHost::owned_clipboard_selection)
-                            {
-                                Ok(json!({"text": owned.unwrap_or_default()}))
-                            } else {
-                                let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
-                                    .or_else(|| clipboard_text.lock().ok().map(|text| text.clone()))
-                                    .unwrap_or_default();
-                                Ok(json!({"text": text}))
-                            }
-                        },
-                        "clipboard-clear" => {
-                            if is_locked() {
-                                Err("clipboard-clear refused while session is locked".to_owned())
-                            } else {
-                                match ui.as_deref() {
-                                    Some(host) => host.dispatch_action("clipboard-clear").map(|_| {
-                                        if let Ok(mut text) = clipboard_text.lock() {
-                                            text.clear();
-                                        }
-                                        json!({})
-                                    }),
-                                    None => Err("UI action requested without a UI delegate".to_owned()),
-                                }
                             }
                         },
                         "clipboard-pause" => {
@@ -1579,7 +1498,7 @@ impl ApplicationIpc {
                                 }
                             }
                         },
-                        "mic-mute" | "mic-volume-down" | "mic-volume-osd" | "mic-volume-set" | "mic-volume-up" => {
+                        "mic-mute" | "mic-volume-down" | "mic-volume-set" | "mic-volume-up" => {
                             let action = if args.is_empty() { name.to_owned() } else { format!("{name} {args}") };
                             match ui.as_deref() {
                                 Some(host) => host.dispatch_action(&action).map(|_| json!({})),
@@ -1886,7 +1805,14 @@ fn parse_wallpaper_set_args(args: &str) -> Result<(Option<String>, String), Stri
 
 fn parse_notification_show_args(
     args: &str,
-) -> Result<(String, String, String, kaze_notification::Urgency, i32), String> {
+) -> Result<kaze_notification::NotificationRequest, String> {
+    let internal = kaze_notification::NotificationRequest {
+        origin: kaze_notification::Origin::Internal,
+        app_name: "Kaze Shell".into(),
+        timeout: 5000,
+        persist_in_history: false,
+        ..Default::default()
+    };
     let trimmed = args.trim();
     if trimmed.is_empty() {
         return Err("notification-show requires <summary> or <json-payload>".to_owned());
@@ -1925,7 +1851,7 @@ fn parse_notification_show_args(
                 )
             }
         };
-        let timeout = match object.get("timeout_ms") {
+        let timeout = match object.get("timeout_ms").or_else(|| object.get("timeout")) {
             None => 5000,
             Some(value) => {
                 let timeout = value.as_i64().ok_or_else(|| {
@@ -1940,27 +1866,47 @@ fn parse_notification_show_args(
                     })?
             }
         };
-        for key in ["icon", "category", "desktop_entry"] {
-            if object.get(key).is_some_and(|value| !value.is_string()) {
-                return Err(format!("notification-show field '{key}' must be a string"));
-            }
-        }
+        let persist_in_history = object
+            .get("save_to_history")
+            .map(|v| v.as_bool().ok_or("save_to_history must be a boolean"))
+            .transpose()?
+            .unwrap_or(false);
         if summary.trim().is_empty() {
             return Err("notification-show requires a non-empty summary".to_owned());
         }
-        return Ok((app_name, summary.trim().to_owned(), body, urgency, timeout));
+        return Ok(kaze_notification::NotificationRequest {
+            app_name,
+            summary: summary.trim().into(),
+            body,
+            urgency,
+            timeout,
+            icon: string_field("icon")?,
+            category: string_field("category")?,
+            desktop_entry: string_field("desktop_entry")?,
+            persist_in_history,
+            ..internal
+        });
     }
     let (summary, body) = trimmed.split_once(" -- ").unwrap_or((trimmed, ""));
     if summary.trim().is_empty() {
         return Err("notification-show requires a non-empty summary".to_owned());
     }
-    Ok((
-        "Kaze Shell".to_owned(),
-        summary.trim().to_owned(),
-        body.trim().to_owned(),
-        kaze_notification::Urgency::Normal,
-        5000,
-    ))
+    Ok(kaze_notification::NotificationRequest {
+        summary: summary.trim().into(),
+        body: body.trim().into(),
+        ..internal
+    })
+}
+
+#[test]
+fn notification_show_preserves_metadata_without_implicit_history() {
+    let n = parse_notification_show_args(r#"{"summary":"ok","icon":"star","desktop_entry":"test","category":"mail","urgency":"critical","timeout_ms":20}"#).expect("request");
+    assert_eq!(n.icon.as_deref(), Some("star"));
+    assert_eq!(n.desktop_entry.as_deref(), Some("test"));
+    assert_eq!(n.category.as_deref(), Some("mail"));
+    assert_eq!(n.urgency, kaze_notification::Urgency::Critical);
+    assert_eq!(n.timeout, 20);
+    assert!(!n.persist_in_history);
 }
 
 fn plugin_paths_for(
@@ -1973,6 +1919,37 @@ fn plugin_paths_for(
             state: services.state_dir(),
             local: services.config_root.join("plugins"),
         }
+    }
+}
+
+pub(crate) fn normalized_or_percent(token: &str, max: f32) -> Option<f32> {
+    let raw = token.strip_suffix('%').unwrap_or(token);
+    let value = raw.parse::<f32>().ok()?;
+    if !(0.0..=max).contains(&value) {
+        return None;
+    }
+    Some(if raw == token && raw.contains('.') && value <= 1.0 {
+        value
+    } else {
+        value / 100.0
+    })
+}
+
+#[test]
+fn osd_number_contract() {
+    for (token, expected) in [
+        ("0", 0.0),
+        ("1", 0.01),
+        ("1.0", 1.0),
+        ("0.65", 0.65),
+        ("65", 0.65),
+        ("65%", 0.65),
+        ("1.0%", 0.01),
+    ] {
+        assert_eq!(normalized_or_percent(token, 100.0), Some(expected));
+    }
+    for token in ["", "-1", "NaN", "inf", "101", "65%%", "1 2"] {
+        assert!(normalized_or_percent(token, 100.0).is_none());
     }
 }
 

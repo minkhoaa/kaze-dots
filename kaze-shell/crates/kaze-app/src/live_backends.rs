@@ -59,10 +59,29 @@ pub struct LiveTrayItem {
     pub attention: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct NotificationReply(Arc<Mutex<Option<tokio::sync::oneshot::Sender<u32>>>>);
+
+impl PartialEq for NotificationReply {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for NotificationReply {}
+
+impl NotificationReply {
+    pub fn resolve(self, id: u32) {
+        if let Some(sender) = self.0.lock().ok().and_then(|mut s| s.take()) {
+            let _ = sender.send(id);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveBackendEvent {
     NotificationAdded {
         id: u32,
+        reply: Option<NotificationReply>,
         app_name: String,
         summary: String,
         body: String,
@@ -173,7 +192,8 @@ pub struct LiveAudioSnapshot {
 }
 
 enum LiveNotifCommand {
-    Close(u32),
+    Enabled(bool),
+    Close(u32, kaze_dbus::notification::CloseReason),
     Action {
         dbus_id: u32,
         action_key: String,
@@ -219,6 +239,7 @@ impl LiveBackends {
             let buses = SharedBuses::default();
             runtime.block_on(run_dbus(
                 buses,
+                None,
                 sender,
                 notif_cmd_rx,
                 tray_cmd_rx,
@@ -239,7 +260,7 @@ impl LiveBackends {
         }
     }
 
-    pub fn new_with_runtime(runtime: &LiveRuntime) -> Self {
+    pub fn new_with_runtime(runtime: &LiveRuntime, enable_daemon: bool) -> Self {
         let (sender, events) = mpsc::channel();
         let (notif_cmd_tx, notif_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_cmd_tx, tray_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -248,6 +269,7 @@ impl LiveBackends {
         let buses = runtime.buses();
         runtime.handle().spawn(run_dbus(
             buses,
+            Some(enable_daemon),
             sender,
             notif_cmd_rx,
             tray_cmd_rx,
@@ -266,14 +288,22 @@ impl LiveBackends {
         }
     }
 
-    pub fn close_notification(&self, dbus_id: u32) {
+    pub fn set_notification_daemon(&self, enabled: bool) {
         if let Some(tx) = &self.notif_cmd_tx {
-            let _ = tx.send(LiveNotifCommand::Close(dbus_id));
+            let _ = tx.send(LiveNotifCommand::Enabled(enabled));
         }
     }
 
-    pub fn dismiss_notification(&self, dbus_id: u32) {
-        self.close_notification(dbus_id);
+    pub fn close_notification(&self, dbus_id: u32, reason: kaze_notification::CloseReason) {
+        use kaze_dbus::notification::CloseReason;
+        let reason = match reason {
+            kaze_notification::CloseReason::Expired => CloseReason::Expired,
+            kaze_notification::CloseReason::Dismissed => CloseReason::Dismissed,
+            kaze_notification::CloseReason::ClosedByCall => CloseReason::ClosedByCall,
+        };
+        if let Some(tx) = &self.notif_cmd_tx {
+            let _ = tx.send(LiveNotifCommand::Close(dbus_id, reason));
+        }
     }
 
     pub fn reply(&self, dbus_id: u32, text: impl Into<String>) {
@@ -1274,6 +1304,7 @@ async fn handle_tray_command(
 
 async fn run_dbus(
     buses: SharedBuses,
+    mut daemon: Option<bool>,
     sender: Sender<LiveBackendEvent>,
     mut notif_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveNotifCommand>,
     mut tray_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveTrayCommand>,
@@ -1291,11 +1322,11 @@ async fn run_dbus(
                             break;
                         }
                     }
-                    cmd = notif_cmd_rx.recv() => {
-                        if cmd.is_none() {
-                            break;
-                        }
-                    }
+                    cmd = notif_cmd_rx.recv() => match cmd {
+                        Some(LiveNotifCommand::Enabled(enabled)) => daemon = Some(enabled),
+                        None => break,
+                        _ => {}
+                    },
                     cmd = tray_cmd_rx.recv() => {
                         if cmd.is_none() {
                             break;
@@ -1305,6 +1336,8 @@ async fn run_dbus(
             }
             Some(lease) => {
                 let exit = run_dbus_connected(
+                    &buses,
+                    &mut daemon,
                     lease,
                     &mut session_rx,
                     &sender,
@@ -1480,7 +1513,80 @@ async fn watch_secret_service_unlock(
     }
 }
 
+async fn start_notifications(
+    conn: &kaze_dbus::zbus::Connection,
+    daemon: Option<bool>,
+    sender: &Sender<LiveBackendEvent>,
+    wake: &Option<Arc<OwnedFd>>,
+) -> Option<NotificationService> {
+    use kaze_dbus::notification::notification_service::ManagedEvent;
+    match daemon {
+        Some(false) => None,
+        None => NotificationService::start_on(conn.clone(), Duration::from_secs(30))
+            .await
+            .ok(),
+        Some(true) => {
+            let sender = sender.clone();
+            let wake = wake.clone();
+            NotificationService::start_managed(conn.clone(), move |event| {
+                let event = match event {
+                    ManagedEvent::Close(id) => LiveBackendEvent::NotificationClosed(id),
+                    ManagedEvent::Notify(item, id, reply) => LiveBackendEvent::NotificationAdded {
+                        id,
+                        reply: Some(NotificationReply(Arc::new(Mutex::new(Some(reply))))),
+                        app_name: item.app_name,
+                        summary: item.summary,
+                        body: item.body,
+                        icon: if item.icon.is_empty() {
+                            item.desktop_entry.clone()
+                        } else {
+                            item.icon
+                        },
+                        icon_is_app_icon: item.icon_is_app_icon,
+                        image: item.image.as_deref().and_then(image_data_to_live),
+                        image_bytes: item.image_bytes,
+                        actions: item.actions,
+                        urgency: item.urgency,
+                        transient: item.transient,
+                        resident: item.resident,
+                        category: item.category,
+                        desktop_entry: item.desktop_entry,
+                        sender: item.sender,
+                        timeout_ms: item.timeout_ms,
+                    },
+                };
+                signal(&sender, wake.as_ref(), event);
+            })
+            .await
+            .ok()
+        }
+    }
+}
+
+async fn monitor_inhibitors(buses: &SharedBuses, saver: &kaze_dbus::idle::ScreenSaver) {
+    let mut system = buses.subscribe_system();
+    let _ = buses.system().await;
+    loop {
+        let lease = system.borrow_and_update().clone();
+        if let Some(lease) = lease {
+            tokio::select! {
+                _ = kaze_dbus::idle::screensaver_poll_source::monitor_logind(&lease.bus, saver) => {
+                    saver.set_logind_inhibited("").await;
+                    if system.changed().await.is_err() { return; }
+                }
+                changed = system.changed() => if changed.is_err() { return; }
+            }
+            saver.set_logind_inhibited("").await;
+        } else if system.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_dbus_connected(
+    buses: &SharedBuses,
+    daemon: &mut Option<bool>,
     lease: BusLease<kaze_dbus::SessionBus>,
     session_rx: &mut tokio::sync::watch::Receiver<Option<BusLease<kaze_dbus::SessionBus>>>,
     sender: &Sender<LiveBackendEvent>,
@@ -1490,13 +1596,20 @@ async fn run_dbus_connected(
 ) -> DbusSessionExit {
     let bus_gen = lease.generation;
     let conn = lease.bus.connection().clone();
-    let notifications = NotificationService::start_on(conn.clone(), Duration::from_secs(30))
-        .await
-        .ok();
-    let mut notification_events = notifications.as_ref().map(NotificationService::subscribe);
+    let mut notifications = start_notifications(&conn, *daemon, sender, wake_write).await;
+    let mut notification_events = notifications
+        .as_ref()
+        .filter(|_| daemon.is_none())
+        .map(NotificationService::subscribe);
 
     let saver_service = ScreenSaverService::start_on(conn.clone()).await.ok();
-    let mut saver_changes = saver_service.as_ref().map(|svc| svc.state().subscribe());
+    let saver = saver_service
+        .as_ref()
+        .map(|svc| svc.state().clone())
+        .unwrap_or_default();
+    let mut saver_changes = Some(saver.subscribe());
+    let monitor = monitor_inhibitors(buses, &saver);
+    tokio::pin!(monitor);
     let mut last_saver_inhibited = false;
 
     let item_watchers = Arc::new(Mutex::new(HashMap::new()));
@@ -1510,7 +1623,7 @@ async fn run_dbus_connected(
     let mut secret_watch_task: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(
         watch_secret_service_unlock(conn.clone(), sender.clone(), wake_write.clone()),
     ));
-    let tray_service = match TrayService::start_on(conn).await {
+    let tray_service = match TrayService::start_on(conn.clone()).await {
         Ok(service) => {
             let service = Arc::new(service);
             if let Ok(changes) = service.watcher_changes().await {
@@ -1615,6 +1728,7 @@ async fn run_dbus_connected(
             break;
         }
         tokio::select! {
+            () = &mut monitor => break,
             changed = session_rx.changed() => {
                 match changed {
                     Ok(()) => {
@@ -1701,6 +1815,7 @@ async fn run_dbus_connected(
                             wake_write.as_ref(),
                             LiveBackendEvent::NotificationAdded {
                                 id: *id,
+                                reply: None,
                                 app_name: snap.app_name.clone(),
                                 summary: snap.summary.clone(),
                                 body: snap.body.clone(),
@@ -1756,11 +1871,26 @@ async fn run_dbus_connected(
                     exit = DbusSessionExit::Shutdown;
                     break;
                 };
+                if let LiveNotifCommand::Enabled(enabled) = cmd {
+                    *daemon = Some(enabled);
+                    if !enabled {
+                        if let Some(service) = notifications.take() {
+                            for item in service.notifications().await {
+                                signal(sender, wake_write.as_ref(), LiveBackendEvent::NotificationClosed(item.id));
+                            }
+                            let _ = service.stop().await;
+                        }
+                    } else if notifications.is_none() {
+                        notifications = start_notifications(&conn, *daemon, sender, wake_write).await;
+                    }
+                    continue;
+                }
                 if let Some(ref notifications_svc) = notifications {
                     match cmd {
-                        LiveNotifCommand::Close(id) => {
+                        LiveNotifCommand::Enabled(_) => {},
+                        LiveNotifCommand::Close(id, reason) => {
                             let _ = notifications_svc
-                                .close(id, kaze_dbus::notification::CloseReason::Dismissed)
+                                .close(id, reason)
                                 .await;
                         }
                         LiveNotifCommand::Action {
@@ -1825,7 +1955,18 @@ async fn run_dbus_connected(
             handle.abort();
         }
     }
-    drop(notifications);
+    if let Some(service) = notifications {
+        if daemon.is_some() {
+            for item in service.notifications().await {
+                signal(
+                    sender,
+                    wake_write.as_ref(),
+                    LiveBackendEvent::NotificationClosed(item.id),
+                );
+            }
+        }
+        let _ = service.stop().await;
+    }
     drop(saver_service);
     drop(tray_service);
 
@@ -2033,7 +2174,14 @@ mod tests {
         let (sender, events) = mpsc::channel();
         let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run_dbus(buses.clone(), sender, notif_rx, tray_rx, None));
+        let task = tokio::spawn(run_dbus(
+            buses.clone(),
+            None,
+            sender,
+            notif_rx,
+            tray_rx,
+            None,
+        ));
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(!task.is_finished());
@@ -2241,7 +2389,7 @@ mod tests {
         let (event_tx, events) = mpsc::channel();
         let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run_dbus(buses, event_tx, notif_rx, tray_rx, None));
+        let task = tokio::spawn(run_dbus(buses, None, event_tx, notif_rx, tray_rx, None));
 
         let client = {
             let deadline = Instant::now() + Duration::from_secs(4);
@@ -2496,6 +2644,317 @@ mod tests {
         drop(tray_tx);
         drop(hung_conns);
         drop(healthy_conn);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notification_enable_daemon_gates_ownership_and_managed_identity_across_toggles_and_reconnect(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use crate::live_runtime::BusRetryPolicy;
+        use kaze_dbus::{idle, notification, zbus, Properties};
+
+        let mut bus_daemon = RestartablePrivateBus::new_stopped()?;
+        bus_daemon.start()?;
+        let policy = BusRetryPolicy {
+            initial: Duration::from_millis(25),
+            max: Duration::from_millis(75),
+        };
+        let buses = SharedBuses::with_addresses(Some(bus_daemon.address()), None, policy);
+        let (sender, events) = mpsc::channel();
+        let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_dbus(
+            buses.clone(),
+            Some(false),
+            sender,
+            notif_rx,
+            tray_rx,
+            None,
+        ));
+
+        let client = bus_daemon.builder()?.build().await?;
+        let dbus = zbus::fdo::DBusProxy::new(&client).await?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !dbus
+            .name_has_owner(idle::NAME.try_into()?)
+            .await
+            .unwrap_or(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ScreenSaver"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !dbus
+                .name_has_owner(notification::NAME.try_into()?)
+                .await
+                .unwrap_or(true),
+            "notification daemon must not own D-Bus name when disabled"
+        );
+
+        let _ = notif_tx.send(LiveNotifCommand::Enabled(true));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !dbus
+            .name_has_owner(notification::NAME.try_into()?)
+            .await
+            .unwrap_or(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification enable"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let proxy = zbus::Proxy::new(
+            &client,
+            notification::NAME,
+            notification::PATH,
+            notification::NAME,
+        )
+        .await?;
+        let notify_once = |proxy: zbus::Proxy<'static>| async move {
+            proxy
+                .call::<_, _, u32>(
+                    "Notify",
+                    &(
+                        "app",
+                        0u32,
+                        "",
+                        "Dup",
+                        "Body",
+                        Vec::<String>::new(),
+                        Properties::new(),
+                        5000i32,
+                    ),
+                )
+                .await
+        };
+        let first_call = tokio::spawn(notify_once(proxy.clone()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut resolved = false;
+        while !resolved && Instant::now() < deadline {
+            while let Ok(ev) = events.try_recv() {
+                if let LiveBackendEvent::NotificationAdded {
+                    reply: Some(reply), ..
+                } = ev
+                {
+                    reply.resolve(42);
+                    resolved = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(resolved);
+        assert_eq!(first_call.await??, 42);
+
+        let second_call = tokio::spawn(notify_once(proxy.clone()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut resolved_dup = false;
+        while !resolved_dup && Instant::now() < deadline {
+            while let Ok(ev) = events.try_recv() {
+                if let LiveBackendEvent::NotificationAdded {
+                    reply: Some(reply), ..
+                } = ev
+                {
+                    reply.resolve(42);
+                    resolved_dup = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(resolved_dup);
+        assert_eq!(second_call.await??, 42);
+
+        let listed: Vec<Properties> = proxy.call("GetNotifications", &()).await?;
+        assert_eq!(listed.len(), 1);
+
+        let _ = notif_tx.send(LiveNotifCommand::Enabled(false));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while dbus
+            .name_has_owner(notification::NAME.try_into()?)
+            .await
+            .unwrap_or(true)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification release"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drop(proxy);
+        drop(dbus);
+        drop(client);
+        bus_daemon.stop();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        bus_daemon.start()?;
+
+        let client2 = bus_daemon.builder()?.build().await?;
+        let dbus2 = zbus::fdo::DBusProxy::new(&client2).await?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !dbus2
+            .name_has_owner(idle::NAME.try_into()?)
+            .await
+            .unwrap_or(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ScreenSaver reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !dbus2
+                .name_has_owner(notification::NAME.try_into()?)
+                .await
+                .unwrap_or(true),
+            "notification daemon must stay unowned across reconnect when disabled"
+        );
+
+        drop(notif_tx);
+        drop(tray_tx);
+        drop(dbus2);
+        drop(client2);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn logind_block_inhibited_forwards_external_idle_inhibitors(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use crate::live_runtime::BusRetryPolicy;
+        use kaze_dbus::zbus::export::futures_core::Stream;
+        use kaze_dbus::zbus::zvariant::{OwnedValue, Value};
+        use kaze_dbus::{zbus, Properties};
+        use std::future::poll_fn;
+
+        let mut session_bus = RestartablePrivateBus::new_stopped()?;
+        let mut system_bus = RestartablePrivateBus::new_stopped()?;
+        session_bus.start()?;
+        system_bus.start()?;
+
+        let state = Arc::new(Mutex::new("idle".to_owned()));
+        let logind_conn = system_bus
+            .builder()?
+            .name("org.freedesktop.login1")?
+            .build()
+            .await?;
+        let responder_conn = logind_conn.clone();
+        let responder_state = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let stream = zbus::MessageStream::from(&responder_conn);
+            let mut stream = std::pin::pin!(stream);
+            while let Some(Ok(msg)) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if msg.header().message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let member = msg
+                    .header()
+                    .member()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_default();
+                let path = msg
+                    .header()
+                    .path()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default();
+                if path == "/org/freedesktop/login1" && member == "Get" {
+                    let current = responder_state
+                        .lock()
+                        .map(|guard| guard.clone())
+                        .unwrap_or_default();
+                    let val = OwnedValue::try_from(Value::from(current)).expect("value");
+                    let _ = responder_conn.reply(&msg.header(), &val).await;
+                }
+            }
+        });
+
+        let policy = BusRetryPolicy {
+            initial: Duration::from_millis(25),
+            max: Duration::from_millis(75),
+        };
+        let buses = SharedBuses::with_addresses(
+            Some(session_bus.address()),
+            Some(system_bus.address()),
+            policy,
+        );
+        let (sender, events) = mpsc::channel();
+        let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_dbus(
+            buses.clone(),
+            Some(false),
+            sender,
+            notif_rx,
+            tray_rx,
+            None,
+        ));
+
+        let wait_for = |expected: bool| {
+            let events = &events;
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    while let Ok(ev) = events.try_recv() {
+                        if ev == LiveBackendEvent::ScreenSaverInhibited(expected) {
+                            return;
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for ScreenSaverInhibited({expected})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        wait_for(true).await;
+
+        let emit_change = |value: &str| {
+            let conn = logind_conn.clone();
+            let state = Arc::clone(&state);
+            let value = value.to_owned();
+            async move {
+                if let Ok(mut guard) = state.lock() {
+                    guard.clone_from(&value);
+                }
+                let mut changed: Properties = HashMap::new();
+                changed.insert(
+                    "BlockInhibited".into(),
+                    OwnedValue::try_from(Value::from(value)).expect("changed"),
+                );
+                conn.emit_signal(
+                    None::<zbus::names::BusName<'_>>,
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(
+                        "org.freedesktop.login1.Manager",
+                        changed,
+                        Vec::<String>::new(),
+                    ),
+                )
+                .await
+            }
+        };
+
+        emit_change("sleep").await?;
+        wait_for(false).await;
+
+        emit_change("handle-lid-switch:idle").await?;
+        wait_for(true).await;
+
+        responder.abort();
+        drop(notif_tx);
+        drop(tray_tx);
+        drop(logind_conn);
         tokio::time::timeout(Duration::from_secs(2), task).await??;
         Ok(())
     }

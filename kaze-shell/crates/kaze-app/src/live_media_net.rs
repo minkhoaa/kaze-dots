@@ -147,6 +147,7 @@ pub enum LiveMediaNetEvent {
     PolkitPrompt {
         cookie: String,
         prompt: String,
+        echo: bool,
     },
     PolkitAttemptFailed {
         cookie: String,
@@ -215,6 +216,10 @@ pub enum LiveMediaNetCommand {
         response: String,
     },
     RefreshBluetoothAfterResume,
+    BeginPolkit {
+        cookie: String,
+        uid: u32,
+    },
     RespondPolkit {
         cookie: String,
         uid: u32,
@@ -926,13 +931,61 @@ async fn cancel_pending_network_secrets(
     }
 }
 
+struct PolkitConversation {
+    response: tokio_mpsc::Sender<UserResponse>,
+    answers: Option<(u32, tokio_mpsc::Sender<SecureBuffer>)>,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PolkitConversation {
+    fn new(response: tokio_mpsc::Sender<UserResponse>) -> Self {
+        Self {
+            response,
+            answers: None,
+            forwarder: None,
+        }
+    }
+
+    fn begin(&mut self, uid: u32) -> Option<tokio_mpsc::Receiver<ConversationEvent>> {
+        if let Some(task) = self.forwarder.take() {
+            task.abort();
+        }
+        self.answers = None;
+        let (events, event_rx) = tokio_mpsc::channel(16);
+        let (answers, answer_rx) = tokio_mpsc::channel(1);
+        self.response
+            .try_send(UserResponse::Authenticate {
+                uid,
+                events,
+                answers: answer_rx,
+            })
+            .ok()?;
+        self.answers = Some((uid, answers));
+        Some(event_rx)
+    }
+
+    fn answer(&self, uid: u32, password: SecureBuffer) -> bool {
+        self.answers
+            .as_ref()
+            .is_some_and(|(active, tx)| *active == uid && tx.try_send(password).is_ok())
+    }
+}
+
+impl Drop for PolkitConversation {
+    fn drop(&mut self) {
+        if let Some(task) = self.forwarder.take() {
+            task.abort();
+        }
+    }
+}
+
 async fn cancel_pending_polkit(
-    pending: &mut HashMap<String, tokio_mpsc::Sender<UserResponse>>,
+    pending: &mut HashMap<String, PolkitConversation>,
     sender: &Sender<LiveMediaNetEvent>,
     fd: Option<&Arc<OwnedFd>>,
 ) {
-    for (cookie, response) in pending.drain() {
-        let _ = response.try_send(UserResponse::Cancel);
+    for (cookie, conversation) in pending.drain() {
+        let _ = conversation.response.try_send(UserResponse::Cancel);
         emit(
             sender,
             fd,
@@ -1006,7 +1059,7 @@ async fn run_async(
     let mut polkit_enabled = true;
     let mut authentication: Option<(PolkitAgent, tokio_mpsc::Receiver<AuthenticationRequest>)> =
         None;
-    let mut pending = HashMap::<String, tokio_mpsc::Sender<UserResponse>>::new();
+    let mut pending = HashMap::<String, PolkitConversation>::new();
     let (closed_tx, mut closed_rx) = tokio_mpsc::unbounded_channel::<(String, bool)>();
     let (owner_tx, mut owner_rx) = tokio_mpsc::unbounded_channel::<(String, bool, bool)>();
 
@@ -1581,30 +1634,31 @@ async fn run_async(
                         });
                     }
                     LiveMediaNetCommand::RespondPolkit { cookie, uid, password } => {
-                        if let Some(response) = pending.get(&cookie).cloned() {
-                            let (events, mut event_rx) = tokio_mpsc::channel(16);
-                            let (answers, answer_rx) = tokio_mpsc::channel(2);
-                            let _ = answers.try_send(password);
-                            let _ = response.try_send(UserResponse::Authenticate {
-                                uid,
-                                events,
-                                answers: answer_rx,
-                            });
+                        if !pending.get(&cookie).is_some_and(|c| c.answer(uid, password)) {
+                            emit(&sender, fd, LiveMediaNetEvent::PolkitAttemptFailed { cookie, error: "Authentication prompt is no longer active".into() });
+                        }
+                    }
+                    LiveMediaNetCommand::BeginPolkit { cookie, uid } => {
+                        if let Some(conversation) = pending.get_mut(&cookie) {
+                            let Some(mut event_rx) = conversation.begin(uid) else {
+                                emit(&sender, fd, LiveMediaNetEvent::PolkitAttemptFailed { cookie, error: "Authentication unavailable".into() });
+                                continue;
+                            };
                             let sender_clone = sender.clone();
                             let cookie_clone = cookie.clone();
                             let wake_clone = wake.clone();
-                            tokio::spawn(async move {
-                                let _keep_answers = answers;
+                            conversation.forwarder = Some(tokio::spawn(async move {
                                 let mut last_error = String::new();
                                 while let Some(ev) = event_rx.recv().await {
                                     match ev {
-                                        ConversationEvent::Prompt { text, .. } => {
+                                        ConversationEvent::Prompt { text, echo } => {
                                             emit(
                                                 &sender_clone,
                                                 wake_clone.as_ref(),
                                                 LiveMediaNetEvent::PolkitPrompt {
                                                     cookie: cookie_clone.clone(),
                                                     prompt: text,
+                                                    echo,
                                                 },
                                             );
                                         }
@@ -1633,12 +1687,12 @@ async fn run_async(
                                         }
                                     }
                                 }
-                            });
+                            }));
                         }
                     }
                     LiveMediaNetCommand::CancelPolkit { cookie } => {
-                        if let Some(response) = pending.remove(&cookie) {
-                            let _ = response.try_send(UserResponse::Cancel);
+                        if let Some(conversation) = pending.remove(&cookie) {
+                            let _ = conversation.response.try_send(UserResponse::Cancel);
                         }
                     }
                     LiveMediaNetCommand::SetPolkitEnabled(enabled) => {
@@ -1921,7 +1975,7 @@ async fn run_async(
             request = async { match authentication.as_mut() { Some((_, receiver)) => receiver.recv().await, None => std::future::pending().await } } => {
                 match request {
                     Some(request) => {
-                        pending.retain(|_, tx| !tx.is_closed());
+                        pending.retain(|_, c| !c.response.is_closed());
                         if pending.len() >= MAX_PENDING_PROMPTS {
                             let _ = request.response.try_send(UserResponse::Cancel);
                             continue;
@@ -1929,7 +1983,7 @@ async fn run_async(
                         cookie_id = cookie_id.wrapping_add(1);
                         let cookie = cookie_id.to_string();
                         let identities = request.users.clone();
-                        pending.insert(cookie.clone(), request.response);
+                        pending.insert(cookie.clone(), PolkitConversation::new(request.response));
                         let closed_tx_clone = closed_tx.clone();
                         let closed_cookie = cookie.clone();
                         let closed_rx_req = request.closed;
@@ -2112,6 +2166,37 @@ async fn polkit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polkit_successive_prompts_share_an_attempt() {
+        let (tx, mut rx) = tokio_mpsc::channel(2);
+        let mut conversation = PolkitConversation::new(tx);
+        let mut prompts = conversation.begin(42).expect("start");
+        let UserResponse::Authenticate {
+            events,
+            mut answers,
+            ..
+        } = rx.try_recv().expect("attempt")
+        else {
+            panic!("cancelled")
+        };
+        for echo in [false, true] {
+            assert!(events
+                .try_send(ConversationEvent::Prompt {
+                    text: "Challenge".into(),
+                    echo
+                })
+                .is_ok());
+            assert!(
+                matches!(prompts.try_recv(), Ok(ConversationEvent::Prompt { echo: value, .. }) if value == echo)
+            );
+            assert!(conversation.answer(42, SecureBuffer::from_bytes(b"answer")));
+            assert_eq!(answers.try_recv().expect("response").bytes(), b"answer");
+        }
+        assert!(rx.try_recv().is_err());
+        drop(conversation);
+        assert!(answers.is_closed());
+    }
 
     #[test]
     fn headless_media_net_accepts_commands_and_wakeup_pipe_signals() {

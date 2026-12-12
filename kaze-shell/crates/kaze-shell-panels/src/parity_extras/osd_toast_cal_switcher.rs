@@ -26,6 +26,12 @@ pub enum PrivacyDevice {
 
 #[derive(Clone, Copy, Debug)]
 pub enum OsdKind<'a> {
+    Custom {
+        icon: &'a str,
+        text: &'a str,
+        progress: Option<f32>,
+        inactive: bool,
+    },
     Audio {
         level: f32,
         muted: bool,
@@ -103,8 +109,14 @@ fn level_percent(level: f32) -> u32 {
     (level.max(0.0) * 100.0).round() as u32
 }
 
-fn osd_content(kind: OsdKind<'_>) -> (&'static str, String, Option<f32>, bool, bool) {
+fn osd_content(kind: OsdKind<'_>) -> (&str, String, Option<f32>, bool, bool) {
     match kind {
+        OsdKind::Custom {
+            icon,
+            text,
+            progress,
+            inactive,
+        } => (icon, text.to_owned(), progress, inactive, false),
         OsdKind::Audio {
             level,
             muted,

@@ -45,8 +45,26 @@ struct PendingRestore {
     removed: HashSet<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub show_toast: bool,
+    pub save_to_history: bool,
+    pub play_sound: bool,
+    pub urgency: Urgency,
+    pub dnd_policy: DndPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PauseReasons {
+    pub hovered: bool,
+    pub replying: bool,
+    pub queued: bool,
+}
+
 pub struct NotificationManager {
     live: VecDeque<Notification>,
+    delivery: HashMap<u32, Delivery>,
+    paused: HashMap<u32, (Duration, PauseReasons)>,
     history: HistorySnapshot,
     pending_restore: Option<PendingRestore>,
     suppressed: VecDeque<(u32, String)>,
@@ -72,6 +90,8 @@ impl NotificationManager {
     pub fn with_history(history: HistorySnapshot) -> Self {
         Self {
             live: VecDeque::new(),
+            delivery: HashMap::new(),
+            paused: HashMap::new(),
             history,
             pending_restore: None,
             suppressed: VecDeque::new(),
@@ -88,6 +108,26 @@ impl NotificationManager {
     pub fn all(&self) -> &VecDeque<Notification> {
         &self.live
     }
+    pub fn delivery(&self, id: u32) -> Option<&Delivery> {
+        self.delivery.get(&id)
+    }
+
+    pub fn toast_candidates(&self) -> impl Iterator<Item = &Notification> {
+        self.live
+            .iter()
+            .filter(|n| self.delivery(n.id).is_some_and(|d| d.show_toast))
+    }
+
+    pub fn invoke_latest_default(&mut self) -> bool {
+        let id = self
+            .live
+            .iter()
+            .rev()
+            .find(|n| n.has_action("default"))
+            .map(|n| n.id);
+        id.is_some_and(|id| self.invoke_action(id, "default", "", true))
+    }
+
     pub fn history(&self) -> &HistorySnapshot {
         &self.history
     }
@@ -296,9 +336,17 @@ impl NotificationManager {
             .suppressed
             .iter()
             .position(|(id, sender)| *id == request.replaces_id && sender == &request.sender);
+        let deferred = self
+            .pending
+            .get(&request.replaces_id)
+            .is_some_and(|sender| sender == &request.sender);
+        if deferred {
+            self.pending.remove(&request.replaces_id);
+        }
         let known_id = replace
             .map(|i| self.live[i].id)
-            .or_else(|| suppressed.map(|i| self.suppressed[i].0));
+            .or_else(|| suppressed.map(|i| self.suppressed[i].0))
+            .or(deferred.then_some(request.replaces_id));
         let requested = known_id.or_else(|| {
             forced_id.filter(|id| {
                 !self.live.iter().any(|n| n.id == *id) && !self.pending.contains_key(id)
@@ -307,6 +355,8 @@ impl NotificationManager {
         if !toast && !save {
             if let Some(index) = replace {
                 self.live.remove(index);
+                self.paused.remove(&request.replaces_id);
+                self.delivery.remove(&request.replaces_id);
                 self.push_event(NotificationEvent::Closed {
                     id: request.replaces_id,
                     reason: CloseReason::ClosedByCall,
@@ -314,11 +364,20 @@ impl NotificationManager {
                 self.remove_known_history(request.replaces_id);
                 self.handlers.remove(&request.replaces_id);
             }
+            if deferred {
+                self.remove_known_history(request.replaces_id);
+            }
             let id = requested.unwrap_or_else(|| self.allocate_id());
             if suppressed.is_none() {
                 self.suppressed.push_back((id, request.sender));
                 if self.suppressed.len() > 512 {
-                    self.suppressed.pop_front();
+                    if let Some((id, sender)) = self.suppressed.pop_front() {
+                        self.push_event(NotificationEvent::ExternalClose {
+                            id,
+                            sender,
+                            reason: CloseReason::Expired,
+                        });
+                    }
                 }
             }
             return id;
@@ -363,6 +422,17 @@ impl NotificationManager {
                 || request.dnd_policy != DndPolicy::Respect
                 || request.urgency == Urgency::Critical);
         let play_sound = sound && (!self.dnd || request.dnd_policy == DndPolicy::Bypass);
+        self.paused.remove(&id);
+        self.delivery.insert(
+            id,
+            Delivery {
+                show_toast: toast,
+                save_to_history: save,
+                play_sound,
+                urgency: request.urgency,
+                dnd_policy: request.dnd_policy,
+            },
+        );
         let notification = Notification {
             id,
             expiry_time: (timeout_ms > 0)
@@ -452,7 +522,7 @@ impl NotificationManager {
         let before = self.history.entries.len();
         self.history.entries.retain(|e| e.notification.id != id);
         if before != self.history.entries.len() {
-            self.complete_pending(id, CloseReason::Dismissed);
+            self.complete_pending(id, CloseReason::Expired);
             self.touch_history();
         }
     }
@@ -467,7 +537,7 @@ impl NotificationManager {
         self.history.entries.clear();
         let ids: Vec<_> = self.pending.keys().copied().collect();
         for id in ids {
-            self.complete_pending(id, CloseReason::Dismissed);
+            self.complete_pending(id, CloseReason::Expired);
         }
         self.touch_history();
     }
@@ -502,8 +572,12 @@ impl NotificationManager {
     }
 
     pub fn close(&mut self, id: u32, reason: CloseReason) -> bool {
+        self.delivery.remove(&id);
+        self.paused.remove(&id);
         if let Some(i) = self.suppressed.iter().position(|s| s.0 == id) {
-            self.suppressed.remove(i);
+            if let Some((_, sender)) = self.suppressed.remove(i) {
+                self.push_event(NotificationEvent::ExternalClose { id, reason, sender });
+            }
             return true;
         }
         let history = self
@@ -555,6 +629,21 @@ impl NotificationManager {
             }
         }
         true
+    }
+
+    pub fn set_pause_reasons(&mut self, id: u32, reasons: PauseReasons, now: Instant) -> bool {
+        if reasons == PauseReasons::default() {
+            if let Some((remaining, _)) = self.paused.remove(&id) {
+                self.resume_expiry(id, now, remaining);
+                return true;
+            }
+        } else if let Some((_, active)) = self.paused.get_mut(&id) {
+            *active = reasons;
+        } else if let Some(remaining) = self.pause_expiry(id, now) {
+            self.paused.insert(id, (remaining, reasons));
+            return true;
+        }
+        false
     }
 
     pub fn next_expiry(&self) -> Option<Instant> {
@@ -646,9 +735,7 @@ impl NotificationManager {
         } else if let Some(handler) = self.handlers.get_mut(&id) {
             handler(key, token);
         }
-        if close && !resident {
-            self.close(id, CloseReason::Dismissed);
-        }
+        self.after_invocation(id, close && !resident);
         true
     }
 
@@ -665,10 +752,16 @@ impl NotificationManager {
             token: token.into(),
             sender,
         });
-        if close && !resident {
+        self.after_invocation(id, close && !resident);
+        true
+    }
+
+    fn after_invocation(&mut self, id: u32, close: bool) {
+        if self.pending.contains_key(&id) {
+            self.close(id, CloseReason::Expired);
+        } else if close {
             self.close(id, CloseReason::Dismissed);
         }
-        true
     }
 }
 
@@ -677,6 +770,98 @@ mod tests {
     use super::*;
     use crate::notification_history_store::HistoryStore;
     use kaze_security::{initialize_security_primitives, SecureKey};
+
+    #[test]
+    fn managed_identity_delivery_pause_and_deferred_close() {
+        let now = Instant::now();
+        let mut manager = NotificationManager::default();
+        let request = NotificationRequest {
+            sender: "peer".into(),
+            summary: "one".into(),
+            timeout: 1000,
+            actions: vec!["default".into(), "Open".into()],
+            ..Default::default()
+        };
+        let id = manager.add_or_replace(request.clone(), now, 1);
+        assert_eq!(manager.add_or_replace(request.clone(), now, 1), id);
+        let serial = manager.history().change_serial;
+        manager.mark_seen();
+        assert!(manager.history().change_serial > serial);
+        assert_eq!(
+            manager.add_or_replace(
+                NotificationRequest {
+                    replaces_id: id,
+                    body: "two".into(),
+                    ..request.clone()
+                },
+                now,
+                2
+            ),
+            id
+        );
+        for (ms, reasons) in [
+            (
+                200,
+                PauseReasons {
+                    queued: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                5000,
+                PauseReasons {
+                    hovered: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                6000,
+                PauseReasons {
+                    replying: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            manager.set_pause_reasons(id, reasons, now + Duration::from_millis(ms));
+            assert!(manager.next_expiry().is_none());
+        }
+        manager.set_pause_reasons(id, PauseReasons::default(), now + Duration::from_secs(8));
+        assert_eq!(
+            manager.next_expiry(),
+            Some(now + Duration::from_millis(8800))
+        );
+        manager.expire(now + Duration::from_secs(9));
+        assert!(!manager
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, NotificationEvent::ExternalClose { .. })));
+        assert!(manager.invoke_action(id, "default", "", true));
+        let events = manager.take_events();
+        assert!(matches!(
+            events.first(),
+            Some(NotificationEvent::Action { .. })
+        ));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NotificationEvent::ExternalClose {
+                reason: CloseReason::Expired,
+                ..
+            }
+        )));
+        manager.add_or_replace(request.clone(), now, 3);
+        let other = manager.add_or_replace(
+            NotificationRequest {
+                summary: "other".into(),
+                actions: vec!["delete".into(), "Delete".into()],
+                ..request
+            },
+            now,
+            4,
+        );
+        assert!(manager.invoke_latest_default());
+        assert!(!manager.invoke_latest_default());
+        assert_eq!(manager.all()[0].id, other);
+    }
 
     #[test]
     fn inline_reply_dnd_bypass_pause_resume_and_history_store() -> std::io::Result<()> {

@@ -364,8 +364,7 @@ fn gui_handles_ipc_live_sync_and_audio_brightness_actions() {
     assert!(gui.handle_action("audio-mute-toggle").is_ok());
     assert!(gui.audio_muted);
 
-    assert!(gui.handle_action("brightness-set 40").is_ok());
-    assert!((gui.control_center.brightness - 0.4).abs() < 0.02);
+    assert!(gui.handle_action("brightness-set 40").is_err());
 
     assert!(gui.handle_action("settings-open").is_ok());
     assert!(gui.handle_action("settings-close").is_ok());
@@ -406,6 +405,7 @@ fn unified_backend_services_prevent_config_overwrite_and_notification_id_collisi
         vec![
             kaze_app::live_backends::LiveBackendEvent::NotificationAdded {
                 id: 1,
+                reply: None,
                 app_name: "DBusApp".to_owned(),
                 summary: "From DBus".to_owned(),
                 body: "second".to_owned(),
@@ -433,6 +433,7 @@ fn unified_backend_services_prevent_config_overwrite_and_notification_id_collisi
         vec![
             kaze_app::live_backends::LiveBackendEvent::NotificationAdded {
                 id: 1,
+                reply: None,
                 app_name: "DBusApp".to_owned(),
                 summary: "Updated DBus".to_owned(),
                 body: "replaced".to_owned(),

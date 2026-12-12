@@ -220,7 +220,22 @@ struct LockSurface {
     frame_callback: Option<WlCallback>,
     frame_pending: bool,
     frame_ready: bool,
+    sleep_frame: Option<WlCallback>,
+    sleep_ready: bool,
 }
+
+impl LockSurface {
+    fn request_sleep_frame(&mut self, queue: &QueueHandle<WaylandState>) {
+        if !self.sleep_ready && self.sleep_frame.is_none() {
+            self.sleep_frame = Some(self.surface.frame(queue, self.surface.id()));
+        }
+    }
+}
+
+fn all_lock_frames_ready(outputs: impl Iterator<Item = Option<(bool, bool)>>) -> bool {
+    outputs.into_iter().all(|frame| frame == Some((true, true)))
+}
+
 struct LockState {
     lock: ExtSessionLockV1,
     confirmed: bool,
@@ -1156,6 +1171,17 @@ impl WaylandPresenter {
             .as_ref()
             .is_some_and(|lock| lock.confirmed)
     }
+    pub fn lock_ready_for_sleep(&self) -> bool {
+        self.state.lock_state.as_ref().is_some_and(|lock| {
+            lock.confirmed
+                && all_lock_frames_ready(self.state.outputs.keys().map(|id| {
+                    lock.surfaces
+                        .get(id)
+                        .map(|surface| (surface.configured, surface.sleep_ready))
+                }))
+        })
+    }
+
     pub fn has_lock_state(&self) -> bool {
         self.state.lock_state.is_some()
     }
@@ -2378,6 +2404,8 @@ impl WaylandPresenter {
                     frame_callback: None,
                     frame_pending: false,
                     frame_ready: false,
+                    sleep_frame: None,
+                    sleep_ready: false,
                 },
             );
         }
@@ -2386,12 +2414,8 @@ impl WaylandPresenter {
             confirmed: false,
             surfaces,
         });
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|error| error.to_string())?;
-        self.flush_pending_redraws();
-        self.connection.flush().map_err(|error| error.to_string())?;
-        Ok(self.state.lock_state.is_some())
+        self.flush_nonblocking()?;
+        Ok(true)
     }
     pub fn lock_surface_sizes(&self) -> Vec<(String, u32, u32)> {
         let Some(lock) = &self.state.lock_state else {
@@ -2508,6 +2532,8 @@ impl WaylandPresenter {
                     frame_callback: None,
                     frame_pending: false,
                     frame_ready: false,
+                    sleep_frame: None,
+                    sleep_ready: false,
                 },
             );
             added = true;
@@ -3385,6 +3411,9 @@ fn render_lock_surface_state(
                         live.scale,
                     );
                     egl.render_scene(win, &scene, render_scale)?;
+                    if !live.sleep_ready && live.sleep_frame.is_none() {
+                        live.sleep_frame = Some(live.surface.frame(queue, live.surface.id()));
+                    }
                     egl.swap_buffers(win, None)?;
                     live.using_gpu = true;
                     live.last_buffer_size = Some((width, height));
@@ -3533,6 +3562,7 @@ fn render_lock_surface(
     live.surface.attach(Some(&slot.buffer), 0, 0);
     live.surface
         .damage_buffer(0, 0, width as i32, height as i32);
+    live.request_sleep_frame(queue);
     live.surface.commit();
     Ok(())
 }
@@ -3570,6 +3600,10 @@ impl Dispatch<WlCallback, ObjectId> for WaylandState {
             if let Some(lock) = state.lock_state.as_mut() {
                 for live in lock.surfaces.values_mut() {
                     if live.surface.id() == *surface_id {
+                        if live.sleep_frame.as_ref() == Some(cb_proxy) {
+                            live.sleep_frame = None;
+                            live.sleep_ready = true;
+                        }
                         if live.frame_callback.as_ref() == Some(cb_proxy) {
                             live.frame_pending = false;
                             live.frame_ready = true;
@@ -3652,6 +3686,8 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandState {
                     }
                     live.width = next_w;
                     live.height = next_h;
+                    live.sleep_frame = None;
+                    live.sleep_ready = false;
                     live.configured = true;
                     should_redraw = true;
                 }
@@ -4944,6 +4980,15 @@ mod unit_tests {
         OutputInfo,
     };
     use kaze_render::Scene;
+
+    #[test]
+    fn sleep_requires_all_output_frames() {
+        let ready = Some((true, true));
+        for stalled in [None, Some((false, true)), Some((true, false))] {
+            assert!(!super::all_lock_frames_ready([ready, stalled].into_iter()));
+        }
+        assert!(super::all_lock_frames_ready([ready, ready].into_iter()));
+    }
 
     #[test]
     fn lock_state_transitions_confirm_and_finish() {

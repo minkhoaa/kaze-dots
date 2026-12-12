@@ -1500,25 +1500,6 @@ pub(super) fn spawn_detached_wl_copy_png(png: Vec<u8>) {
     spawn_detached_wl_copy_bytes("image/png", png);
 }
 
-pub(super) fn spawn_detached_wl_copy_clear() {
-    if cfg!(test) {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("kaze-wl-clear".to_owned())
-        .spawn(|| {
-            if let Ok(mut child) = std::process::Command::new("wl-copy")
-                .arg("--clear")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                wait_child_bounded(&mut child, Duration::from_secs(2));
-            }
-        });
-}
-
 pub(super) fn save_png_atomic_unique(
     png: &[u8],
     dir: &Path,

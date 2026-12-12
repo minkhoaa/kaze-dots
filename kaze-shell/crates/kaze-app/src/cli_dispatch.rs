@@ -912,28 +912,11 @@ impl kaze_config::cli::CliBackend for ConfigCliBackend {
                 kaze_config::config_validate::validate_config_file(path)
             }
             kaze_config::cli::ValidationTarget::Directory(path) => {
-                let mut diagnostics = kaze_config::schema::Diagnostics::default();
-                let mut files = match std::fs::read_dir(path) {
-                    Ok(files) => files
-                        .filter_map(Result::ok)
-                        .map(|entry| entry.path())
-                        .filter(|path| {
-                            path.extension()
-                                .is_some_and(|extension| extension == "toml")
-                        })
-                        .collect::<Vec<_>>(),
-                    Err(error) => {
-                        diagnostics.fatal("config.directory", error.to_string());
-                        return diagnostics;
-                    }
-                };
-                files.sort();
-                for file in files {
-                    diagnostics
-                        .entries
-                        .extend(kaze_config::config_validate::validate_config_file(&file).entries);
-                }
-                diagnostics
+                kaze_config::config_validate::validate_config_sources(
+                    path,
+                    &[],
+                    std::path::Path::new(""),
+                )
             }
         }
     }
@@ -1301,6 +1284,31 @@ mod tests {
             run_cli_args(&["greeter-sync".into(), "--target=".into()]),
             ExitCode::from(2)
         );
+    }
+
+    #[test]
+    fn directory_validation_merges_overrides_without_sidecar() -> std::io::Result<()> {
+        use kaze_config::cli::{CliBackend, ValidationTarget};
+        let root = tempfile::tempdir()?;
+        let paths = kaze_config::config_service::ConfigPaths::new(
+            root.path().join("active"),
+            root.path().join("state"),
+        );
+        let service = kaze_config::ConfigService::new_readonly(paths).expect("readonly");
+        let mut backend = super::ConfigCliBackend { service };
+        std::fs::write(root.path().join("a.toml"), "[osd]\nenabled = 'bad'")?;
+        let validate = |b: &mut super::ConfigCliBackend| {
+            b.validate(ValidationTarget::Directory(root.path())).entries
+        };
+        assert!(validate(&mut backend)
+            .iter()
+            .any(|d| d.path == "osd.enabled"));
+        std::fs::write(root.path().join("b.toml"), "[osd]\nenabled = true")?;
+        assert!(!validate(&mut backend)
+            .iter()
+            .any(|d| d.path == "osd.enabled"));
+        assert!(!root.path().join("state").exists());
+        Ok(())
     }
 
     #[test]

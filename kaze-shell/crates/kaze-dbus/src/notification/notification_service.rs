@@ -355,8 +355,16 @@ struct State {
     entries: BTreeMap<u32, Notification>,
 }
 
+pub enum ManagedEvent {
+    Notify(Box<Notification>, u32, tokio::sync::oneshot::Sender<u32>),
+    Close(u32),
+}
+
+type Manager = Arc<dyn Fn(ManagedEvent) + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct NotificationStore {
+    manager: Option<Manager>,
     state: Arc<Mutex<State>>,
     changes: watch::Sender<u64>,
     default_timeout: Duration,
@@ -366,6 +374,7 @@ impl NotificationStore {
     pub(crate) fn new(default_timeout: Duration) -> Self {
         Self {
             state: Arc::default(),
+            manager: None,
             changes: watch::channel(0).0,
             default_timeout,
         }
@@ -421,6 +430,26 @@ impl NotificationStore {
                 notification.image_bytes = None;
             }
         }
+        if let Some(manager) = &self.manager {
+            notification.deadline = None;
+            let (reply, result) = tokio::sync::oneshot::channel();
+            drop(state);
+            manager(ManagedEvent::Notify(
+                Box::new(notification.clone()),
+                if replacing { requested } else { 0 },
+                reply,
+            ));
+            let id = result
+                .await
+                .map_err(|_| Error::LimitsExceeded("Notification manager unavailable".into()))?;
+            let mut state = self.state.lock().await;
+            if replacing || !state.entries.contains_key(&id) {
+                notification.id = id;
+                state.entries.insert(id, notification);
+                self.updated();
+            }
+            return Ok(id);
+        }
         if replacing || (adopt && requested != 0) {
             notification.id = requested;
             state.entries.insert(requested, notification);
@@ -459,6 +488,11 @@ impl NotificationStore {
             ));
         }
         let record = entry.remove();
+        if sender.is_some() {
+            if let Some(manager) = &self.manager {
+                manager(ManagedEvent::Close(id));
+            }
+        }
         self.updated();
         Ok(record)
     }
@@ -718,7 +752,7 @@ async fn invoke(
 pub struct NotificationService {
     connection: Connection,
     store: NotificationStore,
-    expiration: JoinHandle<()>,
+    expiration: Option<JoinHandle<()>>,
 }
 
 impl NotificationService {
@@ -735,7 +769,37 @@ impl NotificationService {
         timeout: Duration,
         replace_existing: bool,
     ) -> zbus::Result<Self> {
-        let store = NotificationStore::new(timeout);
+        Self::register(
+            connection,
+            NotificationStore::new(timeout),
+            replace_existing,
+        )
+        .await
+    }
+
+    pub async fn start_managed(
+        connection: Connection,
+        manager: impl Fn(ManagedEvent) + Send + Sync + 'static,
+    ) -> zbus::Result<Self> {
+        let mut store = NotificationStore::new(Duration::ZERO);
+        store.manager = Some(Arc::new(manager));
+        Self::register(connection, store, false).await
+    }
+
+    pub async fn stop(self) -> zbus::Result<()> {
+        let release = self.connection.release_name(NAME).await;
+        self.connection
+            .object_server()
+            .remove::<Interface, _>(PATH)
+            .await?;
+        release.map(|_| ())
+    }
+
+    async fn register(
+        connection: Connection,
+        store: NotificationStore,
+        replace_existing: bool,
+    ) -> zbus::Result<Self> {
         if !connection
             .object_server()
             .at(PATH, Interface(store.clone()))
@@ -761,11 +825,13 @@ impl NotificationService {
                 .await;
             return Err(error);
         }
-        let expiration = tokio::spawn(super::notification_poll_source::expire(
-            store.clone(),
-            connection.clone(),
-            store.subscribe(),
-        ));
+        let expiration = store.manager.is_none().then(|| {
+            tokio::spawn(super::notification_poll_source::expire(
+                store.clone(),
+                connection.clone(),
+                store.subscribe(),
+            ))
+        });
         Ok(Self {
             connection,
             store,
@@ -794,7 +860,7 @@ impl NotificationService {
         Ok(Self {
             connection,
             store,
-            expiration,
+            expiration: Some(expiration),
         })
     }
 
@@ -847,7 +913,9 @@ impl NotificationDbusHost for NotificationService {
 
 impl Drop for NotificationService {
     fn drop(&mut self) {
-        self.expiration.abort();
+        if let Some(expiration) = &self.expiration {
+            expiration.abort();
+        }
     }
 }
 

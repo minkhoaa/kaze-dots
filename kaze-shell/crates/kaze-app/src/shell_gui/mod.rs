@@ -101,7 +101,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::application_ipc::ApplicationIpc;
-use crate::application_services::BackendServices;
+use crate::application_services::{
+    storage::{HistoryKind, StorageAction},
+    BackendServices,
+};
 use crate::application_ui::UiSurfaceHost;
 use crate::live_backends::{
     LiveAudioDevice, LiveAudioSnapshot, LiveAudioStream, LiveBackendEvent, LiveBackends,
@@ -132,6 +135,8 @@ use kaze_wayland::shell_wl::state::ShellWayland;
 use kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind;
 
 mod actions;
+mod osd;
+use osd::OsdContent;
 mod bar_dock;
 mod bar_dock_input;
 mod capture;
@@ -465,14 +470,32 @@ struct WallpaperSelection {
     track_usage: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClipboardId(Arc<[u8]>);
+
+impl ClipboardId {
+    fn resolve(
+        &self,
+        service: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
+    ) -> Option<usize> {
+        service
+            .history()
+            .iter()
+            .position(|entry| Arc::ptr_eq(&self.0, &entry.data))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PendingClipboardOp {
-    CopyIndex(usize),
-    CopyIndexAndPaste(usize),
+    Copy(ClipboardId, bool),
+    Ipc(
+        crate::application_ui::ClipboardRequest,
+        std::sync::mpsc::Sender<String>,
+    ),
     CopyText(String),
     CopyImagePng(Vec<u8>),
-    TogglePin(usize),
-    Delete(usize),
+    TogglePin(ClipboardId),
+    Delete(ClipboardId),
     ClearUnpinned,
     ClearAll,
     SetPaused(bool),
@@ -534,6 +557,7 @@ struct PendingClipboardDelete {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ClipboardItemMeta {
+    id: ClipboardId,
     mime: String,
     metadata: String,
     image_bytes: Option<Arc<[u8]>>,
@@ -624,6 +648,9 @@ pub struct ShellGuiState {
     pub dock_visible: bool,
     pub locked: bool,
     pub lock_confirmed: bool,
+    lock_supported: bool,
+    lock_replies: Vec<std::sync::mpsc::Sender<String>>,
+    lock_reply_deadline: Option<Instant>,
     pub lock_auth_generation: u64,
     pub active_workspace: i32,
     pub audio_volume: u8,
@@ -638,6 +665,8 @@ pub struct ShellGuiState {
     pub clipboard: ClipboardPanel,
     pub wallpaper_panel: WallpaperPanel,
     pub osd: Osd,
+    osd_content: Option<OsdContent>,
+    brightness_outputs: Vec<BrightnessOutput>,
     pub overview: Overview,
     pub switcher: Switcher,
     pub settings: SettingsWindow,
@@ -695,6 +724,8 @@ pub struct ShellGuiState {
     clipboard_filter: extras::ClipboardFilter,
     clipboard_scroll: f32,
     session_pending_entry: Option<parity_session::SessionEntry>,
+    deferred_session_config: Option<kaze_config::config_types::ShellSessionConfig>,
+    session_pending_power: Option<kaze_config::config_types::ShellSessionPowerConfig>,
     toast_dismiss: HashMap<String, (u32, Rect)>,
     audio_output_device: Option<String>,
     audio_input_device: Option<String>,
@@ -732,7 +763,7 @@ pub struct ShellGuiState {
     pending_wallpaper_selections: Vec<WallpaperSelection>,
     pending_wallpaper_favorite_ops: Vec<(String, bool)>,
     pending_notification_ops: Vec<NotificationSyncOp>,
-    pending_dbus_notif_closes: Vec<u32>,
+    managed_notifications: HashSet<u32>,
     pending_workspace_switch: Option<String>,
     pending_focus_window: Option<String>,
     pending_close_window: Option<String>,
@@ -836,6 +867,7 @@ pub struct ShellGuiState {
     live_mode: bool,
     polkit_icon_name: String,
     polkit_prompt: String,
+    polkit_challenge: String,
     polkit_authenticating: bool,
     polkit_agent_enabled: bool,
     pending_lock_password: Option<ScrubbedSecret>,
@@ -843,6 +875,7 @@ pub struct ShellGuiState {
     lock_grace_revoked: bool,
     lock_last_pointer_pos: Option<Point>,
     pending_suspend_after_lock: bool,
+    pending_suspend_action: Option<SessionAction>,
     lock_output_sizes: HashMap<String, (u32, u32)>,
     session_selected_idx: usize,
     session_countdown: Option<(usize, Instant, f64)>,
@@ -853,6 +886,11 @@ pub struct ShellGuiState {
     color_picker_state: parity_session::ColorPickerState,
     settings_menu_open: bool,
     pending_settings_reset: Option<PendingSettingsReset>,
+    clipboard_storage: String,
+    notification_storage: String,
+    storage_confirm: Option<&'static str>,
+    storage_action: Option<StorageAction>,
+    storage_error: Option<(HistoryKind, String)>,
     settings_subview: u8,
     settings_search_input: TextInput,
     settings_text_input: Option<(String, TextInput)>,
@@ -1195,6 +1233,9 @@ impl ShellGuiState {
             dock_visible,
             locked: false,
             lock_confirmed: false,
+            lock_supported: false,
+            lock_replies: Vec::new(),
+            lock_reply_deadline: None,
             lock_auth_generation: 0,
             active_workspace: 0,
             audio_volume: 0,
@@ -1218,6 +1259,8 @@ impl ShellGuiState {
             clipboard: ClipboardPanel::default(),
             wallpaper_panel,
             osd: Osd::new(OsdKind::Volume, 0.5, Duration::ZERO),
+            osd_content: None,
+            brightness_outputs: Vec::new(),
             overview: Overview {
                 columns: 3,
                 selected: 0,
@@ -1290,6 +1333,8 @@ impl ShellGuiState {
             clipboard_filter: extras::ClipboardFilter::All,
             clipboard_scroll: 0.0,
             session_pending_entry: None,
+            deferred_session_config: None,
+            session_pending_power: None,
             toast_dismiss: HashMap::new(),
             audio_output_device: None,
             audio_input_device: None,
@@ -1327,7 +1372,7 @@ impl ShellGuiState {
             pending_wallpaper_selections: Vec::new(),
             pending_wallpaper_favorite_ops: Vec::new(),
             pending_notification_ops: Vec::new(),
-            pending_dbus_notif_closes: Vec::new(),
+            managed_notifications: HashSet::new(),
             pending_workspace_switch: None,
             pending_focus_window: None,
             pending_close_window: None,
@@ -1431,6 +1476,7 @@ impl ShellGuiState {
             live_mode: false,
             polkit_icon_name: String::new(),
             polkit_prompt: "Password:".to_owned(),
+            polkit_challenge: String::new(),
             polkit_authenticating: false,
             polkit_agent_enabled: initial_polkit_enabled,
             pending_lock_password: None,
@@ -1438,6 +1484,7 @@ impl ShellGuiState {
             lock_grace_revoked: false,
             lock_last_pointer_pos: None,
             pending_suspend_after_lock: false,
+            pending_suspend_action: None,
             lock_output_sizes: HashMap::new(),
             session_selected_idx: 0,
             session_countdown: None,
@@ -1448,6 +1495,11 @@ impl ShellGuiState {
             color_picker_state,
             settings_menu_open: false,
             pending_settings_reset: None,
+            clipboard_storage: "Unavailable".into(),
+            notification_storage: "Unavailable".into(),
+            storage_confirm: None,
+            storage_action: None,
+            storage_error: None,
             settings_subview: 0,
             settings_search_input: TextInput::new(""),
             settings_text_input: None,
@@ -1961,6 +2013,7 @@ impl ShellGuiState {
                 match event {
                     LiveBackendEvent::NotificationAdded {
                         id,
+                        reply,
                         app_name,
                         summary,
                         body,
@@ -1977,7 +2030,11 @@ impl ShellGuiState {
                         sender,
                         timeout_ms,
                     } => {
-                        let replaces_id = dbus_to_mgr.get(&id).copied().unwrap_or(0);
+                        let replaces_id = if reply.is_some() {
+                            id
+                        } else {
+                            dbus_to_mgr.get(&id).copied().unwrap_or(0)
+                        };
                         let flat_actions: Vec<String> = actions
                             .into_iter()
                             .flat_map(|(key, label)| [key, label])
@@ -2029,7 +2086,12 @@ impl ShellGuiState {
                             now,
                             wall_ms,
                         );
-                        dbus_to_mgr.insert(id, mgr_id);
+                        if let Some(reply) = reply {
+                            dbus_to_mgr.insert(mgr_id, mgr_id);
+                            reply.resolve(mgr_id);
+                        } else {
+                            dbus_to_mgr.insert(id, mgr_id);
+                        }
                         manager_mutated = true;
                     }
                     LiveBackendEvent::NotificationClosed(id) => {
@@ -2116,7 +2178,6 @@ impl ShellGuiState {
             }
             if manager_mutated {
                 self.sync_notifications_from_backend(services);
-                let _ = services.notifications.take_events();
             }
         } else {
             for event in events {
@@ -2303,6 +2364,11 @@ impl ShellGuiState {
             if applied {
                 let current = services.config.config();
                 let previous = &self.settings.config;
+                if current.notification.enable_daemon != previous.notification.enable_daemon {
+                    if let Some(live) = live_backends {
+                        live.set_notification_daemon(current.notification.enable_daemon);
+                    }
+                }
                 if current.storage != previous.storage
                     || current.shell.clipboard_enabled != previous.shell.clipboard_enabled
                     || current.shell.clipboard_text_archive != previous.shell.clipboard_text_archive
@@ -2344,20 +2410,21 @@ impl ShellGuiState {
         }
         self.sync_notifications_from_config(services);
         let pending_actions = std::mem::take(&mut self.pending_notif_actions);
-        if !self.locked && !pending_actions.is_empty() {
-            if let (Some(map), Some(live)) = (dbus_to_mgr.as_deref(), live_backends) {
-                for (mgr_id, action_key, reply_text, token) in pending_actions {
-                    if let Some((&dbus_id, _)) = map.iter().find(|(_, &m)| m == mgr_id) {
-                        live.invoke_notification_action_full(
-                            dbus_id, action_key, reply_text, token,
-                        );
-                    }
+        if !self.locked {
+            for (id, action, text, token) in pending_actions {
+                if action == "inline-reply" {
+                    services
+                        .notifications
+                        .invoke_reply(id, &text, &token, false);
+                } else {
+                    services
+                        .notifications
+                        .invoke_action(id, &action, &token, false);
                 }
             }
         }
         let ops = std::mem::take(&mut self.pending_notification_ops);
         if !ops.is_empty() {
-            let mut dbus_map = dbus_to_mgr;
             for op in ops {
                 match op {
                     NotificationSyncOp::SetDnd(enabled) => {
@@ -2384,45 +2451,24 @@ impl ShellGuiState {
                         for id in ids {
                             let _ = services.notifications.close(id, CloseReason::Dismissed);
                         }
-                        if let Some(map) = dbus_map.as_deref_mut() {
-                            for dbus_id in map.keys().copied().collect::<Vec<_>>() {
-                                map.remove(&dbus_id);
-                                self.pending_dbus_notif_closes.push(dbus_id);
-                            }
-                        }
                     }
                     NotificationSyncOp::Dismiss(id) | NotificationSyncOp::RemoveHistory(id) => {
                         if matches!(op, NotificationSyncOp::RemoveHistory(_)) {
                             services.notifications.remove_history(id);
                         }
                         let _ = services.notifications.close(id, CloseReason::Dismissed);
-                        if let Some(map) = dbus_map.as_deref_mut() {
-                            let matched: Vec<u32> = map
-                                .iter()
-                                .filter_map(|(&dbus_id, &mgr_id)| (mgr_id == id).then_some(dbus_id))
-                                .collect();
-                            for dbus_id in matched {
-                                map.remove(&dbus_id);
-                                self.pending_dbus_notif_closes.push(dbus_id);
-                            }
-                        }
                     }
                     NotificationSyncOp::MarkSeen => {
                         services.notifications.mark_seen();
                     }
                 }
             }
-            if let Some(live) = live_backends {
-                for dbus_id in std::mem::take(&mut self.pending_dbus_notif_closes) {
-                    live.close_notification(dbus_id);
-                }
-            }
             self.sync_notifications_from_backend(services);
-            let _ = services.notifications.take_events();
         }
-        if self.live_mode && services.notification_history_changed() {
+        if let (Some(map), Some(live)) = (dbus_to_mgr, live_backends) {
+            Self::forward_notification_events(services, map, live);
+        } else if self.live_mode && services.notification_history_changed() {
             let _ = services.sync_encrypted_notification_history();
-            self.load_notification_snapshot(services.notifications.history());
         }
     }
 
@@ -2508,6 +2554,10 @@ impl ShellGuiState {
         let prev_privacy_mic = self.privacy_mic;
         let prev_privacy_cam = self.privacy_camera;
         let prev_privacy_screen = self.privacy_screen;
+        let mic_changed = self.control_center.mic_muted != snap.mic_muted
+            || self.control_center.mic_volume != f32::from(snap.mic_volume) / 100.0;
+        let output_changed = self.audio_output_device != snap.output_device;
+        let input_changed = self.audio_input_device != snap.input_device;
         let initialized = self.audio_initialized;
         self.audio_initialized = true;
         self.audio_volume = snap.volume;
@@ -2524,10 +2574,39 @@ impl ShellGuiState {
         self.control_center.audio_muted = snap.muted;
         self.control_center.mic_volume = f32::from(snap.mic_volume) / 100.0;
         self.control_center.mic_muted = snap.mic_muted;
-        if initialized
-            && (prev_vol != snap.volume || prev_muted != snap.muted)
-            && self.panel_manager.active() != Some(&PanelId::ControlCenter)
-        {
+        let feedback = initialized && self.panel_manager.active() != Some(&PanelId::ControlCenter);
+        if feedback && (output_changed || input_changed) {
+            let (kind, icon, name, level, muted) = if output_changed {
+                (
+                    OsdKind::Volume,
+                    "volume",
+                    &self.audio_output_device,
+                    self.control_center.volume,
+                    snap.muted,
+                )
+            } else {
+                (
+                    OsdKind::MicVolume,
+                    "microphone",
+                    &self.audio_input_device,
+                    self.control_center.mic_volume,
+                    snap.mic_muted,
+                )
+            };
+            let content = name.as_ref().map(|name| OsdContent {
+                icon: icon.into(),
+                text: name.clone(),
+                inactive: muted,
+                progress: None,
+            });
+            self.show_osd_content(kind, level, muted, content);
+        } else if feedback && mic_changed {
+            self.show_osd(
+                OsdKind::MicVolume,
+                self.control_center.mic_volume,
+                snap.mic_muted,
+            );
+        } else if feedback && (prev_vol != snap.volume || prev_muted != snap.muted) {
             self.show_osd(OsdKind::Volume, f32::from(snap.volume) / 100.0, snap.muted);
         } else if initialized {
             let privacy_change = if prev_privacy_screen != snap.privacy_screen {
@@ -2804,6 +2883,7 @@ impl ShellGuiState {
             return;
         }
         let meta = ClipboardItemMeta {
+            id: ClipboardId(Arc::from(text.as_bytes())),
             mime: "text/plain".to_owned(),
             metadata: format!("{} chars", text.len()),
             image_bytes: None,
@@ -2830,10 +2910,6 @@ impl ShellGuiState {
     }
 
     fn enqueue_copy_text(&mut self, text: String) {
-        if self.live_mode {
-            self.owned_clipboard_selection = Some(Some(text.clone()));
-            spawn_detached_wl_copy_text(text.clone());
-        }
         self.pending_clipboard_ops
             .push(PendingClipboardOp::CopyText(text));
     }
@@ -3078,9 +3154,21 @@ impl ShellGuiState {
             })
     }
 
+    fn clipboard_id(&self, index: usize) -> ClipboardId {
+        self.clipboard_meta
+            .get(index)
+            .map(|m| m.id.clone())
+            .unwrap_or_default()
+    }
+
     fn take_clipboard_ops(&mut self, revision: u64) -> Vec<PendingClipboardOp> {
         if self.clipboard_revision != Some(revision) {
-            self.invalidate_clipboard_mutations();
+            self.pending_clipboard_ops.retain(|op| {
+                !matches!(
+                    op,
+                    PendingClipboardOp::ClearUnpinned | PendingClipboardOp::ClearAll
+                )
+            });
         }
         std::mem::take(&mut self.pending_clipboard_ops)
     }
@@ -3097,10 +3185,100 @@ impl ShellGuiState {
         });
     }
 
+    pub(super) fn sync_notification_storage_status(&mut self, services: &BackendServices) {
+        let next = services.notification_status();
+        if next.starts_with("Ready")
+            && matches!(self.storage_error, Some((HistoryKind::Notifications, _)))
+        {
+            self.storage_error = None;
+        }
+        let status = match &self.storage_error {
+            Some((HistoryKind::Notifications, error)) => format!("Error: {error}"),
+            _ => next,
+        };
+        if self.notification_storage != status {
+            self.notification_storage = status;
+            self.mark_panel_dirty();
+        }
+    }
+
+    fn sync_clipboard_storage_status(
+        &mut self,
+        clipboard: Option<&kaze_wayland::shell_wl::clipboard_service::ClipboardService>,
+    ) {
+        use kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState;
+        if clipboard
+            .is_some_and(|service| service.persistence_state() == ClipboardPersistenceState::Ready)
+            && matches!(self.storage_error, Some((HistoryKind::Clipboard, _)))
+        {
+            self.storage_error = None;
+        }
+        let status = match &self.storage_error {
+            Some((HistoryKind::Clipboard, error)) => format!("Error: {error}"),
+            _ => match clipboard {
+                Some(service) if !service.history_retention() => {
+                    "Disabled - clipboard history retention is off".into()
+                }
+                Some(service) => {
+                    crate::application_services::storage::diagnostic(service.persistence_state())
+                        .into()
+                }
+                None => "Unavailable - clipboard service inactive".into(),
+            },
+        };
+        if self.clipboard_storage != status {
+            self.clipboard_storage = status;
+            self.mark_panel_dirty();
+        }
+    }
+
+    pub(super) fn sync_storage_status(
+        &mut self,
+        services: &BackendServices,
+        clipboard: Option<&kaze_wayland::shell_wl::clipboard_service::ClipboardService>,
+    ) {
+        self.sync_notification_storage_status(services);
+        self.sync_clipboard_storage_status(clipboard);
+    }
+
+    pub(super) fn apply_storage_action(
+        &mut self,
+        services: &mut BackendServices,
+        mut clipboard: Option<&mut kaze_wayland::shell_wl::clipboard_service::ClipboardService>,
+    ) {
+        let Some(action) = self.storage_action.take() else {
+            return;
+        };
+        let kind = match action {
+            StorageAction::Retry(kind) | StorageAction::Reset(kind) => kind,
+        };
+        if matches!(self.storage_error, Some((existing, _)) if existing == kind) {
+            self.storage_error = None;
+        }
+        match services.storage_action(action, clipboard.as_deref_mut()) {
+            Ok(()) => match kind {
+                HistoryKind::Notifications => {
+                    self.sync_notifications_from_backend(services);
+                }
+                HistoryKind::Clipboard => {
+                    if let Some(service) = clipboard.as_deref() {
+                        self.sync_clipboard_from_wayland(service);
+                    }
+                }
+            },
+            Err(error) => {
+                self.storage_error = Some((kind, error.to_string()));
+            }
+        }
+        self.sync_storage_status(services, clipboard.as_deref());
+        self.mark_panel_dirty();
+    }
+
     fn sync_clipboard_from_wayland(
         &mut self,
         service: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
     ) {
+        self.sync_clipboard_storage_status(Some(service));
         let revision = service.change_serial();
         if let Some((provider, id, text)) = self.launcher_copy.take() {
             if self.clipboard_revision != Some(revision)
@@ -3133,6 +3311,7 @@ impl ShellGuiState {
                 pinned: entry.pinned,
             });
             meta.push(ClipboardItemMeta {
+                id: ClipboardId(Arc::clone(&entry.data)),
                 mime: entry.mime_type.clone(),
                 metadata: if is_image {
                     format!("{} bytes", entry.data.len())
@@ -3148,15 +3327,16 @@ impl ShellGuiState {
         {
             return;
         }
-        self.invalidate_clipboard_mutations();
+        let selected = self.clipboard_id(self.clipboard.selected);
         self.clipboard_revision = Some(revision);
         self.clipboard_history_changed();
         self.clipboard.entries = entries;
         self.clipboard_meta = meta;
-        self.clipboard.selected = self
-            .clipboard
-            .selected
-            .min(self.clipboard.entries.len().saturating_sub(1));
+        self.clipboard.selected = selected.resolve(service).unwrap_or_else(|| {
+            self.clipboard
+                .selected
+                .min(self.clipboard.entries.len().saturating_sub(1))
+        });
         self.clipboard_tex_cache.clear();
         self.clipboard_tex_order.clear();
         if self.panel_manager.active() == Some(&PanelId::Clipboard) {
@@ -3627,9 +3807,6 @@ impl ShellGuiState {
                 }
             }
         }
-        for dbus_id in std::mem::take(&mut self.pending_dbus_notif_closes) {
-            backends.close_notification(dbus_id);
-        }
         for cmd in std::mem::take(&mut self.pending_tray_commands) {
             backends.send_tray_command(cmd);
         }
@@ -3958,6 +4135,13 @@ impl ShellGuiState {
         self.lock_started_boottime_secs = None;
     }
 
+    fn resolve_lock_requests(&mut self, message: &str) {
+        self.lock_reply_deadline = None;
+        for reply in self.lock_replies.drain(..) {
+            let _ = reply.send(message.into());
+        }
+    }
+
     fn begin_lock(&mut self, from_suspend: bool) -> bool {
         if !self.settings.config.lockscreen.enabled {
             return false;
@@ -4061,6 +4245,7 @@ impl ShellGuiState {
         self.lock_started_boottime_secs = None;
         self.lock_last_pointer_pos = None;
         self.pending_suspend_after_lock = false;
+        self.pending_suspend_action = None;
         self.lockscreen_widgets_editing = false;
         drop(self.pending_lock_password.take());
         self.lock_auth_generation = self.lock_auth_generation.wrapping_add(1);
@@ -4077,7 +4262,20 @@ impl ShellGuiState {
         sa: SessionAction,
         command: Option<&str>,
     ) -> Result<(), String> {
-        let hook = match sa {
+        let resolved = live_session::resolve_session_action(
+            sa.clone(),
+            command,
+            &self.settings.config.shell.session.power,
+        );
+        self.dispatch_resolved_session_action(sa, resolved)
+    }
+
+    fn dispatch_resolved_session_action(
+        &mut self,
+        original: SessionAction,
+        sa: SessionAction,
+    ) -> Result<(), String> {
+        let hook = match original {
             SessionAction::Logout => Some(kaze_hooks::HookKind::LoggingOut),
             SessionAction::Reboot | SessionAction::RebootUefi => {
                 Some(kaze_hooks::HookKind::Rebooting)
@@ -4085,11 +4283,6 @@ impl ShellGuiState {
             SessionAction::Shutdown => Some(kaze_hooks::HookKind::ShuttingDown),
             _ => None,
         };
-        let sa = live_session::resolve_session_action(
-            sa,
-            command,
-            &self.settings.config.shell.session.power,
-        );
         if self.live_mode {
             if let Some(kind) = hook {
                 self.pending_blocking_session = Some((kind, sa));
@@ -4101,6 +4294,7 @@ impl ShellGuiState {
     }
 
     fn execute_session_entry(&mut self, action: &str, command: Option<&str>) {
+        let armed_power = self.session_pending_power.take();
         self.cancel_session_countdown();
         let command = command.map(str::trim).filter(|cmd| !cmd.is_empty());
         match action {
@@ -4108,23 +4302,35 @@ impl ShellGuiState {
                 self.begin_lock(false);
             }
             "lock_and_suspend" if command.is_none() => {
+                let suspend = armed_power.as_ref().map(|power| {
+                    live_session::resolve_session_action(SessionAction::Suspend, None, power)
+                });
                 if self.live_mode {
                     if self.begin_lock(true) {
                         self.pending_suspend_after_lock = true;
-                    } else {
-                        self.close_panel_and_sync();
-                        let _ = self.run_session_action(SessionAction::Suspend);
+                        self.pending_suspend_action = suspend;
                     }
                 } else {
                     self.close_panel_and_sync();
-                    let _ = self.run_session_action(SessionAction::Suspend);
+                    if let Some(resolved) = suspend {
+                        let _ =
+                            self.dispatch_resolved_session_action(SessionAction::Suspend, resolved);
+                    } else {
+                        let _ = self.run_session_action(SessionAction::Suspend);
+                    }
                 }
             }
             "command" if command.is_none() => self.close_panel_and_sync(),
             other => {
                 if let Some(sa) = session_action(other) {
                     self.close_panel_and_sync();
-                    let _ = self.dispatch_session_action(sa, command);
+                    if let Some(power) = armed_power {
+                        let resolved =
+                            live_session::resolve_session_action(sa.clone(), command, &power);
+                        let _ = self.dispatch_resolved_session_action(sa, resolved);
+                    } else {
+                        let _ = self.dispatch_session_action(sa, command);
+                    }
                 }
             }
         }
@@ -4144,6 +4350,10 @@ impl ShellGuiState {
     fn cancel_session_countdown(&mut self) {
         self.session_countdown = None;
         self.session_pending_entry = None;
+        self.session_pending_power = None;
+        if let Some(config) = self.deferred_session_config.take() {
+            self.settings.config.shell.session = config;
+        }
         self.session_menu.cancel_confirmation();
     }
 
@@ -4152,7 +4362,7 @@ impl ShellGuiState {
             self.cancel_session_countdown();
             return false;
         }
-        let Some((idx, deadline, _)) = self.session_countdown else {
+        let Some((_, deadline, _)) = self.session_countdown else {
             return false;
         };
         let session = SessionParity::from_config(&self.settings.config);
@@ -4164,7 +4374,9 @@ impl ShellGuiState {
             return false;
         }
         if now >= deadline {
-            let entry = &session.entries[idx];
+            let Some(entry) = self.session_pending_entry.take() else {
+                return false;
+            };
             self.execute_session_entry(&entry.action, entry.command.as_deref());
             return true;
         }
@@ -4607,6 +4819,7 @@ impl ShellGuiState {
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "settings")
         {
             self.pending_settings_reset = None;
+            self.storage_confirm = None;
             self.settings_menu_open = false;
             self.avatar_file_dialog = None;
         }
@@ -4768,17 +4981,18 @@ impl ShellGuiState {
 
     fn apply_config(
         &mut self,
-        config: kaze_config::config_types::Config,
+        mut config: kaze_config::config_types::Config,
         wallpaper_path: Option<String>,
     ) {
         if !config.shell.clipboard_enabled {
             self.clear_clipboard_mirror();
         }
         self.configure_session_runner(config.shell.session.power.clone());
-        if self.settings.config.shell.session != config.shell.session
-            || self.settings.config.lockscreen.enabled != config.lockscreen.enabled
-        {
-            self.cancel_session_countdown();
+        if self.session_countdown.is_some() {
+            self.deferred_session_config = Some(std::mem::replace(
+                &mut config.shell.session,
+                self.settings.config.shell.session.clone(),
+            ));
         }
         let bar_cfg = config.bars.first();
         let prev_wallpaper = self.wallpaper_path.clone();
@@ -5096,7 +5310,8 @@ impl ShellGuiState {
     }
 
     fn should_absorb_osd(&self, output_name: Option<&str>) -> bool {
-        self.settings.config.island.effective_absorb_osd()
+        self.osd_content.is_none()
+            && self.settings.config.island.effective_absorb_osd()
             && Self::osd_kind_absorbable(self.osd.kind)
             && self.bar_visible_for_osd(output_name)
     }
@@ -5251,11 +5466,22 @@ impl ShellGuiState {
     }
 
     fn show_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
+        self.show_osd_content(kind, value, muted, None);
+    }
+
+    fn show_osd_content(
+        &mut self,
+        kind: OsdKind,
+        value: f32,
+        muted: bool,
+        content: Option<OsdContent>,
+    ) {
         let osd_cfg = &self.settings.config.osd;
         if !osd_cfg.enabled {
             return;
         }
         let kind_enabled = match kind {
+            OsdKind::Media if content.is_some() => osd_cfg.kinds.custom,
             OsdKind::Volume => osd_cfg.kinds.volume && osd_cfg.kinds.volume_output,
             OsdKind::Microphone | OsdKind::MicVolume => {
                 osd_cfg.kinds.volume && osd_cfg.kinds.volume_input
@@ -5277,6 +5503,7 @@ impl ShellGuiState {
             return;
         }
         let delay = osd_cfg.hide_delay_ms.clamp(300, 10_000) as u64;
+        self.osd_content = content;
         self.osd.kind = kind;
         self.osd.value = value.clamp(0.0, 1.5);
         self.osd.set_muted(muted);
@@ -5828,6 +6055,40 @@ impl ShellGuiState {
                     accepted: false,
                     response: String::new(),
                 });
+        }
+    }
+
+    fn begin_polkit_attempt(&mut self) {
+        self.polkit.set_password("");
+        self.polkit.echo = false;
+        self.polkit_challenge.clear();
+        self.polkit_prompt = "Password:".into();
+        if !self.live_mode {
+            return;
+        }
+        let Some(cookie) = self.polkit_cookie.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .polkit
+            .identities
+            .iter()
+            .position(|id| Some(id.as_str()) == self.polkit.selected_identity())
+        else {
+            return;
+        };
+        if let Some(&uid) = self.polkit_uids.get(index) {
+            self.polkit_authenticating = true;
+            self.pending_media_net
+                .push(LiveMediaNetCommand::BeginPolkit { cookie, uid });
+        }
+    }
+
+    fn refresh_polkit_prompt(&mut self) {
+        self.polkit_prompt.clone_from(&self.polkit_challenge);
+        if self.polkit.echo {
+            self.polkit_prompt.push(' ');
+            self.polkit_prompt.push_str(&self.polkit.password_mask());
         }
     }
 

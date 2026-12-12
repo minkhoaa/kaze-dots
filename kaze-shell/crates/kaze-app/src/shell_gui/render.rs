@@ -1963,6 +1963,9 @@ impl ShellGuiState {
                 let focused_text_caret =
                     self.settings_text_input.as_ref().map(|(_, ti)| ti.cursor());
                 let extras = parity_session::SettingsParityExtras {
+                    clipboard_storage: &self.clipboard_storage,
+                    notification_storage: &self.notification_storage,
+                    confirm_storage: self.storage_confirm,
                     search_caret,
                     focused_text_caret,
                     now_ms: self.motion_elapsed_ms(),
@@ -2774,10 +2777,7 @@ impl ShellGuiState {
                 (self.is_toast_interaction_paused(item.id)
                     || self.toast_paused_remaining.contains_key(&item.id)
                     || item.expiry_time.is_none_or(|deadline| deadline > now))
-                    && (!dnd
-                        || item.data.urgency == Urgency::Critical
-                        || item.data.dnd_policy
-                            == kaze_notification::notification::DndPolicy::Bypass)
+                    && Self::toast_visible(item, dnd)
             })
             .cloned()
             .collect();
@@ -2858,11 +2858,7 @@ impl ShellGuiState {
                         }
                     }
                 }
-            } else if item.expiry_time.is_some()
-                && (!dnd
-                    || item.data.urgency == Urgency::Critical
-                    || item.data.dnd_policy == kaze_notification::notification::DndPolicy::Bypass)
-            {
+            } else if item.expiry_time.is_some() && Self::toast_visible(item, dnd) {
                 if let Some(deadline) = item.expiry_time {
                     let rem = *self
                         .toast_paused_remaining
@@ -4608,13 +4604,13 @@ impl ShellGuiState {
         let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
             || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
                 && self.control_center.active_tab == ControlCenterTab::Notifications);
-        let has_critical =
-            self.notifications.items.iter().any(|item| {
-                item.data.urgency == kaze_notification::notification::Urgency::Critical
-            });
         if !self.locked
             && !notif_center_open
-            && (!self.notifications.dnd || has_critical)
+            && self
+                .notifications
+                .items
+                .iter()
+                .any(|item| Self::toast_visible(item, self.notifications.dnd))
             && self.toasts_enabled_for_output(primary_out.as_deref(), true)
         {
             self.render_toasts(primary_out.as_deref(), monitor_w, monitor_h, &mut surfaces);
@@ -4813,13 +4809,13 @@ impl ShellGuiState {
         let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
             || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
                 && self.control_center.active_tab == ControlCenterTab::Notifications);
-        let has_critical =
-            self.notifications.items.iter().any(|item| {
-                item.data.urgency == kaze_notification::notification::Urgency::Critical
-            });
         if !self.locked
             && !notif_center_open
-            && (!self.notifications.dnd || has_critical)
+            && self
+                .notifications
+                .items
+                .iter()
+                .any(|item| Self::toast_visible(item, self.notifications.dnd))
             && self.toasts_enabled_for_output(Some(output_name), false)
         {
             let bar_cfg =

@@ -585,8 +585,8 @@ fn privacy_namespaces_bar_hide_per_output_relax_clear_and_ui_scroll_invariants()
 
     assert!(state
         .handle_action("brightness-set intel_backlight 42")
-        .is_ok());
-    assert_eq!(state.brightness_percent, Some(42));
+        .is_err());
+    assert!(state.pending_monitor_brightness.is_empty());
     assert!(state
         .handle_action("brightness-set intel_backlight")
         .is_err());
@@ -2298,7 +2298,7 @@ fn clipboard_ctrl_digit_ctrl_p_and_pinned_delete_confirmation() {
     ));
     assert!(matches!(
         state.pending_clipboard_ops.last(),
-        Some(PendingClipboardOp::CopyIndex(1) | PendingClipboardOp::CopyIndexAndPaste(1))
+        Some(PendingClipboardOp::Copy(_, _))
     ));
     assert!(state.panel_manager.active().is_none());
 }
@@ -3534,6 +3534,7 @@ fn color_picker_apply_and_shortcuts_keep_clipboard_meta_aligned() {
     });
     state.clipboard_meta.push(ClipboardItemMeta {
         mime: "image/png".to_owned(),
+        id: ClipboardId::default(),
         metadata: "42 bytes".to_owned(),
         image_bytes: Some(Arc::from(vec![1u8, 2, 3, 4])),
     });
@@ -6303,6 +6304,7 @@ fn sustained_clipboard_png_and_notification_churn_stays_bounded_after_idle_trim(
         state.cc_expanded_notifications.insert(idx);
         let events = vec![LiveBackendEvent::NotificationAdded {
             id: idx,
+            reply: None,
             app_name: "SoakApp".to_owned(),
             summary: format!("Soak {idx}"),
             body: format!("Notification churn payload {idx}"),
@@ -6349,6 +6351,7 @@ fn sustained_clipboard_png_and_notification_churn_stays_bounded_after_idle_trim(
         let _ = services.notifications.close(mgr_id, CloseReason::Expired);
     }
     state.sync_notifications_from_backend(&services);
+    let _ = services.notifications.take_events();
     state.trim_idle_state();
     services.notifications.trim_idle();
 
@@ -8243,7 +8246,7 @@ fn clipboard_delete_policy_covers_keyboard_and_toolbar() {
                 assert!(state.clipboard.entries.is_empty());
                 assert!(matches!(
                     state.pending_clipboard_ops.as_slice(),
-                    [PendingClipboardOp::Delete(0)]
+                    [PendingClipboardOp::Delete(_)]
                 ));
                 assert!(state.clipboard_confirm_delete.is_none());
             }
@@ -8286,12 +8289,16 @@ fn clipboard_sync_and_shift_cancel_destructive_confirmations() {
     state.sync_clipboard_from_wayland(&service);
     assert_eq!(state.clipboard_generation, generation);
     assert!(state.pending_delete_matches(0));
+    let beta = state.clipboard_id(1);
     service.remove_history_entry(0);
+    assert_eq!(beta.resolve(&service), Some(0));
     assert_eq!(
         state.parity_clipboard_action("delete-confirm:0"),
         Some(ClipboardAction::Delete(0))
     );
-    assert!(state.take_clipboard_ops(service.change_serial()).is_empty());
+    assert!(
+        matches!(state.take_clipboard_ops(service.change_serial()).as_slice(), [PendingClipboardOp::Delete(id)] if id.resolve(&service).is_none())
+    );
     state.sync_clipboard_from_wayland(&service);
     assert!(state.clipboard_generation > generation);
     assert!(state.clipboard_confirm_delete.is_none());
@@ -8354,12 +8361,12 @@ fn clipboard_copy_button_and_activation_have_distinct_paste_intent() {
         if key == "Return" {
             assert!(matches!(
                 state.pending_clipboard_ops.as_slice(),
-                [PendingClipboardOp::CopyIndexAndPaste(0)]
+                [PendingClipboardOp::Copy(_, true)]
             ));
         } else {
             assert!(matches!(
                 state.pending_clipboard_ops.as_slice(),
-                [PendingClipboardOp::CopyIndex(0)]
+                [PendingClipboardOp::Copy(_, false)]
             ));
             assert!(!state.pending_clipboard_auto_paste);
         }

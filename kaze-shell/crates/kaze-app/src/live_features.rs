@@ -1196,6 +1196,7 @@ pub struct LiveFeatures {
     active_dmenu_provider: Option<DmenuStdinProvider>,
     calendar_events: Vec<kaze_calendar::CalendarEvent>,
     calendar_service: Option<CalendarService>,
+    calendar_credentials: Option<std::sync::mpsc::Receiver<(String, SecureBuffer)>>,
     calendar_cache_path: Option<PathBuf>,
     calendar_cache_loaded: bool,
     calendar_reminders: CalendarReminderMonitor,
@@ -1517,6 +1518,7 @@ impl LiveFeatures {
             active_dmenu_provider: None,
             calendar_events: Vec::new(),
             calendar_service: None,
+            calendar_credentials: None,
             calendar_cache_path,
             calendar_cache_loaded: false,
             calendar_reminders: CalendarReminderMonitor::default(),
@@ -2416,6 +2418,51 @@ impl LiveFeatures {
             return true;
         }
         false
+    }
+
+    pub fn request_calendar_credentials(
+        &mut self,
+        config: &PublicConfig,
+        store: Option<kaze_calendar::calendar_credential_store::CalendarCredentialStore>,
+    ) {
+        use kaze_calendar::calendar_credential_store::CredentialKind;
+        self.calendar_credentials = None;
+        let Some(store) = store.filter(|_| config.calendar.enabled) else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut requested = false;
+        for account in &config.calendar.accounts {
+            if account.credential_source != CalendarCredentialSource::SecretService
+                || account.id.is_empty()
+            {
+                continue;
+            }
+            let kind = match account.r#type.to_ascii_lowercase().as_str() {
+                "google" => CredentialKind::RefreshToken,
+                "caldav" => CredentialKind::Password,
+                _ => continue,
+            };
+            let tx = tx.clone();
+            let id = account.id.clone();
+            store.lookup(kind, &account.id, move |result| {
+                if let Ok(secret) = result {
+                    let _ = tx.send((id, secret));
+                }
+            });
+            requested = true;
+        }
+        self.calendar_credentials = requested.then_some(rx);
+    }
+
+    pub fn apply_calendar_credentials(&mut self) {
+        if let (Some(service), Some(credentials)) =
+            (&mut self.calendar_service, &self.calendar_credentials)
+        {
+            for (id, secret) in credentials.try_iter() {
+                service.update_credential(&id, secret);
+            }
+        }
     }
 
     pub fn reload_calendar(&mut self, config: &PublicConfig) {
@@ -5581,6 +5628,65 @@ mod tests {
         assert!(result.is_err());
         assert!(output.is_dir());
         assert!(std::fs::read_dir(&output)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn secret_calendar_credentials_reload_on_unlock_without_file_accounts() -> std::io::Result<()> {
+        use kaze_calendar::calendar_credential_store::{CalendarCredentialStore, CredentialKind};
+        use kaze_config::config_types::{CalendarAccount, CalendarCredentialSource};
+        let dir = tempfile::tempdir()?;
+        let key = kaze_security::SecureKey::from_bytes(&[42; 32]).expect("key");
+        let store = CalendarCredentialStore::encrypted(dir.path().join("credentials"), key);
+        let mut config = Config::default();
+        config.calendar.enabled = true;
+        let mut features = LiveFeatures::new_headless();
+        features.request_calendar_credentials(&config, Some(store.clone()));
+        assert!(features.calendar_credentials.is_none());
+        for (name, kind) in [
+            ("caldav", CredentialKind::Password),
+            ("google", CredentialKind::RefreshToken),
+        ] {
+            config.calendar.accounts.push(CalendarAccount {
+                id: name.into(),
+                r#type: name.into(),
+                credential_source: CalendarCredentialSource::SecretService,
+                ..Default::default()
+            });
+            store.store(
+                kind,
+                name,
+                kaze_security::SecureBuffer::from_bytes(name.as_bytes()),
+                |_| {},
+            );
+        }
+        for _ in 0..2 {
+            features.request_calendar_credentials(&config, Some(store.clone()));
+            let rx = features.calendar_credentials.as_ref().expect("lookup");
+            for name in ["caldav", "google"] {
+                let mut fd = libc::pollfd {
+                    fd: store.secret_store().poll_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let (id, secret) = loop {
+                    if let Ok(result) = rx.try_recv() {
+                        break result;
+                    }
+                    assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+                    store.secret_store().dispatch_ready(
+                        &[kaze_core::core::poll_source::PollFd {
+                            fd: fd.fd,
+                            events: fd.events,
+                            revents: fd.revents,
+                        }],
+                        0,
+                    );
+                };
+                assert_eq!(id, name);
+                assert_eq!(secret.bytes(), name.as_bytes());
+            }
+        }
         Ok(())
     }
 

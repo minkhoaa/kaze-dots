@@ -505,6 +505,7 @@ fn settings_polkit_session_menu_bar_and_notification_metadata_regressions() {
     gui.apply_live_events(
         vec![LiveBackendEvent::NotificationAdded {
             id: 7,
+            reply: None,
             app_name: "Mail".into(),
             summary: "Urgent".into(),
             body: "Check inbox".into(),

@@ -1599,23 +1599,10 @@ impl ShellGuiState {
                                         .shell
                                         .clipboard_auto_paste
                                         != kaze_config::config_types::ClipboardAutoPasteMode::Off;
-                                    if auto_paste {
-                                        self.pending_clipboard_auto_paste = true;
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyIndexAndPaste(index));
-                                    } else {
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyIndex(index));
-                                    }
-                                    if let Some(entry) = self.clipboard.entries.get(index) {
-                                        let is_image = self
-                                            .clipboard_meta
-                                            .get(index)
-                                            .is_some_and(|m| m.image_bytes.is_some());
-                                        if !is_image && self.live_mode {
-                                            spawn_detached_wl_copy_text(entry.text.clone());
-                                        }
-                                    }
+                                    self.pending_clipboard_ops.push(PendingClipboardOp::Copy(
+                                        self.clipboard_id(index),
+                                        auto_paste,
+                                    ));
                                     self.panel_manager.close();
                                 }
                                 ClipboardAction::Close => {
@@ -2380,6 +2367,7 @@ impl ShellGuiState {
                                 && matches!(key.as_str(), "u" | "U")
                             {
                                 self.polkit.set_password("");
+                                self.refresh_polkit_prompt();
                                 self.polkit.error_message.clear();
                                 self.dirty = true;
                                 self.mark_panel_dirty();
@@ -2404,6 +2392,7 @@ impl ShellGuiState {
                                     (cur + 1) % len
                                 };
                                 self.polkit.select_identity(next);
+                                self.begin_polkit_attempt();
                                 self.polkit.error_message.clear();
                                 self.dirty = true;
                                 self.mark_panel_dirty();
@@ -2453,6 +2442,7 @@ impl ShellGuiState {
                                 PolkitAction::Authenticate { identity, password } => {
                                     let secret = kaze_security::SecureBuffer::from_string(password);
                                     self.polkit.set_password("");
+                                    self.refresh_polkit_prompt();
                                     let idx = self
                                         .polkit
                                         .identities
@@ -2503,6 +2493,11 @@ impl ShellGuiState {
                             self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
+                        }
+                        if self.polkit.selected_identity() != prev_selected.as_deref() {
+                            self.begin_polkit_attempt();
+                        } else if self.polkit.echo {
+                            self.refresh_polkit_prompt();
                         }
                         if self.polkit.selected_identity() != prev_selected.as_deref()
                             || matches!(
@@ -4330,13 +4325,10 @@ impl ShellGuiState {
                                     self.panel_manager.close();
                                 } else if let Some(clip_raw) = id.strip_prefix("clip:") {
                                     if let Ok(idx) = clip_raw.parse::<usize>() {
-                                        if let Some(entry) = self.clipboard.entries.get(idx) {
-                                            if self.live_mode {
-                                                spawn_detached_wl_copy_text(entry.text.clone());
-                                            }
-                                        }
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyIndex(idx));
+                                        self.pending_clipboard_ops.push(PendingClipboardOp::Copy(
+                                            self.clipboard_id(idx),
+                                            false,
+                                        ));
                                     }
                                     self.panel_manager.close();
                                 } else if let Some(theme_act) = id.strip_prefix("theme:") {
