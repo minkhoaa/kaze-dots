@@ -63,8 +63,8 @@ use kaze_shell_session::desktop_widgets::{DesktopSnapshot, DesktopWidgetKind, De
 use kaze_shell_session::dialogs::{ConfirmAction, ConfirmDialog};
 use kaze_shell_session::lockscreen::{AuthState, LockScreenAction, LockScreenView};
 use kaze_shell_session::parity_session::{
-    self, Countdown, DialogParity, FileEntry, FilePickerMode, LockscreenParity, PolkitParity,
-    SessionParity, SettingsParity,
+    self, Countdown, DialogParity, FileEntry, FilePickerMode, LockscreenParity,
+    PendingSettingsReset, PolkitParity, SessionParity, SettingsParity,
 };
 use kaze_shell_session::plugin_layer::PluginLayer;
 use kaze_shell_session::polkit_dialog::{PolkitAction, PolkitDialog};
@@ -86,7 +86,7 @@ use kaze_system::system_monitor_service::{MonitorConfig, SystemMonitorService};
 use kaze_ui::geometry::{Point, Rect};
 use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::kit_controls::SliderMetrics;
-use kaze_ui::kit_controls::{TextInput, TextKey, TextModifiers};
+use kaze_ui::kit_controls::{TextEditResult, TextInput, TextKey, TextModifiers};
 use kaze_ui::kit_layout::scroll::{continuous_scroll_delta, OverlayScrollbar, ScrollbarGeometry};
 use kaze_ui::{Axis, HitRegion, Palette, ThemeStyle};
 use std::cell::RefCell;
@@ -364,11 +364,22 @@ fn bar_exec_matches_dmenu_prompt(command: &str, prompt: Option<&str>) -> bool {
     false
 }
 
-fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> Option<bool> {
+fn drive_text_input(
+    input: &mut TextInput,
+    event: &InputEvent,
+    now_ms: u64,
+) -> Option<TextEditResult> {
+    let handled = |changed| {
+        Some(TextEditResult {
+            handled: true,
+            changed,
+            ..TextEditResult::default()
+        })
+    };
     match event {
         InputEvent::TextInput(TextEvent::Preedit(text)) => {
             input.set_preedit(text);
-            Some(true)
+            handled(false)
         }
         InputEvent::TextInput(TextEvent::DeleteSurrounding {
             before_bytes,
@@ -389,20 +400,18 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 next.replace_range(start..end, "");
                 input.set_value(next);
                 input.set_selection(start, start);
-                Some(true)
+                handled(true)
             } else {
-                Some(false)
+                handled(false)
             }
         }
         InputEvent::TextInput(TextEvent::Commit(text)) => {
             input.set_preedit("");
-            let res = input.handle_key(TextKey::Text(text), TextModifiers::default(), now_ms);
-            Some(res.changed || res.handled)
+            Some(input.handle_key(TextKey::Text(text), TextModifiers::default(), now_ms))
         }
         InputEvent::TextInput(TextEvent::Paste(text)) => {
             input.set_preedit("");
-            let res = input.handle_key(TextKey::Paste(text), TextModifiers::default(), now_ms);
-            Some(res.changed || res.handled)
+            Some(input.handle_key(TextKey::Paste(text), TextModifiers::default(), now_ms))
         }
         InputEvent::KeyPress { key, modifiers } => {
             let mods = TextModifiers {
@@ -412,7 +421,7 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 logo: modifiers.super_key,
             };
             if mods.ctrl && matches!(key.as_str(), "u" | "U") {
-                return Some(input.clear(now_ms));
+                return handled(input.clear(now_ms));
             }
             let tkey = match key.as_str() {
                 "BackSpace" | "Backspace" => TextKey::Backspace,
@@ -438,14 +447,23 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 "y" | "Y" if mods.ctrl => TextKey::Redo,
                 _ => return None,
             };
-            let res = input.handle_key(tkey, mods, now_ms);
-            Some(res.handled || res.changed)
+            Some(input.handle_key(tkey, mods, now_ms))
         }
         _ => None,
     }
 }
 
+fn copy_for_auto_paste<T>(entry: Option<T>, copy_entry: impl FnOnce(T) -> bool) -> bool {
+    entry.is_some_and(copy_entry)
+}
+
 type ClipboardClassifyCache = (usize, u64, Option<[u8; 4]>, bool, bool, bool);
+
+struct WallpaperSelection {
+    connector: Option<String>,
+    path: String,
+    track_usage: bool,
+}
 
 #[derive(Clone, Debug)]
 enum PendingClipboardOp {
@@ -506,7 +524,15 @@ type WallpaperPaletteRx = std::sync::mpsc::Receiver<(
     bool,
 )>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingClipboardDelete {
+    generation: u64,
+    index: usize,
+    entry: ClipboardEntry,
+    meta: Option<ClipboardItemMeta>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ClipboardItemMeta {
     mime: String,
     metadata: String,
@@ -668,7 +694,7 @@ pub struct ShellGuiState {
     clipboard_query: String,
     clipboard_filter: extras::ClipboardFilter,
     clipboard_scroll: f32,
-    session_pending_entry: Option<usize>,
+    session_pending_entry: Option<parity_session::SessionEntry>,
     toast_dismiss: HashMap<String, (u32, Rect)>,
     audio_output_device: Option<String>,
     audio_input_device: Option<String>,
@@ -703,7 +729,7 @@ pub struct ShellGuiState {
     pending_launcher_query: Option<String>,
     pending_launcher_cache_clear: bool,
     pending_settings_patches: Vec<SettingsPatch>,
-    pending_wallpaper_writes: Vec<(Option<String>, String)>,
+    pending_wallpaper_selections: Vec<WallpaperSelection>,
     pending_wallpaper_favorite_ops: Vec<(String, bool)>,
     pending_notification_ops: Vec<NotificationSyncOp>,
     pending_dbus_notif_closes: Vec<u32>,
@@ -716,7 +742,8 @@ pub struct ShellGuiState {
     pending_screenshot: Option<String>,
     pending_screenshot_delay_ms: u64,
     password_verifier: fn(&str) -> Result<bool, String>,
-    session_runner: fn(SessionAction) -> Result<(), String>,
+    session_executor: fn(SessionAction) -> Result<(), String>,
+    session_runner: Box<dyn Fn(SessionAction) -> Result<(), String> + Send + Sync>,
     pub motion: crate::motion::ShellMotion,
     last_panel_spec: Option<SurfaceSpec>,
     last_panel_scene: Option<Scene>,
@@ -783,6 +810,7 @@ pub struct ShellGuiState {
     pending_audio_ops: Vec<PendingAudioOp>,
     pending_clipboard_ops: Vec<PendingClipboardOp>,
     pending_usage_record: Option<(String, String)>,
+    launcher_copy: Option<(String, String, String)>,
     launcher_section: usize,
     launcher_sort_by_usage: bool,
     clipboard_meta: Vec<ClipboardItemMeta>,
@@ -824,6 +852,7 @@ pub struct ShellGuiState {
     pending_toplevel_move: bool,
     color_picker_state: parity_session::ColorPickerState,
     settings_menu_open: bool,
+    pending_settings_reset: Option<PendingSettingsReset>,
     settings_subview: u8,
     settings_search_input: TextInput,
     settings_text_input: Option<(String, TextInput)>,
@@ -909,6 +938,7 @@ pub struct ShellGuiState {
     last_slider_commit_at: Option<Instant>,
     slider_dirty_pending: bool,
     bar_scroll_accum: HashMap<String, f32>,
+    primary_bar_output: Option<String>,
     bar_caches: HashMap<String, CachedBarEntry>,
     bar_hover_by_output: HashMap<String, Point>,
     bar_auto_hide_by_output: HashMap<String, AutoHideController>,
@@ -1038,8 +1068,10 @@ pub struct ShellGuiState {
     avatar_dialog_selected: Option<usize>,
     avatar_dialog_scroll: f32,
     cc_keyboard_focused_hit: Option<String>,
-    clipboard_confirm_delete: Option<usize>,
-    clipboard_confirm_clear: bool,
+    clipboard_generation: u64,
+    clipboard_revision: Option<u64>,
+    clipboard_confirm_delete: Option<PendingClipboardDelete>,
+    clipboard_confirm_clear: Option<u64>,
     pending_clipboard_auto_paste: bool,
     toast_reply_state: Option<(u32, TextInput, String)>,
     wallpaper_monitor_menu_open: bool,
@@ -1057,7 +1089,7 @@ pub struct ShellGuiState {
     cc_reply_state: Option<(u32, TextInput, String)>,
     launcher_usage: kaze_launcher::usage_tracker::UsageTracker,
     launcher_dmenu_overview: Vec<(String, String, String, String, String)>,
-    pending_dmenu_activate: Option<(String, String)>,
+    pending_dmenu_activate: Option<(String, String, bool)>,
     overview_capture: kaze_shell_panels::overview::OverviewLauncherCapture,
     minimized_windows: HashSet<String>,
     lockscreen_widgets_editing: bool,
@@ -1202,7 +1234,17 @@ impl ShellGuiState {
             icon_paths,
             pinned_apps,
             wallpaper_path,
-            per_monitor_wallpapers: HashMap::new(),
+            per_monitor_wallpapers: config_service
+                .as_ref()
+                .map(|service| {
+                    service
+                        .wallpaper()
+                        .monitor_paths
+                        .clone()
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
             wallpaper_next_slide_at: None,
             wallpaper_slide_index: 0,
             cpu_percent: 0.0,
@@ -1282,7 +1324,7 @@ impl ShellGuiState {
             pending_launcher_query: None,
             pending_launcher_cache_clear: false,
             pending_settings_patches: Vec::new(),
-            pending_wallpaper_writes: Vec::new(),
+            pending_wallpaper_selections: Vec::new(),
             pending_wallpaper_favorite_ops: Vec::new(),
             pending_notification_ops: Vec::new(),
             pending_dbus_notif_closes: Vec::new(),
@@ -1295,7 +1337,8 @@ impl ShellGuiState {
             pending_screenshot: None,
             pending_screenshot_delay_ms: 0,
             password_verifier: live_session::verify_user_password,
-            session_runner: live_session::run_session_action,
+            session_executor: live_session::run_session_action,
+            session_runner: Box::new(live_session::run_session_action),
             motion: crate::motion::ShellMotion::new(),
             last_panel_spec: None,
             last_panel_scene: None,
@@ -1362,6 +1405,7 @@ impl ShellGuiState {
             pending_audio_ops: Vec::new(),
             pending_clipboard_ops: Vec::new(),
             pending_usage_record: None,
+            launcher_copy: None,
             launcher_section: 0,
             launcher_sort_by_usage: false,
             clipboard_meta: Vec::new(),
@@ -1403,6 +1447,7 @@ impl ShellGuiState {
             pending_toplevel_move: false,
             color_picker_state,
             settings_menu_open: false,
+            pending_settings_reset: None,
             settings_subview: 0,
             settings_search_input: TextInput::new(""),
             settings_text_input: None,
@@ -1487,6 +1532,7 @@ impl ShellGuiState {
             last_slider_commit_at: None,
             slider_dirty_pending: false,
             bar_scroll_accum: HashMap::new(),
+            primary_bar_output: None,
             bar_caches: HashMap::new(),
             bar_hover_by_output: HashMap::new(),
             bar_auto_hide_by_output: HashMap::new(),
@@ -1616,8 +1662,10 @@ impl ShellGuiState {
             avatar_dialog_selected: None,
             avatar_dialog_scroll: 0.0,
             cc_keyboard_focused_hit: None,
+            clipboard_generation: 0,
+            clipboard_revision: None,
             clipboard_confirm_delete: None,
-            clipboard_confirm_clear: false,
+            clipboard_confirm_clear: None,
             pending_clipboard_auto_paste: false,
             toast_reply_state: None,
             wallpaper_monitor_menu_open: false,
@@ -1659,7 +1707,18 @@ impl ShellGuiState {
     }
 
     pub fn set_session_runner(&mut self, runner: fn(SessionAction) -> Result<(), String>) {
-        self.session_runner = runner;
+        self.session_executor = runner;
+        self.configure_session_runner(self.settings.config.shell.session.power.clone());
+    }
+
+    fn configure_session_runner(
+        &mut self,
+        power: kaze_config::config_types::ShellSessionPowerConfig,
+    ) {
+        let execute = self.session_executor;
+        self.session_runner = Box::new(move |action| {
+            execute(live_session::resolve_session_action(action, None, &power))
+        });
     }
 
     pub fn init_from_live_backends(&mut self, backends: &mut LiveBackends) {
@@ -2166,15 +2225,6 @@ impl ShellGuiState {
         dbus_to_mgr: Option<&mut HashMap<u32, u32>>,
         live_backends: Option<&LiveBackends>,
     ) {
-        let wallpaper_writes = std::mem::take(&mut self.pending_wallpaper_writes);
-        for (connector, wp_path) in wallpaper_writes {
-            if let Err(err) = services
-                .config
-                .set_wallpaper_path(connector.as_deref(), &wp_path)
-            {
-                eprintln!("[kaze-shell] failed to persist wallpaper path '{wp_path}': {err}");
-            }
-        }
         let favorite_ops = std::mem::take(&mut self.pending_wallpaper_favorite_ops);
         if !favorite_ops.is_empty() {
             for (path, added) in favorite_ops {
@@ -2190,26 +2240,31 @@ impl ShellGuiState {
             self.sync_wallpaper_favorites(services.config.wallpaper());
             self.settings_overridden_paths = services.config.overridden_paths();
         }
+        for selection in std::mem::take(&mut self.pending_wallpaper_selections) {
+            self.commit_wallpaper_selection(&mut services.config, selection);
+        }
+        self.flush_launcher_usage();
         let patches = std::mem::take(&mut self.pending_settings_patches);
         let clears = std::mem::take(&mut self.pending_settings_clears);
         if !patches.is_empty() || !clears.is_empty() {
             let mut applied = false;
-            for path in clears {
-                let segments: Vec<&str> = path
-                    .split('.')
-                    .filter(|segment| !segment.is_empty())
+            if !clears.is_empty() {
+                let paths: Vec<Vec<_>> = clears
+                    .iter()
+                    .map(|path| path.split('.').collect())
                     .collect();
-                if segments.is_empty() {
-                    continue;
-                }
-                match services.config.clear_override(&segments) {
-                    Ok(changed) => {
-                        if changed {
-                            applied = true;
-                        }
-                    }
+                let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+                match services.config.clear_overrides(&paths) {
+                    Ok(changed) => applied = changed,
                     Err(err) => {
-                        eprintln!("[kaze-shell] failed to clear setting override '{path}': {err}");
+                        eprintln!("[kaze-shell] failed to clear settings: {err}");
+                        self.push_transient_notification(
+                            9952,
+                            "Settings".into(),
+                            "Reset failed".into(),
+                            err.to_string(),
+                            Duration::from_secs(6),
+                        );
                     }
                 }
             }
@@ -2398,7 +2453,8 @@ impl ShellGuiState {
     }
 
     fn has_pending_backend_work(&self) -> bool {
-        !self.pending_wallpaper_writes.is_empty()
+        self.pending_usage_record.is_some()
+            || !self.pending_wallpaper_selections.is_empty()
             || !self.pending_wallpaper_favorite_ops.is_empty()
             || !self.pending_settings_patches.is_empty()
             || !self.pending_settings_clears.is_empty()
@@ -2763,6 +2819,14 @@ impl ShellGuiState {
             },
         );
         self.clipboard_meta.insert(0, meta);
+        self.clipboard_history_changed();
+    }
+
+    fn dispatch_text_edit(&mut self, result: TextEditResult) -> bool {
+        if let Some(text) = result.clipboard {
+            self.enqueue_copy_text(text);
+        }
+        result.changed
     }
 
     fn enqueue_copy_text(&mut self, text: String) {
@@ -2985,6 +3049,8 @@ impl ShellGuiState {
     }
 
     fn clear_clipboard_mirror(&mut self) {
+        self.invalidate_clipboard_mutations();
+        self.clipboard_history_changed();
         self.clipboard.entries.clear();
         self.clipboard_meta.clear();
         self.clipboard.selected = 0;
@@ -2993,11 +3059,58 @@ impl ShellGuiState {
         self.mark_panel_dirty();
     }
 
+    fn clipboard_history_changed(&mut self) {
+        self.clipboard_generation = self.clipboard_generation.saturating_add(1);
+        self.clipboard_confirm_delete = None;
+        self.clipboard_confirm_clear = None;
+        self.clipboard_selected_classify = None;
+        self.mark_panel_dirty();
+    }
+
+    fn pending_delete_matches(&self, index: usize) -> bool {
+        self.clipboard_confirm_delete
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.generation == self.clipboard_generation
+                    && pending.index == index
+                    && self.clipboard.entries.get(index) == Some(&pending.entry)
+                    && self.clipboard_meta.get(index) == pending.meta.as_ref()
+            })
+    }
+
+    fn take_clipboard_ops(&mut self, revision: u64) -> Vec<PendingClipboardOp> {
+        if self.clipboard_revision != Some(revision) {
+            self.invalidate_clipboard_mutations();
+        }
+        std::mem::take(&mut self.pending_clipboard_ops)
+    }
+
+    fn invalidate_clipboard_mutations(&mut self) {
+        self.pending_clipboard_ops.retain(|op| {
+            !matches!(
+                op,
+                PendingClipboardOp::Delete(_)
+                    | PendingClipboardOp::ClearUnpinned
+                    | PendingClipboardOp::ClearAll
+                    | PendingClipboardOp::TogglePin(_)
+            )
+        });
+    }
+
     fn sync_clipboard_from_wayland(
         &mut self,
         service: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
     ) {
+        let revision = service.change_serial();
+        if let Some((provider, id, text)) = self.launcher_copy.take() {
+            if self.clipboard_revision != Some(revision)
+                && service.owned_clipboard_text().flatten().as_deref() == Some(&text)
+            {
+                self.queue_launcher_usage(&provider, &id);
+            }
+        }
         if !service.history_retention() {
+            self.clipboard_revision = Some(revision);
             self.clear_clipboard_mirror();
             return;
         }
@@ -3029,6 +3142,15 @@ impl ShellGuiState {
                 image_bytes: is_image.then(|| Arc::clone(&entry.data)),
             });
         }
+        if self.clipboard_revision == Some(revision)
+            && self.clipboard.entries == entries
+            && self.clipboard_meta == meta
+        {
+            return;
+        }
+        self.invalidate_clipboard_mutations();
+        self.clipboard_revision = Some(revision);
+        self.clipboard_history_changed();
         self.clipboard.entries = entries;
         self.clipboard_meta = meta;
         self.clipboard.selected = self
@@ -3523,14 +3645,15 @@ impl ShellGuiState {
                 self.mark_panel_dirty();
             }
         }
-        if let Some((provider_id, item_id)) = self.pending_dmenu_activate.take() {
-            if !self.locked {
-                let _ = features.activate_dmenu_result(&provider_id, &item_id);
+        self.flush_launcher_usage();
+        if let Some((provider, id, track)) = self.pending_dmenu_activate.take() {
+            if !self.locked && features.activate_dmenu_result(&provider, &id) && track {
+                self.queue_launcher_usage(&provider, &id);
+                self.flush_launcher_usage();
             }
         }
-        if let Some((provider, id)) = self.pending_usage_record.take() {
-            let _ = self.launcher_usage.record(&provider, &id);
-            features.record_usage(&provider, &id);
+        if self.pending_clipboard_ops.is_empty() {
+            self.launcher_copy = None;
         }
         self.launcher_dmenu_overview = features.dmenu_provider_overview();
         if std::mem::take(&mut self.pending_launcher_cache_clear) {
@@ -3859,6 +3982,7 @@ impl ShellGuiState {
         self.dock_drag_press = None;
         self.pending_bar_exec_commands.clear();
         self.pending_dmenu_activate = None;
+        self.launcher_copy = None;
         self.pending_launcher_query = None;
         self.pending_screenshot = None;
         self.pending_screenshot_delay_ms = 0;
@@ -3945,12 +4069,27 @@ impl ShellGuiState {
     }
 
     fn run_session_action(&mut self, sa: SessionAction) -> Result<(), String> {
+        self.dispatch_session_action(sa, None)
+    }
+
+    fn dispatch_session_action(
+        &mut self,
+        sa: SessionAction,
+        command: Option<&str>,
+    ) -> Result<(), String> {
         let hook = match sa {
             SessionAction::Logout => Some(kaze_hooks::HookKind::LoggingOut),
-            SessionAction::Reboot => Some(kaze_hooks::HookKind::Rebooting),
+            SessionAction::Reboot | SessionAction::RebootUefi => {
+                Some(kaze_hooks::HookKind::Rebooting)
+            }
             SessionAction::Shutdown => Some(kaze_hooks::HookKind::ShuttingDown),
             _ => None,
         };
+        let sa = live_session::resolve_session_action(
+            sa,
+            command,
+            &self.settings.config.shell.session.power,
+        );
         if self.live_mode {
             if let Some(kind) = hook {
                 self.pending_blocking_session = Some((kind, sa));
@@ -3958,18 +4097,17 @@ impl ShellGuiState {
                 return Ok(());
             }
         }
-        (self.session_runner)(sa)
+        (self.session_executor)(sa)
     }
 
     fn execute_session_entry(&mut self, action: &str, command: Option<&str>) {
-        self.session_countdown = None;
-        self.session_pending_entry = None;
-        self.session_menu.cancel_confirmation();
+        self.cancel_session_countdown();
+        let command = command.map(str::trim).filter(|cmd| !cmd.is_empty());
         match action {
-            "lock" => {
+            "lock" if command.is_none() => {
                 self.begin_lock(false);
             }
-            "lock_and_suspend" => {
+            "lock_and_suspend" if command.is_none() => {
                 if self.live_mode {
                     if self.begin_lock(true) {
                         self.pending_suspend_after_lock = true;
@@ -3982,46 +4120,52 @@ impl ShellGuiState {
                     let _ = self.run_session_action(SessionAction::Suspend);
                 }
             }
-            "reboot_uefi" => {
-                self.close_panel_and_sync();
-                let _ = live_session::run_reboot_uefi();
-            }
-            "command" => {
-                self.close_panel_and_sync();
-                if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
-                    let _ = crate::live_features::spawn_detached_shell_command(cmd);
-                }
-            }
+            "command" if command.is_none() => self.close_panel_and_sync(),
             other => {
                 if let Some(sa) = session_action(other) {
                     self.close_panel_and_sync();
-                    let _ = self.run_session_action(sa);
+                    let _ = self.dispatch_session_action(sa, command);
                 }
             }
         }
         self.dirty = true;
     }
 
+    fn session_countdown_matches(&self, session: &SessionParity) -> bool {
+        self.session_countdown.is_some_and(|(index, _, _)| {
+            index == self.session_selected_idx
+                && session
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| self.session_pending_entry.as_ref() == Some(entry))
+        })
+    }
+
+    fn cancel_session_countdown(&mut self) {
+        self.session_countdown = None;
+        self.session_pending_entry = None;
+        self.session_menu.cancel_confirmation();
+    }
+
     fn tick_session_countdown(&mut self, now: Instant) -> bool {
         if self.locked {
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+            self.cancel_session_countdown();
             return false;
         }
         let Some((idx, deadline, _)) = self.session_countdown else {
             return false;
         };
+        let session = SessionParity::from_config(&self.settings.config);
+        if !matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "session")
+            || !self.session_countdown_matches(&session)
+        {
+            self.cancel_session_countdown();
+            self.mark_panel_dirty();
+            return false;
+        }
         if now >= deadline {
-            let session = SessionParity::from_config(&self.settings.config);
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
-            if let Some(entry) = session.entries.get(idx) {
-                let action = entry.action.clone();
-                let cmd = entry.command.clone();
-                self.execute_session_entry(&action, cmd.as_deref());
-            }
+            let entry = &session.entries[idx];
+            self.execute_session_entry(&entry.action, entry.command.as_deref());
             return true;
         }
         self.dirty = true;
@@ -4151,8 +4295,60 @@ impl ShellGuiState {
             })
     }
 
+    fn launcher_result(&self, id: &str) -> Option<&LauncherResult> {
+        let results = self.launcher.results();
+        results
+            .get(self.launcher.selected())
+            .filter(|item| item.id == id)
+            .or_else(|| results.iter().find(|item| item.id == id))
+    }
+
+    fn launcher_tracks_usage(&self, provider: &str) -> bool {
+        use kaze_launcher::launcher_provider::LauncherProvider;
+        let config = &self.settings.config.shell.launcher;
+        config.track_usage
+            && match provider {
+                "Applications" => kaze_launcher::app_provider::AppProvider::default().track_usage(),
+                "Panels" => kaze_launcher::panel_provider::PanelProvider::default().track_usage(),
+                "Wallpaper" => {
+                    kaze_launcher::wallpaper_provider::WallpaperProvider::default().track_usage()
+                }
+                "emoji" | "Emoji" => true,
+                _ => provider
+                    .strip_prefix("dmenu.")
+                    .and_then(|id| config.dmenu.entries.iter().find(|entry| entry.id == id))
+                    .is_some_and(|entry| LiveFeatures::dmenu_provider(entry).track_usage()),
+            }
+    }
+
+    fn queue_launcher_usage(&mut self, provider: &str, id: &str) {
+        if !id.is_empty() && self.launcher_tracks_usage(provider) {
+            self.pending_usage_record = Some((provider.to_owned(), id.to_owned()));
+        }
+    }
+
+    fn flush_launcher_usage(&mut self) {
+        if let Some((provider, id)) = self.pending_usage_record.take() {
+            if self.launcher_tracks_usage(&provider) {
+                if let Err(error) = self.launcher_usage.record(&provider, &id) {
+                    eprintln!("[kaze-shell] failed to save launcher usage: {error}");
+                }
+            }
+        }
+    }
+
+    fn copy_launcher_result(&mut self, provider: &str, id: &str, text: &str) {
+        self.launcher_copy = (!text.is_empty() && self.launcher_tracks_usage(provider))
+            .then(|| (provider.to_owned(), id.to_owned(), text.to_owned()));
+        self.enqueue_copy_text(text.to_owned());
+    }
+
     fn sync_launcher_from_config(&mut self) {
         let lcfg = &self.settings.config.shell.launcher;
+        if !lcfg.track_usage {
+            self.pending_usage_record = None;
+            self.launcher_copy = None;
+        }
         let mut next = launcher_panel_for(&self.desktop_entries, &self.icon_paths);
         next.columns = launcher_grid_columns(&self.settings.config);
         next.ignore_mouse = lcfg.ignore_mouse;
@@ -4302,7 +4498,7 @@ impl ShellGuiState {
             self.clipboard_cursor = 0;
             self.clipboard.selected = 0;
             self.clipboard_confirm_delete = None;
-            self.clipboard_confirm_clear = false;
+            self.clipboard_confirm_clear = None;
             self.clipboard_selected_classify = None;
         }
         if prev == Some(&PanelId::Overview) && curr != Some(PanelId::Overview) {
@@ -4394,9 +4590,7 @@ impl ShellGuiState {
             self.pending_region_geom_tx = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "session") {
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+            self.cancel_session_countdown();
             self.session_keyboard_selected = false;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "polkit")
@@ -4412,6 +4606,8 @@ impl ShellGuiState {
         if matches!(prev, Some(PanelId::Custom(name)) if name == "settings")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "settings")
         {
+            self.pending_settings_reset = None;
+            self.settings_menu_open = false;
             self.avatar_file_dialog = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "color-picker") {
@@ -4480,27 +4676,15 @@ impl ShellGuiState {
         }
         match focus_surface {
             Some(id) if id == "kaze-bar" || id.starts_with("kaze-bar:") => {
-                let out_key = id.strip_prefix("kaze-bar:").unwrap_or("__primary__");
-                let hover_pos = self.bar_hover_by_output.get(out_key).copied();
-                if let Some(pos) = hover_pos {
-                    let is_hit = self.tooltip_candidate.is_some()
-                        || self
-                            .bar_caches
-                            .get(out_key)
-                            .or_else(|| self.bar_caches.get("__primary__"))
-                            .is_some_and(|entry| {
-                                entry.hits.iter().any(|hit| {
-                                    pos.x >= hit.rect.x
-                                        && pos.x <= hit.rect.x + hit.rect.width
-                                        && pos.y >= hit.rect.y
-                                        && pos.y <= hit.rect.y + hit.rect.height
-                                })
-                            });
-                    if is_hit {
-                        CursorShape::Pointer
-                    } else {
-                        CursorShape::Default
-                    }
+                let (output, index) = self.bar_input_target(id);
+                let key = bar_cache_key(output.as_deref().unwrap_or("__primary__"), index);
+                if self.bar_hover_by_output.get(&key).is_some_and(|&pos| {
+                    self.bar_caches
+                        .get(&key)
+                        .and_then(|entry| entry.hit_at(pos))
+                        .is_some()
+                }) {
+                    CursorShape::Pointer
                 } else {
                     CursorShape::Default
                 }
@@ -4573,6 +4757,7 @@ impl ShellGuiState {
         &mut self,
         wallpaper: &kaze_config::config_overrides::WallpaperState,
     ) {
+        self.per_monitor_wallpapers = wallpaper.monitor_paths.clone().into_iter().collect();
         self.wallpaper_favorites = wallpaper
             .favorites
             .iter()
@@ -4588,6 +4773,12 @@ impl ShellGuiState {
     ) {
         if !config.shell.clipboard_enabled {
             self.clear_clipboard_mirror();
+        }
+        self.configure_session_runner(config.shell.session.power.clone());
+        if self.settings.config.shell.session != config.shell.session
+            || self.settings.config.lockscreen.enabled != config.lockscreen.enabled
+        {
+            self.cancel_session_countdown();
         }
         let bar_cfg = config.bars.first();
         let prev_wallpaper = self.wallpaper_path.clone();
@@ -5143,19 +5334,7 @@ impl ShellGuiState {
                 }
             };
             if !chosen.is_empty() {
-                self.wallpaper_path = Some(chosen.clone());
-                self.wallpaper_panel.set_active(&chosen);
-                self.pending_wallpaper_writes.push((None, chosen.clone()));
-                if self.settings.config.theme.source
-                    == kaze_config::config_types::PaletteSource::Wallpaper
-                {
-                    self.trigger_wallpaper_theme_extraction(&chosen);
-                }
-                self.pending_hooks.push((
-                    kaze_hooks::HookKind::WallpaperChanged,
-                    vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), chosen)],
-                ));
-                self.mark_wallpaper_dirty();
+                self.queue_wallpaper_selection(None, &chosen, false);
             }
         }
         let secs = self.settings.config.wallpaper.automation.interval_seconds;
@@ -5370,23 +5549,106 @@ impl ShellGuiState {
         }
     }
 
+    fn wallpaper_connectors(&self) -> Vec<String> {
+        let mut outputs: Vec<_> = self
+            .all_output_rects
+            .iter()
+            .map(|(name, _)| name)
+            .chain(self.output_sizes.keys())
+            .filter(|name| !name.is_empty() && name.as_str() != "__primary__")
+            .cloned()
+            .collect();
+        outputs.sort();
+        outputs.dedup();
+        outputs
+    }
+
+    fn wallpaper_target_path(&self) -> Option<&str> {
+        self.wallpaper_for_output(
+            (self.wallpaper_target_monitor != "ALL").then_some(&self.wallpaper_target_monitor),
+        )
+    }
+
     fn apply_selected_wallpaper(&mut self, path: &str) {
-        let target_monitor = self.wallpaper_target_monitor.clone();
-        let connector =
-            (target_monitor != "ALL" && !target_monitor.is_empty()).then_some(target_monitor);
-        if connector.is_none() {
+        let target = &self.wallpaper_target_monitor;
+        let connector = (!target.is_empty() && target != "ALL").then(|| target.clone());
+        self.queue_wallpaper_selection(connector, path, false);
+    }
+
+    fn queue_wallpaper_selection(
+        &mut self,
+        connector: Option<String>,
+        path: &str,
+        track_usage: bool,
+    ) {
+        if let Some(output) = connector.as_ref() {
+            self.per_monitor_wallpapers
+                .insert(output.clone(), path.to_owned());
+        } else {
             self.wallpaper_path = Some(path.to_owned());
-            self.wallpaper_panel.set_active(path);
+            for output in self.wallpaper_connectors() {
+                self.per_monitor_wallpapers.insert(output, path.to_owned());
+            }
         }
-        self.pending_wallpaper_writes
-            .push((connector, path.to_owned()));
+        self.wallpaper_panel.set_active(path);
+        self.mark_wallpaper_dirty();
+        self.pending_wallpaper_selections.push(WallpaperSelection {
+            connector,
+            path: path.to_owned(),
+            track_usage,
+        });
+        self.mark_panel_dirty();
+    }
+
+    fn commit_wallpaper_selection(
+        &mut self,
+        service: &mut ConfigService,
+        selection: WallpaperSelection,
+    ) {
+        let WallpaperSelection {
+            connector,
+            path,
+            track_usage,
+        } = selection;
+        let preset = service.wallpaper().wallpaper_favorite(&path).cloned();
+        let result = service.apply_wallpaper_selection(
+            connector.as_deref(),
+            &path,
+            preset.as_ref(),
+            &self.wallpaper_connectors(),
+        );
+        let wallpaper = service.wallpaper();
+        self.sync_wallpaper_favorites(wallpaper);
+        self.wallpaper_path =
+            (!wallpaper.default_path.is_empty()).then(|| wallpaper.default_path.clone());
+        let active = self.wallpaper_target_path().unwrap_or_default().to_owned();
+        self.wallpaper_panel.set_active(&active);
+        self.mark_wallpaper_dirty();
+        self.mark_panel_dirty();
+        if let Err(err) = result {
+            self.push_transient_notification(
+                9951,
+                "Wallpaper".into(),
+                "Could not save wallpaper".into(),
+                err.to_string(),
+                Duration::from_secs(5),
+            );
+            return;
+        }
+        self.settings_overridden_paths = service.overridden_paths();
+        if self.settings.config.theme != service.config().theme {
+            self.apply_config(service.config().clone(), self.wallpaper_path.clone());
+        }
         if self.settings.config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper
         {
-            self.trigger_wallpaper_theme_extraction(path);
+            self.trigger_wallpaper_theme_extraction(&path);
+        }
+        if track_usage {
+            self.queue_launcher_usage("Wallpaper", &format!("wallpaper:{path}"));
         }
         self.pending_hooks.push((
             kaze_hooks::HookKind::WallpaperChanged,
-            vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path.to_owned())],
+            vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path)],
         ));
     }
 
@@ -5786,7 +6048,7 @@ mod p0_lockscreen_hardening_tests {
         state.lockscreen_widgets_editing = true;
         state.dmenu_active = false;
         state.dmenu_finished = Some(Some("picked-item".to_owned()));
-        state.pending_dmenu_activate = Some(("dmenu.test".to_owned(), "item-1".to_owned()));
+        state.pending_dmenu_activate = Some(("dmenu.test".to_owned(), "item-1".to_owned(), false));
         state.active_dmenu_source_command = Some("kaze-keys --menu".to_owned());
         state.pending_blocking_session =
             Some((kaze_hooks::HookKind::ShuttingDown, SessionAction::Shutdown));
@@ -5846,10 +6108,15 @@ mod p0_lockscreen_hardening_tests {
         state.wallpaper_monitor_menu_open = true;
         state.wallpaper_palette_menu_open = true;
         state.wallpaper_color_picker_open = true;
-        state.clipboard_confirm_delete = Some(0);
-        state.clipboard_confirm_clear = true;
+        state.push_clipboard_text_entry("entry".to_owned());
+        state.request_clipboard_delete(0, false);
+        assert!(state.clipboard_confirm_delete.is_some());
+        state.clipboard_confirm_clear = Some(state.clipboard_generation);
         state.session_countdown = Some((0, now + Duration::from_secs(5), 5.0));
-        state.session_pending_entry = Some(0);
+        state.session_pending_entry = SessionParity::from_config(&state.settings.config)
+            .entries
+            .first()
+            .cloned();
         state.pending_lock_password = Some(ScrubbedSecret::new("stale-secret".to_owned()));
 
         assert!(state.begin_lock(false));
@@ -5911,7 +6178,7 @@ mod p0_lockscreen_hardening_tests {
         assert!(!state.wallpaper_palette_menu_open);
         assert!(!state.wallpaper_color_picker_open);
         assert!(state.clipboard_confirm_delete.is_none());
-        assert!(!state.clipboard_confirm_clear);
+        assert!(state.clipboard_confirm_clear.is_none());
         assert!(state.session_countdown.is_none());
         assert!(state.session_pending_entry.is_none());
         assert!(state.pending_lock_password.is_none());
@@ -5979,7 +6246,7 @@ mod p0_lockscreen_hardening_tests {
     #[test]
     fn hot_corners_and_session_countdown_noop_while_locked() {
         let mut state = ShellGuiState::new();
-        state.session_runner = spy_session_runner;
+        state.set_session_runner(spy_session_runner);
         state.settings.config.hot_corners.enabled = true;
         state.settings.config.hot_corners.top_left.action = "launcher".to_owned();
         state.settings.config.hot_corners.top_right.action = "command".to_owned();
@@ -6012,7 +6279,10 @@ mod p0_lockscreen_hardening_tests {
 
         let calls_before = SESSION_RUNNER_CALLS.load(Ordering::SeqCst);
         state.session_countdown = Some((0, now - Duration::from_secs(1), 5.0));
-        state.session_pending_entry = Some(0);
+        state.session_pending_entry = SessionParity::from_config(&state.settings.config)
+            .entries
+            .first()
+            .cloned();
         assert!(!state.tick_session_countdown(now));
         assert!(state.session_countdown.is_none());
         assert!(state.session_pending_entry.is_none());

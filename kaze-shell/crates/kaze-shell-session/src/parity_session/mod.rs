@@ -20,9 +20,10 @@ pub use self::settings::{
     setting_action_id, setting_action_title, setting_choice_keys, setting_is_text, setting_path,
     setting_resolved_path, setting_slider_bounds, setting_slider_value_for_x,
     setting_stepper_bounds, settings_content_extent, settings_sidebar_extent, settings_tab_paths,
-    settings_tab_rail_y, settings_window_size, widget_inspector_fields, SettingsParity,
-    SettingsParityExtras, SettingsScrollbarDrag, SettingsSubview, APPEARANCE_GROUP_COUNT,
-    SETTINGS_BAR_TAB, SETTINGS_HOOKS_TAB, SETTINGS_PLUGINS_TAB, SETTINGS_RAIL_WIDTH, SETTINGS_TABS,
+    settings_tab_rail_y, settings_window_size, widget_inspector_fields, PendingSettingsReset,
+    SettingsParity, SettingsParityExtras, SettingsScrollbarDrag, SettingsSubview,
+    APPEARANCE_GROUP_COUNT, SETTINGS_BAR_TAB, SETTINGS_HOOKS_TAB, SETTINGS_PLUGINS_TAB,
+    SETTINGS_RAIL_WIDTH, SETTINGS_TABS,
 };
 
 use kaze_config::Config;

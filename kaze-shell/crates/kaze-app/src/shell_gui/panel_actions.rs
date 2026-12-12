@@ -387,6 +387,18 @@ impl ShellGuiState {
             .map(|hit| hit.id.clone());
         let changed = self.panel_hover != hovered;
         self.panel_hover = hovered;
+        if changed
+            && matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "session")
+        {
+            if let Some(index) = self
+                .panel_hover
+                .as_deref()
+                .and_then(|id| hit_index(id, "action:"))
+            {
+                let session = SessionParity::from_config(&self.settings.config);
+                self.select_session_entry(&session, index, false);
+            }
+        }
         if changed {
             self.mark_panel_dirty();
         }
@@ -1608,8 +1620,8 @@ impl ShellGuiState {
             }
             if let Some(action_id) = id.strip_prefix("ctx:action:") {
                 if !action_id.is_empty() {
-                    if let Some(res_id) = self.launcher.results().get(ctx_idx).map(|r| r.id.clone())
-                    {
+                    if let Some(result) = self.launcher.results().get(ctx_idx) {
+                        let res_id = result.id.clone();
                         if let Some(entry) = self
                             .desktop_entries
                             .iter()
@@ -1617,7 +1629,11 @@ impl ShellGuiState {
                             .cloned()
                         {
                             if entry.actions.iter().any(|a| a.id == action_id) {
-                                let _ = spawn_desktop_entry(&entry, action_id);
+                                if spawn_desktop_entry(&entry, action_id).is_ok()
+                                    && result.provider_id == "Applications"
+                                {
+                                    self.queue_launcher_usage("Applications", &res_id);
+                                }
                                 self.launcher_context_menu_index = None;
                                 self.close_active_panel_with_cleanup();
                                 return None;
@@ -1933,7 +1949,7 @@ impl ShellGuiState {
                     if let Some(&target) = self.clipboard_indices().get(pos) {
                         self.clipboard.selected = target;
                         self.dirty = true;
-                        return Some(ClipboardAction::Select(target));
+                        return Some(ClipboardAction::Activate(target));
                     }
                     return None;
                 }
@@ -1950,6 +1966,17 @@ impl ShellGuiState {
                 }
                 if !modifiers.control {
                     return None;
+                }
+                if matches!(key.as_str(), "c" | "C")
+                    && self.clipboard_editor.search_input.selection().is_none()
+                {
+                    let indices = self.clipboard_indices();
+                    return indices
+                        .iter()
+                        .find(|&&i| i == self.clipboard.selected)
+                        .or(indices.first())
+                        .copied()
+                        .map(ClipboardAction::CopyOnly);
                 }
                 let mods = TextModifiers {
                     shift: modifiers.shift,
@@ -2170,6 +2197,7 @@ impl ShellGuiState {
                             position.saturating_sub(1)
                         };
                         self.clipboard.selected = *indices.get(position)?;
+                        self.clipboard_confirm_delete = None;
                         self.clipboard_scroll = position.saturating_sub(5) as f32 * 52.0;
                         self.clipboard_preview_scroll = 0.0;
                     }
@@ -2186,11 +2214,16 @@ impl ShellGuiState {
                         self.mark_panel_dirty();
                     }
                     "Enter" | "Return" | "KP_Enter" => {
-                        return indices.get(position).copied().map(ClipboardAction::Select)
+                        return indices
+                            .get(position)
+                            .copied()
+                            .map(ClipboardAction::Activate)
                     }
                     "Escape" => {
-                        if self.clipboard_confirm_clear || self.clipboard_confirm_delete.is_some() {
-                            self.clipboard_confirm_clear = false;
+                        if self.clipboard_confirm_clear.is_some()
+                            || self.clipboard_confirm_delete.is_some()
+                        {
+                            self.clipboard_confirm_clear = None;
                             self.clipboard_confirm_delete = None;
                             self.dirty = true;
                             self.mark_panel_dirty();
@@ -2237,27 +2270,7 @@ impl ShellGuiState {
                                 self.mark_panel_dirty();
                             }
                         } else if let Some(&target) = indices.get(position) {
-                            if target < self.clipboard.entries.len() {
-                                if self.clipboard.entries.get(target).is_some_and(|e| e.pinned) {
-                                    self.clipboard_confirm_delete = Some(target);
-                                    self.clipboard_confirm_clear = false;
-                                    self.dirty = true;
-                                    self.mark_panel_dirty();
-                                    return None;
-                                }
-                                self.clipboard.entries.remove(target);
-                                if target < self.clipboard_meta.len() {
-                                    self.clipboard_meta.remove(target);
-                                }
-                                self.clipboard_confirm_delete = None;
-                                self.pending_clipboard_ops
-                                    .push(PendingClipboardOp::Delete(target));
-                                self.clipboard.selected = self
-                                    .clipboard
-                                    .selected
-                                    .min(self.clipboard.entries.len().saturating_sub(1));
-                                return Some(ClipboardAction::Delete(target));
-                            }
+                            return self.request_clipboard_delete(target, false);
                         }
                     }
                     _ => {}
@@ -2284,7 +2297,43 @@ impl ShellGuiState {
         }
     }
 
-    fn toggle_pin_clipboard_entry(&mut self, target: usize) -> Option<ClipboardAction> {
+    pub(super) fn request_clipboard_delete(
+        &mut self,
+        index: usize,
+        confirm_only: bool,
+    ) -> Option<ClipboardAction> {
+        let confirmed = self.pending_delete_matches(index);
+        let previous = self.clipboard_confirm_delete.take();
+        self.clipboard_confirm_clear = None;
+        self.mark_panel_dirty();
+        if !confirmed && (confirm_only || previous.is_some_and(|pending| pending.index == index)) {
+            return None;
+        }
+        let entry = self.clipboard.entries.get(index)?;
+        if !confirmed
+            && (entry.pinned || self.settings.config.shell.clipboard_confirm_clear_history)
+        {
+            self.clipboard.selected = index;
+            self.clipboard_confirm_delete = Some(PendingClipboardDelete {
+                generation: self.clipboard_generation,
+                index,
+                entry: entry.clone(),
+                meta: self.clipboard_meta.get(index).cloned(),
+            });
+            return None;
+        }
+        self.clipboard.entries.remove(index);
+        if index < self.clipboard_meta.len() {
+            self.clipboard_meta.remove(index);
+        }
+        self.clipboard.selected = index.min(self.clipboard.entries.len().saturating_sub(1));
+        self.clipboard_history_changed();
+        self.pending_clipboard_ops
+            .push(PendingClipboardOp::Delete(index));
+        Some(ClipboardAction::Delete(index))
+    }
+
+    pub(super) fn toggle_pin_clipboard_entry(&mut self, target: usize) -> Option<ClipboardAction> {
         if let Some(entry) = self.clipboard.entries.get_mut(target) {
             entry.pinned = !entry.pinned;
             let new_pinned = entry.pinned;
@@ -2304,7 +2353,7 @@ impl ShellGuiState {
                 }
                 self.clipboard.selected = insert_at;
             }
-            self.clipboard_confirm_delete = None;
+            self.clipboard_history_changed();
             self.pending_clipboard_ops
                 .push(PendingClipboardOp::TogglePin(target));
             self.dirty = true;
@@ -2387,38 +2436,42 @@ impl ShellGuiState {
             return None;
         }
         if id == "clear-cancel" {
-            self.clipboard_confirm_clear = false;
+            self.clipboard_confirm_clear = None;
             self.dirty = true;
             return None;
         }
-        if id == "clear-keep-pinned" {
-            self.clipboard_confirm_clear = false;
+        if id == "clear" && self.settings.config.shell.clipboard_confirm_clear_history {
+            self.clipboard_confirm_clear = Some(self.clipboard_generation);
             self.clipboard_confirm_delete = None;
-            self.pending_clipboard_ops
-                .push(PendingClipboardOp::ClearUnpinned);
-            let kept_meta: Vec<ClipboardItemMeta> = self
-                .clipboard
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.pinned)
-                .map(|(idx, _)| self.clipboard_meta.get(idx).cloned().unwrap_or_default())
-                .collect();
-            let action = self.clipboard.clear();
-            self.clipboard_meta = kept_meta;
-            self.dirty = true;
-            return Some(action);
+            self.mark_panel_dirty();
+            return None;
         }
-        if id == "clear-confirm" {
-            self.clipboard_confirm_clear = false;
-            self.clipboard_confirm_delete = None;
-            self.pending_clipboard_ops
-                .push(PendingClipboardOp::ClearAll);
-            self.clipboard.entries.clear();
-            self.clipboard_meta.clear();
-            self.clipboard.selected = 0;
-            self.dirty = true;
-            return Some(ClipboardAction::Clear);
+        if matches!(id, "clear" | "clear-keep-pinned" | "clear-confirm") {
+            if id != "clear"
+                && self.clipboard_confirm_clear.take() != Some(self.clipboard_generation)
+            {
+                self.mark_panel_dirty();
+                return None;
+            }
+            let keep_pinned = id != "clear-confirm";
+            let op = if keep_pinned {
+                self.clipboard_meta = self
+                    .clipboard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.pinned)
+                    .map(|(idx, _)| self.clipboard_meta.get(idx).cloned().unwrap_or_default())
+                    .collect();
+                PendingClipboardOp::ClearUnpinned
+            } else {
+                self.clipboard_meta.clear();
+                PendingClipboardOp::ClearAll
+            };
+            self.pending_clipboard_ops.push(op);
+            let action = self.clipboard.clear_with_policy(keep_pinned);
+            self.clipboard_history_changed();
+            return Some(action);
         }
         if id == "delete-cancel" {
             self.clipboard_confirm_delete = None;
@@ -2426,84 +2479,32 @@ impl ShellGuiState {
             return None;
         }
         if id.starts_with("delete-confirm:") {
-            let target = resolve_index(hit_index(id, "delete-confirm:"), self);
-            self.clipboard_confirm_delete = None;
-            if let Some(target) = target.filter(|&t| t < self.clipboard.entries.len()) {
-                self.clipboard.entries.remove(target);
-                if target < self.clipboard_meta.len() {
-                    self.clipboard_meta.remove(target);
-                }
-                self.pending_clipboard_ops
-                    .push(PendingClipboardOp::Delete(target));
-                self.clipboard.selected = self
-                    .clipboard
-                    .selected
-                    .min(self.clipboard.entries.len().saturating_sub(1));
-                self.dirty = true;
-                return Some(ClipboardAction::Delete(target));
-            }
-            return None;
+            let Some(target) = hit_index(id, "delete-confirm:")
+                .and_then(|pos| self.clipboard_indices().get(pos).copied())
+            else {
+                self.clipboard_confirm_delete = None;
+                self.mark_panel_dirty();
+                return None;
+            };
+            return self.request_clipboard_delete(target, true);
         }
         if id == "copy" || id.starts_with("copy:") {
             let target = resolve_index(hit_index(id, "copy:"), self)?;
-            return Some(ClipboardAction::Select(target));
+            return Some(ClipboardAction::CopyOnly(target));
         }
         if id == "delete" || id.starts_with("delete:") {
-            let target = resolve_index(hit_index(id, "delete:"), self)?;
-            if target < self.clipboard.entries.len() {
-                let is_pinned = self.clipboard.entries.get(target).is_some_and(|e| e.pinned);
-                if id == "delete" || is_pinned {
-                    self.clipboard_confirm_delete = Some(target);
-                    self.clipboard_confirm_clear = false;
-                    self.dirty = true;
-                    self.mark_panel_dirty();
-                    return None;
-                }
-                self.clipboard.entries.remove(target);
-                if target < self.clipboard_meta.len() {
-                    self.clipboard_meta.remove(target);
-                }
-                self.clipboard_confirm_delete = None;
-                self.pending_clipboard_ops
-                    .push(PendingClipboardOp::Delete(target));
-                self.clipboard.selected = self
-                    .clipboard
-                    .selected
-                    .min(self.clipboard.entries.len().saturating_sub(1));
-                return Some(ClipboardAction::Delete(target));
-            }
-            return None;
+            let target = if id == "delete" {
+                self.clipboard.selected
+            } else {
+                *self.clipboard_indices().get(hit_index(id, "delete:")?)?
+            };
+            return self.request_clipboard_delete(target, false);
         }
         if id == "pin" || id.starts_with("pin:") {
             let target = resolve_index(hit_index(id, "pin:"), self)?;
             return self.toggle_pin_clipboard_entry(target);
         }
         match id {
-            "clear" => {
-                if self.settings.config.shell.clipboard_confirm_clear_history {
-                    self.clipboard_confirm_clear = true;
-                    self.clipboard_confirm_delete = None;
-                    self.dirty = true;
-                    None
-                } else {
-                    self.clipboard_confirm_clear = false;
-                    self.clipboard_confirm_delete = None;
-                    self.pending_clipboard_ops
-                        .push(PendingClipboardOp::ClearUnpinned);
-                    let kept_meta: Vec<ClipboardItemMeta> = self
-                        .clipboard
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, entry)| entry.pinned)
-                        .map(|(idx, _)| self.clipboard_meta.get(idx).cloned().unwrap_or_default())
-                        .collect();
-                    let action = self.clipboard.clear();
-                    self.clipboard_meta = kept_meta;
-                    self.dirty = true;
-                    Some(action)
-                }
-            }
             "search:clear" | "search/clear" | "filter:clear" | "filter/clear" => {
                 self.clipboard_query.clear();
                 self.clipboard_preedit.clear();
@@ -2511,7 +2512,7 @@ impl ShellGuiState {
                 self.clipboard_cursor = 0;
                 self.clipboard_scroll = 0.0;
                 self.clipboard_confirm_delete = None;
-                self.clipboard_confirm_clear = false;
+                self.clipboard_confirm_clear = None;
                 self.dirty = true;
                 None
             }
@@ -2520,12 +2521,12 @@ impl ShellGuiState {
                     .clipboard_indices()
                     .get(hit_index(id, "entry:").or_else(|| hit_index(id, "clip:"))?)?;
                 if target == self.clipboard.selected {
-                    return Some(ClipboardAction::Select(target));
+                    return Some(ClipboardAction::Activate(target));
                 }
                 self.clipboard.selected = target;
                 self.clipboard_preview_scroll = 0.0;
                 self.clipboard_confirm_delete = None;
-                self.clipboard_confirm_clear = false;
+                self.clipboard_confirm_clear = None;
                 self.dirty = true;
                 None
             }
@@ -2684,7 +2685,7 @@ impl ShellGuiState {
                 None
             }
             "favorite-current" => {
-                if let Some(path) = self.wallpaper_path.clone() {
+                if let Some(path) = self.wallpaper_target_path().map(str::to_owned) {
                     let added = if self.wallpaper_favorites.remove(&path) {
                         self.wallpaper_shuffle_state.favorites.remove(&path);
                         false
@@ -2729,7 +2730,10 @@ impl ShellGuiState {
             _ => {
                 if let Some(mon) = id.strip_prefix("monitor-select:") {
                     self.wallpaper_target_monitor = mon.to_owned();
+                    let current = self.wallpaper_target_path().unwrap_or_default().to_owned();
+                    self.wallpaper_panel.set_active(&current);
                     self.wallpaper_monitor_menu_open = false;
+                    self.mark_panel_dirty();
                     self.dirty = true;
                     return None;
                 }
@@ -2810,26 +2814,37 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn select_session_entry(
+        &mut self,
+        session: &SessionParity,
+        index: usize,
+        keyboard: bool,
+    ) {
+        if self.session_selected_idx != index || !self.session_countdown_matches(session) {
+            self.cancel_session_countdown();
+        }
+        if index < session.entries.len() {
+            self.session_selected_idx = index;
+            self.session_keyboard_selected = keyboard;
+        }
+        self.mark_panel_dirty();
+    }
+
     pub(super) fn activate_session_entry_at(&mut self, index: usize) -> bool {
         if self.locked {
             return false;
         }
         let session = SessionParity::from_config(&self.settings.config);
+        self.select_session_entry(&session, index, true);
         let Some(entry) = session.entries.get(index) else {
             return false;
         };
         let action_name = entry.action.clone();
         let command = entry.command.clone();
         let countdown_secs = entry.countdown_seconds;
-        self.session_selected_idx = index;
-        if let Some((armed_idx, _, _)) = self.session_countdown {
-            if armed_idx == index {
-                self.execute_session_entry(&action_name, command.as_deref());
-                return true;
-            }
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+        if self.session_countdown_matches(&session) {
+            self.execute_session_entry(&action_name, command.as_deref());
+            return true;
         }
         let valid_countdown = countdown_secs.is_finite() && countdown_secs > 0.0;
         let needs_confirm = valid_countdown
@@ -2841,7 +2856,7 @@ impl ShellGuiState {
             } else {
                 5.0
             };
-            self.session_pending_entry = Some(index);
+            self.session_pending_entry = Some(entry.clone());
             self.session_countdown = Some((
                 index,
                 Instant::now() + Duration::from_secs_f64(duration),
@@ -2862,9 +2877,7 @@ impl ShellGuiState {
             return false;
         }
         if id == "confirm-cancel" {
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+            self.cancel_session_countdown();
             self.dirty = true;
             return true;
         }
@@ -2927,6 +2940,7 @@ impl ShellGuiState {
     }
 
     fn select_settings_page(&mut self, index: usize) {
+        self.pending_settings_reset = None;
         let clamped = index.min(parity_session::SETTINGS_TABS.len().saturating_sub(1));
         if let Some(tab) = SettingsTab::ALL
             .into_iter()
@@ -2941,6 +2955,33 @@ impl ShellGuiState {
         self.settings_text_input = None;
         self.settings_menu_open = false;
         self.settings_scroll = 0.0;
+    }
+
+    fn request_settings_reset(&mut self, scope: PendingSettingsReset) {
+        self.mark_panel_dirty();
+        if self.pending_settings_reset.take() != Some(scope) {
+            self.pending_settings_reset = Some(scope);
+            self.settings_menu_open = scope == PendingSettingsReset::All;
+            return;
+        }
+        self.settings_menu_open = false;
+        self.settings_text_input = None;
+        let paths = match scope {
+            PendingSettingsReset::Page(page) => {
+                parity_session::settings_tab_paths(page, &self.settings.config)
+            }
+            PendingSettingsReset::All => {
+                let mut roots: Vec<_> = self
+                    .settings_overridden_paths
+                    .iter()
+                    .filter_map(|path| path.split('.').next().map(str::to_owned))
+                    .collect();
+                roots.sort();
+                roots.dedup();
+                roots
+            }
+        };
+        self.pending_settings_clears.extend(paths);
     }
 
     pub(super) fn parity_settings_input(
@@ -3099,14 +3140,17 @@ impl ShellGuiState {
                         f.starts_with("setting:") || f.starts_with("widget-setting:")
                     });
                     if focused_match {
-                        if let Some(changed) = drive_text_input(ti, event, now_ms) {
-                            if changed {
-                                let next_val = ti.value().to_owned();
-                                let target_path = path.clone();
+                        if let Some(result) = drive_text_input(ti, event, now_ms) {
+                            let update = result
+                                .changed
+                                .then(|| (path.clone(), ti.value().to_owned()));
+                            self.dispatch_text_edit(result);
+                            if let Some((target_path, next_val)) = update {
                                 self.settings
                                     .set(&target_path, serde_json::Value::String(next_val));
                                 self.persist_settings_patches();
                             }
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }
@@ -3126,8 +3170,9 @@ impl ShellGuiState {
                             ti.focus(true, now_ms);
                             let end = ti.value().len();
                             ti.set_selection(end, end);
-                            let changed = drive_text_input(&mut ti, event, now_ms).unwrap_or(false);
-                            if changed {
+                            let result =
+                                drive_text_input(&mut ti, event, now_ms).unwrap_or_default();
+                            if self.dispatch_text_edit(result) {
                                 self.settings
                                     .set(&path, serde_json::Value::String(ti.value().to_owned()));
                                 self.persist_settings_patches();
@@ -3155,10 +3200,10 @@ impl ShellGuiState {
                         self.settings_search_input
                             .set_selection(search_end, search_end);
                     }
-                    if let Some(changed) =
+                    if let Some(result) =
                         drive_text_input(&mut self.settings_search_input, event, now_ms)
                     {
-                        if changed {
+                        if self.dispatch_text_edit(result) {
                             self.settings_preedit.clear();
                             self.settings.set_query(self.settings_search_input.value());
                             self.settings_scroll = 0.0;
@@ -3194,6 +3239,17 @@ impl ShellGuiState {
         }
         let id = hit.id.as_str();
         let now_ms = self.motion_elapsed_ms();
+        if id == "menu:reset-defaults" {
+            self.request_settings_reset(PendingSettingsReset::All);
+            return true;
+        }
+        if id == "reset-page" {
+            self.request_settings_reset(PendingSettingsReset::Page(
+                self.active_settings_page_index(),
+            ));
+            return true;
+        }
+        self.pending_settings_reset = None;
         if id == "header-drag" {
             self.pending_toplevel_move = true;
             return true;
@@ -3291,22 +3347,6 @@ impl ShellGuiState {
                 ),
             });
             self.pending_config_reload = true;
-            return true;
-        }
-        if id == "menu:reset-defaults" {
-            self.settings_menu_open = false;
-            let paths = self.settings_overridden_paths.clone();
-            self.pending_settings_clears.extend(paths);
-            return true;
-        }
-        if id == "reset-page" {
-            let active_tab = self.settings.active_tab();
-            let tab_idx = self
-                .settings_page
-                .filter(|(tab, _)| *tab == active_tab)
-                .map_or_else(|| settings_page(active_tab), |(_, index)| index);
-            let paths = parity_session::settings_tab_paths(tab_idx, &self.settings.config);
-            self.pending_settings_clears.extend(paths);
             return true;
         }
         if id == "settings-scrollbar" || id == "content-scroll" {
@@ -3860,11 +3900,12 @@ mod cycle5c_tests {
                     image_bytes: Some(Arc::from([1u8, 2, 3, 4])),
                 },
             ];
-            state.clipboard_confirm_delete = Some(1);
+            state.request_clipboard_delete(1, false);
             state
         };
 
         let mut s1 = mk_state();
+        s1.parity_clipboard_action("clear");
         assert!(s1.parity_clipboard_action("clear-keep-pinned").is_some());
         assert_eq!(s1.clipboard.entries.len(), 1);
         assert_eq!(s1.clipboard.entries[0].text, "pinned-img");
@@ -3887,12 +3928,14 @@ mod cycle5c_tests {
         assert!(s3.clipboard_confirm_delete.is_none());
 
         let mut s4 = mk_state();
+        s4.parity_clipboard_action("clear");
         assert!(s4.parity_clipboard_action("clear-confirm").is_some());
         assert!(s4.clipboard.entries.is_empty());
         assert!(s4.clipboard_meta.is_empty());
         assert!(s4.clipboard_confirm_delete.is_none());
 
         let mut s5 = mk_state();
+        assert!(s5.parity_clipboard_action("delete:0").is_none());
         assert!(s5.parity_clipboard_action("delete:0").is_some());
         assert_eq!(s5.clipboard.entries.len(), 1);
         assert!(s5.clipboard_confirm_delete.is_none());
@@ -4015,7 +4058,7 @@ mod cycle5c_tests {
     #[test]
     fn activate_session_entry_handles_infinite_nan_and_huge_countdowns() {
         let mut state = ShellGuiState::new();
-        state.session_runner = |_| Ok(());
+        state.set_session_runner(|_| Ok(()));
         state.session_menu.require_confirmation = true;
 
         for (raw, expected) in [(f64::INFINITY, 5.0), (f64::NAN, 5.0), (1e20, 300.0)] {
@@ -4274,7 +4317,7 @@ mod cycle5c_tests {
         assert!(state.parity_wallpaper_action("monitor").is_none());
         assert!(!state.wallpaper_monitor_menu_open);
 
-        state.session_runner = |_| Ok(());
+        state.set_session_runner(|_| Ok(()));
         assert!(!state.activate_session_entry_at(0));
         assert!(!state.parity_session_action("action:0"));
         assert!(state.session_countdown.is_none());

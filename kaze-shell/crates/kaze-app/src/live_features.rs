@@ -38,7 +38,6 @@ use kaze_launcher::{
     panel_provider::PanelProvider,
     plugin_launcher_provider::PluginLauncherProvider,
     session_provider::{SessionAction as LauncherSessionAction, SessionEntry, SessionProvider},
-    usage_tracker::UsageTracker,
     wallpaper_provider::WallpaperProvider,
     window_provider::{Window, WindowProvider},
 };
@@ -1195,7 +1194,6 @@ pub struct LiveFeatures {
     dmenu_fd: Option<RawFd>,
     pending_dmenu: Option<u64>,
     active_dmenu_provider: Option<DmenuStdinProvider>,
-    usage: UsageTracker,
     calendar_events: Vec<kaze_calendar::CalendarEvent>,
     calendar_service: Option<CalendarService>,
     calendar_cache_path: Option<PathBuf>,
@@ -1478,7 +1476,7 @@ pub fn spawn_detached_shell_command(cmd: &str) -> std::io::Result<()> {
 
 impl LiveFeatures {
     pub fn new_headless() -> Self {
-        let usage_dir = std::env::var_os("XDG_STATE_HOME")
+        let state_dir = std::env::var_os("XDG_STATE_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
@@ -1488,7 +1486,6 @@ impl LiveFeatures {
             })
             .map(|p| p.join("kaze-shell"))
             .unwrap_or_default();
-        let state_dir = usage_dir;
         let weather_cache =
             (!state_dir.as_os_str().is_empty()).then(|| state_dir.join("weather-cache.json"));
         let loc_cache =
@@ -1518,7 +1515,6 @@ impl LiveFeatures {
             dmenu_fd: None,
             pending_dmenu: None,
             active_dmenu_provider: None,
-            usage: UsageTracker::load(state_dir.clone()),
             calendar_events: Vec::new(),
             calendar_service: None,
             calendar_cache_path,
@@ -1695,12 +1691,18 @@ impl LiveFeatures {
         }
     }
 
-    pub fn record_usage(&mut self, provider: &str, id: &str) {
-        let _ = self.usage.record(provider, id);
-    }
-
-    pub fn usage_count(&self, provider: &str, id: &str) -> u32 {
-        self.usage.count(provider, id)
+    pub(crate) fn dmenu_provider(
+        entry: &kaze_config::config_types::DmenuEntryConfig,
+    ) -> DmenuProvider {
+        let mut provider = DmenuProvider::new(
+            &entry.id,
+            entry.prefix.clone().unwrap_or_default(),
+            entry.command.clone(),
+        );
+        provider.execute = entry.exec.clone();
+        provider.freeform = entry.freeform;
+        provider.global_search = entry.global;
+        provider
     }
 
     pub fn reload_launcher_providers(&mut self, config: &PublicConfig) {
@@ -1712,12 +1714,7 @@ impl LiveFeatures {
             .entries
             .iter()
             .map(|entry| {
-                let prefix = entry.prefix.clone().unwrap_or_default();
-                let mut provider =
-                    DmenuProvider::new(&entry.id, prefix.clone(), entry.command.clone());
-                provider.execute = entry.exec.clone();
-                provider.freeform = entry.freeform;
-                provider.global_search = entry.global;
+                let provider = Self::dmenu_provider(entry);
                 let label = entry
                     .label
                     .clone()
@@ -1758,8 +1755,7 @@ impl LiveFeatures {
         };
         if let Some(template) = &provider.execute {
             let cmd = template.replace("{selection}", id).replace("{}", id);
-            let _ = spawn_detached_shell_command(&cmd);
-            return true;
+            return !cmd.trim().is_empty() && spawn_detached_shell_command(&cmd).is_ok();
         }
         false
     }

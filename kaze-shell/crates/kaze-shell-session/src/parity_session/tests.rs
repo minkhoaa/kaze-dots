@@ -73,7 +73,10 @@ fn session_default_matches_surface_geometry_and_shortcuts() {
     for (i, hit) in hits.iter().enumerate() {
         assert_eq!(hit.id, format!("action:{i}"));
         assert_eq!(hit.rect, rect(28.0 + 164.0 * i as f32, 28.0, 152.0, 112.0));
-        assert_eq!(model.entries[i].shortcut, Some((i + 1).to_string()));
+        assert_eq!(
+            model.entries[i].shortcut.as_ref().map(ToString::to_string),
+            Some((i + 1).to_string())
+        );
     }
     paint(&scene, Some("session.png"));
 }

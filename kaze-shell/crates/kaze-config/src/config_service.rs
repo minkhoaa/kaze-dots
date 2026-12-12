@@ -789,6 +789,7 @@ impl ConfigService {
         }
         let mut out = Vec::new();
         collect("", &self.overrides, &mut out);
+        out.retain(|path| path != CONFIG_VERSION_KEY);
         out.sort();
         out
     }
@@ -799,7 +800,11 @@ impl ConfigService {
     }
 
     pub fn clear_override(&mut self, path: &[&str]) -> Result<bool, ConfigProblem> {
-        let candidate = self.override_context().clear_override(path);
+        self.clear_overrides(&[path])
+    }
+
+    pub fn clear_overrides(&mut self, paths: &[&[&str]]) -> Result<bool, ConfigProblem> {
+        let candidate = self.override_context().clear_overrides(paths);
         self.commit_override_candidate(candidate)
     }
 
@@ -1560,6 +1565,40 @@ mod tests {
             ConfigService::with_watch(paths, watch).expect("serializable config defaults");
         assert!(service.problem().is_none(), "{:?}", service.problem());
         (temp, service, source)
+    }
+
+    #[test]
+    fn batch_clear_commits_once_and_failed_write_keeps_snapshot() {
+        let (_temp, mut service, _) = fixture(false);
+        let paths: &[&[&str]] = &[&["dock", "enabled"], &["shell", "launcher", "track_usage"]];
+        service
+            .mutate_overrides(
+                &[
+                    (paths[0], Value::Boolean(false)),
+                    (paths[1], Value::Boolean(false)),
+                ],
+                &[],
+            )
+            .expect("set overrides");
+        assert_eq!(service.overridden_paths().len(), 2);
+        let before = service.config_table();
+        let settings = service.paths.settings_path.clone();
+        let saved = fs::read(&settings).expect("saved settings");
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reloads.clone();
+        service.add_reload_callback("batch", move |_| count.set(count.get() + 1));
+        service.paths.settings_path = settings.join("unwritable");
+        assert!(service.clear_overrides(paths).is_err());
+        assert!(Arc::ptr_eq(&before, &service.config_table()));
+        assert_eq!(service.overridden_paths().len(), 2);
+        assert_eq!(fs::read(&settings).expect("unchanged settings"), saved);
+        assert_eq!(reloads.get(), 0);
+        service.paths.settings_path = settings;
+        assert!(service.clear_overrides(paths).expect("batch reset"));
+        assert_eq!(reloads.get(), 1);
+        assert!(service.overridden_paths().is_empty());
+        assert!(service.config().dock.enabled);
+        assert!(service.config().shell.launcher.track_usage);
     }
 
     #[test]

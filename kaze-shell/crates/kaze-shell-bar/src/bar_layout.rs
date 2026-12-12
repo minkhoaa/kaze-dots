@@ -123,7 +123,18 @@ impl ConfiguredBar {
     }
 
     pub fn dispatch_gesture(&self, x: f32, y: f32, gesture: Gesture) -> Option<BarEvent> {
-        if let Some(hit) = self.hits.iter().rev().find(|hit| contains(hit.rect, x, y)) {
+        let hit = self.hits.iter().rev().find(|hit| contains(hit.rect, x, y));
+        self.dispatch_hit(hit, x, y, gesture)
+    }
+
+    pub fn dispatch_hit(
+        &self,
+        hit: Option<&ParityBarHit>,
+        x: f32,
+        y: f32,
+        gesture: Gesture,
+    ) -> Option<BarEvent> {
+        if let Some(hit) = hit {
             let widgets = self.widgets();
             let widget = widgets.get(hit.widget)?;
             let cx = hit.rect.x + hit.rect.width * 0.5;

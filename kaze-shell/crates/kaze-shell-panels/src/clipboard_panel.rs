@@ -66,6 +66,8 @@ impl ClipboardEditorState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardAction {
     Select(usize),
+    CopyOnly(usize),
+    Activate(usize),
     Pin(usize),
     Delete(usize),
     Clear,
@@ -106,7 +108,7 @@ impl ClipboardPanel {
             "Enter" if !indices.is_empty() => indices
                 .get(self.selected)
                 .copied()
-                .map(ClipboardAction::Select),
+                .map(ClipboardAction::Activate),
             _ => None,
         }
     }
@@ -141,7 +143,7 @@ impl ClipboardPanel {
             return None;
         }
         if self.selected == index {
-            Some(ClipboardAction::Select(index))
+            Some(ClipboardAction::Activate(index))
         } else {
             self.selected = index;
             None
@@ -271,7 +273,12 @@ impl ClipboardPanel {
     pub fn handle_input(&mut self, event: InputEvent) -> Option<ClipboardAction> {
         match event {
             InputEvent::TextInput(TextEvent::Commit(_)) => None,
-            InputEvent::KeyPress { key, .. } => match key.as_str() {
+            InputEvent::KeyPress { key, modifiers } => match key.as_str() {
+                "c" | "C" if modifiers.control => self
+                    .filtered_indices()
+                    .get(self.selected)
+                    .copied()
+                    .map(ClipboardAction::CopyOnly),
                 "BackSpace" | "Backspace" => None,
                 "ArrowDown" | "Down" => {
                     let indices = self.filtered_indices();
@@ -294,13 +301,13 @@ impl ClipboardPanel {
                 "Enter" | "Return" | "KP_Enter" => self.navigate("Enter"),
                 "Delete" => {
                     let index = *self.filtered_indices().get(self.selected)?;
-                    self.entries.remove(index);
-                    self.selected = self
-                        .selected
-                        .min(self.filtered_indices().len().saturating_sub(1));
                     Some(ClipboardAction::Delete(index))
                 }
-                "p" | "P" => self.pin_selected(),
+                "p" | "P" => self
+                    .filtered_indices()
+                    .get(self.selected)
+                    .copied()
+                    .map(ClipboardAction::Pin),
                 "Escape" => Some(ClipboardAction::Close),
                 _ => None,
             },
@@ -321,7 +328,7 @@ impl ClipboardPanel {
                     && position.x.is_finite()
                     && position.x >= 300.0
                 {
-                    return Some(self.clear());
+                    return Some(ClipboardAction::Clear);
                 }
                 let index = self.hit_entry(position)?;
                 let row_y = (position.y - 48.0) % 48.0;
@@ -332,20 +339,13 @@ impl ClipboardPanel {
                     .unwrap_or(0);
                 if position.x >= 0.0 && row_y >= 0.0 {
                     if position.x >= 370.0 {
-                        self.entries.remove(index);
-                        self.selected = self
-                            .selected
-                            .min(self.filtered_indices().len().saturating_sub(1));
                         return Some(ClipboardAction::Delete(index));
                     }
                     if position.x >= 300.0 {
-                        if let Some(entry) = self.entries.get_mut(index) {
-                            entry.pinned = !entry.pinned;
-                        }
                         return Some(ClipboardAction::Pin(index));
                     }
                 }
-                Some(ClipboardAction::Select(index))
+                Some(ClipboardAction::Activate(index))
             }
             _ => None,
         }
@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_delete_and_clear_work() {
+    fn pointer_delete_and_clear_request_changes_without_mutation() {
         let mut panel = panel();
         assert_eq!(
             panel.handle_input(InputEvent::Press {
@@ -465,7 +465,7 @@ mod tests {
             }),
             Some(ClipboardAction::Delete(0))
         );
-        assert_eq!(panel.entries.len(), 1);
+        assert_eq!(panel.entries.len(), 2);
         assert_eq!(
             panel.handle_input(InputEvent::Press {
                 position: Point { x: 380.0, y: 10.0 },
@@ -473,7 +473,7 @@ mod tests {
             }),
             Some(ClipboardAction::Clear)
         );
-        assert!(panel.entries.is_empty());
+        assert_eq!(panel.entries.len(), 2);
     }
 
     #[test]
@@ -481,7 +481,7 @@ mod tests {
         let mut p = panel();
         assert_eq!(p.activate_or_select(1), None);
         assert_eq!(p.selected, 1);
-        assert_eq!(p.activate_or_select(1), Some(ClipboardAction::Select(1)));
+        assert_eq!(p.activate_or_select(1), Some(ClipboardAction::Activate(1)));
         assert_eq!(p.pin_and_reorder(1), Some(ClipboardAction::Pin(0)));
         assert!(p.entries[0].pinned);
         assert_eq!(p.entries[0].text, "beta");
@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_delete_clamps_selected_and_rejects_nan_or_negative_coords() {
+    fn pointer_delete_selects_target_and_rejects_nan_or_negative_coords() {
         let mut p = panel();
         assert_eq!(
             p.handle_input(InputEvent::Press {
@@ -529,8 +529,9 @@ mod tests {
             }),
             Some(ClipboardAction::Delete(1))
         );
-        assert_eq!(p.selected, 0);
-
+        assert_eq!(p.selected, 1);
+        assert_eq!(p.entries.len(), 2);
+        p.entries.pop();
         p.selected = usize::MAX;
         assert_eq!(p.navigate("ArrowDown"), Some(ClipboardAction::Select(0)));
         p.selected = usize::MAX;

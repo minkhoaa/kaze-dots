@@ -852,8 +852,15 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingSettingsReset {
+    Page(usize),
+    All,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SettingsParity<'a> {
+    pub pending_reset: Option<PendingSettingsReset>,
     pub tab: usize,
     pub active_subtab: usize,
     pub expanded_groups: Option<&'a [usize]>,
@@ -2380,8 +2387,11 @@ pub fn render_settings_parity_with_extras(
                         primary
                     },
                 );
+                let confirming =
+                    state.pending_reset == Some(PendingSettingsReset::Page(layout.tab));
+                let reset_width = if confirming { 188.0 } else { 120.0 };
                 let title_w = if has_tab_overrides {
-                    (w - layout.viewport.x - 180.0).max(180.0)
+                    (w - layout.viewport.x - reset_width - 60.0).max(120.0)
                 } else {
                     (w - layout.viewport.x - 52.0).max(180.0)
                 };
@@ -2396,14 +2406,26 @@ pub fn render_settings_parity_with_extras(
                 if has_tab_overrides {
                     button(
                         canvas,
-                        rect(w - 148.0, 74.0, 120.0, 34.0),
+                        rect(w - reset_width - 28.0, 74.0, reset_width, 34.0),
                         Button {
-                            leading: Some("refresh"),
+                            leading: (!confirming).then_some("refresh"),
                             glyph_size: Some(14.0),
                             radii: m3.then_some(Radii::uniform(17.0)),
                             border: m3.then_some(false),
                             state: state.control_state("reset-page"),
-                            ..Button::new("reset-page", "Reset Page", ButtonVariant::Tonal)
+                            ..Button::new(
+                                "reset-page",
+                                if confirming {
+                                    "Confirm Reset Page"
+                                } else {
+                                    "Reset Page"
+                                },
+                                if confirming {
+                                    ButtonVariant::Danger
+                                } else {
+                                    ButtonVariant::Tonal
+                                },
+                            )
                         },
                     );
                 }
@@ -2638,7 +2660,15 @@ fn draw_header_menu_popup(
     };
     for (idx, (id, title, icon)) in [
         ("menu:export-config", "Export Config", "download"),
-        ("menu:reset-defaults", "Reset Defaults", "refresh"),
+        (
+            "menu:reset-defaults",
+            if state.pending_reset == Some(PendingSettingsReset::All) {
+                "Confirm Reset All"
+            } else {
+                "Reset Defaults"
+            },
+            "refresh",
+        ),
         ("menu:expand-collapse-all", expand_label, expand_icon),
     ]
     .into_iter()
@@ -2663,7 +2693,17 @@ fn draw_header_menu_popup(
                     disabled: !interactive,
                     ..state.control_state(id)
                 },
-                ..Button::new(id, title, ButtonVariant::Ghost)
+                ..Button::new(
+                    id,
+                    title,
+                    if id == "menu:reset-defaults"
+                        && state.pending_reset == Some(PendingSettingsReset::All)
+                    {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Ghost
+                    },
+                )
             },
         );
     }

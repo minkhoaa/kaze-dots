@@ -32,9 +32,7 @@ impl ShellGuiState {
         self.cc_reply_state = None;
         self.cc_audio_menu = None;
         self.cc_keyboard_focused_hit = None;
-        self.session_countdown = None;
-        self.session_pending_entry = None;
-        self.session_menu.cancel_confirmation();
+        self.cancel_session_countdown();
         self.session_keyboard_selected = false;
         self.annotation_overlay = None;
         self.annotation_preview = None;
@@ -51,7 +49,8 @@ impl ShellGuiState {
         self.launcher_drag_source = None;
         self.launcher_reorder_target = None;
         self.clipboard_confirm_delete = None;
-        self.clipboard_confirm_clear = false;
+        self.clipboard_confirm_clear = None;
+        self.pending_settings_reset = None;
         self.settings_scrollbar_drag.release(true);
         self.settings_sidebar_drag.release(true);
         self.settings_menu_open = false;
@@ -85,18 +84,17 @@ impl ShellGuiState {
             }
             Some(PanelId::Clipboard) => {
                 self.clipboard_confirm_delete = None;
-                self.clipboard_confirm_clear = false;
+                self.clipboard_confirm_clear = None;
             }
             Some(PanelId::Switcher) => {
                 self.switcher_suppress_ctrl_release = false;
             }
             Some(PanelId::Custom(name)) if name == "session" => {
-                self.session_countdown = None;
-                self.session_pending_entry = None;
-                self.session_menu.cancel_confirmation();
+                self.cancel_session_countdown();
                 self.session_keyboard_selected = false;
             }
             Some(PanelId::Custom(name)) if name == "settings" => {
+                self.pending_settings_reset = None;
                 self.settings_scrollbar_drag.release(true);
                 self.settings_sidebar_drag.release(true);
                 self.settings_menu_open = false;
@@ -158,7 +156,7 @@ impl ShellGuiState {
             self.panel_manager.active(),
             Some(PanelId::Custom(name)) if name == "settings"
         ) {
-            if self.settings_menu_open {
+            if self.pending_settings_reset.take().is_some() || self.settings_menu_open {
                 self.settings_menu_open = false;
                 self.mark_panel_dirty();
                 return true;
@@ -211,9 +209,7 @@ impl ShellGuiState {
             || self.session_menu.confirming()
             || self.session_menu.pending_confirm.is_some())
         {
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+            self.cancel_session_countdown();
             self.mark_panel_dirty();
             return true;
         }
@@ -323,8 +319,8 @@ impl ShellGuiState {
             }
         }
         if matches!(self.panel_manager.active(), Some(PanelId::Clipboard)) {
-            if self.clipboard_confirm_clear || self.clipboard_confirm_delete.is_some() {
-                self.clipboard_confirm_clear = false;
+            if self.clipboard_confirm_clear.is_some() || self.clipboard_confirm_delete.is_some() {
+                self.clipboard_confirm_clear = None;
                 self.clipboard_confirm_delete = None;
                 self.dirty = true;
                 self.mark_panel_dirty();
@@ -575,16 +571,21 @@ mod cycle5c_tests {
         state.cleanup_departing_panel_state(cc_prev.as_ref());
         assert!(state.cc_reply_state.is_none());
 
-        state.clipboard_confirm_delete = Some(0);
-        state.clipboard_confirm_clear = true;
+        state.push_clipboard_text_entry("entry".to_owned());
+        state.request_clipboard_delete(0, false);
+        assert!(state.clipboard_confirm_delete.is_some());
+        state.clipboard_confirm_clear = Some(state.clipboard_generation);
         let clip_prev = Some(PanelId::Clipboard);
         state.panel_manager.open(PanelId::Custom("session".into()));
         state.cleanup_departing_panel_state(clip_prev.as_ref());
         assert!(state.clipboard_confirm_delete.is_none());
-        assert!(!state.clipboard_confirm_clear);
+        assert!(state.clipboard_confirm_clear.is_none());
 
         state.session_countdown = Some((0, Instant::now() + Duration::from_secs(5), 5.0));
-        state.session_pending_entry = Some(0);
+        state.session_pending_entry = SessionParity::from_config(&state.settings.config)
+            .entries
+            .first()
+            .cloned();
         let sess_prev = Some(PanelId::Custom("session".into()));
         state.panel_manager.open(PanelId::Calendar);
         state.cleanup_departing_panel_state(sess_prev.as_ref());

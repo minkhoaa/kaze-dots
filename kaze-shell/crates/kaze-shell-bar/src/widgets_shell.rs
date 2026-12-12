@@ -214,9 +214,7 @@ impl BarWidget for ShellWidget {
                     .iter()
                     .filter(|workspace| {
                         (show_empty || workspace.occupied || workspace.active || workspace.urgent)
-                            && (!only_monitor
-                                || snapshot.monitor_name.is_empty()
-                                || workspace.monitor == snapshot.monitor_name)
+                            && (!only_monitor || workspace.monitor == snapshot.monitor_name)
                     })
                     .map(|workspace| {
                         let tooltip = if workspace.window_count > 0 && workspace.urgent {
@@ -1397,6 +1395,9 @@ mod tests {
         assert_eq!(view.sub_items[1].tooltip, "2 (3 windows, urgent)");
         assert_eq!(view.sub_items[2].tooltip, "3 (urgent)");
         assert_eq!(view.sub_items[3].tooltip, "4");
+        let mut unnamed = snap;
+        unnamed.monitor_name.clear();
+        assert!(ws_widget.view(&unnamed).sub_items.is_empty());
     }
 
     #[test]

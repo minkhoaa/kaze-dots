@@ -1,4 +1,6 @@
-use kaze_config::config_types::{default_session_panel_actions, SessionActionButtonVariant};
+use kaze_config::config_types::{
+    default_session_panel_actions, key_chord_matches, KeyChord, KeyMod, SessionActionButtonVariant,
+};
 use kaze_config::Config;
 use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
 use kaze_render::scene::graph::TextAlign;
@@ -18,7 +20,7 @@ pub struct SessionEntry {
     pub command: Option<String>,
     pub label: String,
     pub glyph: String,
-    pub shortcut: Option<String>,
+    pub shortcut: Option<KeyChord>,
     pub variant: ButtonVariant,
     pub countdown_seconds: f64,
 }
@@ -53,6 +55,27 @@ impl Default for SessionParity {
 }
 
 impl SessionParity {
+    pub fn shortcut_index(
+        &self,
+        key: &str,
+        modifiers: &kaze_ui::input::Modifiers,
+    ) -> Option<usize> {
+        let mask = (u32::from(modifiers.shift) * KeyMod::SHIFT)
+            | (u32::from(modifiers.control) * KeyMod::CTRL)
+            | (u32::from(modifiers.alt) * KeyMod::ALT)
+            | (u32::from(modifiers.super_key) * KeyMod::SUPER);
+        let key = key
+            .strip_prefix("KP_")
+            .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+            .unwrap_or(key);
+        self.entries.iter().position(|entry| {
+            entry.shortcut.as_ref().is_some_and(|chord| {
+                key_chord_matches(chord, key, mask)
+                    || (mask == chord.modifiers && chord.key.eq_ignore_ascii_case(key))
+            })
+        })
+    }
+
     pub fn from_config(config: &Config) -> Self {
         let session = &config.shell.session;
         let entries: Vec<_> = session
@@ -108,9 +131,13 @@ impl SessionParity {
                         })
                         .unwrap_or(glyph)
                         .to_owned(),
-                    shortcut: row.shortcut.as_ref().map(ToString::to_string),
+                    shortcut: row.shortcut.clone(),
                     variant,
-                    countdown_seconds: row.countdown_seconds,
+                    countdown_seconds: if row.countdown_seconds.is_finite() {
+                        row.countdown_seconds
+                    } else {
+                        0.0
+                    },
                 })
             })
             .collect();
@@ -236,16 +263,17 @@ fn draw_entry(
             canvas.hit("confirm-cancel", cancel, state);
         } else if let Some(shortcut) = entry
             .shortcut
-            .as_deref()
-            .filter(|s| panel.show_shortcuts && !s.is_empty())
+            .as_ref()
+            .filter(|s| panel.show_shortcuts && !s.key.is_empty())
         {
             let margin = Style::SPACE_XS;
             let ink = canvas
                 .color(ColorRole::Surface)
                 .lerp_srgb(colors.fill, colors.fill.a)
                 .with_alpha(1.0);
+            let shortcut = shortcut.to_string();
             let mut badge_text = label(
-                shortcut,
+                &shortcut,
                 Style::FONT_SIZE_CAPTION * 0.85,
                 ink,
                 400,
@@ -470,8 +498,8 @@ fn draw_entry_m3(
         );
         if let Some(shortcut) = entry
             .shortcut
-            .as_deref()
-            .filter(|s| panel.show_shortcuts && !s.is_empty())
+            .as_ref()
+            .filter(|s| panel.show_shortcuts && !s.key.is_empty())
         {
             let margin = 8.0;
             let tinted_tile = hovered
@@ -490,8 +518,9 @@ fn draw_entry_m3(
             } else {
                 canvas.color(ColorRole::OnSurfaceVariant)
             };
+            let shortcut = shortcut.to_string();
             let mut badge_text = label(
-                shortcut,
+                &shortcut,
                 Style::FONT_SIZE_CAPTION * 0.85,
                 badge_ink,
                 600,

@@ -1595,10 +1595,11 @@ impl ShellGuiState {
                         selected: sel_filtered,
                         list_offset,
                         preview_offset: self.clipboard_preview_scroll,
-                        confirming_delete: self
-                            .clipboard_confirm_delete
-                            .and_then(|idx| indices.iter().position(|&i| i == idx)),
-                        confirming_clear: self.clipboard_confirm_clear,
+                        confirming_delete: indices
+                            .iter()
+                            .position(|&i| self.pending_delete_matches(i)),
+                        confirming_clear: self.clipboard_confirm_clear
+                            == Some(self.clipboard_generation),
                         paused: self.clipboard_paused,
                         selected_color_rgba,
                         selected_url,
@@ -1780,6 +1781,7 @@ impl ShellGuiState {
                     pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
+                let active_wallpaper = self.wallpaper_target_path();
                 let tiles: Vec<_> = self
                     .wallpaper_panel
                     .items
@@ -1787,7 +1789,7 @@ impl ShellGuiState {
                     .map(|item| extras::WallpaperTile {
                         path: &item.path,
                         name: &item.name,
-                        active: item.active,
+                        active: active_wallpaper == Some(item.path.as_str()),
                         favorite: self.wallpaper_favorites.contains(&item.path),
                         directory: self.wallpaper_dirs.contains(&item.path),
                         ..extras::WallpaperTile::default()
@@ -1813,18 +1815,13 @@ impl ShellGuiState {
                     kaze_config::config_types::PaletteSource::Builtin
                     | kaze_config::config_types::PaletteSource::Community => 0,
                 };
-                let current_fav = self
-                    .wallpaper_path
-                    .as_ref()
-                    .is_some_and(|p| self.wallpaper_favorites.contains(p));
+                let current_fav =
+                    active_wallpaper.is_some_and(|p| self.wallpaper_favorites.contains(p));
                 let wp_display_query = self.wallpaper_panel.display_query();
                 let wp_input = TextInput::new(&wp_display_query);
+                let connectors = self.wallpaper_connectors();
                 let mut monitor_opts: Vec<&str> = vec!["ALL"];
-                for (name, _) in &self.all_output_rects {
-                    if !name.is_empty() && !monitor_opts.contains(&name.as_str()) {
-                        monitor_opts.push(name.as_str());
-                    }
-                }
+                monitor_opts.extend(connectors.iter().map(String::as_str));
                 let palette_opts: Vec<&str> = kaze_theme::builtin_palettes::builtin_palettes()
                     .iter()
                     .map(|p| p.name)
@@ -1886,32 +1883,11 @@ impl ShellGuiState {
                 let now = Instant::now();
                 let confirming = self
                     .session_countdown
+                    .filter(|_| self.session_countdown_matches(&session))
                     .map(|(entry, deadline, duration_seconds)| Countdown {
                         entry,
                         remaining_seconds: deadline.saturating_duration_since(now).as_secs_f64(),
                         duration_seconds,
-                    })
-                    .or_else(|| {
-                        self.session_menu
-                            .pending_confirm
-                            .and_then(|action| {
-                                self.session_pending_entry
-                                    .filter(|&index| {
-                                        session.entries.get(index).is_some_and(|entry| {
-                                            session_action(&entry.action) == Some(action)
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        session.entries.iter().position(|entry| {
-                                            session_action(&entry.action) == Some(action)
-                                        })
-                                    })
-                            })
-                            .map(|entry| Countdown {
-                                entry,
-                                remaining_seconds: 1.0,
-                                duration_seconds: 1.0,
-                            })
                     });
                 parity_bridge::render_session_panel_parity(
                     config,
@@ -1956,6 +1932,7 @@ impl ShellGuiState {
                     .map(String::as_str)
                     .collect();
                 let state = SettingsParity {
+                    pending_reset: self.pending_settings_reset,
                     tab: tab_idx,
                     active_subtab: subtab_idx,
                     expanded_groups: self.settings_expanded_groups.as_deref(),
@@ -3280,12 +3257,13 @@ impl ShellGuiState {
         }
     }
 
-    fn append_bars_for_output(
+    pub(super) fn append_bars_for_output(
         &mut self,
         output_name: Option<&str>,
         monitor_w: u32,
         monitor_h: u32,
         is_primary: bool,
+        only_bar: Option<usize>,
         surfaces: &mut Vec<(SurfaceSpec, Scene)>,
     ) -> LayerRole {
         let primary_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
@@ -3314,7 +3292,7 @@ impl ShellGuiState {
         let panel_or_menu_open =
             self.panel_manager.active().is_some() || self.active_tray_menu.is_some();
         for (bar_idx, mut bar_cfg) in bars {
-            if !bar_cfg.enabled && bar_idx > 0 {
+            if only_bar.is_some_and(|index| index != bar_idx) || (!bar_cfg.enabled && bar_idx > 0) {
                 continue;
             }
             if is_primary && bar_idx == 0 {
@@ -3426,24 +3404,20 @@ impl ShellGuiState {
                 } else {
                     0
                 };
-            let cache_key = if bar_idx == 0 {
-                out_key.clone()
-            } else {
-                format!("{out_key}:{bar_idx}")
-            };
-            let hover_pos = self.bar_hover_by_output.get(&out_key).copied();
+            let cache_key = bar_cache_key(&out_key, bar_idx);
+            let hover_pos = self.bar_hover_by_output.get(&cache_key).copied();
             let scene = if bar_hidden {
+                self.bar_caches.remove(&cache_key);
                 Scene::new(bar_w, bar_h)
             } else {
-                let (scene, _hits) = self.bar_cache_hit_and_render(
+                self.bar_cache_hit_and_render(
                     &cache_key,
                     output_name,
                     &bar_cfg,
                     bar_w,
                     bar_h,
                     hover_pos,
-                );
-                scene
+                )
             };
             let surface_id = match (is_primary, output_name, bar_idx) {
                 (true, _, 0) => "kaze-bar".to_owned(),
@@ -4092,11 +4066,13 @@ impl ShellGuiState {
             true,
             &mut surfaces,
         );
+        self.primary_bar_output.clone_from(&primary_out);
         let host_bar_layer = self.append_bars_for_output(
             primary_out.as_deref(),
             monitor_w,
             monitor_h,
             true,
+            None,
             &mut surfaces,
         );
 
@@ -4819,6 +4795,7 @@ impl ShellGuiState {
             monitor_w,
             monitor_h,
             false,
+            None,
             &mut surfaces,
         );
         if !self.settings.config.dock.active_monitor_only {

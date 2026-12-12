@@ -500,7 +500,7 @@ impl TextInput {
             }
             TextKey::SelectAll => self.set_selection(0, self.value.len()),
             TextKey::Copy | TextKey::Cut => {
-                if let Some(range) = selection.filter(|_| !self.password) {
+                if let Some(range) = selection.filter(|_| !self.is_secret()) {
                     result.clipboard = Some(self.value[range.clone()].to_owned());
                     if key == TextKey::Cut && editable {
                         result.changed = self.replace(range, "", now_ms, false);

@@ -3,41 +3,44 @@ use kaze_ui::input::InputEvent;
 use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
 use serde_json::{json, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionAction {
     Lock,
     Logout,
     Suspend,
     Hibernate,
     Reboot,
+    RebootUefi,
     Shutdown,
     Command,
+    Shell(String),
 }
 
 impl SessionAction {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Lock => "Lock",
             Self::Logout => "Logout",
             Self::Suspend => "Suspend",
             Self::Hibernate => "Hibernate",
             Self::Reboot => "Reboot",
+            Self::RebootUefi => "Reboot to Firmware",
             Self::Shutdown => "Shutdown",
-            Self::Command => "Custom command",
+            Self::Command | Self::Shell(_) => "Custom command",
         }
     }
-    fn icon(self) -> &'static str {
+    fn icon(&self) -> &'static str {
         match self {
             Self::Lock => "lock",
             Self::Logout => "logout",
             Self::Suspend => "moon",
             Self::Hibernate => "snowflake",
-            Self::Reboot => "refresh",
+            Self::Reboot | Self::RebootUefi => "refresh",
             Self::Shutdown => "power",
-            Self::Command => "terminal-2",
+            Self::Command | Self::Shell(_) => "terminal-2",
         }
     }
-    fn confirmed(self) -> bool {
+    fn confirmed(&self) -> bool {
         !matches!(self, Self::Lock | Self::Suspend)
     }
 }
@@ -196,7 +199,7 @@ impl SessionMenu {
     pub fn selected(&self) -> SessionAction {
         self.actions
             .get(self.selected)
-            .copied()
+            .cloned()
             .unwrap_or(SessionAction::Lock)
     }
     pub fn selected_index(&self) -> usize {
@@ -216,42 +219,29 @@ impl SessionMenu {
         self.confirming = true;
         self.pending_confirm = Some(action);
     }
-    pub fn key(&mut self, key: &str) -> Option<SessionAction> {
-        if self.actions.is_empty() {
-            return None;
+    fn select(&mut self, index: usize) {
+        if self.selected != index {
+            self.cancel_confirmation();
+            self.selected = index;
         }
-        if self.confirming {
-            match key {
-                "Escape" => {
-                    self.confirming = false;
-                    self.pending_confirm = None;
-                }
-                "Enter" | "Return" | "KP_Enter" => {
-                    self.confirming = false;
-                    return self.pending_confirm.take();
-                }
-                _ => return None,
-            }
+    }
+
+    pub fn key(&mut self, key: &str) -> Option<SessionAction> {
+        let count = self.actions.len();
+        if count == 0 {
+            self.cancel_confirmation();
             return None;
         }
         match key {
-            "ArrowDown" | "Down" | "Tab" | "Right" => {
-                self.selected = (self.selected + 1) % self.actions.len();
+            "ArrowDown" | "Down" | "Tab" | "Right" => self.select((self.selected + 1) % count),
+            "ArrowUp" | "Up" | "Left" | "ISO_Left_Tab" => {
+                self.select(self.selected.checked_sub(1).unwrap_or(count - 1))
             }
-            "ArrowUp" | "Up" | "Left" => {
-                self.selected = self
-                    .selected
-                    .checked_sub(1)
-                    .unwrap_or(self.actions.len() - 1);
-            }
-            "Escape" => return None,
+            "Home" => self.select(0),
+            "End" => self.select(count - 1),
+            "Escape" => self.cancel_confirmation(),
+            "Enter" | "Return" | "KP_Enter" if self.confirming => return self.confirm(true),
             "Enter" | "Return" | "KP_Enter" => return self.activate(self.selected()),
-            "l" | "L" => return self.activate(SessionAction::Lock),
-            "e" | "E" => return self.activate(SessionAction::Logout),
-            "s" | "S" => return self.activate(SessionAction::Suspend),
-            "h" | "H" => return self.activate(SessionAction::Hibernate),
-            "r" | "R" => return self.activate(SessionAction::Reboot),
-            "p" | "P" => return self.activate(SessionAction::Shutdown),
             _ => {}
         }
         None
@@ -271,14 +261,10 @@ impl SessionMenu {
         }
     }
     pub fn confirm(&mut self, accepted: bool) -> Option<SessionAction> {
-        if self.confirming && accepted {
-            self.confirming = false;
-            self.pending_confirm.take().or(Some(self.selected()))
-        } else {
-            self.confirming = false;
-            self.pending_confirm = None;
-            None
-        }
+        let pending = self.pending_confirm.take();
+        let confirmed = self.confirming && accepted;
+        self.confirming = false;
+        pending.filter(|action| confirmed && self.actions.get(self.selected) == Some(action))
     }
     pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> Option<SessionAction> {
         let (panel, cards) = card_rects(bounds);
@@ -286,7 +272,7 @@ impl SessionMenu {
             InputEvent::Move(point) => {
                 if panel.contains(point) {
                     if let Some(index) = cards.iter().position(|rect| rect.contains(point)) {
-                        self.selected = index;
+                        self.select(index);
                     }
                 }
                 None
@@ -298,7 +284,7 @@ impl SessionMenu {
                     None
                 };
                 if let Some(index) = self.pressed_index {
-                    self.selected = index;
+                    self.select(index);
                 }
                 None
             }
@@ -306,12 +292,12 @@ impl SessionMenu {
                 let pressed = self.pressed_index.take();
                 if panel.contains(position) {
                     if let Some(index) = cards.iter().position(|rect| rect.contains(position)) {
-                        self.selected = index;
+                        self.select(index);
                         if pressed == Some(index) {
                             return self
                                 .actions
                                 .get(index)
-                                .copied()
+                                .cloned()
                                 .and_then(|action| self.activate(action));
                         }
                     }
@@ -435,6 +421,7 @@ impl SessionMenu {
                 text: format!(
                     "Confirm {}? Enter to proceed, Escape to cancel",
                     self.pending_confirm
+                        .clone()
                         .unwrap_or_else(|| self.selected())
                         .name()
                 ),
@@ -478,16 +465,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confirmation_and_hotkeys_work_with_wayland_left_button() {
+    fn confirmation_and_navigation_work_with_wayland_left_button() {
         let mut menu = SessionMenu {
             require_confirmation: true,
             ..SessionMenu::default()
         };
-        assert_eq!(menu.key("r"), None);
+        for key in ["l", "e", "s", "h", "r", "p"] {
+            assert_eq!(menu.key(key), None);
+            assert!(!menu.confirming());
+        }
+        assert_eq!(menu.activate(SessionAction::Reboot), None);
         assert_eq!(menu.pending_confirm, Some(SessionAction::Reboot));
         assert_eq!(menu.key("Return"), Some(SessionAction::Reboot));
+        assert_eq!(menu.key("End"), None);
+        assert_eq!(menu.key("Enter"), None);
+        assert_eq!(menu.pending_confirm, Some(SessionAction::Shutdown));
+        assert_eq!(menu.key("Home"), None);
+        assert!(!menu.confirming());
+        assert_eq!(menu.key("Enter"), Some(SessionAction::Lock));
         menu.require_confirmation = false;
-        assert_eq!(menu.key("p"), Some(SessionAction::Shutdown));
 
         let bounds = Rect {
             x: 0.0,
@@ -554,7 +550,7 @@ mod tests {
             require_confirmation: true,
             ..SessionMenu::default()
         };
-        assert_eq!(menu.key("r"), None);
+        assert_eq!(menu.activate(SessionAction::Reboot), None);
         assert!(menu.confirming());
         assert_eq!(menu.pending_confirm, Some(SessionAction::Reboot));
 

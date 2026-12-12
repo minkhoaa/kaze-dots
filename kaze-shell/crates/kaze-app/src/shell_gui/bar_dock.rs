@@ -12,6 +12,23 @@ pub(super) struct CachedBarEntry {
     pub(super) has_marquee_overflow: bool,
 }
 
+impl CachedBarEntry {
+    pub(super) fn hit_at(&self, position: Point) -> Option<&ParityBarHit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|hit| hit.rect.contains(position))
+    }
+}
+
+pub(super) fn bar_cache_key(output: &str, index: usize) -> String {
+    if index == 0 {
+        output.to_owned()
+    } else {
+        format!("{output}:{index}")
+    }
+}
+
 pub(super) fn scene_has_marquee_overflow(scene: &Scene) -> bool {
     scene.paint_scene.as_ref().is_some_and(|ps| {
         ps.ops.windows(2).any(|pair| {
@@ -40,7 +57,7 @@ pub(super) fn render_cached_bar_entry(
     tray_meta: &[LiveTrayItem],
     icon_paths: &HashMap<String, String>,
     live_mode: bool,
-) -> (Scene, Vec<ParityBarHit>) {
+) -> Scene {
     let mut palette = kaze_ui::Palette::from_theme_style(style);
     palette.outline_variant = style.outline;
     let load_tex = |path: &Path, size: u32| -> Option<kaze_render::core::Texture> {
@@ -129,9 +146,9 @@ pub(super) fn render_cached_bar_entry(
         &resources,
         motion,
     );
-    entry.hits = hits.clone();
+    entry.hits = hits;
     entry.has_marquee_overflow = scene_has_marquee_overflow(&scene);
-    (scene, hits)
+    scene
 }
 
 #[derive(Clone, Debug)]
@@ -607,7 +624,7 @@ impl ShellGuiState {
         width: u32,
         height: u32,
         hover_pos: Option<Point>,
-    ) -> (Scene, Vec<ParityBarHit>) {
+    ) -> Scene {
         let size = if matches!(bar_cfg.position.as_str(), "left" | "right") {
             (width.max(24), height.max(320))
         } else {
@@ -906,30 +923,22 @@ impl ShellGuiState {
         }
     }
 
-    pub(super) fn build_bar_with_config(
-        &self,
-        bar_cfg: &kaze_config::config_types::BarConfig,
-        width: u32,
-        height: u32,
-        hover_pos: Option<Point>,
-        populate_hits: bool,
-    ) -> (ConfiguredBar, BarSnapshot) {
-        let snapshot = self.build_bar_snapshot();
-        let is_vertical = matches!(bar_cfg.position.as_str(), "left" | "right");
-        let (bar_w, bar_h) = if is_vertical {
-            (width.max(24), height.max(320))
+    pub(super) fn bar_input_target(&self, id: &str) -> (Option<String>, usize) {
+        let suffix = id.strip_prefix("kaze-bar:").unwrap_or_default();
+        let (output, index) = suffix.split_once(':').map_or((suffix, 0), |(output, idx)| {
+            (output, idx.parse().unwrap_or_default())
+        });
+        let output = if output.is_empty() {
+            self.primary_bar_output.clone().or_else(|| {
+                (!self
+                    .bar_caches
+                    .contains_key(&bar_cache_key("__primary__", index)))
+                .then(|| self.default_output_name())
+            })
         } else {
-            (width.max(320), height.max(24))
+            Some(output.to_owned())
         };
-        let mut bar = build_configured_bar(bar_cfg, &self.settings.config.widgets, bar_w, bar_h);
-        bar.set_motion(self.motion.bar_motion());
-        if populate_hits {
-            let _ = bar.scene(&snapshot, &self.style);
-        }
-        if let Some(position) = hover_pos {
-            let _ = bar.set_hover(position.x, position.y);
-        }
-        (bar, snapshot)
+        (output, index)
     }
 
     pub(super) fn build_overview_workspaces(&self) -> Vec<OverviewWorkspace> {

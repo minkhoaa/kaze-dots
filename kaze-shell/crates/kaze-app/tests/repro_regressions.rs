@@ -459,7 +459,7 @@ fn settings_polkit_session_menu_bar_and_notification_metadata_regressions() {
     assert!(gui.handle_input(
         "kaze-panel",
         InputEvent::KeyPress {
-            key: "p".into(),
+            key: "5".into(),
             modifiers: Modifiers::default(),
         },
     ));

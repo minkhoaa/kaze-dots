@@ -56,7 +56,8 @@ pub(super) fn session_action(id: &str) -> Option<SessionAction> {
         "logout" => Some(SessionAction::Logout),
         "suspend" | "lock_and_suspend" => Some(SessionAction::Suspend),
         "hibernate" => Some(SessionAction::Hibernate),
-        "reboot" | "reboot_uefi" => Some(SessionAction::Reboot),
+        "reboot" => Some(SessionAction::Reboot),
+        "reboot_uefi" => Some(SessionAction::RebootUefi),
         "shutdown" => Some(SessionAction::Shutdown),
         "command" => Some(SessionAction::Command),
         _ => None,
@@ -124,6 +125,7 @@ impl ShellGuiState {
             .map(String::as_str)
             .collect();
         let state = SettingsParity {
+            pending_reset: self.pending_settings_reset,
             tab: page.map_or_else(|| settings_page(active_tab), |(_, index)| index),
             active_subtab: if page.is_some() {
                 self.settings_subtab

@@ -395,7 +395,11 @@ pub fn render_clipboard_parity(
                 let row_h = px(Style::CONTROL_HEIGHT_SM - 2.0);
                 draw.label(
                     canvas,
-                    "Delete this entry?",
+                    if state.entries.get(del_idx).is_some_and(|entry| entry.pinned) {
+                        "Delete pinned entry?"
+                    } else {
+                        "Delete this entry?"
+                    },
                     Style::FONT_SIZE_CAPTION,
                     700,
                     if expressive {
@@ -419,7 +423,7 @@ pub fn render_clipboard_parity(
                         false,
                         cancel_rect,
                     );
-                    confirm_pill_button(canvas, draw, &del_id, "Delete", true, del_rect);
+                    confirm_pill_button(canvas, draw, &del_id, "Confirm delete", true, del_rect);
                 } else {
                     draw.button(
                         canvas,
@@ -435,7 +439,7 @@ pub fn render_clipboard_parity(
                         Button {
                             font_size: Some(px(Style::FONT_SIZE_MINI)),
                             padding_x: Some(px(Style::SPACE_XS)),
-                            ..Button::new(&del_id, "Delete", ButtonVariant::Danger)
+                            ..Button::new(&del_id, "Confirm delete", ButtonVariant::Danger)
                         },
                         del_rect,
                     );

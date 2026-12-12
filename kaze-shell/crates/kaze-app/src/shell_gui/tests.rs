@@ -2108,7 +2108,7 @@ fn clipboard_delete_confirm_under_filter_removes_exact_filtered_entry() {
     state.clipboard_query = "beta".to_owned();
     assert_eq!(state.clipboard_indices(), vec![2]);
 
-    state.clipboard_confirm_delete = Some(2);
+    state.request_clipboard_delete(2, false);
     assert!(matches!(
         state.parity_clipboard_action("delete-confirm:0"),
         Some(ClipboardAction::Delete(2))
@@ -2195,14 +2195,14 @@ fn clipboard_filter_chips_tab_cycle_and_layered_escape() {
 
     state.clipboard_filter = extras::ClipboardFilter::Links;
     state.clipboard_query = "kaze".to_owned();
-    state.clipboard_confirm_clear = true;
+    state.clipboard_confirm_clear = Some(state.clipboard_generation);
 
     let esc = InputEvent::KeyPress {
         key: "Escape".into(),
         modifiers: Modifiers::default(),
     };
     assert!(state.handle_input("kaze-panel", esc.clone()));
-    assert!(!state.clipboard_confirm_clear);
+    assert!(state.clipboard_confirm_clear.is_none());
     assert_eq!(state.clipboard_query, "kaze");
     assert!(state.panel_manager.active().is_some());
 
@@ -2270,7 +2270,7 @@ fn clipboard_ctrl_digit_ctrl_p_and_pinned_delete_confirmation() {
 
     state.clipboard_confirm_delete = None;
     assert!(state.parity_clipboard_action("delete:0").is_none());
-    assert_eq!(state.clipboard_confirm_delete, Some(0));
+    assert!(state.pending_delete_matches(0));
     assert_eq!(state.clipboard.entries.len(), 2);
 
     state.clipboard_confirm_delete = None;
@@ -2282,7 +2282,7 @@ fn clipboard_ctrl_digit_ctrl_p_and_pinned_delete_confirmation() {
             modifiers: Modifiers::default(),
         },
     ));
-    assert_eq!(state.clipboard_confirm_delete, Some(0));
+    assert!(state.pending_delete_matches(0));
     assert_eq!(state.clipboard.entries.len(), 2);
 
     state.pending_clipboard_ops.clear();
@@ -8045,4 +8045,787 @@ fn toast_controls_hover_mute_group_expand_resident_window_focus_and_transient_hi
         .pending_notification_ops
         .iter()
         .any(|op| matches!(op, NotificationSyncOp::MarkSeen)));
+}
+
+fn panel_key(key: &str, control: bool) -> InputEvent {
+    InputEvent::KeyPress {
+        key: key.to_owned(),
+        modifiers: kaze_ui::input::Modifiers {
+            control,
+            ..Default::default()
+        },
+    }
+}
+
+fn center_point(rect: Rect) -> Point {
+    Point {
+        x: rect.x + rect.width * 0.5,
+        y: rect.y + rect.height * 0.5,
+    }
+}
+
+#[test]
+fn rendered_bar_hits_follow_output_and_widget_until_repaint() {
+    use kaze_config::config_types::BarConfig;
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+    let mut state = ShellGuiState::new();
+    let bar = BarConfig {
+        start_widgets: vec!["workspaces".into(), "volume".into()],
+        center_widgets: Vec::new(),
+        end_widgets: Vec::new(),
+        ..BarConfig::default()
+    };
+    state.settings.config.bars = vec![bar.clone(), bar];
+    state
+        .settings
+        .config
+        .widgets
+        .entry("workspaces".to_owned())
+        .or_default()
+        .settings
+        .insert("only_monitor".into(), WidgetSettingValue::Bool(true));
+    for output in ["DP-1", "DP-2"] {
+        state.output_sizes.insert(output.into(), (1280, 720));
+    }
+    state.workspaces = (1..=5)
+        .map(|id| Workspace {
+            id,
+            name: id.to_string(),
+            active: id == 1,
+        })
+        .collect();
+    state.workspace_outputs = (1..=5)
+        .map(|id| (id, if id == 5 { "DP-2" } else { "DP-1" }.to_owned()))
+        .collect();
+    let id = "kaze-bar:DP-2:1";
+    state.handle_input(id, InputEvent::Move(Point { x: 1.0, y: 1.0 }));
+    assert!(state.bar_caches["DP-2:1"]
+        .hits
+        .iter()
+        .any(|hit| hit.sub_item.as_deref() == Some("ws:5")));
+    assert!(!state.bar_caches.contains_key("DP-2"));
+    state.render_surfaces(1280, 720, false, Some("DP-1"));
+    state.render_secondary_output_surfaces("DP-2", 1280, 720, false);
+    let point_for = |key: &str, sub: &str| {
+        center_point(
+            state.bar_caches[key]
+                .hits
+                .iter()
+                .find(|h| h.sub_item.as_deref() == Some(sub))
+                .expect("rendered workspace")
+                .rect,
+        )
+    };
+    let first = point_for("DP-1", "ws:1");
+    let second = point_for("DP-2:1", "ws:5");
+    let volume = center_point(
+        state.bar_caches["DP-2:1"]
+            .hits
+            .iter()
+            .find(|hit| hit.widget == 1)
+            .expect("volume")
+            .rect,
+    );
+    assert!(state.bar_caches["DP-2:1"]
+        .hits
+        .iter()
+        .all(|hit| hit.sub_item.as_deref() != Some("ws:1")));
+    state.workspace_outputs.insert(5, "DP-1".into());
+    state.click_on_release = true;
+    assert!(state.handle_input(id, InputEvent::Move(second)));
+    assert_eq!(
+        state.bar_caches["DP-2:1"].hovered,
+        Some((0, Some("ws:5".to_owned())))
+    );
+    assert!(state.handle_input(
+        id,
+        InputEvent::Press {
+            position: second,
+            button: 1
+        }
+    ));
+    assert!(state.pending_workspace_switch.is_none());
+    assert!(state.handle_input(
+        id,
+        InputEvent::Release {
+            position: second,
+            button: 1
+        }
+    ));
+    assert_eq!(state.pending_workspace_switch.take().as_deref(), Some("5"));
+    assert!(state.handle_input(
+        id,
+        InputEvent::Scroll {
+            position: second,
+            dx: 0.0,
+            dy: 1.0
+        }
+    ));
+    assert_eq!(
+        state.pending_workspace_switch.take().as_deref(),
+        Some("next")
+    );
+    state.audio_volume = 30;
+    assert!(state.handle_input(
+        id,
+        InputEvent::Scroll {
+            position: volume,
+            dx: 0.0,
+            dy: -1.0
+        }
+    ));
+    assert!(state.pending_workspace_switch.is_none());
+    assert!(state.pending_volume.is_some_and(|level| level > 30));
+    assert!(state.handle_input(
+        id,
+        InputEvent::Press {
+            position: second,
+            button: 1
+        }
+    ));
+    state.workspace_outputs.insert(4, "DP-2".into());
+    state.render_secondary_output_surfaces("DP-2", 1280, 720, false);
+    assert!(!state.handle_input(
+        id,
+        InputEvent::Release {
+            position: second,
+            button: 1
+        }
+    ));
+    assert!(state.pending_workspace_switch.is_none());
+    state.click_on_release = false;
+    assert!(state.handle_input(
+        "kaze-bar",
+        InputEvent::Press {
+            position: first,
+            button: 1
+        }
+    ));
+    assert_eq!(state.pending_workspace_switch.as_deref(), Some("1"));
+    assert_eq!(state.focused_output.as_deref(), Some("DP-1"));
+}
+
+#[test]
+fn clipboard_delete_policy_covers_keyboard_and_toolbar() {
+    for pinned in [false, true] {
+        for confirm in [false, true] {
+            for route in ["keyboard", "delete", "delete:0", "confirm"] {
+                let mut state = ShellGuiState::new();
+                state.settings.config.shell.clipboard_confirm_clear_history = confirm;
+                state.clipboard.entries.push(ClipboardEntry {
+                    text: "item".into(),
+                    pinned,
+                });
+                let delete = |state: &mut ShellGuiState| {
+                    if route == "keyboard" {
+                        state.parity_clipboard_input(&panel_key("Delete", false), None)
+                    } else if route == "confirm" {
+                        let id = if state.pending_delete_matches(0) {
+                            "delete-confirm:0"
+                        } else {
+                            "delete:0"
+                        };
+                        state.parity_clipboard_action(id)
+                    } else {
+                        state.parity_clipboard_action(route)
+                    }
+                };
+                if pinned || confirm {
+                    assert!(delete(&mut state).is_none());
+                    assert!(state.pending_delete_matches(0));
+                    assert!(state.pending_clipboard_ops.is_empty());
+                    let view = state
+                        .render_parity_panel(&PanelId::Clipboard, 1280, 720)
+                        .expect("clipboard");
+                    assert!(view.hits.iter().any(|hit| hit.id == "delete-confirm:0"));
+                }
+                assert_eq!(delete(&mut state), Some(ClipboardAction::Delete(0)));
+                assert!(state.clipboard.entries.is_empty());
+                assert!(matches!(
+                    state.pending_clipboard_ops.as_slice(),
+                    [PendingClipboardOp::Delete(0)]
+                ));
+                assert!(state.clipboard_confirm_delete.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn clipboard_sync_and_shift_cancel_destructive_confirmations() {
+    use kaze_wayland::shell_wl::clipboard_service::{
+        ClipboardEntry as Record, ClipboardPersistence, ClipboardPersistenceState, ClipboardService,
+    };
+    struct History;
+    impl ClipboardPersistence for History {
+        fn load(&mut self) -> Result<Vec<Record>, ClipboardPersistenceState> {
+            Ok(["alpha", "beta"]
+                .map(|text| Record {
+                    mime_type: "text/plain".into(),
+                    mime_types: vec!["text/plain".into()],
+                    data: Arc::from(text.as_bytes()),
+                    captured_at: std::time::SystemTime::UNIX_EPOCH,
+                    pinned: false,
+                })
+                .into())
+        }
+        fn save(
+            &mut self,
+            _: &std::collections::VecDeque<Record>,
+        ) -> Result<(), ClipboardPersistenceState> {
+            Ok(())
+        }
+    }
+    let mut service = ClipboardService::default();
+    service.set_persistence(Box::new(History));
+    let mut state = ShellGuiState::new();
+    state.sync_clipboard_from_wayland(&service);
+    assert_eq!(state.clipboard.entries.len(), 2);
+    state.parity_clipboard_action("delete:0");
+    let generation = state.clipboard_generation;
+    state.sync_clipboard_from_wayland(&service);
+    assert_eq!(state.clipboard_generation, generation);
+    assert!(state.pending_delete_matches(0));
+    service.remove_history_entry(0);
+    assert_eq!(
+        state.parity_clipboard_action("delete-confirm:0"),
+        Some(ClipboardAction::Delete(0))
+    );
+    assert!(state.take_clipboard_ops(service.change_serial()).is_empty());
+    state.sync_clipboard_from_wayland(&service);
+    assert!(state.clipboard_generation > generation);
+    assert!(state.clipboard_confirm_delete.is_none());
+    assert!(state.parity_clipboard_action("delete-confirm:0").is_none());
+    assert_eq!(state.clipboard.entries[0].text, "beta");
+    state.parity_clipboard_action("delete:0");
+    state.clipboard.entries[0].text = "shifted".into();
+    assert!(state.parity_clipboard_action("delete-confirm:0").is_none());
+    assert_eq!(state.clipboard.entries.len(), 1);
+    state.parity_clipboard_action("clear");
+    service.set_entry_pinned(0, true);
+    state.sync_clipboard_from_wayland(&service);
+    assert!(state.clipboard_confirm_clear.is_none());
+    assert!(state.parity_clipboard_action("clear-confirm").is_none());
+    assert_eq!(state.clipboard.entries.len(), 1);
+    state.parity_clipboard_action("clear");
+    state.push_clipboard_text_entry("new".into());
+    assert!(state.parity_clipboard_action("clear-keep-pinned").is_none());
+    state.clipboard_confirm_clear = Some(generation);
+    assert!(state.parity_clipboard_action("clear-confirm").is_none());
+    assert!(state.clipboard_confirm_clear.is_none());
+    assert_eq!(state.clipboard.entries.len(), 2);
+    state.parity_clipboard_action("delete:0");
+    assert!(state.pending_delete_matches(0));
+    service.clear_history();
+    state.sync_clipboard_from_wayland(&service);
+    assert!(state.clipboard.entries.is_empty());
+    assert!(state.clipboard_confirm_delete.is_none());
+    assert!(state.pending_clipboard_ops.is_empty());
+}
+
+#[test]
+fn clipboard_copy_button_and_activation_have_distinct_paste_intent() {
+    for key in ["button", "c", "Return"] {
+        let mut state = ShellGuiState::new();
+        state.settings.config.shell.clipboard_auto_paste =
+            kaze_config::config_types::ClipboardAutoPasteMode::CtrlV;
+        state.push_clipboard_text_entry("test".into());
+        state.open_panel_and_sync(PanelId::Clipboard);
+        state.render_surface_specs(1280, 720);
+        state.click_on_release = false;
+        let event = if key == "button" {
+            assert_eq!(
+                state.parity_clipboard_action("copy:0"),
+                Some(ClipboardAction::CopyOnly(0))
+            );
+            let hit = state
+                .last_panel_hits
+                .iter()
+                .find(|h| h.id == "copy:0")
+                .expect("copy");
+            InputEvent::Press {
+                position: center_point(hit.rect),
+                button: 1,
+            }
+        } else {
+            panel_key(key, key == "c")
+        };
+        assert!(state.handle_input("kaze-panel", event));
+        if key == "Return" {
+            assert!(matches!(
+                state.pending_clipboard_ops.as_slice(),
+                [PendingClipboardOp::CopyIndexAndPaste(0)]
+            ));
+        } else {
+            assert!(matches!(
+                state.pending_clipboard_ops.as_slice(),
+                [PendingClipboardOp::CopyIndex(0)]
+            ));
+            assert!(!state.pending_clipboard_auto_paste);
+        }
+    }
+}
+
+#[test]
+fn clipboard_failed_or_missing_copy_never_arms_paste() {
+    assert!(!copy_for_auto_paste(Some(0), |_| false));
+    assert!(!copy_for_auto_paste(None::<usize>, |_| true));
+    assert!(copy_for_auto_paste(Some(0), |_| true));
+}
+
+#[test]
+fn settings_cut_and_copy_preserve_selection_and_protect_passwords() {
+    for (key, secret, reveal) in [
+        ("c", false, false),
+        ("x", false, false),
+        ("c", true, false),
+        ("x", true, false),
+        ("c", true, true),
+        ("x", true, true),
+    ] {
+        let mut state = ShellGuiState::new();
+        let mut input = TextInput::new("example");
+        input.set_password(secret);
+        if reveal {
+            input.set_password(false);
+        }
+        input.focus(true, 0);
+        input.set_selection(1, 4);
+        state.settings_text_input = Some(("wallpaper.directory".into(), input));
+        state.settings_focus = Some("setting:0".into());
+        assert!(state.parity_settings_input(&panel_key(key, true), None));
+        let edited = key == "x" && !secret;
+        assert_eq!(
+            state.settings_text_input.as_ref().expect("input").1.value(),
+            if edited { "eple" } else { "example" }
+        );
+        if secret {
+            assert!(state.pending_clipboard_ops.is_empty());
+        } else {
+            assert!(
+                matches!(state.pending_clipboard_ops.as_slice(), [PendingClipboardOp::CopyText(value)] if value == "xam")
+            );
+        }
+        if edited {
+            assert!(
+                matches!(state.pending_settings_patches.as_slice(), [patch] if patch.path == "wallpaper.directory" && patch.value == "eple")
+            );
+        } else {
+            assert!(state.pending_settings_patches.is_empty());
+        }
+    }
+}
+
+fn session_panel_state() -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.set_session_runner(|_| panic!("unexpected session action"));
+    state.settings.config.lockscreen.enabled = true;
+    state.settings.config.shell.session.actions = ["lock", "shutdown"]
+        .map(
+            |action| kaze_config::config_types::SessionPanelActionConfig {
+                action: action.into(),
+                countdown_seconds: if action == "shutdown" { 5.0 } else { 0.0 },
+                ..Default::default()
+            },
+        )
+        .into();
+    state.open_panel_and_sync(PanelId::Custom("session".into()));
+    state
+}
+
+#[test]
+fn session_navigation_cancels_shutdown_before_enter_or_expiry() {
+    for key in ["Home", "Tab", "ISO_Left_Tab", "Left", "Right", "Up", "Down"] {
+        let mut state = session_panel_state();
+        state.settings.config.shell.session.grid = true;
+        state.settings.config.shell.session.grid_columns = 1;
+        assert!(state.activate_session_entry_at(1));
+        assert!(state.session_countdown.is_some());
+        assert!(state.handle_input("kaze-panel", panel_key(key, false)));
+        assert_eq!(state.session_selected_idx, 0);
+        assert!(state.session_countdown.is_none());
+        assert!(!state.session_menu.confirming());
+        assert!(!state.tick_session_countdown(Instant::now() + Duration::from_secs(6)));
+        assert!(state.handle_input("kaze-panel", panel_key("Return", false)));
+        assert!(state.locked);
+    }
+}
+
+#[test]
+fn session_hover_and_entry_replacement_cancel_armed_action() {
+    let mut state = session_panel_state();
+    state.render_surface_specs(1280, 720);
+    assert!(state.activate_session_entry_at(1));
+    let lock = state
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == "action:0")
+        .expect("lock button");
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(center_point(lock.rect))));
+    assert!(state.session_countdown.is_none());
+    assert!(state.activate_session_entry_at(1));
+    state.settings.config.shell.session.actions[1].command = Some("different".into());
+    assert!(!state.tick_session_countdown(Instant::now() + Duration::from_secs(6)));
+    assert!(state.session_countdown.is_none());
+    assert!(state.activate_session_entry_at(1));
+    state.settings.config.shell.session.actions[1].enabled = false;
+    assert!(!state.tick_session_countdown(Instant::now() + Duration::from_secs(6)));
+    assert!(state.session_countdown.is_none());
+}
+
+#[test]
+fn session_shortcuts_require_visible_entry_and_exact_modifiers() {
+    use kaze_config::config_types::parse_key_chord_spec;
+    let mut state = session_panel_state();
+    state.settings.config.shell.session.actions[1].enabled = false;
+    state.settings.config.shell.session.actions[1].shortcut =
+        Some(parse_key_chord_spec("P").expect("P"));
+    assert!(!state.handle_input("kaze-panel", panel_key("p", false)));
+    assert!(!state.handle_input("kaze-panel", panel_key("r", false)));
+    assert!(state.session_countdown.is_none());
+    state.settings.config.shell.session.actions[1].enabled = true;
+    for (binding, control) in [("L", false), ("Ctrl+L", true)] {
+        state.settings.config.shell.session.actions[1].shortcut =
+            Some(parse_key_chord_spec(binding).expect("shortcut"));
+        assert!(!state.handle_input("kaze-panel", panel_key("l", !control)));
+        assert!(state.session_countdown.is_none());
+        assert!(state.handle_input("kaze-panel", panel_key("l", control)));
+        assert_eq!(state.session_selected_idx, 1);
+        assert!(state.session_countdown.is_some());
+        assert_eq!(
+            state.session_menu.pending_confirm,
+            Some(SessionAction::Shutdown)
+        );
+        assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
+    }
+}
+
+#[test]
+fn session_entry_commands_keep_original_hook_and_replace_power_action() {
+    let mut state = session_panel_state();
+    state.live_mode = true;
+    state.settings.config.shell.session.power.shutdown = Some("global".into());
+    for (action, command, hook, expected) in [
+        (
+            "shutdown",
+            Some(" local "),
+            kaze_hooks::HookKind::ShuttingDown,
+            "local",
+        ),
+        (
+            "shutdown",
+            None,
+            kaze_hooks::HookKind::ShuttingDown,
+            "global",
+        ),
+        (
+            "reboot",
+            Some(" restart "),
+            kaze_hooks::HookKind::Rebooting,
+            "restart",
+        ),
+        (
+            "logout",
+            Some(" custom "),
+            kaze_hooks::HookKind::LoggingOut,
+            "custom",
+        ),
+    ] {
+        state.execute_session_entry(action, command);
+        assert_eq!(
+            state.pending_blocking_session.take(),
+            Some((hook, SessionAction::Shell(expected.into())))
+        );
+    }
+    state.set_session_runner(|sa| {
+        assert_eq!(sa, SessionAction::Shell("override".into()));
+        Ok(())
+    });
+    let mut config = state.settings.config.clone();
+    config.shell.session.power.suspend = Some("override".into());
+    state.apply_config(config, None);
+    (state.session_runner)(SessionAction::Suspend).expect("deferred suspend");
+    for action in [
+        "lock",
+        "lock_and_suspend",
+        "suspend",
+        "hibernate",
+        "command",
+    ] {
+        state.execute_session_entry(action, Some(" override "));
+        assert!(!state.locked);
+    }
+}
+
+#[test]
+fn launcher_usage_requires_opt_in_success_and_enabled_tracking_at_flush() {
+    use kaze_launcher::usage_tracker::UsageTracker;
+    let tmp = tempfile::tempdir().expect("tracker");
+    let mut state = ShellGuiState::new();
+    state.launcher_usage = UsageTracker::load(tmp.path());
+    let id = "/fixture/launcher.desktop";
+    let activate = |state: &mut ShellGuiState, provider: &str, exec: &str| {
+        state.desktop_entries = vec![DesktopEntry {
+            path: PathBuf::from(id),
+            name: "Fixture".into(),
+            exec: exec.into(),
+            ..Default::default()
+        }];
+        state.open_panel_and_sync(PanelId::Launcher);
+        state.launcher.set_results(vec![LauncherResult {
+            id: id.into(),
+            provider_id: provider.into(),
+            title: "Fixture".into(),
+            desktop_entry_path: PathBuf::from(id),
+            ..Default::default()
+        }]);
+        assert!(state.handle_input("kaze-panel", panel_key("Return", false)));
+    };
+    state.settings.config.shell.launcher.track_usage = false;
+    activate(&mut state, "Applications", "/bin/true");
+    assert!(state.pending_usage_record.is_none());
+    state.flush_launcher_usage();
+    assert_eq!(state.launcher_usage.recent_count("Applications"), 0);
+    state.settings.config.shell.launcher.track_usage = true;
+    activate(&mut state, "Applications", "/fixture/no-such-executable");
+    assert!(state.pending_usage_record.is_none());
+    activate(&mut state, "calculator", "/bin/true");
+    assert!(state.pending_usage_record.is_none());
+    activate(&mut state, "Applications", "/bin/true");
+    assert!(state.pending_usage_record.is_some());
+    state.settings.config.shell.launcher.track_usage = false;
+    state.flush_launcher_usage();
+    assert_eq!(state.launcher_usage.count("Applications", id), 0);
+    assert!(!tmp.path().join("usage_counts.json").exists());
+    assert!(!tmp.path().join("recently_used.json").exists());
+    state.settings.config.shell.launcher.track_usage = true;
+    state.pending_usage_record = Some(("calculator".into(), id.into()));
+    state.flush_launcher_usage();
+    assert_eq!(state.launcher_usage.recent_count("calculator"), 0);
+    activate(&mut state, "Applications", "/bin/true");
+    state.flush_launcher_usage();
+    assert_eq!(state.launcher_usage.count("Applications", id), 1);
+    let saved = UsageTracker::load(tmp.path());
+    assert_eq!(saved.count("Applications", id), 1);
+    assert_eq!(saved.recent_count("Applications"), 1);
+}
+
+#[test]
+fn launcher_usage_checks_panel_and_registered_dmenu_providers() {
+    use kaze_launcher::usage_tracker::UsageTracker;
+    let tmp = tempfile::tempdir().expect("usage");
+    let mut state = ShellGuiState::new();
+    state.launcher_usage = UsageTracker::load(tmp.path());
+    let activate = |state: &mut ShellGuiState, provider: &str| {
+        state.open_panel_and_sync(PanelId::Launcher);
+        state.launcher.set_results(vec![LauncherResult {
+            id: "panel:clipboard".into(),
+            provider_id: provider.into(),
+            title: "Clipboard".into(),
+            ..Default::default()
+        }]);
+        assert!(state.handle_input("kaze-panel", panel_key("Return", false)));
+    };
+    for enabled in [false, true] {
+        state.settings.config.shell.launcher.track_usage = enabled;
+        activate(&mut state, "Panels");
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Clipboard));
+        assert_eq!(state.pending_usage_record.is_some(), enabled);
+        state.flush_launcher_usage();
+        assert_eq!(
+            state.launcher_usage.count("Panels", "panel:clipboard"),
+            u32::from(enabled)
+        );
+    }
+    state.settings.config.shell.launcher.dmenu.entries.push(
+        kaze_config::config_types::DmenuEntryConfig {
+            id: "local".into(),
+            ..Default::default()
+        },
+    );
+    activate(&mut state, "dmenu.local");
+    assert!(state.panel_manager.active().is_none());
+    assert!(
+        matches!(state.pending_clipboard_ops.as_slice(), [PendingClipboardOp::CopyText(text)] if text == "panel:clipboard")
+    );
+    assert!(state.pending_usage_record.is_none());
+    state.sync_clipboard_from_wayland(&Default::default());
+    assert!(state.pending_usage_record.is_none());
+    state.queue_launcher_usage("dmenu.local", "value");
+    assert!(state.pending_usage_record.is_some());
+    assert!(state.has_pending_backend_work());
+    state.settings.config.shell.launcher.dmenu.entries.clear();
+    let mut services = BackendServices::new_headless(tmp.path()).expect("configuration");
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(state.launcher_usage.recent_count("dmenu.local"), 0);
+}
+
+#[test]
+fn wallpaper_selection_commits_connector_preset_and_all_outputs() {
+    use kaze_config::config_types::ThemeMode;
+    let tmp = tempfile::tempdir().expect("wallpaper");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("configuration");
+    let mut state = ShellGuiState::new();
+    state.output_sizes.insert("DP-1".into(), (1280, 720));
+    state.output_sizes.insert("DP-2".into(), (1280, 720));
+    services
+        .config
+        .set_wallpaper_path(None, "/base.png")
+        .expect("default");
+    services
+        .config
+        .set_wallpaper_path(Some("DP-1"), "/left.png")
+        .expect("left");
+    services
+        .config
+        .add_wallpaper_favorite("/right.png", None)
+        .expect("favorite");
+    services
+        .config
+        .set_wallpaper_favorite_theme_mode("/right.png", ThemeMode::Light)
+        .expect("preset");
+    state.sync_wallpaper_favorites(services.config.wallpaper());
+    state.wallpaper_path = Some("/base.png".into());
+    state.wallpaper_panel.set_items(vec![WallpaperEntry {
+        path: "/right.png".into(),
+        name: "Right".into(),
+        active: false,
+    }]);
+    state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".into()));
+    state.parity_wallpaper_action("monitor-select:DP-2");
+    assert!(state.handle_input("kaze-panel", panel_key("Return", false)));
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(state.wallpaper_for_output(None), Some("/base.png"));
+    assert_eq!(state.wallpaper_for_output(Some("DP-1")), Some("/left.png"));
+    assert_eq!(state.wallpaper_for_output(Some("DP-2")), Some("/right.png"));
+    assert_eq!(state.settings.config.theme.mode, ThemeMode::Light);
+    assert!(state.dirty_surfaces.contains("kaze-wallpaper:DP-2"));
+    let restarted = BackendServices::new_headless(tmp.path()).expect("reload");
+    assert_eq!(
+        restarted.config.wallpaper().wallpaper_path("DP-2", None),
+        "/right.png"
+    );
+    state.parity_wallpaper_action("monitor-select:ALL");
+    state.apply_selected_wallpaper("/both.png");
+    state.flush_backend_services(&mut services, None, None);
+    let restarted = BackendServices::new_headless(tmp.path()).expect("reload");
+    assert_eq!(restarted.config.wallpaper().default_path, "/both.png");
+    for output in ["DP-1", "DP-2"] {
+        assert_eq!(state.wallpaper_for_output(Some(output)), Some("/both.png"));
+        assert_eq!(
+            restarted.config.wallpaper().monitor_paths[output],
+            "/both.png"
+        );
+        assert!(state
+            .dirty_surfaces
+            .contains(&format!("kaze-wallpaper:{output}")));
+    }
+    state.handle_action("wallpaper-next ALL").expect("next");
+    state.flush_backend_services(&mut services, None, None);
+    for output in ["DP-1", "DP-2"] {
+        assert_eq!(state.wallpaper_for_output(Some(output)), Some("/right.png"));
+    }
+    state.launcher_usage = kaze_launcher::usage_tracker::UsageTracker::load(tmp.path());
+    state.queue_wallpaper_selection(None, "/both.png", true);
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        state
+            .launcher_usage
+            .count("Wallpaper", "wallpaper:/both.png"),
+        1
+    );
+}
+
+fn press_setting(state: &mut ShellGuiState, id: &str) {
+    assert!(state.parity_settings_press(
+        HitRegion {
+            id: id.to_owned(),
+            rect: Rect::default()
+        },
+        Point { x: 0.0, y: 0.0 }
+    ));
+}
+
+#[test]
+fn settings_reset_is_scoped_confirmed_and_cancelled_on_navigation() {
+    let tmp = tempfile::tempdir().expect("settings");
+    let mut services = BackendServices::new_headless(tmp.path()).expect("configuration");
+    services
+        .config
+        .set_override(&["theme", "mode"], toml::Value::String("light".into()))
+        .expect("theme");
+    services
+        .config
+        .set_override(
+            &["shell", "launcher", "track_usage"],
+            toml::Value::Boolean(false),
+        )
+        .expect("launcher");
+    let mut state = ShellGuiState::new();
+    state.settings_overridden_paths = services.config.overridden_paths();
+    state.apply_config(services.config.config().clone(), None);
+    state.open_panel_and_sync(PanelId::Custom("settings".into()));
+    press_setting(&mut state, "tab:0");
+    let before = fs::read(services.config.paths().settings_path.clone()).expect("settings");
+    let has_label = |state: &mut ShellGuiState, label: &str| {
+        let panel = state
+            .render_parity_panel(&PanelId::Custom("settings".into()), 1280, 720)
+            .expect("settings");
+        panel.scene.paint_scene.as_ref().expect("settings paint").ops.iter()
+            .any(|op| matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == label))
+    };
+    press_setting(&mut state, "reset-page");
+    assert!(has_label(&mut state, "Confirm Reset Page"));
+    assert_eq!(
+        state.pending_settings_reset,
+        Some(PendingSettingsReset::Page(0))
+    );
+    press_setting(&mut state, "menu:reset-defaults");
+    assert_eq!(
+        state.pending_settings_reset,
+        Some(PendingSettingsReset::All)
+    );
+    assert!(state.settings_menu_open);
+    assert!(has_label(&mut state, "Confirm Reset All"));
+    assert!(state.pending_settings_clears.is_empty());
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        fs::read(services.config.paths().settings_path.clone()).expect("settings"),
+        before
+    );
+    assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
+    assert!(state.pending_settings_reset.is_none());
+    assert!(state.panel_manager.active().is_some());
+    press_setting(&mut state, "reset-page");
+    press_setting(&mut state, "tab:1");
+    assert!(state.pending_settings_reset.is_none());
+    press_setting(&mut state, "tab:0");
+    press_setting(&mut state, "menu:reset-defaults");
+    press_setting(&mut state, "reset-page");
+    assert!(state.pending_settings_clears.is_empty());
+    press_setting(&mut state, "reset-page");
+    assert!(state.pending_settings_reset.is_none());
+    state.flush_backend_services(&mut services, None, None);
+    assert_eq!(
+        services.config.overridden_paths(),
+        ["shell.launcher.track_usage"]
+    );
+    assert!(!state.settings.config.shell.launcher.track_usage);
+    press_setting(&mut state, "menu:reset-defaults");
+    state.close_panel_and_sync();
+    assert!(state.pending_settings_reset.is_none());
+    state.open_panel_and_sync(PanelId::Custom("settings".into()));
+    press_setting(&mut state, "menu:reset-defaults");
+    assert!(state.pending_settings_clears.is_empty());
+    press_setting(&mut state, "menu:reset-defaults");
+    state.flush_backend_services(&mut services, None, None);
+    assert!(state.settings.config.shell.launcher.track_usage);
+    assert!(services.config.overridden_paths().is_empty());
+    assert!(BackendServices::new_headless(tmp.path())
+        .expect("reloaded settings")
+        .config
+        .overridden_paths()
+        .is_empty());
 }

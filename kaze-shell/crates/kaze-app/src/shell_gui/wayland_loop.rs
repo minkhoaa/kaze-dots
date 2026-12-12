@@ -1305,7 +1305,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
                 let clip_ops = gui
                     .lock()
-                    .map(|mut state| std::mem::take(&mut state.pending_clipboard_ops))
+                    .map(|mut state| {
+                        state.take_clipboard_ops(shell.state.clipboard.change_serial())
+                    })
                     .unwrap_or_default();
                 let mut do_auto_paste = false;
                 if !clip_ops.is_empty() {
@@ -1321,11 +1323,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 }
                             }
                             PendingClipboardOp::CopyIndexAndPaste(idx) => {
-                                if let Some(entry) =
-                                    shell.state.clipboard.history().get(idx).cloned()
-                                {
-                                    let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
-                                    do_auto_paste = true;
+                                do_auto_paste = copy_for_auto_paste(
+                                    shell.state.clipboard.history().get(idx).cloned(),
+                                    |entry| shell.state.clipboard.copy_entry(globals, entry, &qh),
+                                );
+                                if !do_auto_paste {
+                                    if let Ok(mut state) = gui.lock() {
+                                        state.pending_clipboard_auto_paste = false;
+                                    }
                                 }
                             }
                             PendingClipboardOp::CopyText(text) => {

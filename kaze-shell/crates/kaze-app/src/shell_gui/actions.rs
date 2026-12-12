@@ -290,6 +290,7 @@ impl ShellGuiState {
                     .toggle(PanelId::Custom("settings".into()));
             }
             "settings-open" | "settings-open-widget" => {
+                self.pending_settings_reset = None;
                 let widget_parts: Vec<_> = rest.split_whitespace().collect();
                 if verb == "settings-open-widget"
                     && (widget_parts.is_empty() || widget_parts.len() > 2)
@@ -584,7 +585,8 @@ impl ShellGuiState {
                 if self.wallpaper_panel.items.is_empty() {
                     self.populate_wallpapers_sync();
                 }
-                let connector_opt = (!rest.trim().is_empty()).then(|| rest.trim().to_owned());
+                let connector_opt =
+                    (!matches!(rest.trim(), "" | "ALL")).then(|| rest.trim().to_owned());
                 let candidates: Vec<String> = self
                     .wallpaper_panel
                     .items
@@ -616,26 +618,7 @@ impl ShellGuiState {
                         }
                         _ => (cur + 1) % count,
                     };
-                    let path = candidates[next].clone();
-                    if let Some(ref connector) = connector_opt {
-                        self.per_monitor_wallpapers
-                            .insert(connector.clone(), path.clone());
-                    } else {
-                        self.wallpaper_path = Some(path.clone());
-                        self.wallpaper_panel.set_active(&path);
-                    }
-                    self.pending_wallpaper_writes
-                        .push((connector_opt, path.clone()));
-                    if self.settings.config.theme.source
-                        == kaze_config::config_types::PaletteSource::Wallpaper
-                    {
-                        self.trigger_wallpaper_theme_extraction(&path);
-                    }
-                    self.pending_hooks.push((
-                        kaze_hooks::HookKind::WallpaperChanged,
-                        vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path)],
-                    ));
-                    self.mark_wallpaper_dirty();
+                    self.queue_wallpaper_selection(connector_opt, &candidates[next], false);
                 }
             }
             "dnd" => {
@@ -1500,6 +1483,7 @@ impl ShellGuiState {
                 self.stop_focus_timer();
             }
             "settings-open-plugin" => {
+                self.pending_settings_reset = None;
                 self.settings_page = Some((
                     self.settings.active_tab(),
                     parity_session::SETTINGS_PLUGINS_TAB,
@@ -1555,6 +1539,7 @@ impl ShellGuiState {
                         return self.handle_action(&format!("plugin-layer-open {pid}"));
                     }
                     "" => {
+                        self.pending_settings_reset = None;
                         self.settings_page = Some((
                             self.settings.active_tab(),
                             parity_session::SETTINGS_PLUGINS_TAB,
@@ -1786,8 +1771,7 @@ impl ShellGuiState {
                 self.clipboard.entries = kept_entries;
                 self.clipboard_meta = kept_meta;
                 self.clipboard.selected = 0;
-                self.clipboard_confirm_delete = None;
-                self.clipboard_confirm_clear = false;
+                self.clipboard_history_changed();
             }
             "clipboard-pause" => {
                 let next = match rest.trim() {

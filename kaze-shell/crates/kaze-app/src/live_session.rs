@@ -5,13 +5,15 @@ use kaze_auth::fingerprint_authenticator::{
     authenticate as authenticate_fingerprint, Outcome as FingerprintOutcome,
     Status as FingerprintStatus,
 };
-use kaze_auth::pam_authenticator::{authenticate_current_user_bytes, current_username};
+use kaze_auth::pam_authenticator::authenticate_current_user_bytes;
 use kaze_auth::pam_helper_protocol::Status;
+use kaze_compositors::compositor_detect::{detect_from, CompositorKind};
+use kaze_config::config_types::ShellSessionPowerConfig;
 use kaze_shell_session::session_menu::SessionAction;
+use kaze_system::process::{self, RunOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -270,17 +272,7 @@ fn create_nonblock_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
 }
 
 pub fn run_reboot_uefi() -> Result<(), String> {
-    let mut child = Command::new("systemctl")
-        .args(["reboot", "--firmware-setup"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    run_session_action(SessionAction::RebootUefi)
 }
 
 pub fn clock_boottime_secs() -> u64 {
@@ -295,48 +287,150 @@ pub fn clock_boottime_secs() -> u64 {
     }
 }
 
+pub(crate) fn resolve_session_action(
+    action: SessionAction,
+    command: Option<&str>,
+    power: &ShellSessionPowerConfig,
+) -> SessionAction {
+    let configured = match action {
+        SessionAction::Suspend => power.suspend.as_deref(),
+        SessionAction::Reboot => power.reboot.as_deref(),
+        SessionAction::Shutdown => power.shutdown.as_deref(),
+        _ => None,
+    };
+    [command, configured]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|cmd| !cmd.is_empty())
+        .map_or(action, |cmd| SessionAction::Shell(cmd.to_owned()))
+}
+
+fn uwsm_active() -> bool {
+    process::command_exists("uwsm")
+        && process::run(
+            &["uwsm", "check", "is-active", "compositor-only"],
+            &RunOptions {
+                timeout: Some(std::time::Duration::from_secs(2)),
+                max_output_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .is_ok_and(|result| result.success())
+}
+
+fn logout_command(
+    uwsm: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<(String, Vec<String>)> {
+    let desktop = [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ]
+    .into_iter()
+    .filter_map(&env)
+    .collect::<Vec<_>>()
+    .join(":")
+    .to_ascii_lowercase();
+    let present = |name: &str| env(name).is_some_and(|value| !value.trim().is_empty());
+    let (program, args): (&str, &[&str]) = if uwsm {
+        ("uwsm", &["stop"])
+    } else {
+        match detect_from(&env) {
+            CompositorKind::Hyprland => ("hyprctl", &["dispatch", "exit"]),
+            CompositorKind::Niri => ("niri", &["msg", "action", "quit", "--skip-confirmation"]),
+            CompositorKind::Mango => ("mmsg", &["dispatch", "quit"]),
+            CompositorKind::Labwc => ("labwc", &["--exit"]),
+            _ if present("SCROLLSOCK") || desktop.contains("scroll") => ("scrollmsg", &["exit"]),
+            CompositorKind::Sway => ("swaymsg", &["exit"]),
+            _ if present("RIVER_SOCKET") || desktop.contains("river") => ("riverctl", &["exit"]),
+            _ => {
+                let session = env("XDG_SESSION_ID")?;
+                let id = session.trim();
+                if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                return Some((
+                    "loginctl".into(),
+                    vec!["terminate-session".into(), id.into()],
+                ));
+            }
+        }
+    };
+    Some((
+        program.into(),
+        args.iter().map(|arg| (*arg).to_owned()).collect(),
+    ))
+}
+
 pub fn session_command_for(
     action: SessionAction,
     hypr_sig: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
-    let (program, args): (&str, Vec<String>) = match action {
+    let (program, args) = match action {
         SessionAction::Logout => {
-            if hypr_sig.is_some_and(|sig| !sig.is_empty()) {
-                ("hyprctl", ["dispatch", "exit"].map(str::to_owned).to_vec())
-            } else {
-                let username = current_username()?.into_string().ok()?;
-                ("loginctl", vec!["terminate-user".to_owned(), username])
-            }
+            return logout_command(false, |name| {
+                if name == "HYPRLAND_INSTANCE_SIGNATURE" {
+                    hypr_sig.map(str::to_owned)
+                } else {
+                    std::env::var(name).ok()
+                }
+            })
         }
         SessionAction::Suspend => ("systemctl", vec!["suspend".to_owned()]),
         SessionAction::Hibernate => ("systemctl", vec!["hibernate".to_owned()]),
         SessionAction::Reboot => ("systemctl", vec!["reboot".to_owned()]),
+        SessionAction::RebootUefi => (
+            "systemctl",
+            vec!["reboot".into(), "--firmware-setup".into()],
+        ),
         SessionAction::Shutdown => ("systemctl", vec!["poweroff".to_owned()]),
+        SessionAction::Shell(cmd) => ("sh", vec!["-c".into(), cmd]),
         SessionAction::Lock | SessionAction::Command => return None,
     };
     Some((program.to_owned(), args))
 }
 
-pub fn run_session_action(action: SessionAction) -> Result<(), String> {
-    let hypr_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
-    let Some((program, args)) = session_command_for(action, hypr_sig.as_deref()) else {
-        return if action == SessionAction::Lock {
-            Ok(())
-        } else {
-            Err("unsupported session action".to_owned())
-        };
+fn request_umbriel_exit() -> bool {
+    use kaze_compositors::umbriel::umbriel_runtime;
+    use std::io::Write;
+    let Some(path) = umbriel_runtime::socket_path() else {
+        return false;
     };
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    let Ok(mut socket) = UnixStream::connect(path) else {
+        return false;
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("skip_confirmation".into(), true.into());
+    let action = umbriel_runtime::action("session-quit", fields);
+    socket
+        .set_write_timeout(Some(std::time::Duration::from_secs(2)))
+        .is_ok()
+        && writeln!(socket, "{action}").is_ok()
+}
+
+pub fn run_session_action(action: SessionAction) -> Result<(), String> {
+    let (program, args) = match action {
+        SessionAction::Lock => return Ok(()),
+        SessionAction::Logout => {
+            let active = uwsm_active();
+            if !active
+                && kaze_compositors::compositor_detect::detect() == CompositorKind::Umbriel
+                && request_umbriel_exit()
+            {
+                return Ok(());
+            }
+            logout_command(active, |name| std::env::var(name).ok())
+                .ok_or_else(|| "Cannot log out without a compositor or XDG_SESSION_ID".to_owned())?
+        }
+        other => session_command_for(other, None)
+            .ok_or_else(|| "unsupported session action".to_owned())?,
+    };
+    let argv: Vec<_> = std::iter::once(program).chain(args).collect();
+    process::launch_detached(&argv, &Default::default())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,6 +674,94 @@ mod tests {
     }
 
     #[test]
+    fn logout_stays_within_the_current_compositor_or_session() {
+        for (uwsm, name, value, expected) in [
+            (true, "HYPRLAND_INSTANCE_SIGNATURE", "instance", "uwsm stop"),
+            (
+                false,
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                "instance",
+                "hyprctl dispatch exit",
+            ),
+            (
+                false,
+                "NIRI_SOCKET",
+                "socket",
+                "niri msg action quit --skip-confirmation",
+            ),
+            (false, "SWAYSOCK", "socket", "swaymsg exit"),
+            (false, "XDG_CURRENT_DESKTOP", "scroll", "scrollmsg exit"),
+            (false, "XDG_SESSION_DESKTOP", "river", "riverctl exit"),
+            (false, "LABWC_PID", "1234", "labwc --exit"),
+            (
+                false,
+                "XDG_CURRENT_DESKTOP",
+                "MangoWC",
+                "mmsg dispatch quit",
+            ),
+            (
+                false,
+                "XDG_CURRENT_DESKTOP",
+                "dwl",
+                "loginctl terminate-session c12",
+            ),
+            (
+                false,
+                "XDG_CURRENT_DESKTOP",
+                "generic",
+                "loginctl terminate-session c12",
+            ),
+        ] {
+            let (program, args) = logout_command(uwsm, |key| {
+                if key == name {
+                    Some(value.into())
+                } else {
+                    (key == "XDG_SESSION_ID").then(|| "c12".into())
+                }
+            })
+            .expect("logout command");
+            assert_eq!(format!("{program} {}", args.join(" ")), expected);
+            assert!(args.iter().all(|arg| arg != "terminate-user"));
+        }
+        for id in [None, Some(""), Some("  "), Some("--all")] {
+            assert!(logout_command(false, |key| if key == "XDG_SESSION_ID" {
+                id.map(str::to_owned)
+            } else {
+                None
+            })
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn session_command_precedence_preserves_overrides_and_defaults() {
+        let power = ShellSessionPowerConfig {
+            suspend: Some(" do-sleep ".into()),
+            reboot: Some("do-reboot".into()),
+            shutdown: Some("do-stop".into()),
+        };
+        for (action, configured, default) in [
+            (SessionAction::Suspend, "do-sleep", "suspend"),
+            (SessionAction::Reboot, "do-reboot", "reboot"),
+            (SessionAction::Shutdown, "do-stop", "poweroff"),
+        ] {
+            assert_eq!(
+                resolve_session_action(action.clone(), Some(" custom "), &power),
+                SessionAction::Shell("custom".into())
+            );
+            assert_eq!(
+                resolve_session_action(action.clone(), Some(" "), &power),
+                SessionAction::Shell(configured.into())
+            );
+            let fallback = resolve_session_action(action, None, &Default::default());
+            assert_eq!(
+                session_command_for(fallback, None),
+                Some(("systemctl".into(), vec![default.into()]))
+            );
+        }
+    }
+
+    #[test]
     fn maps_session_actions() {
         let actions = [
             (SessionAction::Suspend, "systemctl", vec!["suspend"]),
@@ -592,32 +774,9 @@ mod tests {
                 program.to_owned(),
                 args.into_iter().map(str::to_owned).collect(),
             ));
-            assert_eq!(session_command_for(action, None), expected);
+            assert_eq!(session_command_for(action.clone(), None), expected);
             assert_eq!(session_command_for(action, Some("instance")), expected);
         }
-        assert_eq!(
-            session_command_for(SessionAction::Logout, Some("instance")),
-            Some((
-                "hyprctl".to_owned(),
-                vec!["dispatch".to_owned(), "exit".to_owned()]
-            ))
-        );
-        let expected_logout = current_username()
-            .and_then(|user| user.into_string().ok())
-            .map(|user| {
-                (
-                    "loginctl".to_owned(),
-                    vec!["terminate-user".to_owned(), user],
-                )
-            });
-        assert_eq!(
-            session_command_for(SessionAction::Logout, None),
-            expected_logout
-        );
-        assert_eq!(
-            session_command_for(SessionAction::Logout, Some("")),
-            expected_logout
-        );
         assert_eq!(session_command_for(SessionAction::Lock, None), None);
         assert_eq!(
             session_command_for(SessionAction::Lock, Some("instance")),
