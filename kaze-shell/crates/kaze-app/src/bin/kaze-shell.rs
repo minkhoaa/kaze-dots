@@ -1,4 +1,8 @@
-use std::process::ExitCode;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 fn configure_allocator() {
     #[cfg(target_env = "gnu")]
@@ -13,51 +17,99 @@ fn main() -> ExitCode {
     configure_allocator();
     kaze_app::shell_identity::shell_application_identity();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        return run_daemon();
-    }
-    if matches!(
-        args.first().map(String::as_str),
-        Some("daemon" | "--daemon" | "--daemonize" | "-d")
-    ) {
-        return match args.get(1..) {
-            None | Some([]) => run_daemon(),
+    let command = args.first().map(String::as_str).unwrap_or("daemon");
+    let result = match command {
+        "daemon" | "--daemon" | "--daemonize" | "-d" => match args.get(1..) {
             Some([flag]) if matches!(flag.as_str(), "-h" | "--help") => {
-                println!("Usage: kaze-shell [daemon]");
-                ExitCode::SUCCESS
+                println!("Usage: kaze-shell [daemon | --daemon | -d]");
+                Ok(())
             }
-            Some([flag, ..]) => error(&format!("unknown daemon option: {flag}")),
-        };
-    }
-    if args.first().map(String::as_str) == Some("greeter") {
-        return match kaze_app::greeter_runtime::run_greeter(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => error(&message),
-        };
-    }
-    kaze_app::cli_dispatch::run_cli_args(&args)
-}
-
-fn run_daemon() -> ExitCode {
-    let mut lock = kaze_app::SingleInstanceLock::new();
-    match lock.try_acquire() {
-        Ok(true) => {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-                match kaze_app::shell_gui::run_live_wayland_shell() {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(message) => error(&message),
-                }
-            } else {
-                eprintln!("kaze-shell: WAYLAND_DISPLAY is not set; exiting headless");
-                ExitCode::SUCCESS
-            }
+            Some([flag, ..]) => Err(format!("unknown daemon option: {flag}")),
+            _ if command == "daemon" => run_daemon(|| Ok(())),
+            _ => spawn_daemon().map_err(|e| e.to_string()),
+        },
+        "--daemon-child" if args.len() == 1 => daemon_child().map_err(|e| e.to_string()),
+        "greeter" => kaze_app::greeter_runtime::run_greeter(&args[1..]),
+        _ => return kaze_app::cli_dispatch::run_cli_args(&args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
         }
-        Ok(false) => error("kaze-shell is already running"),
-        Err(error_value) => error(&format!("could not acquire instance lock: {error_value}")),
     }
 }
 
-fn error(message: &str) -> ExitCode {
-    eprintln!("error: {message}");
-    ExitCode::from(2)
+fn spawn_daemon() -> io::Result<()> {
+    let (parent, child) = UnixStream::pair()?;
+    parent.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut process = Command::new(std::env::current_exe()?)
+        .arg("--daemon-child")
+        .env_remove("NOTIFY_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(child))
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut status = String::new();
+    if let Err(err) = parent.take(8192).read_to_string(&mut status) {
+        let _ = process.kill();
+        let _ = process.wait();
+        return Err(err);
+    }
+    if status == "ready" {
+        println!("kaze-shell started [pid: {}]", process.id());
+        return Ok(());
+    }
+    let exit = process.wait()?;
+    if status == "headless" && exit.success() {
+        eprintln!("kaze-shell: WAYLAND_DISPLAY is not set; exiting headless");
+        return Ok(());
+    }
+    Err(io::Error::other(if status.is_empty() {
+        format!("daemon startup failed: {exit}")
+    } else {
+        status
+    }))
+}
+
+fn daemon_child() -> io::Result<()> {
+    let mut channel = Some(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?));
+    if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0
+        || unsafe { libc::setsid() } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let result = run_daemon(|| {
+        if let Some(mut stream) = channel.take() {
+            stream.write_all(b"ready").map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    if let Some(mut stream) = channel {
+        stream.write_all(
+            result
+                .as_ref()
+                .err()
+                .map_or("headless", String::as_str)
+                .as_bytes(),
+        )?;
+    }
+    result.map_err(io::Error::other)
+}
+
+fn run_daemon(ready: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut lock = kaze_app::SingleInstanceLock::new();
+    if !lock
+        .try_acquire()
+        .map_err(|err| format!("could not acquire instance lock: {err}"))?
+    {
+        return Err("kaze-shell is already running".into());
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        kaze_app::shell_gui::run_live_wayland_shell_with_ready(ready)
+    } else {
+        eprintln!("kaze-shell: WAYLAND_DISPLAY is not set; exiting headless");
+        Ok(())
+    }
 }

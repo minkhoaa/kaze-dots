@@ -174,6 +174,66 @@ fn parser_reports_exact_errors_and_help_early() {
 }
 
 #[test]
+fn completions_scope_commands_flags_and_values_in_native_shells() -> std::io::Result<()> {
+    use std::process::Command as Process;
+    let root = root_command();
+    for (shell, args, script) in [
+        ("bash", &["--noprofile", "--norc", "-c"][..], generate_bash(&root) + r#"
+check() { COMP_WORDS=(kaze-shell "$@" ''); COMP_CWORD=$((${#COMP_WORDS[@]}-1)); _kaze_completions; printf '%s\n' "${COMPREPLY[@]}"; }
+check config export --credentials
+echo BEGIN
+check msg color-scheme-set builtin
+echo END
+check config export --credentials omit
+kaze-shell() { echo "provider:$3"; }
+check msg plugins enable
+check msg plugins disable
+check msg plugin
+"#),
+        ("zsh", &["-f", "-c"][..], String::from("compadd() { shift; print -rl -- \"$@\"; }\nwords=(kaze-shell config export --credentials ''); CURRENT=5\n") + &generate_zsh(&root) + r#"
+echo BEGIN
+words=(kaze-shell msg color-scheme-set builtin ''); CURRENT=5; _kaze_completions
+echo END
+words=(kaze-shell config export --credentials omit ''); CURRENT=6; _kaze_completions
+kaze-shell() { echo "provider:$3"; }
+words=(kaze-shell msg plugins enable ''); CURRENT=5; _kaze_completions
+words=(kaze-shell msg plugins disable ''); CURRENT=5; _kaze_completions
+words=(kaze-shell msg plugin ''); CURRENT=4; _kaze_completions
+"#),
+        ("fish", &["--no-config", "--private", "-c"][..], generate_fish(&root) + r#"
+complete -C 'kaze-shell config export --credentials '
+echo BEGIN
+complete -C 'kaze-shell msg color-scheme-set builtin '
+echo END
+complete -C 'kaze-shell config export --credentials omit '
+function kaze-shell
+    echo "provider:$argv[3]"
+end
+complete -C 'kaze-shell msg plugins enable '
+complete -C 'kaze-shell msg plugins disable '
+complete -C 'kaze-shell msg plugin '
+"#),
+    ] {
+        let result = Process::new(shell).args(args).arg(script).output();
+        if result.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let output = result?;
+        assert!(output.status.success(), "{shell}: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (flags, rest) = text.split_once("BEGIN").expect("values");
+        let (palette, export) = rest.split_once("END").expect("commands");
+        assert!(flags.contains("omit") && !flags.contains("merged"), "{shell}: {text}");
+        assert!(palette.contains("Kaze Shell") && !palette.contains("--credentials"), "{shell}: {text}");
+        assert!(export.contains("merged") && export.contains("--credentials") && !export.contains("panel-toggle"), "{shell}: {text}");
+        for provider in ["plugins_disabled", "plugins_enabled", "plugin_prefix"] {
+            assert!(export.contains(&format!("provider:{provider}")), "{shell}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rendering_and_completion_cover_shell_commands() {
     let root = root_command();
     let rendered = render_help(&root, "kaze-shell");

@@ -199,7 +199,7 @@ impl ShellGuiState {
         true
     }
 
-    pub(super) fn sync_notifications_from_config(&self, services: &mut BackendServices) {
+    pub(super) fn sync_notifications_from_config(&self, services: &mut BackendServices) -> bool {
         let rules = self
             .settings
             .config
@@ -232,6 +232,32 @@ impl ShellGuiState {
         services.notifications.set_filters(rules);
         services.notifications.keep_dismissed =
             self.settings.config.notification.keep_dismissed_in_history;
+        services.deliver_migration_reminder()
+    }
+
+    pub(super) fn connected_focus(&self) -> Option<&str> {
+        self.focused_output
+            .as_deref()
+            .filter(|name| self.output_sizes.contains_key(*name))
+    }
+
+    pub(super) fn sync_toast_outputs(&mut self, primary: Option<&str>) {
+        if !self.settings.config.notification.follow_focused_output {
+            self.toast_outputs.clear();
+            return;
+        }
+        self.toast_outputs.retain(|id, name| {
+            self.output_sizes.contains_key(name)
+                && self.notifications.items.iter().any(|item| item.id == *id)
+        });
+        let Some(target) = self.connected_focus().or(primary).map(str::to_owned) else {
+            return;
+        };
+        for item in &self.notifications.items {
+            self.toast_outputs
+                .entry(item.id)
+                .or_insert_with(|| target.clone());
+        }
     }
 
     pub(super) fn toast_visible(item: &Notification, dnd: bool) -> bool {
@@ -279,6 +305,9 @@ impl ShellGuiState {
         use kaze_notification::notifications::NotificationEvent;
         for event in services.notifications.take_events() {
             match event {
+                NotificationEvent::PlaySound if services.is_live() => {
+                    live.request_notification_sound()
+                }
                 NotificationEvent::ExternalClose { id, reason, .. }
                     if map.remove(&id).is_some() =>
                 {
@@ -369,6 +398,7 @@ impl ShellGuiState {
         {
             self.toast_reply_state = None;
         }
+        self.sync_toast_outputs(None);
         self.sync_notification_storage_status(services);
         self.notifications.dnd = services.notifications.dnd();
         self.control_center.dnd = self.notifications.dnd;
@@ -453,6 +483,7 @@ impl ShellGuiState {
             ..Notification::default()
         };
         self.notifications.push(item);
+        self.sync_toast_outputs(None);
         self.mark_toast_dirty();
         self.mark_bar_dirty();
         if matches!(
@@ -505,6 +536,7 @@ impl ShellGuiState {
                 .push(NotificationSyncOp::AddLocal(Box::new(item.clone())));
         }
         self.notifications.push(item);
+        self.sync_toast_outputs(None);
         if let Some(pushed) = self.notifications.items.last().cloned() {
             self.notification_history.retain(|entry| entry.id != id);
             self.notification_history.push(pushed);
@@ -1067,6 +1099,37 @@ impl ShellGuiState {
 #[cfg(test)]
 mod cycle5c_tests {
     use super::*;
+
+    #[test]
+    fn lock_dnd_only_restores_its_own_change() -> Result<(), String> {
+        let mut state = ShellGuiState::default();
+        let mut manager = kaze_notification::NotificationManager::default();
+        state.settings.config.lockscreen.auto_dnd = true;
+        state.sync_lock_dnd(true, &mut manager);
+        assert!(manager.dnd() && state.notifications.dnd && state.lock_owns_dnd);
+        state.settings.config.lockscreen.auto_dnd = false;
+        state.sync_lock_dnd(true, &mut manager);
+        assert!(!manager.dnd() && !state.lock_owns_dnd);
+        state.settings.config.lockscreen.dnd = true;
+        state.sync_lock_dnd(true, &mut manager);
+        assert!(manager.dnd() && state.lock_owns_dnd);
+        state.sync_lock_dnd(false, &mut manager);
+        assert!(!manager.dnd() && !state.notifications.dnd);
+        manager.set_dnd(true);
+        state.sync_lock_dnd(true, &mut manager);
+        state.sync_lock_dnd(false, &mut manager);
+        assert!(manager.dnd());
+        manager.set_dnd(false);
+        state.sync_lock_dnd(true, &mut manager);
+        state.locked = true;
+        for enabled in [false, true] {
+            manager.set_dnd(enabled);
+            state.handle_action(&format!("dnd {enabled}"))?;
+        }
+        state.sync_lock_dnd(false, &mut manager);
+        assert!(manager.dnd() && !state.lock_owns_dnd);
+        Ok(())
+    }
 
     #[test]
     fn focus_timer_submillisecond_avoids_busy_spin_and_premature_zero() {

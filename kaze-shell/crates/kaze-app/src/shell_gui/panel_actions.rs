@@ -3002,6 +3002,7 @@ impl ShellGuiState {
         self.settings_page = Some((self.settings.active_tab(), clamped));
         self.settings_subtab = 0;
         self.settings_subview = 0;
+        self.settings_target_bar = None;
         self.settings_target_widget = None;
         self.settings_text_input = None;
         self.settings_menu_open = false;
@@ -3413,6 +3414,7 @@ impl ShellGuiState {
         }
         if id == "subview:back" || id == "widget-inspector:back" {
             self.settings_subview = 0;
+            self.settings_target_bar = None;
             self.settings_target_widget = None;
             self.settings_text_input = None;
             self.settings_scroll = 0.0;

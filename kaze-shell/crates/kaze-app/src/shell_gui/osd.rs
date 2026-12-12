@@ -40,6 +40,42 @@ impl OsdContent {
 }
 
 impl ShellGuiState {
+    pub(super) fn osd_enabled(&self) -> bool {
+        self.osd_enabled_override
+            .unwrap_or(self.settings.config.osd.enabled)
+    }
+
+    pub(super) fn hide_osd(&mut self) {
+        self.osd.show_for_ms(0);
+        self.mark_osd_dirty();
+        if self.osd_absorbed_active {
+            self.osd_absorbed_active = false;
+            self.mark_bar_dirty();
+        }
+    }
+
+    pub(super) fn keyboard_osd_label(&self) -> String {
+        use kaze_shell_bar::keyboard_layout_label::{
+            resolve_input_method_label, resolve_keyboard_layout_label,
+        };
+        let labels = self
+            .settings
+            .config
+            .shell
+            .keyboard_layout
+            .custom_labels
+            .clone()
+            .into_iter()
+            .collect();
+        if let Some(method) = self.input_method.current() {
+            resolve_input_method_label(method, false, &labels)
+        } else if self.keyboard_layout.is_empty() {
+            "Keyboard layout".to_owned()
+        } else {
+            resolve_keyboard_layout_label(&self.keyboard_layout, false, &labels)
+        }
+    }
+
     pub(super) fn present_osd_content(&self, spec: &mut SurfaceSpec, scene: &mut Scene) {
         let Some(content) = self.osd_content.as_ref() else {
             return;
@@ -190,6 +226,83 @@ impl ShellGuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_volume_tracks_background_players_without_discovery_popups() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.osd = Default::default();
+        let snapshot = |volume| LiveMediaNetSnapshot {
+            media_player: "active".into(),
+            media_players: vec!["active".into(), "other".into()],
+            media_volumes: vec![
+                ("active".into(), "Player".into(), 0.2),
+                ("other".into(), "Background".into(), volume),
+            ],
+            ..Default::default()
+        };
+        state.apply_media_net_snapshot(snapshot(0.8));
+        state.apply_media_net_snapshot(snapshot(0.801));
+        assert_ne!(state.osd.kind, OsdKind::MediaVolume);
+        state.apply_media_net_snapshot(snapshot(0.65));
+        assert_eq!(state.osd.kind, OsdKind::MediaVolume);
+        assert_eq!(state.osd.value, 0.65);
+        assert_eq!(state.osd_media_player, "Background");
+        state.settings.config.osd.kinds.media_volume = false;
+        state.apply_media_net_snapshot(snapshot(0.5));
+        assert_eq!(state.osd.value, 0.65);
+        state.settings.config.osd.kinds.media_volume = true;
+        state.apply_media_net_snapshot(Default::default());
+        state.apply_media_net_snapshot(snapshot(0.3));
+        assert_eq!(state.osd.value, 0.65);
+    }
+
+    #[test]
+    fn keyboard_osd_prefers_tracked_method_and_custom_labels() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.osd = Default::default();
+        state.keyboard_layout = "English (US)".into();
+        let labels = &mut state.settings.config.shell.keyboard_layout.custom_labels;
+        labels.insert("English (US)".into(), "USA".into());
+        labels.insert("Pinyin".into(), "PY".into());
+        assert_eq!(state.keyboard_osd_label(), "USA");
+        let update = |state: &mut ShellGuiState, method: Option<&str>| {
+            state.apply_live_events(
+                vec![LiveBackendEvent::TrayItemsChanged(
+                    vec![],
+                    method.map(str::to_owned),
+                )],
+                None,
+                &mut HashMap::new(),
+            );
+        };
+        update(&mut state, Some("English"));
+        assert_ne!(state.osd.kind, OsdKind::KeyboardLayout);
+        update(&mut state, Some("Pinyin"));
+        assert_eq!(state.osd.kind, OsdKind::KeyboardLayout);
+        assert_eq!(state.osd_layout_label, "PY");
+        update(&mut state, None);
+        assert_eq!(state.keyboard_osd_label(), "USA");
+    }
+
+    #[test]
+    fn osd_override_survives_unrelated_reload() -> Result<(), String> {
+        let mut state = ShellGuiState::new();
+        state.settings.config.osd = Default::default();
+        state.handle_action("osd-disable")?;
+        let mut config = state.settings.config.clone();
+        assert!(config.osd.enabled);
+        config.osd.hide_delay_ms += 1;
+        state.apply_config(config.clone(), None);
+        assert!(!state.osd_enabled());
+        config.osd.enabled = false;
+        state.apply_config(config.clone(), None);
+        assert_eq!(state.osd_enabled_override, None);
+        state.handle_action("osd-toggle")?;
+        state.apply_config(config, None);
+        assert!(state.osd_enabled());
+        assert!(!state.settings.config.osd.enabled);
+        Ok(())
+    }
 
     #[test]
     fn custom_osd_and_explicit_mic_values() {

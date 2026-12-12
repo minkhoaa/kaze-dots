@@ -59,6 +59,9 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
     zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
@@ -665,7 +668,12 @@ fn is_wallpaper_surface_id(id: &str) -> bool {
 type BlurRect = (i32, i32, i32, i32, f32);
 type AppliedBlurKey = (Option<BlurRect>, u32, u32);
 
+fn idle_anchor(enabled: bool, namespace: &str) -> bool {
+    enabled && matches!(namespace, "kaze-bar" | "kaze-wallpaper")
+}
+
 struct LiveSurface {
+    inhibitor: Option<ZwpIdleInhibitorV1>,
     input_exclusions: Vec<(i32, i32, i32, i32)>,
     surface: WlSurface,
     role: SurfaceRole,
@@ -703,6 +711,8 @@ struct WaylandState {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    idle_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
+    idle_inhibited: bool,
     xdg_wm_base: Option<XdgWmBase>,
     viewporter: Option<WpViewporter>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
@@ -765,7 +775,7 @@ struct WaylandState {
     repeat_delay: i32,
     held_key: Option<HeldKey>,
     modifiers: Modifiers,
-    caps_lock: bool,
+    lock_keys: Option<(bool, bool, bool)>,
     keyboard_layout: String,
     #[cfg(feature = "gpu-gles")]
     egl: Option<crate::egl_surface::EglRuntime>,
@@ -798,6 +808,21 @@ impl WaylandState {
     fn queue_redraw(&mut self, id: &str) {
         if !self.pending_redraws.iter().any(|existing| existing == id) {
             self.pending_redraws.push(id.to_owned());
+        }
+    }
+
+    fn sync_idle_inhibitors(&mut self, queue: &QueueHandle<Self>) {
+        for live in self.surfaces.values_mut() {
+            if let Some((_, manager)) = self
+                .idle_manager
+                .as_ref()
+                .filter(|_| idle_anchor(self.idle_inhibited, &live.spec.namespace))
+            {
+                live.inhibitor
+                    .get_or_insert_with(|| manager.create_inhibitor(&live.surface, queue, ()));
+            } else if let Some(inhibitor) = live.inhibitor.take() {
+                inhibitor.destroy();
+            }
         }
     }
 
@@ -838,6 +863,9 @@ impl Drop for WaylandPresenter {
         let ids: Vec<String> = self.state.surfaces.keys().cloned().collect();
         for id in ids {
             teardown_surface_tree(&mut self.state, &id);
+        }
+        if let Some((_, manager)) = self.state.idle_manager.take() {
+            manager.destroy();
         }
         if let Some(grab) = self.state.focus_grab.take() {
             if grab.is_alive() {
@@ -1236,7 +1264,17 @@ impl WaylandPresenter {
         }
     }
     pub fn caps_lock(&self) -> bool {
-        self.state.caps_lock
+        self.lock_keys().is_some_and(|(caps, _, _)| caps)
+    }
+    pub fn lock_keys(&self) -> Option<(bool, bool, bool)> {
+        self.state.lock_keys
+    }
+
+    pub fn set_idle_inhibited(&mut self, enabled: bool) {
+        if self.state.idle_inhibited != enabled {
+            self.state.idle_inhibited = enabled;
+            self.state.sync_idle_inhibitors(&self.queue.handle());
+        }
     }
     pub fn modifiers(&self) -> Modifiers {
         self.state.modifiers
@@ -2002,6 +2040,7 @@ impl WaylandPresenter {
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
+                inhibitor: None,
                 input_exclusions: Vec::new(),
                 surface,
                 role,
@@ -2034,6 +2073,9 @@ impl WaylandPresenter {
                 wants_frame: wants_frame.unwrap_or(false),
             },
         );
+        if self.state.idle_inhibited {
+            self.state.sync_idle_inhibitors(&self.queue.handle());
+        }
         self.connection.flush().map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -2237,6 +2279,7 @@ impl WaylandPresenter {
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
+                inhibitor: None,
                 input_exclusions: Vec::new(),
                 surface,
                 role: SurfaceRole::Popup {
@@ -2824,6 +2867,9 @@ fn teardown_live_surface(state: &mut WaylandState, id: &str, surface: LiveSurfac
     }
     if let Some(vp) = surface.viewport {
         vp.destroy();
+    }
+    if let Some(inhibitor) = surface.inhibitor {
+        inhibitor.destroy();
     }
     surface.role.destroy();
     surface.surface.destroy();
@@ -3783,8 +3829,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         queue: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::GlobalRemove { name } = event {
+            if state
+                .idle_manager
+                .as_ref()
+                .is_some_and(|(global, _)| *global == name)
+            {
+                if let Some((_, manager)) = state.idle_manager.take() {
+                    state.sync_idle_inhibitors(queue);
+                    manager.destroy();
+                }
+            }
             if state.seat_global_name == Some(name) {
                 state.seat_global_name = None;
+                state.lock_keys = None;
                 if let Some(dev) = state.cursor_shape_device.take() {
                     dev.destroy();
                 }
@@ -3942,6 +3999,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     state.compositor = Some(registry.bind(name, version.min(6), queue, ()))
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, queue, ())),
+                "zwp_idle_inhibit_manager_v1" if state.idle_manager.is_none() => {
+                    state.idle_manager = Some((name, registry.bind(name, 1, queue, ())));
+                    state.sync_idle_inhibitors(queue);
+                }
                 "ext_session_lock_manager_v1" => {
                     state.lock_manager = Some(registry.bind(name, version.min(1), queue, ()))
                 }
@@ -4180,6 +4241,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 state.pending_scroll = PendingScroll::default();
             }
             if keyboard_lost {
+                state.lock_keys = None;
                 if let Some(keyboard) = state.keyboard.take() {
                     keyboard.release();
                 }
@@ -4577,7 +4639,11 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                         alt: mod_active("Mod1"),
                         super_key: mod_active("Mod4"),
                     };
-                    state.caps_lock = mod_active("Lock");
+                    state.lock_keys = Some((
+                        xkb_state.led_name_is_active(xkb::LED_NAME_CAPS),
+                        xkb_state.led_name_is_active(xkb::LED_NAME_NUM),
+                        xkb_state.led_name_is_active(xkb::LED_NAME_SCROLL),
+                    ));
                     state.keyboard_layout = keymap.layout_get_name(group).to_owned();
                 }
             }
@@ -5040,8 +5106,8 @@ fn is_transient_wayland_error(error: &wayland_client::backend::WaylandError) -> 
 #[cfg(test)]
 mod unit_tests {
     use super::{
-        apply_lock_transition, compute_render_scale, output_index_by_name, LockTransition,
-        OutputInfo,
+        apply_lock_transition, compute_render_scale, idle_anchor, output_index_by_name,
+        LockTransition, OutputInfo,
     };
     use kaze_render::Scene;
 
@@ -5052,6 +5118,16 @@ mod unit_tests {
             assert!(!super::all_lock_frames_ready([ready, stalled].into_iter()));
         }
         assert!(super::all_lock_frames_ready([ready, ready].into_iter()));
+    }
+
+    #[test]
+    fn caffeine_only_inhibits_managed_anchors_while_active() {
+        for namespace in ["kaze-wallpaper", "kaze-bar"] {
+            assert!(idle_anchor(true, namespace));
+            assert!(!idle_anchor(false, namespace));
+        }
+        assert!(!idle_anchor(true, "kaze-panel"));
+        assert!(!idle_anchor(true, "kaze-toast"));
     }
 
     #[test]
@@ -5321,6 +5397,8 @@ impl Dispatch<WlSurface, ()> for WaylandState {
     }
 }
 
+wayland_client::delegate_noop!(WaylandState: ignore ZwpIdleInhibitManagerV1);
+wayland_client::delegate_noop!(WaylandState: ignore ZwpIdleInhibitorV1);
 wayland_client::delegate_noop!(WaylandState: ignore WlCompositor);
 wayland_client::delegate_noop!(WaylandState: ignore WlRegion);
 wayland_client::delegate_noop!(WaylandState: ignore WlShm);

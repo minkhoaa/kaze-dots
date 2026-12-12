@@ -269,6 +269,12 @@ impl LockPhase {
 }
 
 pub fn run_live_wayland_shell() -> Result<(), String> {
+    run_live_wayland_shell_with_ready(|| Ok(()))
+}
+
+pub fn run_live_wayland_shell_with_ready(
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     crate::shell_identity::shell_application_identity();
     SIGNAL_STOP.store(false, Ordering::Release);
     unsafe {
@@ -324,7 +330,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     initial_gui.sync_from_compositor(&compositor);
     let mut lock_keys_service = kaze_system::lock_keys_service::LockKeysService::default();
     lock_keys_service.refresh_now();
-    initial_gui.apply_lock_keys_state(lock_keys_service.state());
+    if lock_keys_service.has_cached_sysfs_leds() {
+        initial_gui.apply_lock_keys_state(lock_keys_service.state());
+    }
     initial_gui.lock_keys_available =
         lock_keys_service.has_cached_sysfs_leds() || presenter.keyboard_layout_count() > 0;
     let mut power_services = LivePowerServices::new_with_runtime(&live_runtime);
@@ -566,7 +574,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         );
     }
     let mut prev_mod_bits: u32 = 0;
-    let mut prev_presenter_caps_lock: Option<bool> = None;
     let mut idle_trim_needed = true;
     reconcile_surfaces(
         &mut presenter,
@@ -579,6 +586,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         monitor_h,
     )?;
 
+    ready()?;
     while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         let loop_now = Instant::now();
         let finished = presenter.take_lock_finished();
@@ -594,6 +602,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if phase != LockPhase::Unlocking && confirmed != session_lock_active {
                 session_lock_active = confirmed;
                 state.lock_confirmed = confirmed;
+                state.sync_lock_dnd(confirmed, &mut backends.borrow_mut().notifications);
                 power_services.send_command(LivePowerCommand::SetLockedHint(confirmed));
                 hook_manager.fire(if confirmed {
                     kaze_hooks::HookKind::SessionLocked
@@ -717,6 +726,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         });
         if let Ok(mut state) = gui.lock() {
             state.sync_spectrum(&mut live_backends);
+            live_backends.dispatch_notification_sound(&state.settings.config.audio, &live_runtime);
         }
         let pw_plan = live_backends.prepare_pipewire(loop_now);
         let pw_start = poll_fds.len();
@@ -1175,7 +1185,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             let _ = presenter.poll_key_repeat();
             let events = presenter.drain_input_events_with_meta();
             let input_serial = presenter.last_input_serial();
-            let caps_lock = presenter.caps_lock();
             let mods = presenter.modifiers();
             let mod_bits = (u32::from(mods.control) << 1)
                 | (u32::from(mods.alt) << 2)
@@ -1216,19 +1225,16 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         switcher_focus_after_reconcile = true;
                     }
                 }
-                let presenter_caps_changed = prev_presenter_caps_lock
-                    .is_some_and(|prev| prev != caps_lock)
-                    && kbd_focus_surface.is_some();
-                if kbd_focus_surface.is_some() {
-                    prev_presenter_caps_lock = Some(caps_lock);
-                }
-                if presenter_caps_changed {
-                    let next = kaze_system::lock_keys_service::LockKeysState {
-                        caps_lock,
-                        num_lock: state.num_lock,
-                        scroll_lock: state.scroll_lock,
-                    };
-                    state.apply_lock_keys_state(next);
+                if let Some((caps_lock, num_lock, scroll_lock)) = presenter.lock_keys() {
+                    if lock_keys_service.update_wayland(
+                        kaze_system::lock_keys_service::LockKeysState {
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                        },
+                    ) {
+                        state.apply_lock_keys_state(lock_keys_service.state());
+                    }
                 }
                 let lock_keys_available = lock_keys_service.has_cached_sysfs_leds()
                     || presenter.keyboard_layout_count() > 0;
@@ -1241,11 +1247,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     && (state.keyboard_layout != kb_layout
                         || state.layout_count != presenter.keyboard_layout_count())
                 {
-                    let was_initialized = state.layout_initialized;
+                    let show_layout = state.layout_initialized
+                        && state.keyboard_layout != kb_layout
+                        && !state.input_method.available();
                     state.layout_initialized = true;
                     state.keyboard_layout = kb_layout;
                     state.layout_count = presenter.keyboard_layout_count();
-                    if was_initialized {
+                    if show_layout {
                         state.show_osd(OsdKind::KeyboardLayout, 1.0, false);
                     }
                     state.mark_bar_dirty();
@@ -1514,10 +1522,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     .history()
                                     .get(idx)
                                     .is_some_and(|e| e.pinned);
-                                if shell.state.clipboard.set_entry_pinned(idx, !current) && !current
-                                {
-                                    let _ = shell.state.clipboard.promote_entry(idx);
-                                }
+                                shell.state.clipboard.set_entry_pinned(idx, !current);
                             }
                             PendingClipboardOp::Delete(id) => {
                                 if let Some(idx) = id.resolve(&shell.state.clipboard) {
@@ -2874,7 +2879,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         state.settings_overridden_paths = services.config.overridden_paths();
                         state.calendar.events = live_features.calendar_events().to_vec();
                         state.sync_wallpaper_favorites(services.config.wallpaper());
+                        let lock_dnd = state.lock_dnd_enabled();
                         state.apply_config(cfg_clone, wallpaper);
+                        if state.lock_confirmed && lock_dnd != state.lock_dnd_enabled() {
+                            state.sync_lock_dnd(true, &mut services.notifications);
+                        }
                         state.sync_plugin_widgets(&live_features);
                         state.sync_notifications_from_config(&mut services);
                         state.sync_notifications_from_backend(&services);
@@ -3091,6 +3100,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Ok(mut services) = backends.try_borrow_mut() {
             services.aux_wayland_idle = aux_wayland.is_some();
         }
+        presenter.set_idle_inhibited(caffeine_now);
         if let Some((core, shell, _)) = aux_wayland.as_mut() {
             if let Some(power_on) = dpms_req {
                 let _ = shell.set_output_power(core, power_on);
@@ -4881,6 +4891,25 @@ fn reconcile_surfaces(
                 {
                     desired.push((spec, Some(name.clone()), scene));
                 }
+            }
+        }
+        let toast_ids = state.toast_hits.values().map(|(id, _)| *id).collect();
+        let mut exiting = Vec::new();
+        state
+            .motion
+            .collect_exiting_toasts(&toast_ids, &mut exiting);
+        for (spec, scene) in exiting {
+            let output = spec
+                .id
+                .split_once(':')
+                .map(|(_, name)| name.to_owned())
+                .or_else(|| target_output.clone());
+            if !desired.iter().any(|(other, _, _)| other.id == spec.id)
+                && output
+                    .as_ref()
+                    .is_none_or(|name| state.output_sizes.contains_key(name))
+            {
+                desired.push((spec, output, scene));
             }
         }
         if state.osd_content.is_some() {

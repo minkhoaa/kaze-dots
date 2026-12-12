@@ -3827,6 +3827,14 @@ impl LiveFeatures {
         self.plugin_providers.len()
     }
 
+    pub(crate) fn configurable_plugins(&self) -> impl Iterator<Item = &str> {
+        self.plugin_manager
+            .registry()
+            .plugins()
+            .filter(|plugin| !plugin.manifest.settings.is_empty())
+            .map(|plugin| plugin.manifest.id.as_str())
+    }
+
     pub fn plugin_widget_specs(
         &self,
         config: &PublicConfig,

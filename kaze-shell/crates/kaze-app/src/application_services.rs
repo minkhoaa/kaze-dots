@@ -8,7 +8,7 @@ use kaze_auth as _;
 use kaze_calendar as _;
 use kaze_capture as _;
 use kaze_compositors as _;
-use kaze_config::config_service::{ConfigPaths, ConfigService};
+use kaze_config::config_service::{ConfigNotifications, ConfigPaths, ConfigProblem, ConfigService};
 use kaze_config::config_types::StorageKeySource as ConfigStorageKeySource;
 use kaze_core::core::poll_source::PollSource;
 use kaze_dbus as _;
@@ -291,8 +291,20 @@ enum NotificationPersistence {
     RecoveryRequired(u64),
 }
 
+#[derive(Clone, Default)]
+struct MigrationReminder(std::rc::Rc<std::cell::Cell<Option<String>>>);
+
+impl ConfigNotifications for MigrationReminder {
+    fn config_problem(&mut self, _: Option<&ConfigProblem>) {}
+
+    fn legacy_config_reminder(&mut self, problem: &ConfigProblem) {
+        self.0.set(Some(problem.to_string()));
+    }
+}
+
 pub struct BackendServices {
     pub config: ConfigService,
+    migration_reminder: MigrationReminder,
     pub config_root: PathBuf,
     pub notifications: kaze_notification::NotificationManager,
     notification_persistence: NotificationPersistence,
@@ -327,7 +339,11 @@ impl BackendServices {
         if !live {
             paths.system_dirs.clear();
         }
-        let config = ConfigService::new(paths).map_err(|error| error.to_string())?;
+        let mut config = ConfigService::new(paths).map_err(|error| error.to_string())?;
+        let migration_reminder = MigrationReminder::default();
+        if live {
+            config.set_notifications(Some(Box::new(migration_reminder.clone())));
+        }
         let services = vec![
             "config",
             "system",
@@ -356,6 +372,7 @@ impl BackendServices {
         )));
         Ok(Self {
             config,
+            migration_reminder,
             config_root,
             notifications: kaze_notification::NotificationManager::default(),
             notification_persistence: NotificationPersistence::Pending,
@@ -368,6 +385,35 @@ impl BackendServices {
             live,
             services,
         })
+    }
+
+    pub(crate) fn deliver_migration_reminder(&mut self) -> bool {
+        use kaze_notification::notification::{NotificationRequest, Origin};
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        let Some(body) = self.migration_reminder.0.take() else {
+            return false;
+        };
+        if self.config.legacy_config_issues().is_empty() {
+            return false;
+        }
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        self.notifications.add_or_replace(
+            NotificationRequest {
+                origin: Origin::Internal,
+                app_name: "Kaze Shell Config".into(),
+                summary: "Legacy configuration needs updating".into(),
+                body,
+                persist_in_history: true,
+                timeout: -1,
+                ..Default::default()
+            },
+            Instant::now(),
+            wall_ms,
+        );
+        true
     }
 
     pub fn is_live(&self) -> bool {
@@ -770,6 +816,32 @@ mod tests {
             clipboard.persistence_state(),
             ClipboardPersistenceState::Ready
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_reminder_delivers_once_and_uses_config_deadline(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("config.toml"),
+            "[widget.volume]\nenable_scroll = false\nscroll_step = 10\n",
+        )?;
+        let mut services = BackendServices::new_headless(dir.path())?;
+        assert!(!services.deliver_migration_reminder());
+        services
+            .config
+            .set_notifications(Some(Box::new(services.migration_reminder.clone())));
+        assert!(services.deliver_migration_reminder());
+        assert!(services.config.next_deadline().is_some());
+        services.config.force_reload();
+        assert!(!services.deliver_migration_reminder());
+        let item = services
+            .notifications
+            .toast_candidates()
+            .next()
+            .expect("reminder");
+        assert!(item.data.body.contains("widget.volume"));
         Ok(())
     }
 

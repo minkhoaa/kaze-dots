@@ -686,6 +686,7 @@ config_struct! {
         enabled: bool = true,
         lock_before_suspend: bool = true,
         dnd: bool,
+        auto_dnd: bool,
         grace_period_seconds: i32,
         fingerprint: bool = true,
         allow_empty_password: bool,

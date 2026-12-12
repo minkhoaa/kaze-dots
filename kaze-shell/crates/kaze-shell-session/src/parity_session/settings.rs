@@ -916,6 +916,21 @@ pub struct SettingsParity<'a> {
     pub content_scroll: f32,
 }
 
+pub fn setting_controls(
+    config: &Config,
+) -> impl Iterator<Item = (usize, kaze_config::cli::SettingControl)> {
+    let source = config.theme.source.as_str();
+    DESCRIPTORS.iter().map(move |desc| {
+        (
+            desc.tab,
+            kaze_config::cli::SettingControl {
+                advanced: desc.advanced,
+                passes_visibility: desc.source.is_none_or(|required| required == source),
+            },
+        )
+    })
+}
+
 pub fn setting_path(index: usize) -> Option<&'static str> {
     DESCRIPTORS
         .get(index)

@@ -78,13 +78,14 @@ pub struct LiveModem {
     pub connected: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveMediaNetSnapshot {
     pub media_title: String,
     pub media_artist: String,
     pub media_playing: bool,
     pub media_player: String,
     pub media_players: Vec<String>,
+    pub media_volumes: Vec<(String, String, f64)>,
     pub media_art_path: Option<String>,
     pub media_art_url: Option<String>,
     pub media_track_id: Option<String>,
@@ -111,7 +112,7 @@ pub struct LiveMediaNetSnapshot {
     pub adapter_path: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LiveMediaNetEvent {
     Snapshot(LiveMediaNetSnapshot),
     BluetoothChanged(LiveMediaNetSnapshot),
@@ -403,10 +404,13 @@ fn bt_device_glyph(icon: &str) -> String {
     }
 }
 
-async fn fetch_mpris(
-    session: &SessionBus,
-    preferred: Option<&str>,
-) -> (Vec<String>, Option<PlayerState>) {
+struct MprisUpdate {
+    players: Vec<String>,
+    active: Option<PlayerState>,
+    volumes: Vec<(String, String, f64)>,
+}
+
+async fn fetch_mpris(session: &SessionBus, preferred: Option<&str>) -> MprisUpdate {
     let mpris = MprisService::new(session.clone());
     let mut names = tokio::time::timeout(MPRIS_RPC_TIMEOUT, mpris.players())
         .await
@@ -437,7 +441,15 @@ async fn fetch_mpris(
     let states: Vec<PlayerState> = indexed.into_iter().map(|(_, state)| state).collect();
     let pref_slice: Vec<String> = preferred.into_iter().map(str::to_owned).collect();
     let active = select_player(&states, &pref_slice).cloned();
-    (names, active)
+    let volumes = states
+        .into_iter()
+        .filter_map(|p| Some((p.name, p.identity, p.volume?)))
+        .collect();
+    MprisUpdate {
+        players: names,
+        active,
+        volumes,
+    }
 }
 
 fn apply_mpris_snapshot(
@@ -486,13 +498,13 @@ fn spawn_mpris_refresh_task(
     generation: u64,
     preferred: Arc<Mutex<Option<String>>>,
     notify: Arc<tokio::sync::Notify>,
-    result_tx: tokio_mpsc::UnboundedSender<(u64, Vec<String>, Option<PlayerState>)>,
+    result_tx: tokio_mpsc::UnboundedSender<(u64, MprisUpdate)>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let pref = preferred.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (players, active) = fetch_mpris(&session, pref.as_deref()).await;
-            if result_tx.send((generation, players, active)).is_err() {
+            let update = fetch_mpris(&session, pref.as_deref()).await;
+            if result_tx.send((generation, update)).is_err() {
                 break;
             }
             notify.notified().await;
@@ -800,6 +812,7 @@ fn clear_media_snapshot(snapshot: &mut LiveMediaNetSnapshot) {
     snapshot.media_playing = false;
     snapshot.media_player.clear();
     snapshot.media_players.clear();
+    snapshot.media_volumes.clear();
     snapshot.media_art_path = None;
     snapshot.media_art_url = None;
     snapshot.media_track_id = None;
@@ -1035,7 +1048,7 @@ async fn run_async(
     let mut mpris_watchers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mpris_refresh_notify = Arc::new(tokio::sync::Notify::new());
     let (mpris_result_tx, mut mpris_result_rx) =
-        tokio_mpsc::unbounded_channel::<(u64, Vec<String>, Option<PlayerState>)>();
+        tokio_mpsc::unbounded_channel::<(u64, MprisUpdate)>();
     let mut player_change_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut mpris_refresh_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut mpris_cmd_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1716,9 +1729,10 @@ async fn run_async(
                 }
             }
             mpris_res = mpris_result_rx.recv() => {
-                if let Some((gen, players, active)) = mpris_res {
+                if let Some((gen, update)) = mpris_res {
                     if gen == session_gen {
-                        active_player_name = apply_mpris_snapshot(&mut snapshot, players, active.as_ref());
+                        snapshot.media_volumes = update.volumes;
+                        active_player_name = apply_mpris_snapshot(&mut snapshot, update.players, update.active.as_ref());
                         sync_mpris_watchers(
                             session.as_ref(),
                             &snapshot.media_players,

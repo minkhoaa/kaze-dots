@@ -163,7 +163,7 @@ use system_helpers::*;
 use timer_notifications::*;
 
 pub use system_helpers::{load_desktop_entries, parse_hyprland_snapshot, read_battery_percentage};
-pub use wayland_loop::run_live_wayland_shell;
+pub use wayland_loop::{run_live_wayland_shell, run_live_wayland_shell_with_ready};
 
 pub(super) struct ScrubbedSecret(String);
 
@@ -708,6 +708,7 @@ pub struct ShellGuiState {
     pub dock_visible: bool,
     pub locked: bool,
     pub lock_confirmed: bool,
+    lock_owns_dnd: bool,
     lock_supported: bool,
     lock_replies: Vec<std::sync::mpsc::Sender<String>>,
     lock_reply_deadline: Option<Instant>,
@@ -728,6 +729,12 @@ pub struct ShellGuiState {
     pub wallpaper_panel: WallpaperPanel,
     pub osd: Osd,
     osd_content: Option<OsdContent>,
+    osd_enabled_override: Option<bool>,
+    osd_output: Option<String>,
+    osd_layout_label: String,
+    input_method: kaze_dbus::tray::fcitx_status::FcitxInputMethodTracker,
+    media_volumes: HashMap<String, f64>,
+    osd_media_player: String,
     brightness_outputs: Vec<BrightnessOutput>,
     pub overview: Overview,
     pub switcher: Switcher,
@@ -769,6 +776,8 @@ pub struct ShellGuiState {
     pub nightlight_forced: bool,
     pub dark_mode: bool,
     pub settings_target_widget: Option<String>,
+    pub settings_target_bar: Option<String>,
+    configurable_plugins: HashSet<String>,
     workspace_alerts: Vec<String>,
     pending_power_commands: Vec<LivePowerCommand>,
     last_panel_hits: Vec<HitRegion>,
@@ -1076,6 +1085,7 @@ pub struct ShellGuiState {
     wallpaper_scan_rx: Option<std::sync::mpsc::Receiver<Vec<WallpaperEntry>>>,
     wallpaper_scan_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     toast_paused_remaining: HashMap<u32, Duration>,
+    toast_outputs: HashMap<u32, String>,
     last_input_serial: Option<u32>,
     all_output_rects: Vec<(String, OutputRect)>,
     pending_minimize_window: Option<String>,
@@ -1324,6 +1334,7 @@ impl ShellGuiState {
             dock_visible,
             locked: false,
             lock_confirmed: false,
+            lock_owns_dnd: false,
             lock_supported: false,
             lock_replies: Vec::new(),
             lock_reply_deadline: None,
@@ -1353,6 +1364,12 @@ impl ShellGuiState {
             wallpaper_panel,
             osd: Osd::new(OsdKind::Volume, 0.5, Duration::ZERO),
             osd_content: None,
+            osd_enabled_override: None,
+            osd_output: None,
+            osd_layout_label: String::new(),
+            input_method: Default::default(),
+            media_volumes: HashMap::new(),
+            osd_media_player: String::new(),
             brightness_outputs: Vec::new(),
             overview: Overview {
                 columns: 3,
@@ -1409,6 +1426,8 @@ impl ShellGuiState {
             dark_mode: initial_dark,
             theme_initialized: false,
             settings_target_widget: None,
+            settings_target_bar: None,
+            configurable_plugins: HashSet::new(),
             workspace_alerts: Vec::new(),
             pending_power_commands: Vec::new(),
             last_panel_hits: Vec::new(),
@@ -1712,6 +1731,7 @@ impl ShellGuiState {
             wallpaper_scan_rx: None,
             wallpaper_scan_wakeup: None,
             toast_paused_remaining: HashMap::new(),
+            toast_outputs: HashMap::new(),
             last_input_serial: None,
             all_output_rects: Vec::new(),
             pending_minimize_window: None,
@@ -2115,43 +2135,51 @@ impl ShellGuiState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        if let Some(services) = services {
-            for event in events {
-                match event {
-                    LiveBackendEvent::NotificationAdded {
-                        id,
-                        reply,
-                        app_name,
-                        summary,
-                        body,
-                        icon,
-                        icon_is_app_icon,
-                        image,
-                        image_bytes,
-                        actions,
-                        urgency,
-                        transient,
-                        resident,
-                        category,
-                        desktop_entry,
-                        sender,
-                        timeout_ms,
-                    } => {
-                        let replaces_id = if reply.is_some() {
-                            id
-                        } else {
-                            dbus_to_mgr.get(&id).copied().unwrap_or(0)
-                        };
-                        let flat_actions: Vec<String> = actions
-                            .into_iter()
-                            .flat_map(|(key, label)| [key, label])
-                            .collect();
-                        let urgency = match urgency {
-                            0 => kaze_notification::Urgency::Low,
-                            2 => kaze_notification::Urgency::Critical,
-                            _ => kaze_notification::Urgency::Normal,
-                        };
-                        let image_data = image
+        let mut services = services;
+        for event in events {
+            match event {
+                LiveBackendEvent::NotificationAdded {
+                    id,
+                    reply,
+                    app_name,
+                    summary,
+                    body,
+                    icon,
+                    icon_is_app_icon,
+                    image,
+                    image_bytes,
+                    actions,
+                    urgency,
+                    transient,
+                    resident,
+                    category,
+                    desktop_entry,
+                    sender,
+                    timeout_ms,
+                } => {
+                    let Some(services) = services.as_deref_mut() else {
+                        self.push_notification(id, app_name, summary, body);
+                        self.mark_toast_dirty();
+                        if self.panel_manager.active() == Some(&PanelId::Notifications) {
+                            self.mark_panel_dirty();
+                        }
+                        continue;
+                    };
+                    let replaces_id = if reply.is_some() {
+                        id
+                    } else {
+                        dbus_to_mgr.get(&id).copied().unwrap_or(0)
+                    };
+                    let flat_actions: Vec<String> = actions
+                        .into_iter()
+                        .flat_map(|(key, label)| [key, label])
+                        .collect();
+                    let urgency = match urgency {
+                        0 => kaze_notification::Urgency::Low,
+                        2 => kaze_notification::Urgency::Critical,
+                        _ => kaze_notification::Urgency::Normal,
+                    };
+                    let image_data = image
                             .map(|img| {
                                 kaze_notification::notification_image::NotificationImageData {
                                     width: img.width as i32,
@@ -2169,164 +2197,95 @@ impl ShellGuiState {
                                     kaze_notification::notification_image::NotificationImageData::decode(bytes, 96)
                                 })
                             });
-                        let mgr_id = services.notifications.add_or_replace(
-                            NotificationRequest {
-                                replaces_id,
-                                origin: Origin::External,
-                                app_name,
-                                icon: (!icon.is_empty()).then_some(icon),
-                                icon_is_app_icon,
-                                image_data,
-                                category: (!category.is_empty()).then_some(category),
-                                desktop_entry: (!desktop_entry.is_empty()).then_some(desktop_entry),
-                                sender,
-                                summary,
-                                body,
-                                actions: flat_actions,
-                                urgency,
-                                transient,
-                                resident,
-                                timeout: timeout_ms,
-                                persist_in_history: true,
-                                ..NotificationRequest::default()
-                            },
-                            now,
-                            wall_ms,
-                        );
-                        if let Some(reply) = reply {
-                            dbus_to_mgr.insert(mgr_id, mgr_id);
-                            reply.resolve(mgr_id);
-                        } else {
-                            dbus_to_mgr.insert(id, mgr_id);
-                        }
-                        manager_mutated = true;
+                    let mgr_id = services.notifications.add_or_replace(
+                        NotificationRequest {
+                            replaces_id,
+                            origin: Origin::External,
+                            app_name,
+                            icon: (!icon.is_empty()).then_some(icon),
+                            icon_is_app_icon,
+                            image_data,
+                            category: (!category.is_empty()).then_some(category),
+                            desktop_entry: (!desktop_entry.is_empty()).then_some(desktop_entry),
+                            sender,
+                            summary,
+                            body,
+                            actions: flat_actions,
+                            urgency,
+                            transient,
+                            resident,
+                            timeout: timeout_ms,
+                            persist_in_history: true,
+                            ..NotificationRequest::default()
+                        },
+                        now,
+                        wall_ms,
+                    );
+                    if let Some(reply) = reply {
+                        dbus_to_mgr.insert(mgr_id, mgr_id);
+                        reply.resolve(mgr_id);
+                    } else {
+                        dbus_to_mgr.insert(id, mgr_id);
                     }
-                    LiveBackendEvent::NotificationClosed(id) => {
-                        if let Some(mgr_id) = dbus_to_mgr.remove(&id) {
-                            let _ = services
-                                .notifications
-                                .close(mgr_id, CloseReason::ClosedByCall);
-                            manager_mutated = true;
-                        }
-                    }
-                    LiveBackendEvent::ScreenSaverInhibited(inhibited) => {
-                        self.screensaver_inhibited = inhibited;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
-                    }
-                    LiveBackendEvent::AudioChanged { volume, muted } => {
-                        self.audio_volume = volume;
-                        self.audio_muted = muted;
-                        self.control_center.volume = f32::from(volume) / 100.0;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
-                    }
-                    LiveBackendEvent::TrayChanged(items) => {
-                        self.tray_items = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
-                    }
-                    LiveBackendEvent::TrayItemsChanged(items) => {
-                        self.tray_items = items.iter().map(|i| i.id.clone()).collect();
-                        self.tray_meta = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
-                    }
-                    LiveBackendEvent::SecretServiceChanged => {}
-                    LiveBackendEvent::TrayMenuLoaded {
-                        item_id,
-                        menu_path,
-                        anchor_x,
-                        anchor_y,
-                        local_anchor_rect,
-                        serial,
-                        items,
-                    } => {
-                        self.apply_tray_menu_loaded(
-                            item_id,
-                            menu_path,
-                            anchor_x,
-                            anchor_y,
-                            local_anchor_rect,
-                            serial,
-                            items,
-                        );
-                    }
-                    LiveBackendEvent::TraySubmenuRefreshed {
-                        item_id,
-                        menu_path,
-                        parent_menu_item_id,
-                        items,
-                    } => {
-                        self.apply_tray_submenu_refresh(
-                            &item_id,
-                            &menu_path,
-                            parent_menu_item_id,
-                            items,
-                        );
-                    }
+                    manager_mutated = true;
                 }
-            }
-            if manager_mutated {
-                self.sync_notifications_from_backend(services);
-                self.sync_notification_unread_from_backend(services);
-            }
-        } else {
-            for event in events {
-                match event {
-                    LiveBackendEvent::NotificationAdded {
-                        id,
-                        app_name,
-                        summary,
-                        body,
-                        ..
-                    } => {
-                        self.push_notification(id, app_name, summary, body);
-                        self.mark_toast_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::Notifications) {
-                            self.mark_panel_dirty();
-                        }
-                    }
-                    LiveBackendEvent::NotificationClosed(id) => {
+                LiveBackendEvent::NotificationClosed(id) => {
+                    let Some(services) = services.as_deref_mut() else {
                         self.notifications.dismiss(id);
                         self.mark_toast_dirty();
                         if self.panel_manager.active() == Some(&PanelId::Notifications) {
                             self.mark_panel_dirty();
                         }
+                        continue;
+                    };
+                    if let Some(mgr_id) = dbus_to_mgr.remove(&id) {
+                        let _ = services
+                            .notifications
+                            .close(mgr_id, CloseReason::ClosedByCall);
+                        manager_mutated = true;
                     }
-                    LiveBackendEvent::ScreenSaverInhibited(inhibited) => {
-                        self.screensaver_inhibited = inhibited;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
+                }
+                LiveBackendEvent::ScreenSaverInhibited(inhibited) => {
+                    self.screensaver_inhibited = inhibited;
+                    self.mark_bar_dirty();
+                    if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                        self.mark_panel_dirty();
                     }
-                    LiveBackendEvent::AudioChanged { volume, muted } => {
-                        self.audio_volume = volume;
-                        self.audio_muted = muted;
-                        self.control_center.volume = f32::from(volume) / 100.0;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
+                }
+                LiveBackendEvent::AudioChanged { volume, muted } => {
+                    self.audio_volume = volume;
+                    self.audio_muted = muted;
+                    self.control_center.volume = f32::from(volume) / 100.0;
+                    self.mark_bar_dirty();
+                    if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                        self.mark_panel_dirty();
                     }
-                    LiveBackendEvent::TrayChanged(items) => {
-                        self.tray_items = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
+                }
+                LiveBackendEvent::TrayChanged(items) => {
+                    self.tray_items = items;
+                    self.reconcile_tray_menu_with_items();
+                    self.mark_bar_dirty();
+                }
+                LiveBackendEvent::TrayItemsChanged(items, method) => {
+                    if self.input_method.update_label(method.as_deref()).is_some() {
+                        self.show_osd(OsdKind::KeyboardLayout, 1.0, false);
                     }
-                    LiveBackendEvent::TrayItemsChanged(items) => {
-                        self.tray_items = items.iter().map(|i| i.id.clone()).collect();
-                        self.tray_meta = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
-                    }
-                    LiveBackendEvent::SecretServiceChanged => {}
-                    LiveBackendEvent::TrayMenuLoaded {
+                    self.tray_items = items.iter().map(|i| i.id.clone()).collect();
+                    self.tray_meta = items;
+                    self.reconcile_tray_menu_with_items();
+                    self.mark_bar_dirty();
+                }
+                LiveBackendEvent::SecretServiceChanged => {}
+                LiveBackendEvent::TrayMenuLoaded {
+                    item_id,
+                    menu_path,
+                    anchor_x,
+                    anchor_y,
+                    local_anchor_rect,
+                    serial,
+                    items,
+                } => {
+                    self.apply_tray_menu_loaded(
                         item_id,
                         menu_path,
                         anchor_x,
@@ -2334,32 +2293,26 @@ impl ShellGuiState {
                         local_anchor_rect,
                         serial,
                         items,
-                    } => {
-                        self.apply_tray_menu_loaded(
-                            item_id,
-                            menu_path,
-                            anchor_x,
-                            anchor_y,
-                            local_anchor_rect,
-                            serial,
-                            items,
-                        );
-                    }
-                    LiveBackendEvent::TraySubmenuRefreshed {
-                        item_id,
-                        menu_path,
+                    );
+                }
+                LiveBackendEvent::TraySubmenuRefreshed {
+                    item_id,
+                    menu_path,
+                    parent_menu_item_id,
+                    items,
+                } => {
+                    self.apply_tray_submenu_refresh(
+                        &item_id,
+                        &menu_path,
                         parent_menu_item_id,
                         items,
-                    } => {
-                        self.apply_tray_submenu_refresh(
-                            &item_id,
-                            &menu_path,
-                            parent_menu_item_id,
-                            items,
-                        );
-                    }
+                    );
                 }
             }
+        }
+        if let Some(services) = services.filter(|_| manager_mutated) {
+            self.sync_notifications_from_backend(services);
+            self.sync_notification_unread_from_backend(services);
         }
         true
     }
@@ -2492,7 +2445,9 @@ impl ShellGuiState {
                 self.remove_notification_from_history(9950);
             }
         }
-        self.sync_notifications_from_config(services);
+        if self.sync_notifications_from_config(services) {
+            self.sync_notifications_from_backend(services);
+        }
         let pending_actions = std::mem::take(&mut self.pending_notif_actions);
         if !self.locked {
             for (id, action, text, token) in pending_actions {
@@ -2762,6 +2717,8 @@ impl ShellGuiState {
         self.media_artist = snap.media_artist;
         self.media_player = snap.media_player;
         self.media_players = snap.media_players;
+        self.media_volumes
+            .retain(|name, _| self.media_players.contains(name));
         if snap.media_art_path.is_some() {
             self.media_art_path = snap.media_art_path;
         } else if snap.media_art_url.is_none() {
@@ -2794,6 +2751,14 @@ impl ShellGuiState {
                     f32::from(u8::from(self.media_playing)),
                     !self.media_playing,
                 );
+            }
+        }
+        for (name, identity, volume) in snap.media_volumes {
+            let previous = self.media_volumes.entry(name.clone()).or_insert(volume);
+            if (volume - *previous).abs() > 0.003 {
+                *previous = volume;
+                self.osd_media_player = if identity.is_empty() { name } else { identity };
+                self.show_osd(OsdKind::MediaVolume, volume as f32, false);
             }
         }
         self.mark_bar_dirty();
@@ -2980,14 +2945,30 @@ impl ShellGuiState {
         while self.clipboard_meta.len() < self.clipboard.entries.len() {
             self.clipboard_meta.push(ClipboardItemMeta::default());
         }
+        if let Some(index) = self
+            .clipboard
+            .entries
+            .iter()
+            .enumerate()
+            .position(|(i, entry)| {
+                entry.text == text && self.clipboard_meta[i].image_bytes.is_none()
+            })
+        {
+            if self.clipboard.entries[index].pinned {
+                return;
+            }
+            self.clipboard.entries.remove(index);
+            self.clipboard_meta.remove(index);
+        }
+        let target = self.clipboard.entries.partition_point(|entry| entry.pinned);
         self.clipboard.entries.insert(
-            0,
+            target,
             ClipboardEntry {
                 text,
                 pinned: false,
             },
         );
-        self.clipboard_meta.insert(0, meta);
+        self.clipboard_meta.insert(target, meta);
         self.clipboard_history_changed();
     }
 
@@ -3648,7 +3629,7 @@ impl ShellGuiState {
             self.layout_initialized = true;
             if self.keyboard_layout != layout {
                 self.keyboard_layout = layout.to_owned();
-                if was_initialized {
+                if was_initialized && !self.input_method.available() && !layout.is_empty() {
                     self.show_osd(OsdKind::KeyboardLayout, 1.0, false);
                 }
                 self.mark_bar_dirty();
@@ -5128,6 +5109,12 @@ impl ShellGuiState {
         mut config: kaze_config::config_types::Config,
         wallpaper_path: Option<String>,
     ) {
+        if config.osd.enabled != self.settings.config.osd.enabled {
+            self.osd_enabled_override = None;
+            if !config.osd.enabled {
+                self.hide_osd();
+            }
+        }
         if !config.shell.clipboard_enabled {
             self.clear_clipboard_mirror();
         }
@@ -5439,10 +5426,14 @@ impl ShellGuiState {
             && self.bar_visible_for_osd(output_name)
     }
 
-    fn absorbed_osd_snapshot(&self) -> Option<kaze_shell_bar::widget::AbsorbedOsdSnapshot> {
+    fn absorbed_osd_snapshot(
+        &self,
+        output: Option<&str>,
+    ) -> Option<kaze_shell_bar::widget::AbsorbedOsdSnapshot> {
         if !self.osd_absorbed_active
             || !self.osd.is_active_at(Instant::now())
-            || !self.should_absorb_osd(self.focused_output.as_deref())
+            || !self.osd_enabled_for_output(output, output.is_none())
+            || !self.should_absorb_osd(output)
         {
             return None;
         }
@@ -5497,7 +5488,31 @@ impl ShellGuiState {
         self.pending_hooks.push((kind, pairs));
     }
 
+    fn lock_dnd_enabled(&self) -> bool {
+        let lock = &self.settings.config.lockscreen;
+        lock.auto_dnd || lock.dnd
+    }
+
+    fn sync_lock_dnd(
+        &mut self,
+        locked: bool,
+        manager: &mut kaze_notification::NotificationManager,
+    ) {
+        let enable = locked && self.lock_dnd_enabled();
+        if enable {
+            if manager.dnd() || self.notifications.dnd {
+                return;
+            }
+        } else if !self.lock_owns_dnd {
+            return;
+        }
+        manager.set_dnd(enable);
+        self.set_dnd_state(enable, false);
+        self.lock_owns_dnd = enable;
+    }
+
     fn set_dnd_state(&mut self, enabled: bool, sync_backend: bool) {
+        self.lock_owns_dnd = false;
         let changed = self.notifications.dnd != enabled;
         self.notifications.dnd = enabled;
         self.control_center.dnd = enabled;
@@ -5602,7 +5617,7 @@ impl ShellGuiState {
         content: Option<OsdContent>,
     ) {
         let osd_cfg = &self.settings.config.osd;
-        if !osd_cfg.enabled {
+        if !self.osd_enabled() {
             return;
         }
         let kind_enabled = match kind {
@@ -5616,6 +5631,7 @@ impl ShellGuiState {
             OsdKind::CapsLock | OsdKind::LockKeys => osd_cfg.kinds.lock_keys,
             OsdKind::KeyboardLayout => osd_cfg.kinds.keyboard_layout,
             OsdKind::Media => osd_cfg.kinds.media,
+            OsdKind::MediaVolume => osd_cfg.kinds.media_volume,
             OsdKind::Privacy => osd_cfg.kinds.privacy,
             OsdKind::PowerProfile => osd_cfg.kinds.power_profile,
             OsdKind::Wifi => osd_cfg.kinds.wifi,
@@ -5628,24 +5644,31 @@ impl ShellGuiState {
             return;
         }
         let delay = osd_cfg.hide_delay_ms.clamp(300, 10_000) as u64;
+        if !osd_cfg.follow_focused_output {
+            self.osd_output = None;
+        } else if !self.osd.visible(Instant::now()) || self.osd_output.is_none() {
+            self.osd_output = self.connected_focus().map(str::to_owned);
+        }
+        if kind == OsdKind::KeyboardLayout {
+            self.osd_layout_label = self.keyboard_osd_label();
+        }
         self.osd_content = content;
         self.osd.kind = kind;
         self.osd.value = value.clamp(0.0, 1.5);
         self.osd.set_muted(muted);
         self.osd.show_for_ms(delay);
-        if self.should_absorb_osd(self.focused_output.as_deref()) {
-            self.osd_absorbed_active = true;
-            self.mark_bar_dirty();
-            if self.motion.has_osd_animations() {
-                self.mark_osd_dirty();
-            }
+        let absorbed = if self.output_sizes.is_empty() {
+            self.should_absorb_osd(None)
         } else {
-            if self.osd_absorbed_active {
-                self.osd_absorbed_active = false;
-                self.mark_bar_dirty();
-            }
-            self.mark_osd_dirty();
+            self.output_sizes.keys().any(|name| {
+                self.osd_enabled_for_output(Some(name), true) && self.should_absorb_osd(Some(name))
+            })
+        };
+        if absorbed || self.osd_absorbed_active {
+            self.mark_bar_dirty();
         }
+        self.osd_absorbed_active = absorbed;
+        self.mark_osd_dirty();
     }
 
     fn wallpaper_for_output(&self, output_name: Option<&str>) -> Option<&str> {
@@ -6356,6 +6379,7 @@ impl ShellGuiState {
     }
 
     pub fn sync_plugin_widgets(&mut self, features: &LiveFeatures) {
+        self.configurable_plugins = features.configurable_plugins().map(str::to_owned).collect();
         let specs = features.plugin_widget_specs(&self.settings.config);
         let mut outputs = std::collections::BTreeMap::new();
         if !specs.is_empty() {

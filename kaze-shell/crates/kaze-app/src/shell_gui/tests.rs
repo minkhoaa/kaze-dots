@@ -809,6 +809,7 @@ fn right_and_bottom_bar_clicks_anchor_panels_against_bar_edge() {
     right_state.bar_height = 42;
     right_state.bar_margin_edge = 0;
     right_state.bar_margin_ends = 0;
+    right_state.settings.config.shell.panel.launcher_position = "auto".into();
     right_state
         .settings
         .config
@@ -855,6 +856,7 @@ fn right_and_bottom_bar_clicks_anchor_panels_against_bar_edge() {
     bottom_state.bar_height = 42;
     bottom_state.bar_margin_edge = 0;
     bottom_state.bar_margin_ends = 0;
+    bottom_state.settings.config.shell.panel.launcher_position = "auto".into();
     bottom_state
         .settings
         .config
@@ -8395,6 +8397,27 @@ fn clipboard_sync_and_shift_cancel_destructive_confirmations() {
     assert!(state.clipboard.entries.is_empty());
     assert!(state.clipboard_confirm_delete.is_none());
     assert!(state.pending_clipboard_ops.is_empty());
+}
+
+#[test]
+fn clipboard_mirror_preserves_pins_and_metadata_on_local_capture() {
+    let mut state = ShellGuiState::new();
+    state.settings.config.shell.clipboard_enabled = true;
+    state.push_clipboard_text_entry("first".into());
+    state.toggle_pin_clipboard_entry(0);
+    state.push_clipboard_text_entry("second".into());
+    state.toggle_pin_clipboard_entry(1);
+    state.push_clipboard_text_entry("first".into());
+    state.push_clipboard_text_entry("third".into());
+    state.push_clipboard_text_entry("third".into());
+    assert_eq!(state.clipboard.entries.len(), 3);
+    assert_eq!(state.clipboard.entries[1].text, "first");
+    state.toggle_pin_clipboard_entry(0);
+    for (index, name) in ["first", "second", "third"].iter().enumerate() {
+        assert_eq!(state.clipboard.entries[index].text, *name);
+        assert_eq!(state.clipboard.entries[index].pinned, index == 0);
+        assert_eq!(state.clipboard_meta[index].id.0.as_ref(), name.as_bytes());
+    }
 }
 
 #[test]

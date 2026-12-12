@@ -710,27 +710,44 @@ impl ClipboardService {
         self.pending_archived_texts.drain(..).collect()
     }
 
+    fn pinned_count(&self) -> usize {
+        self.history.partition_point(|entry| entry.pinned)
+    }
+
     pub fn set_entry_pinned(&mut self, index: usize, pinned: bool) -> bool {
         if !self.retain {
             return false;
         }
-        let Some(entry) = self.history.get_mut(index) else {
+        if self
+            .history
+            .get(index)
+            .is_some_and(|entry| entry.pinned == pinned)
+        {
+            return true;
+        }
+        let Some(mut entry) = self.history.remove(index) else {
             return false;
         };
         entry.pinned = pinned;
+        let target = if pinned { 0 } else { self.pinned_count() };
+        self.history.insert(target, entry);
         self.trim_history();
         self.history_changed();
         true
     }
 
     pub fn promote_entry(&mut self, index: usize) -> bool {
-        if let Some(entry) = self.history.remove(index) {
-            self.history.push_front(entry);
-            self.history_changed();
-            true
-        } else {
-            false
+        let target = self.pinned_count();
+        if index <= target {
+            return index < self.history.len();
         }
+        let Some(mut entry) = self.history.remove(index) else {
+            return false;
+        };
+        entry.captured_at = SystemTime::now();
+        self.history.insert(target, entry);
+        self.history_changed();
+        true
     }
 
     pub fn remove_history_entry(&mut self, index: usize) -> bool {
@@ -1131,25 +1148,24 @@ impl ClipboardService {
             self.revision += 1;
             return;
         }
-        let will_be_pinned = entry.pinned
-            || self.history.iter().any(|item| {
-                item.pinned && item.mime_type == entry.mime_type && item.data == entry.data
-            });
-        if !will_be_pinned
+        if !entry.pinned
             && (entry.data.len() > self.history_bytes
                 || (entry.is_image() && entry.data.len() > self.image_history_bytes))
         {
             return;
         }
-        let existing = self
+        if let Some(index) = self
             .history
             .iter()
             .position(|item| item.mime_type == entry.mime_type && item.data == entry.data)
-            .and_then(|index| self.history.remove(index));
-        if let Some(existing) = existing {
-            entry.pinned |= existing.pinned;
+        {
+            if self.history[index].pinned {
+                return;
+            }
+            self.history.remove(index);
         }
-        self.history.push_front(entry);
+        let target = if entry.pinned { 0 } else { self.pinned_count() };
+        self.history.insert(target, entry);
         self.trim_history();
         self.history_changed();
     }
@@ -1370,7 +1386,7 @@ mod tests {
         assert!(service.set_entry_pinned(0, true));
         service.add_history(make_entry(TEXT[0], b"b".to_vec()));
         service.add_history(make_entry(TEXT[0], b"c".to_vec()));
-        assert_eq!(service.history()[2].data.as_ref(), b"a");
+        assert_eq!(service.history()[0].data.as_ref(), b"a");
         service.add_history(make_entry(TEXT[0], b"a".to_vec()));
         assert!(service.history()[0].pinned);
         assert_eq!(service.history().len(), 3);
@@ -1886,6 +1902,36 @@ mod tests {
     }
 
     #[test]
+    fn restored_pins_survive_echo_promotion_and_unpin_in_order() {
+        let store = TestStore::default();
+        let pin = |s| ClipboardEntry {
+            pinned: true,
+            ..text(s)
+        };
+        store.0.borrow_mut().disk = vec![text("C"), pin("B"), text("D"), pin("A")];
+        let mut service = ClipboardService::default();
+        service.set_persistence(Box::new(store));
+        let order = |s: &ClipboardService| {
+            s.history
+                .iter()
+                .map(|e| e.data[0] as char)
+                .collect::<String>()
+        };
+        assert_eq!(order(&service), "BACD");
+        service.add_history(text("E"));
+        service.add_history(text("A"));
+        assert!(service.promote_entry(1));
+        assert_eq!(order(&service), "BAECD");
+        assert!(service.promote_entry(4));
+        assert_eq!(order(&service), "BADEC");
+        assert!(service.set_entry_pinned(4, true));
+        assert_eq!(order(&service), "CBADE");
+        assert!(service.set_entry_pinned(1, false));
+        assert_eq!(order(&service), "CABDE");
+        assert_eq!(service.pinned_count(), 2);
+    }
+
+    #[test]
     fn pins_are_exempt_from_image_total_and_count_limits() {
         const MIB: usize = 1024 * 1024;
         let mut service = ClipboardService::default();
@@ -1902,14 +1948,14 @@ mod tests {
         service.add_history(make_entry("image/webp", vec![3; 6]));
         assert_eq!(service.history.len(), 3);
         service.add_history(make_entry("image/webp", vec![4; 5]));
-        assert_eq!(service.history[0].data[0], 4);
-        assert_eq!(&*service.history[1].data, b"1234");
-        assert!(service.history[2].pinned);
+        assert_eq!(service.history[1].data[0], 4);
+        assert_eq!(&*service.history[2].data, b"1234");
+        assert!(service.history[0].pinned);
         service.add_history(text("abcdef"));
         assert!(service.history.iter().all(|entry| !entry.is_image()));
         service.add_history(text("x"));
-        assert_eq!(&*service.history[1].data, b"abcdef");
-        assert!(service.history[2].pinned);
+        assert_eq!(&*service.history[2].data, b"abcdef");
+        assert!(service.history[0].pinned);
     }
 
     #[test]

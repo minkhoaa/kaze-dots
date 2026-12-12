@@ -21,6 +21,9 @@ use kaze_launcher::{
 use kaze_pipewire::pipewire_poll_source::{PipeWirePollSource, PollFd, PollPlan};
 use kaze_pipewire::pipewire_service::PipeWireService;
 use kaze_pipewire::privacy_capture_classification::CaptureKind;
+use kaze_pipewire::sound_player::{
+    find_theme_sound, sound_base_dirs, SoundBuffer, ThemeSound, NOTIFICATION,
+};
 use kaze_shell_bar::tray_menu::{MenuToggleKind, MenuToggleState, TrayMenuItem};
 use kaze_system::icon_resolver::IconResolver;
 use std::{
@@ -105,7 +108,7 @@ pub enum LiveBackendEvent {
         muted: bool,
     },
     TrayChanged(Vec<String>),
-    TrayItemsChanged(Vec<LiveTrayItem>),
+    TrayItemsChanged(Vec<LiveTrayItem>, Option<String>),
     TrayMenuLoaded {
         item_id: String,
         menu_path: String,
@@ -214,7 +217,25 @@ enum LiveNotifCommand {
     },
 }
 
+#[derive(Default)]
+struct NotificationSound {
+    wake: Option<Arc<OwnedFd>>,
+    requested: std::cell::Cell<bool>,
+    loading: Option<(String, Receiver<Option<SoundBuffer>>)>,
+    theme: Option<String>,
+}
+
+fn sound_enabled(config: &kaze_config::config_types::AudioConfig, muted: bool) -> bool {
+    config.enable_sounds
+        && config.enable_notification_sounds
+        && !muted
+        && config.sound_volume.is_finite()
+        && config.sound_volume > 0.0
+        && !config.sound_theme.is_empty()
+}
+
 pub struct LiveBackends {
+    sound: NotificationSound,
     events: Receiver<LiveBackendEvent>,
     notif_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<LiveNotifCommand>>,
     tray_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<LiveTrayCommand>>,
@@ -254,6 +275,7 @@ impl LiveBackends {
             runtime.shutdown_timeout(Duration::from_millis(250));
         });
         Self {
+            sound: NotificationSound::default(),
             events,
             notif_cmd_tx: Some(notif_cmd_tx),
             tray_cmd_tx: Some(tray_cmd_tx),
@@ -279,9 +301,13 @@ impl LiveBackends {
             sender,
             notif_cmd_rx,
             tray_cmd_rx,
-            wake_write,
+            wake_write.clone(),
         ));
         Self {
+            sound: NotificationSound {
+                wake: wake_write,
+                ..Default::default()
+            },
             events,
             notif_cmd_tx: Some(notif_cmd_tx),
             tray_cmd_tx: Some(tray_cmd_tx),
@@ -357,6 +383,41 @@ impl LiveBackends {
     pub fn send_tray_command(&self, command: LiveTrayCommand) {
         if let Some(tx) = &self.tray_cmd_tx {
             let _ = tx.send(command);
+        }
+    }
+
+    pub(crate) fn request_notification_sound(&self) {
+        self.sound.requested.set(true);
+    }
+
+    pub(crate) fn dispatch_notification_sound(
+        &mut self,
+        config: &kaze_config::config_types::AudioConfig,
+        runtime: &LiveRuntime,
+    ) {
+        if !self.sound.requested.replace(false) || !sound_enabled(config, self.audio_state().1) {
+            return;
+        }
+        let theme = &config.sound_theme;
+        if self.sound.theme.as_ref() == Some(theme) {
+            self.audio.sound().set_volume(config.sound_volume);
+            let _ = self.audio.play_sound(None, NOTIFICATION, Instant::now());
+        } else if self.sound.loading.is_none() {
+            let Some(wake) = self.sound.wake.clone() else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            self.sound.loading = Some((theme.clone(), rx));
+            let theme = theme.clone();
+            runtime.handle().spawn_blocking(move || {
+                let buffer = match find_theme_sound(&sound_base_dirs(), &theme, NOTIFICATION) {
+                    ThemeSound::Found(path) => SoundBuffer::decode(&path).ok(),
+                    _ => None,
+                };
+                if tx.send(buffer).is_ok() {
+                    notify_wakeup_fd(Some(&wake));
+                }
+            });
         }
     }
 
@@ -745,6 +806,18 @@ impl LiveBackends {
                 }
             }
         }
+        if let Some((theme, rx)) = self.sound.loading.take() {
+            match rx.try_recv() {
+                Ok(Some(buffer)) => {
+                    if self.audio.sound().set_notification_buffer(buffer).is_ok() {
+                        self.sound.theme = Some(theme);
+                        self.request_notification_sound();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.sound.loading = Some((theme, rx)),
+                _ => {}
+            }
+        }
         let mut events = Vec::new();
         while let Ok(event) = self.events.try_recv() {
             events.push(event);
@@ -934,30 +1007,42 @@ fn fallback_tray_item(id: String) -> LiveTrayItem {
     }
 }
 
-async fn fetch_tray_items(service: &Arc<TrayService>, ids: Vec<String>) -> Vec<LiveTrayItem> {
+async fn fetch_tray_items(service: &Arc<TrayService>, ids: Vec<String>) -> LiveBackendEvent {
     let mut join_set = tokio::task::JoinSet::new();
     for (index, id) in ids.into_iter().take(MAX_LIVE_TRAY_ITEMS).enumerate() {
         let svc = Arc::clone(service);
         join_set.spawn(async move {
             if let Ok(item) = svc.item(&id) {
                 if let Ok(Ok(info)) = tokio::time::timeout(TRAY_RPC_TIMEOUT, item.info()).await {
-                    if is_passive_status(&info) {
-                        return (index, None);
-                    }
-                    return (index, Some(tray_item_from_info(id, info)));
+                    let method = kaze_dbus::tray::fcitx_status::resolve_input_method(
+                        std::slice::from_ref(&info),
+                    )
+                    .map(str::to_owned);
+                    return (
+                        index,
+                        (!is_passive_status(&info)).then(|| tray_item_from_info(id, info)),
+                        method,
+                    );
                 }
             }
-            (index, Some(fallback_tray_item(id)))
+            (index, Some(fallback_tray_item(id)), None)
         });
     }
     let mut results = Vec::new();
     while let Some(res) = join_set.join_next().await {
-        if let Ok((index, Some(item))) = res {
-            results.push((index, item));
+        if let Ok(item) = res {
+            results.push(item);
         }
     }
-    results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, item)| item).collect()
+    results.sort_by_key(|(index, _, _)| *index);
+    let method = results.iter_mut().find_map(|(_, _, method)| method.take());
+    LiveBackendEvent::TrayItemsChanged(
+        results
+            .into_iter()
+            .filter_map(|(_, item, _)| item)
+            .collect(),
+        method,
+    )
 }
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -1707,12 +1792,8 @@ async fn run_dbus_connected(
                     }
                     if !items.is_empty() {
                         refresh_had_items.store(true, Ordering::Release);
-                        let rich = fetch_tray_items(&refresh_service, items).await;
-                        signal(
-                            &refresh_sender,
-                            refresh_wake.as_ref(),
-                            LiveBackendEvent::TrayItemsChanged(rich),
-                        );
+                        let event = fetch_tray_items(&refresh_service, items).await;
+                        signal(&refresh_sender, refresh_wake.as_ref(), event);
                     }
                 }
                 loop {
@@ -1732,12 +1813,8 @@ async fn run_dbus_connected(
                         );
                     }
                     refresh_had_items.store(!items.is_empty(), Ordering::Release);
-                    let rich = fetch_tray_items(&refresh_service, items).await;
-                    signal(
-                        &refresh_sender,
-                        refresh_wake.as_ref(),
-                        LiveBackendEvent::TrayItemsChanged(rich),
-                    );
+                    let event = fetch_tray_items(&refresh_service, items).await;
+                    signal(&refresh_sender, refresh_wake.as_ref(), event);
                 }
             }));
             let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
@@ -2029,7 +2106,7 @@ async fn run_dbus_connected(
             signal(
                 sender,
                 wake_write.as_ref(),
-                LiveBackendEvent::TrayItemsChanged(Vec::new()),
+                LiveBackendEvent::TrayItemsChanged(Vec::new(), None),
             );
         }
         if last_saver_inhibited {
@@ -2165,8 +2242,24 @@ mod tests {
     }
 
     #[test]
+    fn notification_sound_requires_unmuted_enabled_audio() {
+        let mut cfg = kaze_config::config_types::AudioConfig::default();
+        assert!(sound_enabled(&cfg, false));
+        assert!(!sound_enabled(&cfg, true));
+        cfg.enable_sounds = false;
+        assert!(!sound_enabled(&cfg, false));
+        cfg.enable_sounds = true;
+        cfg.enable_notification_sounds = false;
+        assert!(!sound_enabled(&cfg, false));
+        cfg.enable_notification_sounds = true;
+        cfg.sound_volume = 0.0;
+        assert!(!sound_enabled(&cfg, false));
+    }
+
+    #[test]
     fn calculator_queries_return_results() {
         let mut backends = LiveBackends {
+            sound: NotificationSound::default(),
             events: mpsc::channel().1,
             notif_cmd_tx: None,
             tray_cmd_tx: None,
@@ -2612,7 +2705,7 @@ mod tests {
                         );
                         saw_notif = true;
                     }
-                    LiveBackendEvent::TrayItemsChanged(items)
+                    LiveBackendEvent::TrayItemsChanged(items, _)
                         if items.iter().any(|item| item.title == "Healthy App") =>
                     {
                         assert!(

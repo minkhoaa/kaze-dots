@@ -617,6 +617,12 @@ impl MockServer {
                             .expect("objects")
                             .insert(kid, "wl_keyboard".to_owned());
                     }
+                    ("zwp_idle_inhibit_manager_v1", 1) => {
+                        objects_ref
+                            .lock()
+                            .expect("objects")
+                            .insert(wire_words(&body)[0], "zwp_idle_inhibitor_v1".into());
+                    }
                     ("wl_seat", 2) => {
                         let tid = wire_words(&body)[0];
                         objects_ref
@@ -807,6 +813,61 @@ fn focus_grab_preserves_primary_order_two_commits_and_tracks_object_id() {
     assert!(relax_msgs
         .iter()
         .any(|m| m.iface == "hyprland_focus_grab_manager_v1" && m.opcode == 0));
+}
+
+#[test]
+fn caffeine_inhibitors_follow_anchor_lifetime_and_manager_hotplug() {
+    let (mut presenter, server) = MockServer::start();
+    let registry = server.find_object("wl_registry").expect("registry");
+    let scene = non_empty_scene(1920, 36);
+    presenter.set_idle_inhibited(true);
+    presenter.upsert_surface(spec(), &scene).expect("bar");
+    server.sync(&mut presenter);
+    assert!(server.find_object("zwp_idle_inhibitor_v1").is_none());
+    let mut args = 42u32.to_ne_bytes().to_vec();
+    wire_push_str(&mut args, "zwp_idle_inhibit_manager_v1");
+    args.extend_from_slice(&1u32.to_ne_bytes());
+    server.send_event(registry, 0, &args);
+    server.sync(&mut presenter);
+    presenter.set_idle_inhibited(true);
+    let wallpaper = SurfaceSpec {
+        id: "wall".into(),
+        namespace: "kaze-wallpaper".into(),
+        ..spec()
+    };
+    presenter
+        .upsert_surface(wallpaper, &scene)
+        .expect("wallpaper");
+    presenter
+        .upsert_surface(
+            SurfaceSpec {
+                id: "panel".into(),
+                namespace: "kaze-panel".into(),
+                ..spec()
+            },
+            &scene,
+        )
+        .expect("panel");
+    server.sync(&mut presenter);
+    let count = |iface: &str, opcode| {
+        server
+            .take_log()
+            .into_iter()
+            .filter(|m| m.iface == iface && m.opcode == opcode)
+            .count()
+    };
+    assert_eq!(count("zwp_idle_inhibit_manager_v1", 1), 2);
+    presenter.remove_surface("wall");
+    server.sync(&mut presenter);
+    assert_eq!(count("zwp_idle_inhibitor_v1", 0), 1);
+    presenter.set_idle_inhibited(false);
+    server.sync(&mut presenter);
+    assert_eq!(count("zwp_idle_inhibitor_v1", 0), 1);
+    presenter.set_idle_inhibited(true);
+    server.send_event(registry, 1, &42u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    server.sync(&mut presenter);
+    assert_eq!(count("zwp_idle_inhibitor_v1", 0), 1);
 }
 
 #[test]

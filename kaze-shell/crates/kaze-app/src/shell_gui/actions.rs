@@ -1,5 +1,24 @@
 use super::*;
 
+fn bar_contains_widget(bar: &kaze_config::config_types::BarConfig, name: &str) -> bool {
+    use kaze_shell_bar::widget_factory::expand_lane_tokens;
+    let contains = |bar: &kaze_config::config_types::BarConfig| {
+        [&bar.start_widgets, &bar.center_widgets, &bar.end_widgets]
+            .into_iter()
+            .any(|lane| {
+                expand_lane_tokens(lane, bar)
+                    .iter()
+                    .any(|widget| widget == name)
+            })
+    };
+    contains(bar)
+        || bar.monitor_overrides.iter().any(|over| {
+            contains(&kaze_config::config_types::resolve_bar_monitor_override(
+                bar, over,
+            ))
+        })
+}
+
 impl ShellGuiState {
     pub fn handle_action(&mut self, action: &str) -> Result<(), String> {
         let prev_panel = self.panel_manager.active().cloned();
@@ -233,25 +252,45 @@ impl ShellGuiState {
                     .toggle(PanelId::Custom("settings".into()));
             }
             "settings-open" | "settings-open-widget" => {
-                self.pending_settings_reset = None;
-                let widget_parts: Vec<_> = rest.split_whitespace().collect();
-                if verb == "settings-open-widget"
-                    && (widget_parts.is_empty() || widget_parts.len() > 2)
-                {
-                    return Err("settings-open-widget needs <bar-name> <widget-name> unless invoked from a bar widget".to_owned());
-                }
-                let trimmed = rest.trim();
-                self.last_settings_target = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                let widget_target = if verb == "settings-open-widget" {
-                    widget_parts.last().map(|value| (*value).to_owned())
+                let widget_context = if verb == "settings-open-widget" {
+                    Some(rest)
                 } else {
-                    trimmed
-                        .strip_prefix("widget:")
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned)
+                    rest.strip_prefix("widget:")
                 };
-                self.settings_target_widget = widget_target;
+                let (bar, widget) = if let Some(context) = widget_context {
+                    let mut parts = context.split_whitespace();
+                    let pair = match (parts.next(), parts.next(), parts.next()) {
+                        (Some(bar), Some(widget), None) => Some((bar, widget)),
+                        (Some(pair), None, None) if verb == "settings-open" => pair.split_once(':'),
+                        _ => None,
+                    };
+                    let (bar, widget) =
+                        pair.ok_or("settings-open-widget requires <bar-name> <widget-name>")?;
+                    let valid = self
+                        .settings
+                        .config
+                        .bars
+                        .iter()
+                        .enumerate()
+                        .any(|(i, cfg)| {
+                            (Self::bar_name(i, cfg) == bar
+                                || (cfg.name.is_empty() && bar == "main"))
+                                && bar_contains_widget(cfg, widget)
+                        });
+                    if !valid {
+                        return Err("unknown bar or widget".into());
+                    }
+                    (Some(bar.to_owned()), Some(widget.to_owned()))
+                } else {
+                    if !rest.is_empty() && resolve_settings_context(rest).is_none() {
+                        return Err("unknown settings context".into());
+                    }
+                    (None, None)
+                };
+                self.pending_settings_reset = None;
+                self.last_settings_target = (!rest.is_empty()).then(|| rest.to_owned());
+                self.settings_target_bar = bar;
+                self.settings_target_widget = widget;
                 if let Some(widget_name) = self.settings_target_widget.as_deref() {
                     self.settings.open_widget(widget_name);
                     self.settings_page =
@@ -259,23 +298,19 @@ impl ShellGuiState {
                     self.settings_subview = 4;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
-                } else if !trimmed.is_empty() {
-                    if let Some((page_idx, subtab_idx)) = resolve_settings_context(trimmed) {
-                        if let Some(tab) = SettingsTab::ALL
-                            .into_iter()
-                            .find(|&tab| settings_page(tab) == page_idx)
-                        {
-                            self.settings.select_tab(tab);
-                        }
-                        self.settings_page = Some((self.settings.active_tab(), page_idx));
-                        self.settings_subtab = subtab_idx;
-                        self.settings_expanded_groups = (subtab_idx > 0).then(|| vec![subtab_idx]);
-                        self.settings_subview = 0;
-                        self.settings_scroll = 0.0;
-                        self.settings_text_input = None;
-                    } else {
-                        self.settings_subview = 0;
+                } else if let Some((page_idx, subtab_idx)) = resolve_settings_context(rest) {
+                    if let Some(tab) = SettingsTab::ALL
+                        .into_iter()
+                        .find(|&tab| settings_page(tab) == page_idx)
+                    {
+                        self.settings.select_tab(tab);
                     }
+                    self.settings_page = Some((self.settings.active_tab(), page_idx));
+                    self.settings_subtab = subtab_idx;
+                    self.settings_expanded_groups = (subtab_idx > 0).then(|| vec![subtab_idx]);
+                    self.settings_subview = 0;
+                    self.settings_scroll = 0.0;
+                    self.settings_text_input = None;
                 } else {
                     self.settings_subview = 0;
                 }
@@ -971,25 +1006,11 @@ impl ShellGuiState {
                 };
                 self.show_osd(kind, val, muted);
             }
-            "osd-enable" => {
-                self.settings.config.osd.enabled = true;
-            }
-            "osd-disable" => {
-                self.settings.config.osd.enabled = false;
-                self.osd.show_for_ms(0);
-                if self.osd_absorbed_active {
-                    self.osd_absorbed_active = false;
-                    self.mark_bar_dirty();
-                }
-            }
-            "osd-toggle" => {
-                self.settings.config.osd.enabled = !self.settings.config.osd.enabled;
-                if !self.settings.config.osd.enabled {
-                    self.osd.show_for_ms(0);
-                    if self.osd_absorbed_active {
-                        self.osd_absorbed_active = false;
-                        self.mark_bar_dirty();
-                    }
+            "osd-enable" | "osd-disable" | "osd-toggle" => {
+                let enabled = verb == "osd-enable" || (verb == "osd-toggle" && !self.osd_enabled());
+                self.osd_enabled_override = Some(enabled);
+                if !enabled {
+                    self.hide_osd();
                 }
             }
             "notification-invoke-latest" => {
@@ -1402,12 +1423,31 @@ impl ShellGuiState {
                 self.stop_focus_timer();
             }
             "settings-open-plugin" => {
+                if !kaze_config::config_types::is_valid_plugin_id(rest) {
+                    return Err("settings-open-plugin requires <author/plugin>".into());
+                }
+                let config = &self.settings.config.plugins;
+                let index = config
+                    .enabled
+                    .iter()
+                    .position(|id| id == rest)
+                    .ok_or("plugin is not enabled")?;
+                if !self.configurable_plugins.contains(rest) {
+                    return Err("plugin is missing or has no settings".into());
+                }
                 self.pending_settings_reset = None;
-                self.settings_page = Some((
-                    self.settings.active_tab(),
-                    parity_session::SETTINGS_PLUGINS_TAB,
-                ));
+                self.settings_target_bar = None;
+                self.settings_target_widget = None;
+                self.last_settings_target = Some(rest.to_owned());
+                self.settings.select_tab(SettingsTab::Plugins);
+                self.settings_page =
+                    Some((SettingsTab::Plugins, parity_session::SETTINGS_PLUGINS_TAB));
+                self.settings_subview = 3;
+                self.settings_focus = Some(format!("plugin:{rest}:toggle"));
+                self.settings_scroll = index as f32 * 64.0;
+                self.settings_text_input = None;
                 self.panel_manager.open(PanelId::Custom("settings".into()));
+                self.mark_panel_dirty();
             }
             "effects-profile-set" => {
                 let response = self.easyeffects.handle_ipc_effects_profile_set(rest, None);
@@ -1721,6 +1761,65 @@ impl ShellGuiState {
 #[cfg(test)]
 mod cycle5c_tests {
     use super::*;
+
+    #[test]
+    fn settings_deep_links_validate_before_opening_and_keep_the_target(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = ShellGuiState::default();
+        state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+            name: "top".into(),
+            ..Default::default()
+        }];
+        for action in [
+            "settings-open-widget",
+            "settings-open-widget clock",
+            "settings-open widget:",
+            "settings-open-widget wrong clock",
+            "settings-open-widget top missing",
+            "settings-open-plugin",
+            "settings-open-plugin invalid",
+            "settings-open-plugin test/demo",
+            "settings-open-plugin test/demo extra",
+        ] {
+            assert!(state.handle_action(action).is_err(), "{action}");
+            assert!(state.panel_manager.active().is_none());
+        }
+        state.handle_action("settings-open-widget top clock")?;
+        assert_eq!(state.settings_target_bar.as_deref(), Some("top"));
+        assert_eq!(state.settings_target_widget.as_deref(), Some("clock"));
+        let dir = tempfile::tempdir()?;
+        let plugin = dir.path().join("demo");
+        std::fs::create_dir(&plugin)?;
+        let plugins = &mut state.settings.config.plugins;
+        plugins.enabled = vec!["test/demo".into()];
+        plugins.sources = vec![kaze_config::config_types::PluginSourceConfig {
+            name: "fixture".into(),
+            location: dir.path().to_string_lossy().into_owned(),
+            kind: kaze_config::config_types::PluginSourceKind::Path,
+            enabled: true,
+        }];
+        let manifest = "id = 'test/demo'\nname = 'Demo'\nversion = '1.0.0'\nplugin_api = 60\n[[widget]]\nid = 'bar'\nentry = 'main.luau'\n";
+        std::fs::write(plugin.join("plugin.toml"), manifest)?;
+        let mut features = LiveFeatures::new_headless();
+        features.reload_plugins(&state.settings.config);
+        state.sync_plugin_widgets(&features);
+        assert!(state
+            .handle_action("settings-open-plugin test/demo")
+            .is_err());
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                "{manifest}[[setting]]\nkey='speed'\nlabel_key='speed'\ntype='int'\ndefault=2\n"
+            ),
+        )?;
+        features.reload_plugins(&state.settings.config);
+        state.sync_plugin_widgets(&features);
+        state.handle_action("settings-open-plugin test/demo")?;
+        assert_eq!(state.last_settings_target.as_deref(), Some("test/demo"));
+        assert_eq!(state.settings.active_tab(), SettingsTab::Plugins);
+        assert!(state.settings_target_bar.is_none());
+        Ok(())
+    }
 
     #[test]
     fn lockscreen_refuses_mutating_actions_and_allows_lock_safe_verbs() {

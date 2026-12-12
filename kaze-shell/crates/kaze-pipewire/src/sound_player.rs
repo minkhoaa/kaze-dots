@@ -416,6 +416,16 @@ impl SoundPlayer {
         Ok(Rc::new(audio))
     }
 
+    pub fn set_notification_buffer(&mut self, buffer: SoundBuffer) -> Result<(), SoundError> {
+        let replaced = self
+            .themed
+            .get(NOTIFICATION)
+            .map_or(0, |audio| audio.samples.len());
+        let audio = self.room_for(buffer, replaced)?;
+        self.themed.insert(NOTIFICATION.to_owned(), audio);
+        Ok(())
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }

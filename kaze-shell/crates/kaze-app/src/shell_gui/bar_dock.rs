@@ -555,7 +555,7 @@ impl ShellGuiState {
                 }
                 FocusTimerState::Idle => String::new(),
             },
-            absorbed_osd: self.absorbed_osd_snapshot(),
+            absorbed_osd: self.absorbed_osd_snapshot(output_name),
             ..BarSnapshot::default()
         }
     }

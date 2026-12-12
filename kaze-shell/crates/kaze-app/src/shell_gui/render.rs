@@ -2610,13 +2610,11 @@ impl ShellGuiState {
                 key: self.osd_lock_key,
                 enabled: level > 0.0,
             },
-            OsdKind::KeyboardLayout => {
-                extras::OsdKind::KeyboardLayout(if self.keyboard_layout.is_empty() {
-                    "Keyboard layout"
-                } else {
-                    &self.keyboard_layout
-                })
-            }
+            OsdKind::KeyboardLayout => extras::OsdKind::KeyboardLayout(&self.osd_layout_label),
+            OsdKind::MediaVolume => extras::OsdKind::Media {
+                label: &self.osd_media_player,
+                level: Some(self.osd.value),
+            },
             OsdKind::Media => extras::OsdKind::Media {
                 label: if self.media_title.is_empty() {
                     "Media"
@@ -2714,27 +2712,50 @@ impl ShellGuiState {
         let Some(name) = output_name.filter(|n| !n.is_empty()) else {
             return true;
         };
-        let identity = Self::output_identity(name);
-        monitors.iter().any(|sel| {
-            sel.eq_ignore_ascii_case(name)
-                || kaze_config::config_types::output_matches_selector(sel, &identity)
-        })
+        let output = self
+            .brightness_outputs
+            .iter()
+            .find(|out| out.connector == name);
+        monitors
+            .iter()
+            .any(|sel| sel.eq_ignore_ascii_case(name) || output.is_some_and(|out| out.matches(sel)))
     }
 
-    fn osd_enabled_for_output(&self, output_name: Option<&str>, is_primary: bool) -> bool {
-        let osd_cfg = &self.settings.config.osd;
-        if !osd_cfg.monitors.is_empty() {
-            return self.output_matches_monitor_list(&osd_cfg.monitors, output_name);
-        }
-        is_primary || (!osd_cfg.follow_focused_output && !self.output_sizes.is_empty())
+    fn matches_connected_monitors(&self, monitors: &[String], output_name: Option<&str>) -> bool {
+        self.output_matches_monitor_list(monitors, output_name)
+            || !self
+                .output_sizes
+                .keys()
+                .any(|name| self.output_matches_monitor_list(monitors, Some(name)))
     }
 
-    fn toasts_enabled_for_output(&self, output_name: Option<&str>, is_primary: bool) -> bool {
-        let notif_cfg = &self.settings.config.notification;
-        if !notif_cfg.monitors.is_empty() {
-            return self.output_matches_monitor_list(&notif_cfg.monitors, output_name);
+    pub(super) fn osd_enabled_for_output(
+        &self,
+        output_name: Option<&str>,
+        is_primary: bool,
+    ) -> bool {
+        let cfg = &self.settings.config.osd;
+        if cfg.follow_focused_output {
+            return self
+                .osd_output
+                .as_deref()
+                .filter(|name| self.output_sizes.contains_key(*name))
+                .or_else(|| self.connected_focus())
+                .map_or(is_primary, |name| output_name == Some(name));
         }
-        is_primary
+        self.matches_connected_monitors(&cfg.monitors, output_name)
+    }
+
+    fn toasts_enabled_for_output(&self, output_name: Option<&str>) -> bool {
+        let cfg = &self.settings.config.notification;
+        if cfg.follow_focused_output {
+            return self.output_sizes.len() <= 1
+                || self
+                    .toast_outputs
+                    .values()
+                    .any(|name| output_name == Some(name));
+        }
+        self.matches_connected_monitors(&cfg.monitors, output_name)
     }
 
     fn render_toasts(
@@ -2815,16 +2836,21 @@ impl ShellGuiState {
         let border_color =
             parity_bridge::resolve_color_spec_f(&notif_cfg.border_color, &self.style);
         let dnd = self.notifications.dnd;
-        let mut live_ids = HashSet::new();
+        let targets_output = |id: u32| {
+            !notif_cfg.follow_focused_output
+                || self.output_sizes.len() <= 1
+                || self.toast_outputs.get(&id).map(String::as_str) == output_name
+        };
         let mut has_active_countdown = false;
         let filtered: Vec<_> = self
             .notifications
             .items
             .iter()
             .filter(|item| {
-                (self.is_toast_interaction_paused(item.id)
-                    || self.toast_paused_remaining.contains_key(&item.id)
-                    || item.expiry_time.is_none_or(|deadline| deadline > now))
+                targets_output(item.id)
+                    && (self.is_toast_interaction_paused(item.id)
+                        || self.toast_paused_remaining.contains_key(&item.id)
+                        || item.expiry_time.is_none_or(|deadline| deadline > now))
                     && Self::toast_visible(item, dnd)
             })
             .cloned()
@@ -2893,6 +2919,9 @@ impl ShellGuiState {
             .filter(|&id| self.is_toast_interaction_paused(id))
             .collect();
         for item in &mut self.notifications.items {
+            if !targets_output(item.id) {
+                continue;
+            }
             if active_id_set.contains(&item.id) {
                 if !paused_ids.contains(&item.id) {
                     if let Some(rem) = self.toast_paused_remaining.remove(&item.id) {
@@ -2917,7 +2946,6 @@ impl ShellGuiState {
             }
         }
         for (index, (item, group_count, group_expanded)) in active_items.iter().enumerate() {
-            live_ids.insert(item.id);
             let otp_action =
                 kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
                     .map(|code| (format!("kaze-copy-otp:{code}"), format!("Copy {code}")));
@@ -3106,8 +3134,9 @@ impl ShellGuiState {
             surfaces.push((spec, scene));
             edge_offset += height as i32 + 6;
         }
-        self.motion.sync_toast_countdown(has_active_countdown);
-        self.motion.collect_exiting_toasts(&live_ids, surfaces);
+        if has_active_countdown {
+            self.motion.sync_toast_countdown(true);
+        }
     }
 
     pub fn render_surface_specs(&mut self, width: u32, height: u32) -> Vec<(SurfaceSpec, Scene)> {
@@ -4049,12 +4078,27 @@ impl ShellGuiState {
         }
         self.toast_dismiss.clear();
         self.toast_hits.clear();
+        self.motion.sync_toast_countdown(false);
         self.motion.notify_locked(self.locked);
         let primary_out = target_output
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
             .or_else(|| self.focused_output.clone())
             .or_else(|| self.output_sizes.keys().next().cloned());
+        if !self.settings.config.osd.follow_focused_output {
+            self.osd_output = None;
+        } else if self.osd.visible(Instant::now())
+            && self
+                .osd_output
+                .as_ref()
+                .is_none_or(|name| !self.output_sizes.contains_key(name))
+        {
+            self.osd_output = self
+                .connected_focus()
+                .or(primary_out.as_deref())
+                .map(str::to_owned);
+        }
+        self.sync_toast_outputs(primary_out.as_deref());
         self.append_wallpaper_and_backdrop(
             primary_out.as_deref(),
             monitor_w,
@@ -4663,7 +4707,7 @@ impl ShellGuiState {
                 .items
                 .iter()
                 .any(|item| Self::toast_visible(item, self.notifications.dnd))
-            && self.toasts_enabled_for_output(primary_out.as_deref(), true)
+            && self.toasts_enabled_for_output(primary_out.as_deref())
         {
             self.render_toasts(primary_out.as_deref(), monitor_w, monitor_h, &mut surfaces);
         }
@@ -4868,7 +4912,7 @@ impl ShellGuiState {
                 .items
                 .iter()
                 .any(|item| Self::toast_visible(item, self.notifications.dnd))
-            && self.toasts_enabled_for_output(Some(output_name), false)
+            && self.toasts_enabled_for_output(Some(output_name))
         {
             let bar_cfg =
                 self.primary_bar_config_for_output(Some(output_name), monitor_w, monitor_h);
@@ -4979,5 +5023,69 @@ fn configured_layer(token: &str) -> LayerRole {
         "bottom" => LayerRole::Bottom,
         "background" => LayerRole::Background,
         _ => LayerRole::Overlay,
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn osd_focus_precedes_selectors_and_disconnected_filters_fall_back() {
+        let mut state = ShellGuiState::new();
+        state.output_sizes =
+            HashMap::from([("DP-1".into(), (1280, 720)), ("DP-2".into(), (1280, 720))]);
+        state.focused_output = Some("DP-2".into());
+        state.settings.config.osd = Default::default();
+        state.settings.config.osd.monitors = vec!["DP-1".into()];
+        state.settings.config.osd.follow_focused_output = true;
+        state.show_osd(OsdKind::Volume, 0.4, false);
+        state.focused_output = Some("DP-1".into());
+        state.show_osd(OsdKind::Volume, 0.5, false);
+        assert!(!state.osd_enabled_for_output(Some("DP-1"), true));
+        assert!(state.osd_enabled_for_output(Some("DP-2"), false));
+        state.hide_osd();
+        state.show_osd(OsdKind::Volume, 0.6, false);
+        assert!(state.osd_enabled_for_output(Some("DP-1"), false));
+        state.settings.config.osd.follow_focused_output = false;
+        assert!(!state.osd_enabled_for_output(Some("DP-2"), false));
+        state.brightness_outputs.push(BrightnessOutput {
+            connector: "DP-1".into(),
+            description: "Dell U2723QE".into(),
+            ..Default::default()
+        });
+        state.settings.config.osd.monitors = vec!["U2723QE".into()];
+        assert!(state.osd_enabled_for_output(Some("DP-1"), true));
+        assert!(!state.osd_enabled_for_output(Some("DP-2"), false));
+        state.output_sizes.remove("DP-1");
+        assert!(state.osd_enabled_for_output(Some("DP-2"), true));
+    }
+
+    #[test]
+    fn toast_targets_survive_focus_changes_and_rebind_on_disconnect() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.notification = Default::default();
+        state.output_sizes =
+            HashMap::from([("DP-1".into(), (1280, 720)), ("DP-2".into(), (1280, 720))]);
+        assert!(state.toasts_enabled_for_output(Some("DP-2")));
+        state.settings.config.notification.monitors = vec!["DP-1".into()];
+        assert!(!state.toasts_enabled_for_output(Some("DP-2")));
+        state.settings.config.notification.follow_focused_output = true;
+        state.focused_output = Some("DP-1".into());
+        state.push_notification(1, "App".into(), "First".into(), String::new());
+        state.focused_output = Some("DP-2".into());
+        state.push_notification(2, "App".into(), "Next".into(), String::new());
+        let mut surfaces = vec![];
+        for name in ["DP-1", "DP-2"] {
+            state.render_toasts_for(Some(name), "top", 32, 0, &mut surfaces);
+        }
+        assert_eq!(state.toast_hits["kaze-toast:DP-1"].0, 1);
+        assert_eq!(state.toast_hits["kaze-toast:DP-2"].0, 2);
+        assert!(state.toast_paused_remaining.is_empty());
+        state.output_sizes.remove("DP-1");
+        state.sync_toast_outputs(Some("DP-2"));
+        assert_eq!(state.toast_outputs[&1], "DP-2");
+        state.settings.config.notification.follow_focused_output = false;
+        assert!(state.toasts_enabled_for_output(Some("DP-2")));
     }
 }

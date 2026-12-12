@@ -169,6 +169,7 @@ impl ShellGuiState {
             }
             if self.settings_subview != 0 {
                 self.settings_subview = 0;
+                self.settings_target_bar = None;
                 self.settings_target_widget = None;
                 self.settings_text_input = None;
                 self.settings_scroll = 0.0;

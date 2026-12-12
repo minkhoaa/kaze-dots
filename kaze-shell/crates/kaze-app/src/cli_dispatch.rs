@@ -37,6 +37,9 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
+            if shell == "--provider" && args.len() == 3 {
+                return complete_plugins(&args[2]);
+            }
             if shell.starts_with('-') {
                 return completions_error(&format!("unknown argument: {shell}"));
             }
@@ -956,34 +959,19 @@ impl kaze_config::cli::CliBackend for ConfigCliBackend {
     }
 
     fn settings_sections(&mut self) -> Result<Vec<kaze_config::cli::SettingsSection>, String> {
-        use kaze_config::cli::{SettingControl, SettingsSection};
-        use kaze_shell_session::parity_session;
-
-        let mut sections: Vec<(String, Vec<SettingControl>)> = Vec::new();
-        for index in 0..512 {
-            let path = parity_session::setting_path(index);
-            let title = parity_session::setting_action_title(index);
-            if path.is_none() && title.is_none() {
-                break;
-            }
-            let Some(path) = path else {
-                continue;
-            };
-            let section_id = path.split('.').next().unwrap_or("general").to_owned();
-            let control = SettingControl {
-                advanced: path.contains("advanced") || path.contains("custom"),
-                passes_visibility: true,
-            };
-            if let Some((_, controls)) = sections.iter_mut().find(|(id, _)| id == &section_id) {
-                controls.push(control);
-            } else {
-                sections.push((section_id, vec![control]));
-            }
+        use kaze_config::cli::SettingsSection;
+        use kaze_shell_session::parity_session::{setting_controls, SETTINGS_TABS};
+        let mut sections: Vec<_> = SETTINGS_TABS
+            .iter()
+            .map(|(name, _)| SettingsSection {
+                id: (*name).to_owned(),
+                controls: Vec::new(),
+            })
+            .collect();
+        for (tab, control) in setting_controls(self.service.config()) {
+            sections[tab].controls.push(control);
         }
-        Ok(sections
-            .into_iter()
-            .map(|(id, controls)| SettingsSection { id, controls })
-            .collect())
+        Ok(sections)
     }
     fn current_dir(&mut self) -> Result<PathBuf, String> {
         std::env::current_dir().map_err(|error| error.to_string())
@@ -1185,6 +1173,27 @@ fn run_plugins(args: &[String]) -> ExitCode {
     ExitCode::from(u8::from(failed))
 }
 
+fn complete_plugins(provider: &str) -> ExitCode {
+    use kaze_scripting::{plugin_catalog::CatalogAccess, plugin_manager::PluginManager};
+    let (enabled, suffix) = match provider {
+        "plugins_disabled" => (false, ""),
+        "plugins_enabled" => (true, ""),
+        "plugin_prefix" => (true, ":"),
+        _ => return completions_error("unknown plugin provider"),
+    };
+    let paths = kaze_config::ConfigPaths::from_environment();
+    let Ok(service) = kaze_config::ConfigService::new_readonly(paths) else {
+        return ExitCode::FAILURE;
+    };
+    let manager = PluginManager::new(Default::default(), service.config().plugins.clone());
+    for plugin in manager.list(CatalogAccess::LocalOnly).0 {
+        if plugin.enabled == enabled && kaze_config::config_types::is_valid_plugin_id(&plugin.id) {
+            println!("{}{suffix}", plugin.id);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn completions_error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     eprintln!("Run 'kaze-shell completions --help' for usage.");
@@ -1204,6 +1213,31 @@ fn error(message: &str) -> ExitCode {
 mod tests {
     use super::{map_capture_args, map_msg_alias, run_cli_args, run_doctor_with_paths};
     use std::process::ExitCode;
+
+    #[test]
+    fn settings_count_uses_registry_visibility_and_advanced_metadata(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use kaze_config::{cli::CliBackend, config_service::ConfigPaths, ConfigService};
+        let dir = tempfile::tempdir()?;
+        let mut paths = ConfigPaths::new(dir.path(), dir.path().join("state"));
+        paths.system_dirs.clear();
+        let mut backend = super::ConfigCliBackend {
+            service: ConfigService::new_readonly(paths)?,
+        };
+        let builtin = backend.settings_sections()?;
+        let controls = &builtin[0].controls;
+        assert!(controls.iter().any(|control| control.advanced));
+        assert!(controls.iter().any(|control| !control.passes_visibility));
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[theme]\nsource = 'wallpaper'\n",
+        )?;
+        backend.service.force_reload();
+        let wallpaper = backend.settings_sections()?;
+        assert_ne!(controls, &wallpaper[0].controls);
+        assert_eq!(controls.len(), wallpaper[0].controls.len());
+        Ok(())
+    }
 
     #[test]
     fn maps_panel_and_session_compat_aliases() {

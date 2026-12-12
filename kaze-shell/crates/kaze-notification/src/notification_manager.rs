@@ -772,6 +772,43 @@ mod tests {
     use kaze_security::{initialize_security_primitives, SecureKey};
 
     #[test]
+    fn sound_events_respect_filters_dnd_and_replacements() {
+        for (dnd, sound, bypass, expected) in [
+            (false, true, false, true),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            let mut manager = NotificationManager::default();
+            manager.set_dnd(dnd);
+            manager.set_filters(vec![FilterRule {
+                match_token: "chat".into(),
+                play_sound: sound,
+                bypass_dnd: bypass,
+                ..Default::default()
+            }]);
+            let mut request = NotificationRequest {
+                app_name: "chat".into(),
+                summary: "Hello".into(),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            request.replaces_id = manager.add_or_replace(request.clone(), now, 1);
+            assert_eq!(
+                manager
+                    .take_events()
+                    .contains(&NotificationEvent::PlaySound),
+                expected
+            );
+            request.summary = "Updated".into();
+            manager.add_or_replace(request, now, 2);
+            assert!(!manager
+                .take_events()
+                .contains(&NotificationEvent::PlaySound));
+        }
+    }
+
+    #[test]
     fn managed_identity_delivery_pause_and_deferred_close() {
         let now = Instant::now();
         let mut manager = NotificationManager::default();
