@@ -1321,6 +1321,10 @@ async fn run_dbus(
     }
 }
 
+fn collection_retry_signal(member: &str) -> bool {
+    matches!(member, "CollectionCreated" | "CollectionChanged")
+}
+
 async fn watch_secret_service_unlock(
     conn: kaze_dbus::zbus::Connection,
     sender: Sender<LiveBackendEvent>,
@@ -1342,15 +1346,16 @@ async fn watch_secret_service_unlock(
         .map(kaze_dbus::zbus::match_rule::Builder::build);
     let props_rule = MatchRule::builder()
         .msg_type(MsgType::Signal)
-        .interface("org.freedesktop.DBus.Properties")
+        .sender("org.freedesktop.secrets")
+        .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
         .and_then(|b| b.member("PropertiesChanged"))
         .and_then(|b| b.arg(0, "org.freedesktop.Secret.Collection"))
         .ok()
         .map(kaze_dbus::zbus::match_rule::Builder::build);
     let coll_rule = MatchRule::builder()
         .msg_type(MsgType::Signal)
-        .interface("org.freedesktop.Secret.Service")
-        .and_then(|b| b.member("CollectionChanged"))
+        .sender("org.freedesktop.secrets")
+        .and_then(|b| b.interface("org.freedesktop.Secret.Service"))
         .ok()
         .map(kaze_dbus::zbus::match_rule::Builder::build);
 
@@ -1373,6 +1378,15 @@ async fn watch_secret_service_unlock(
         None => None,
     };
 
+    let probe =
+        kaze_dbus::secret::SecretCollectionProbe::new(kaze_dbus::SessionBus::from_connection(conn));
+    if probe.unlocked().await {
+        signal(
+            &sender,
+            wake_write.as_ref(),
+            LiveBackendEvent::SecretServiceChanged,
+        );
+    }
     if owner_stream.is_none() && props_stream.is_none() && coll_stream.is_none() {
         return;
     }
@@ -1451,12 +1465,10 @@ async fn watch_secret_service_unlock(
                 }
             }, if coll_stream.is_some() => {
                 match msg {
-                    Some(Ok(_)) => {
-                        signal(
-                            &sender,
-                            wake_write.as_ref(),
-                            LiveBackendEvent::SecretServiceChanged,
-                        );
+                    Some(Ok(msg)) => {
+                        if msg.header().member().is_some_and(|member| collection_retry_signal(member.as_str())) {
+                            signal(&sender, wake_write.as_ref(), LiveBackendEvent::SecretServiceChanged);
+                        }
                     }
                     Some(Err(_)) | None => {
                         coll_stream = None;
@@ -1875,6 +1887,95 @@ fn read_brightness(path: &Path) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_creation_and_unlock_are_retry_signals() {
+        assert!(super::collection_retry_signal("CollectionCreated"));
+        assert!(super::collection_retry_signal("CollectionChanged"));
+        assert!(!super::collection_retry_signal("CollectionDeleted"));
+    }
+
+    #[tokio::test]
+    async fn watcher_reconciles_an_already_unlocked_collection_after_subscribing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::live_runtime::test_support::RestartablePrivateBus;
+        use kaze_dbus::zbus::{
+            self,
+            export::futures_core::Stream,
+            zvariant::{ObjectPath, Value},
+        };
+        let mut bus = RestartablePrivateBus::new_stopped()?;
+        bus.start()?;
+        let conn = bus.builder()?.build().await?;
+        let probe = kaze_dbus::secret::SecretCollectionProbe::new(
+            kaze_dbus::SessionBus::from_connection(conn.clone()),
+        );
+        assert!(!probe.unlocked().await);
+        let server = bus
+            .builder()?
+            .name("org.freedesktop.secrets")?
+            .build()
+            .await?;
+        let mut stream = zbus::MessageStream::from(&server);
+        let (sender, events) = mpsc::channel();
+        let watcher = tokio::spawn(watch_secret_service_unlock(conn, sender, None));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(Ok(msg)) =
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+            {
+                let header = msg.header();
+                if header.message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                match header.member().map(|name| name.as_str()) {
+                    Some("GetAll") => server.reply(&header, &kaze_dbus::Properties::new()).await?,
+                    Some("OpenSession") => {
+                        server
+                            .reply(
+                                &header,
+                                &(Value::from(""), ObjectPath::try_from("/session")?),
+                            )
+                            .await?
+                    }
+                    Some("ReadAlias") => {
+                        server
+                            .reply(&header, &ObjectPath::try_from("/collection")?)
+                            .await?
+                    }
+                    Some("Get") => server.reply(&header, &Value::from(false)).await?,
+                    Some("Close") => {
+                        server.reply(&header, &()).await?;
+                        break;
+                    }
+                    _ => panic!("unexpected secret service request"),
+                }
+            }
+            for signal in [false, true] {
+                if signal {
+                    server
+                        .emit_signal(
+                            None::<&str>,
+                            "/org/freedesktop/secrets",
+                            "org.freedesktop.Secret.Service",
+                            "CollectionCreated",
+                            &(ObjectPath::try_from("/collection")?,),
+                        )
+                        .await?;
+                }
+                while !matches!(
+                    events.try_recv(),
+                    Ok(LiveBackendEvent::SecretServiceChanged)
+                ) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Ok::<_, zbus::Error>(())
+        })
+        .await??;
+        watcher.abort();
+        Ok(())
+    }
+
     #[test]
     fn calculator_queries_return_results() {
         let mut backends = LiveBackends {

@@ -648,7 +648,8 @@ impl ShellGuiState {
                 self.clear_all_toast_interactions();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
-                self.save_persisted_notifications();
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearHistory);
                 self.pending_notification_ops
                     .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();
@@ -668,10 +669,11 @@ impl ShellGuiState {
                 self.mark_toast_dirty();
             }
             "notifications-clear-history" => {
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearHistory);
                 self.notification_history.clear();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
-                self.save_persisted_notifications();
                 self.mark_bar_dirty();
                 if matches!(
                     self.panel_manager.active(),

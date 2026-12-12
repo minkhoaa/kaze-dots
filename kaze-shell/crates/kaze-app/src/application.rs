@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use kaze_core::core::poll_source::{PollFd, PollSource};
 use kaze_core::core::timer_manager::TimerManager;
-use kaze_ipc::IpcPollSource;
 
 use crate::application_events::trigger_shell_action;
 use crate::application_ipc::ApplicationIpc;
@@ -85,7 +84,7 @@ impl Application {
     pub fn run(&mut self) -> io::Result<()> {
         if let Some(ipc) = self.ipc.as_ref() {
             let mut source = HeadlessIpcPollSource {
-                inner: IpcPollSource::new(ipc.service()),
+                inner: ipc,
                 backends: self.backends.as_ref().map(Rc::clone),
             };
             self.event_loop.run_with_poll_source(&mut source)
@@ -102,7 +101,7 @@ impl Application {
 }
 
 struct HeadlessIpcPollSource<'a> {
-    inner: IpcPollSource<'a>,
+    inner: &'a ApplicationIpc,
     backends: Option<Rc<RefCell<crate::application_services::BackendServices>>>,
 }
 
@@ -138,7 +137,7 @@ impl PollSource for HeadlessIpcPollSource<'_> {
                 services.notifications.expire(Instant::now());
             }
         }
-        self.inner.dispatch(fds, start);
+        self.inner.dispatch_poll(&fds[start..]);
     }
 }
 

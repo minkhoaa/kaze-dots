@@ -15,6 +15,12 @@
 - Keep multi-monitor bar `workspaces` `only_monitor` scoping synced per output, bound IPC/event streams (`kaze-ipc` 4 MiB response cap, exact `MAX_COMMAND_BYTES`, symlink/UID-safe runtime dir fallback; 256 KiB compositor/session event-stream caps), harden native `greeter` (bounded greetd auth rounds/timeouts, volatile secret scrub, exact minute-boundary wakeups), and keep theme `HookRunner` panic-safe with `30s` process-group timeouts and null stdin.
 - Keep the interactive capture pipeline (`ScreenshotRegionOverlay` direct `ANNOTATE`/`PIN`/`OCR`/`QR` + 1px/10px keyboard nudge/resize, 2-tier Annotation Studio, and transient `kaze-pin` toolbar/OCR/atomic PNG save) non-blocking on background worker threads, enforce `KAZE_HOOK_DEPTH < 3` recursion guard and `6s` process-group timeout reaping for `[hooks]` (`on_dnd_change`, `on_layout_change`, etc.), keep `kaze-pin` and `kaze-submap` strictly transient on demand, and keep opt-in reference Luau plugins (`plugin_api = 60`) in `examples/plugins/` validated by `kaze-scripting` `plugin_lint`.
 
+## History and inspection contracts
+
+- [Clipboard retention](crates/kaze-wayland/src/shell_wl/clipboard_service.rs) gates restoration, saves and archive capture. Pins do not consume unpinned budgets. [Archive records](crates/kaze-app/src/clipboard_archive.rs) are bounded by `6 * MAX_CLIPBOARD_TEXT_BYTES + 1024` including the newline; `MAX_SEARCH_RESPONSE_BYTES` is 1 MiB including metadata. Archive searches wake deferred IPC on completion.
+- [Encrypted history](crates/kaze-app/src/application_services.rs) requires a successful load or confirmed absence for the active storage key generation before writing. Retry failed saves from the authoritative in-memory snapshot. [NotificationManager](crates/kaze-notification/src/notification_manager.rs) owns notification history, including deletion and retention.
+- [Inspection commands](crates/kaze-app/src/cli_dispatch.rs) use `ConfigService::new_readonly`. Credential-redacted exports require readable manifests for configured plugin settings and widgets, even when disabled.
+
 ## Headless checks
 
 Run from `kaze-shell/` with the [pinned toolchain](rust-toolchain.toml) and committed [lockfile](Cargo.lock) (`--frozen` in CI, `--offline` locally):

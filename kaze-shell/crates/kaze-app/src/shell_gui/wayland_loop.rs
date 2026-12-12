@@ -268,15 +268,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
     {
         let mut services = backends.borrow_mut();
-        if services.has_encrypted_state() || !services.config.config().calendar.accounts.is_empty()
-        {
+        if services.needs_storage_key() {
             let provider = services.ensure_storage_key_provider();
             live_features.set_storage_key_provider(provider);
-            if let Some(snapshot) = services.load_encrypted_notification_history() {
-                initial_gui.load_notification_snapshot(&snapshot);
-                services.notifications =
-                    kaze_notification::NotificationManager::with_history(snapshot);
-            }
+            let _ = services.sync_encrypted_notification_history();
         }
         let wallpaper = Some(
             services
@@ -305,6 +300,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         power_services.send_command(LivePowerCommand::SetLockBeforeSuspend(
             services.config.config().lockscreen.lock_before_suspend,
         ));
+        initial_gui.sync_notifications_from_config(&mut services);
         initial_gui.sync_notifications_from_backend(&services);
         if !initial_gui.setup_wizard_checked {
             initial_gui.setup_wizard_checked = true;
@@ -356,6 +352,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut session_lock_active = false;
     let mut locked_hint_sent = false;
     let mut pending_sleep_cycle: Option<u64> = None;
+    let mut preparing_for_sleep = false;
     let mut lock_auth =
         live_session::AsyncLockAuth::new_with_runtime(live_runtime.handle().clone());
     let mut monitor = SystemMonitorService::new(MonitorConfig::default());
@@ -427,16 +424,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         .set_archive_capture_enabled(cfg.shell.clipboard_text_archive);
                     let persistence = backends.borrow_mut().encrypted_clipboard_persistence();
                     shell.state.clipboard.set_persistence(persistence);
-                    if cfg.shell.clipboard_text_archive
-                        && shell.state.clipboard.persistence_state()
-                            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                    {
-                        let archive_path = backends.borrow().clipboard_archive_path();
-                        let _ = crate::clipboard_archive::seed_from_entries_if_missing(
-                            &archive_path,
-                            shell.state.clipboard.history(),
-                        );
-                    }
+                    seed_clipboard_archive(&backends.borrow(), &shell.state.clipboard);
                 }
                 Some((core, shell, serial))
             } else {
@@ -664,6 +652,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         let mut need_monitor = false;
         let mut animating = false;
         let mut timeout_ms = ms_until_next_minute();
+        if let Some(deadline) = backends.borrow().notification_retention_deadline() {
+            let remaining = deadline.saturating_sub(notification_wall_ms());
+            timeout_ms = timeout_ms.min(remaining.clamp(0, i64::from(i32::MAX)) as i32);
+        }
         let has_osd_surface = has_active_osd_surface(&active_ids);
         if let Ok(mut state) = gui.lock() {
             state.expire_notifications(loop_now);
@@ -685,7 +677,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if !state.pending_clipboard_ops.is_empty()
                 || state.pending_config_reload
                 || state.pending_theme_templates.is_some()
-                || state.pending_save_encrypted_notifications
+                || !state.pending_notification_ops.is_empty()
                 || state.pending_eyedropper_capture
                 || state.pending_region_capture
                 || state.pending_annotation_capture
@@ -1446,7 +1438,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         .lock()
                         .map(|mut state| {
                             state.sync_clipboard_from_wayland(&shell.state.clipboard);
-                            state.panel_manager.active() == Some(&PanelId::Clipboard)
+                            shell.state.clipboard.history_retention()
+                                && state.panel_manager.active() == Some(&PanelId::Clipboard)
                         })
                         .unwrap_or(false);
                     if clipboard_open {
@@ -1507,41 +1500,17 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 if let Some(provider) = services.storage_key_provider() {
                     live_features.set_storage_key_provider(provider);
                 }
-                if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
-                    if shell.state.clipboard.persistence_state()
-                        != kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                    {
-                        shell.state.clipboard.retry_persistence();
-                        if shell.state.clipboard.persistence_state()
-                            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                        {
-                            if services.config.config().shell.clipboard_text_archive {
-                                let archive_path = services.clipboard_archive_path();
-                                let _ = crate::clipboard_archive::seed_from_entries_if_missing(
-                                    &archive_path,
-                                    shell.state.clipboard.history(),
-                                );
-                            }
-                            shell.state.clipboard.sync_persistence();
-                            *last_clip_serial = shell.state.clipboard.change_serial();
-                            if let Ok(mut state) = gui.lock() {
-                                state.sync_clipboard_from_wayland(&shell.state.clipboard);
-                            }
-                        }
+                let _ = services.sync_encrypted_notification_history();
+                if let Ok(mut state) = gui.lock() {
+                    state.sync_notifications_from_backend(&services);
+                    if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
+                        let clipboard = &mut shell.state.clipboard;
+                        clipboard.retry_persistence();
+                        clipboard.sync_persistence();
+                        seed_clipboard_archive(&services, clipboard);
+                        *last_clip_serial = clipboard.change_serial();
+                        state.sync_clipboard_from_wayland(clipboard);
                     }
-                }
-                let save_pending = gui
-                    .lock()
-                    .map(|mut state| {
-                        let pending = state.pending_save_encrypted_notifications;
-                        if pending {
-                            state.pending_save_encrypted_notifications = false;
-                        }
-                        pending
-                    })
-                    .unwrap_or(false);
-                if save_pending {
-                    let _ = services.save_encrypted_notification_history();
                 }
             }
         }
@@ -1557,11 +1526,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 lock_auth.bump_generation();
                 retry_storage_key_if_needed(&backends);
             } else if restart_fp {
-                let sleeping = gui
-                    .lock()
-                    .map(|state| state.lock_grace_revoked)
-                    .unwrap_or(false)
-                    || pending_sleep_cycle.is_some();
+                let sleeping = preparing_for_sleep || pending_sleep_cycle.is_some();
                 lock_auth.start_fingerprint(sleeping);
             }
         }
@@ -1768,7 +1733,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 sleeping: true,
                             } => {
                                 sleep_state_change = Some(true);
-                                state.lock_grace_revoked = true;
+                                state.revoke_lock_grace();
                                 if state.settings.config.lockscreen.enabled
                                     && state.settings.config.lockscreen.lock_before_suspend
                                 {
@@ -1795,7 +1760,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             } => {
                                 sleep_state_change = Some(false);
                                 pending_sleep_cycle = None;
-                                state.lock_grace_revoked = false;
+                                state.revoke_lock_grace();
                                 state.refresh_clock();
                                 let cfg = state.settings.config.clone();
                                 let wp = state.wallpaper_path.clone();
@@ -1983,6 +1948,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     }
                 }
                 if let Some(sleeping) = sleep_state_change {
+                    preparing_for_sleep = sleeping;
                     if let Ok(mut services) = backends.try_borrow_mut() {
                         services.aux_wayland_idle = aux_wayland.is_some();
                     }
@@ -2486,6 +2452,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let _ = services.notifications.close(*mgr_id, CloseReason::Expired);
                 }
                 services.notifications.expire(now);
+                services.prune_notification_history(notification_wall_ms());
+                if services.notification_history_changed() {
+                    let _ = services.sync_encrypted_notification_history();
+                    state.load_notification_snapshot(services.notifications.history());
+                    state.mark_panel_dirty();
+                    state.mark_bar_dirty();
+                }
                 let _ = services.notifications.take_events();
                 if !dbus_to_mgr.is_empty() {
                     let live_mgr_ids: HashSet<u32> =
@@ -2546,6 +2519,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         ..NotificationRequest::default()
                     };
                     let _ = services.notifications.add_or_replace(req, now, wall_ms);
+                    if services.notification_history_changed() {
+                        let _ = services.sync_encrypted_notification_history();
+                    }
                     state.sync_notifications_from_backend(&services);
                     state.mark_toast_dirty();
                 }
@@ -2656,15 +2632,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     }
                     let cfg_clone = services.config.config().clone();
                     services.reconfigure_storage_key_provider();
-                    if services.storage_key_provider().is_none()
-                        && (services.has_encrypted_state()
-                            || !cfg_clone.calendar.accounts.is_empty())
-                    {
+                    if services.storage_key_provider().is_none() && services.needs_storage_key() {
                         let provider = services.ensure_storage_key_provider();
                         live_features.set_storage_key_provider(provider);
                     } else if let Some(provider) = services.storage_key_provider() {
                         live_features.set_storage_key_provider(provider);
                     }
+                    let _ = services.sync_encrypted_notification_history();
                     let wallpaper = Some(
                         services
                             .config
@@ -2700,26 +2674,15 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             .state
                             .clipboard
                             .set_archive_capture_enabled(cfg_clone.shell.clipboard_text_archive);
-                        if shell.state.clipboard.persistence_state()
-                            != kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                        {
-                            shell.state.clipboard.retry_persistence();
-                            if shell.state.clipboard.persistence_state()
-                                == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                            {
-                                shell.state.clipboard.sync_persistence();
-                                *last_clip_serial = shell.state.clipboard.change_serial();
-                                if let Ok(mut state) = gui.lock() {
-                                    state.sync_clipboard_from_wayland(&shell.state.clipboard);
-                                }
-                            }
+                        shell.state.clipboard.retry_persistence();
+                        shell.state.clipboard.sync_persistence();
+                        seed_clipboard_archive(&services, &shell.state.clipboard);
+                        *last_clip_serial = shell.state.clipboard.change_serial();
+                        if let Ok(mut state) = gui.lock() {
+                            state.sync_clipboard_from_wayland(&shell.state.clipboard);
                         }
-                        if cfg_clone.shell.clipboard_text_archive {
-                            let archive_path = services.clipboard_archive_path();
-                            let _ = crate::clipboard_archive::seed_from_entries_if_missing(
-                                &archive_path,
-                                shell.state.clipboard.history(),
-                            );
+                        if !cfg_clone.shell.clipboard_enabled {
+                            clipboard_thumbnailer = None;
                         }
                         let behaviors = idle_behaviors_from_config(&cfg_clone.idle);
                         let fade = f64::from(cfg_clone.idle.pre_action_fade_seconds);
@@ -2738,6 +2701,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         state.calendar.events = live_features.calendar_events().to_vec();
                         state.sync_wallpaper_favorites(services.config.wallpaper());
                         state.apply_config(cfg_clone, wallpaper);
+                        state.sync_notifications_from_config(&mut services);
+                        state.sync_notifications_from_backend(&services);
                         state.pending_gamma_sync = true;
                         let problem_text = services.config.problem().map(|p| p.to_string());
                         if problem_text != state.last_config_problem {
@@ -2750,9 +2715,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     summary,
                                 );
                             } else {
-                                state.dismiss_notification(9950);
-                                state.notification_history.retain(|item| item.id != 9950);
-                                state.save_persisted_notifications();
+                                state.remove_notification_from_history(9950);
                             }
                         }
                     }
@@ -3285,11 +3248,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 idle_trim_needed = true;
             }
             let was_locked = session_lock_active;
-            let fp_initially_sleeping = pending_sleep_cycle.is_some()
-                || gui
-                    .lock()
-                    .map(|state| state.lock_grace_revoked)
-                    .unwrap_or(false);
+            let fp_initially_sleeping = preparing_for_sleep || pending_sleep_cycle.is_some();
             reconcile_surfaces(
                 &mut presenter,
                 &gui,
@@ -3410,6 +3369,30 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
 const CLIPBOARD_HISTORY_MAX_BYTES: usize = 48 * 1024 * 1024;
 const CLIPBOARD_IMAGE_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+fn notification_wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn seed_clipboard_archive(
+    services: &BackendServices,
+    clipboard: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
+) {
+    let cfg = &services.config.config().shell;
+    if cfg.clipboard_enabled
+        && cfg.clipboard_text_archive
+        && clipboard.history_retention()
+        && clipboard.persistence_state()
+            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+    {
+        let _ = services
+            .clipboard_archive()
+            .seed_from_entries_if_missing(clipboard.history());
+    }
+}
+
 fn flush_clipboard_archive(
     backends: &Rc<RefCell<BackendServices>>,
     clipboard: &mut kaze_wayland::shell_wl::clipboard_service::ClipboardService,
@@ -3421,12 +3404,13 @@ fn flush_clipboard_archive(
     let Ok(services) = backends.try_borrow() else {
         return;
     };
-    if !services.config.config().shell.clipboard_text_archive {
+    let cfg = &services.config.config().shell;
+    if !cfg.clipboard_enabled || !cfg.clipboard_text_archive || !clipboard.history_retention() {
         return;
     }
-    let archive_path = services.clipboard_archive_path();
+    let archive = services.clipboard_archive();
     for (captured_at, mime, text) in recorded {
-        let _ = crate::clipboard_archive::append_entry(&archive_path, captured_at, &mime, &text);
+        let _ = archive.append_entry(captured_at, &mime, &text);
     }
 }
 
@@ -3440,10 +3424,7 @@ fn retry_storage_key_if_needed(backends: &Rc<RefCell<BackendServices>>) {
         return;
     }
     if let Some(provider) = services.storage_key_provider() {
-        if !matches!(
-            provider.state(),
-            kaze_security::StorageKeyState::Ready | kaze_security::StorageKeyState::Opening
-        ) {
+        if provider.state() != kaze_security::StorageKeyState::Ready {
             provider.retry();
         }
     }
@@ -5252,6 +5233,66 @@ mod tests {
     use kaze_shell_panels::osd::{Osd, OsdKind};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn disabled_clipboard_neither_restores_nor_seeds_and_clears_gui_until_reenabled(
+    ) -> std::io::Result<()> {
+        use super::{BackendServices, ShellGuiState};
+        use kaze_wayland::shell_wl::clipboard_service::{ClipboardEntry, ClipboardService};
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let key = dir.path().join("custom.key");
+        std::fs::write(&key, "ab".repeat(32))?;
+        let configure = |enabled| {
+            std::fs::write(&config, format!("[storage]\nkey_source = 'file'\nkey_file = '{}'\n[shell]\nclipboard_enabled = {enabled}\nclipboard_text_archive = true\n", key.display()))
+        };
+        configure(true)?;
+        let mut services = BackendServices::new_headless(dir.path()).expect("services");
+        services.ensure_storage_key_provider();
+        let mut persistence = services.encrypted_clipboard_persistence();
+        persistence.load().expect("baseline");
+        persistence
+            .save(
+                &[ClipboardEntry {
+                    mime_type: "text/plain".into(),
+                    mime_types: Vec::new(),
+                    data: b"historical".as_slice().into(),
+                    captured_at: std::time::SystemTime::now(),
+                    pinned: false,
+                }]
+                .into(),
+            )
+            .expect("seed encrypted store");
+        let original = std::fs::read(services.clipboard_history_path())?;
+        configure(false)?;
+        let mut services = BackendServices::new_headless(dir.path()).expect("restart");
+        assert!(!services.needs_storage_key());
+        let mut clipboard = ClipboardService::default();
+        clipboard.set_history_retention(false);
+        clipboard.set_persistence(services.encrypted_clipboard_persistence());
+        assert!(services.storage_key_provider().is_none());
+        assert!(clipboard.history().is_empty());
+        super::seed_clipboard_archive(&services, &clipboard);
+        let mut state = ShellGuiState::new();
+        state.push_clipboard_text_entry("old".into());
+        state.sync_clipboard_from_wayland(&clipboard);
+        assert!(state.clipboard.entries.is_empty());
+        assert!(state.clipboard_meta.is_empty());
+        configure(true)?;
+        services.config.force_reload();
+        clipboard.set_history_retention(true);
+        state.sync_clipboard_from_wayland(&clipboard);
+        assert_eq!(state.clipboard.entries[0].text, "historical");
+        configure(false)?;
+        services.config.force_reload();
+        clipboard.set_history_retention(false);
+        clipboard.retry_persistence();
+        clipboard.sync_persistence();
+        super::seed_clipboard_archive(&services, &clipboard);
+        assert!(!services.clipboard_archive_path().exists());
+        assert_eq!(std::fs::read(services.clipboard_history_path())?, original);
+        Ok(())
+    }
 
     #[test]
     fn osd_poll_timeout_handles_hidden_unexpired_and_expired_states() {

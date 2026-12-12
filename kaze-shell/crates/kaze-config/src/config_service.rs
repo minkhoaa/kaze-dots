@@ -190,6 +190,7 @@ pub struct ConfigService {
     pending_overrides_reload: bool,
     last_written_overrides: Option<String>,
     watcher: Option<Inotify>,
+    readonly: bool,
 }
 
 impl ConfigService {
@@ -198,8 +199,18 @@ impl ConfigService {
     }
 
     pub fn with_watch(paths: ConfigPaths, watch: bool) -> Result<Self, toml::ser::Error> {
-        if let Some(parent) = parent_dir(&paths.settings_path) {
-            let _ = fs::create_dir_all(parent);
+        Self::load(paths, watch, false)
+    }
+
+    pub fn new_readonly(paths: ConfigPaths) -> Result<Self, toml::ser::Error> {
+        Self::load(paths, false, true)
+    }
+
+    fn load(paths: ConfigPaths, watch: bool, readonly: bool) -> Result<Self, toml::ser::Error> {
+        if !readonly {
+            if let Some(parent) = parent_dir(&paths.settings_path) {
+                let _ = fs::create_dir_all(parent);
+            }
         }
         let watcher = if watch && !paths.config_dir.as_os_str().is_empty() {
             fs::create_dir_all(&paths.config_dir)
@@ -236,6 +247,7 @@ impl ConfigService {
             pending_overrides_reload: false,
             last_written_overrides: None,
             watcher,
+            readonly,
         };
         service.read_overrides();
         service.load_all(false);
@@ -614,7 +626,7 @@ impl ConfigService {
             self.effective = Arc::new(effective);
             self.file_config = source.merged;
             self.legacy_issues = issues;
-            if let Some(migrated) = migrated {
+            if let Some(migrated) = migrated.filter(|_| !self.readonly) {
                 if let Err(error) = self.write_overrides(migrated) {
                     self.last_mutation_error = error.to_string();
                 }
@@ -646,6 +658,9 @@ impl ConfigService {
 
     fn update_reminder(&mut self, now: Instant) {
         self.reminder_deadline = None;
+        if self.readonly {
+            return;
+        }
         if self.legacy_issues.is_empty() {
             if self.state.contains(REMINDER_OWNER, REMINDER_KEY) {
                 self.state.clear_owner(REMINDER_OWNER);
@@ -873,6 +888,9 @@ impl ConfigService {
     }
 
     fn write_overrides(&mut self, overrides: Table) -> Result<(), ConfigProblem> {
+        if self.readonly {
+            return Err(ConfigProblem::new("read-only config service"));
+        }
         if self.paths.settings_path.as_os_str().is_empty() {
             return Err(ConfigProblem::new("settings path unavailable"));
         }
@@ -1094,6 +1112,15 @@ pub fn build_config_from_sources(
     mode: CredentialExportMode,
     backend: &dyn CredentialBackend,
 ) -> Result<String, ConfigProblem> {
+    let mut table = load_config_table_from_sources(paths, effective)?;
+    apply_credential_export_mode(&mut table, mode, backend);
+    encode(&table)
+}
+
+pub fn load_config_table_from_sources(
+    paths: &ConfigPaths,
+    effective: bool,
+) -> Result<Table, ConfigProblem> {
     let system_dirs = if effective {
         paths.system_dirs.as_slice()
     } else {
@@ -1112,8 +1139,7 @@ pub fn build_config_from_sources(
         table = serialize(&parse_config(table)?)
             .map_err(|error| ConfigProblem::new(error.to_string()))?;
     }
-    apply_credential_export_mode(&mut table, mode, backend);
-    encode(&table)
+    Ok(table)
 }
 
 fn build_layers(

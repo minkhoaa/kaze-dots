@@ -72,12 +72,72 @@ pub fn apply_credential_export_mode(
         .map(|(id, manifest)| (id.as_str(), manifest))
         .collect();
 
-    if !enabled.is_empty() {
-        apply_plugin_settings(root, mode, &enabled);
-        apply_bar_widgets(root, mode, &enabled);
-        apply_placed_widgets(root, "desktop_widgets", mode, &enabled);
-        apply_placed_widgets(root, "lockscreen_widgets", mode, &enabled);
+    redact(root, mode, &enabled);
+}
+
+pub fn redact_configured_credentials(
+    root: &mut Table,
+    mode: CredentialExportMode,
+    mut resolve: impl FnMut(&str) -> Result<PluginCredentials, String>,
+) -> Result<(), String> {
+    if mode == CredentialExportMode::Keep {
+        return Ok(());
     }
+    let mut manifests = CredentialManifests::new();
+    if let Some(settings) = root.get("plugin_settings") {
+        for (id, config) in settings.as_table().ok_or("invalid plugin settings")? {
+            if !config.is_table() {
+                return Err(format!("invalid plugin settings for {id}"));
+            }
+            manifests.insert(id.clone(), resolve(id)?);
+        }
+    }
+    for section in [None, Some("desktop_widgets"), Some("lockscreen_widgets")] {
+        let parent = match section {
+            Some(key) => root.get(key).and_then(Value::as_table),
+            None => Some(&*root),
+        };
+        let Some(widgets) = parent.and_then(|table| table.get("widget")) else {
+            continue;
+        };
+        for (name, widget) in widgets.as_table().ok_or("invalid widget configuration")? {
+            let kind = widget.get("type").and_then(Value::as_str).unwrap_or(name);
+            let Some((id, entry)) = kind.split_once(':') else {
+                continue;
+            };
+            if !manifests.contains_key(id) {
+                manifests.insert(id.to_owned(), resolve(id)?);
+            }
+            let expected = if section.is_some() {
+                CredentialEntryKind::DesktopWidget
+            } else {
+                CredentialEntryKind::Widget
+            };
+            if !widget.is_table()
+                || manifests[id]
+                    .entries
+                    .get(entry)
+                    .is_none_or(|info| info.kind != expected)
+            {
+                return Err(format!(
+                    "missing or invalid credential manifest entry for {kind}"
+                ));
+            }
+        }
+    }
+    let configured = manifests
+        .iter()
+        .map(|(id, info)| (id.as_str(), info))
+        .collect();
+    redact(root, mode, &configured);
+    Ok(())
+}
+
+fn redact(root: &mut Table, mode: CredentialExportMode, manifests: &EnabledManifests<'_>) {
+    apply_plugin_settings(root, mode, manifests);
+    apply_bar_widgets(root, mode, manifests);
+    apply_placed_widgets(root, "desktop_widgets", mode, manifests);
+    apply_placed_widgets(root, "lockscreen_widgets", mode, manifests);
     apply_calendar_accounts(root, mode);
     apply_git_sources(root, mode);
 }
@@ -178,13 +238,11 @@ fn apply_placed_widgets(
     let Some(widgets) = nested_table_mut(root, section, "widget") else {
         return;
     };
-    for widget in widgets
-        .iter_mut()
-        .filter_map(|(_, value)| value.as_table_mut())
-    {
-        let Some(widget_type) = widget.get("type").and_then(Value::as_str) else {
+    for (name, value) in widgets {
+        let Some(widget) = value.as_table_mut() else {
             continue;
         };
+        let widget_type = widget.get("type").and_then(Value::as_str).unwrap_or(name);
         let Some(keys) =
             widget_secret_keys(manifests, widget_type, CredentialEntryKind::DesktopWidget)
         else {

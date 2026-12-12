@@ -1,14 +1,5 @@
 use super::*;
 
-pub(super) fn notification_history_store_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("kaze-shell/notification-history.json"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/state/kaze-shell/notification-history.json"))
-}
-
 fn duration_ceil_secs(d: Duration) -> u64 {
     d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
 }
@@ -230,6 +221,8 @@ impl ShellGuiState {
             })
             .collect();
         services.notifications.set_filters(rules);
+        services.notifications.keep_dismissed =
+            self.settings.config.notification.keep_dismissed_in_history;
     }
 
     pub fn sync_notifications_from_backend(&mut self, services: &BackendServices) {
@@ -237,21 +230,7 @@ impl ShellGuiState {
         let now = Instant::now();
         let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
         let dragging = self.toast_drag.as_ref().map(|d| d.notif_id);
-        for item in &items {
-            if item.data.transient {
-                continue;
-            }
-            if let Some(existing) = self
-                .notification_history
-                .iter_mut()
-                .find(|entry| entry.id == item.id)
-            {
-                *existing = item.clone();
-            } else {
-                self.notification_history.push(item.clone());
-            }
-        }
-        self.prune_notification_history();
+        self.load_notification_snapshot(services.notifications.history());
         self.notifications.items = items
             .into_iter()
             .filter(|item| {
@@ -329,17 +308,6 @@ impl ShellGuiState {
     }
 
     pub(super) fn prune_notification_history(&mut self) {
-        let retention_hours = self.settings.config.notification.history_retention_hours;
-        if retention_hours > 0 {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64);
-            let max_age_ms = i64::from(retention_hours).saturating_mul(3_600_000);
-            self.notification_history.retain(|item| {
-                item.received_wall_ms <= 0
-                    || now_ms.saturating_sub(item.received_wall_ms) <= max_age_ms
-            });
-        }
         if self.notification_history.len() > 100 {
             let excess = self.notification_history.len() - 100;
             self.notification_history.drain(..excess);
@@ -368,47 +336,6 @@ impl ShellGuiState {
             .map(|entry| entry.notification.clone())
             .collect();
         self.prune_notification_history();
-    }
-
-    pub(super) fn save_persisted_notifications(&mut self) {
-        if self.live_mode {
-            self.pending_save_encrypted_notifications = true;
-            return;
-        }
-        if cfg!(test) {
-            return;
-        }
-        let Some(path) = notification_history_store_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let items: Vec<PersistedNotificationItem> = self
-            .notification_history
-            .iter()
-            .map(|item| {
-                let urgency = match item.data.urgency {
-                    kaze_notification::Urgency::Low => 0,
-                    kaze_notification::Urgency::Critical => 2,
-                    kaze_notification::Urgency::Normal => 1,
-                };
-                PersistedNotificationItem {
-                    id: item.id,
-                    app_name: item.data.app_name.clone(),
-                    summary: item.data.summary.clone(),
-                    body: item.data.body.clone(),
-                    urgency,
-                    received_wall_ms: item.received_wall_ms,
-                }
-            })
-            .collect();
-        if let Ok(json) = serde_json::to_string(&items) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
-        }
     }
 
     pub(super) fn push_transient_notification(
@@ -452,12 +379,6 @@ impl ShellGuiState {
             ..Notification::default()
         };
         self.notifications.push(item);
-        if let Some(pushed) = self.notifications.items.last().cloned() {
-            self.notification_history.retain(|entry| entry.id != id);
-            self.notification_history.push(pushed);
-            self.prune_notification_history();
-            self.save_persisted_notifications();
-        }
         self.mark_toast_dirty();
         self.mark_bar_dirty();
         if matches!(
@@ -505,12 +426,15 @@ impl ShellGuiState {
             received_wall_ms,
             ..Notification::default()
         };
+        if self.live_mode {
+            self.pending_notification_ops
+                .push(NotificationSyncOp::AddLocal(Box::new(item.clone())));
+        }
         self.notifications.push(item);
         if let Some(pushed) = self.notifications.items.last().cloned() {
             self.notification_history.retain(|entry| entry.id != id);
             self.notification_history.push(pushed);
             self.prune_notification_history();
-            self.save_persisted_notifications();
         }
         self.mark_toast_dirty();
         self.mark_bar_dirty();

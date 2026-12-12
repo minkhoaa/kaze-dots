@@ -4861,8 +4861,7 @@ impl ShellGuiState {
                         LockScreenAction::Suspend => {
                             self.lockscreen.clear_password();
                             drop(self.pending_lock_password.take());
-                            self.lock_grace_revoked = true;
-                            self.lock_started_boottime_secs = None;
+                            self.revoke_lock_grace();
                             let _ = (self.session_runner)(SessionAction::Suspend);
                         }
                         LockScreenAction::Reboot => {
@@ -5960,6 +5959,29 @@ mod p0_lockscreen_hardening_tests {
             },
         ));
         assert!(state.locked);
+    }
+
+    #[test]
+    fn resume_without_suspend_lock_cannot_revive_grace() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.lock_before_suspend = false;
+        state.settings.config.lockscreen.grace_period_seconds = 30;
+        let key = || InputEvent::KeyPress {
+            key: "Shift_L".to_owned(),
+            modifiers: Modifiers::default(),
+        };
+        assert!(state.begin_lock(false));
+        state.revoke_lock_grace();
+        state.revoke_lock_grace();
+        assert!(state.lock_grace_revoked);
+        assert!(state.lock_started_boottime_secs.is_none());
+        state.handle_input("kaze-lockscreen", key());
+        assert!(state.locked);
+        state.finish_unlock_cleanup();
+        assert!(state.begin_lock(false));
+        state.handle_input("kaze-lockscreen", key());
+        assert!(!state.locked);
     }
 
     #[test]

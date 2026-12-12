@@ -513,16 +513,6 @@ struct ClipboardItemMeta {
     image_bytes: Option<Arc<[u8]>>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct PersistedNotificationItem {
-    id: u32,
-    app_name: String,
-    summary: String,
-    body: String,
-    urgency: u8,
-    received_wall_ms: i64,
-}
-
 pub fn default_theme_style() -> ThemeStyle {
     let color = kaze_theme::color::RgbaColor::rgb_hex;
     ThemeStyle {
@@ -581,6 +571,9 @@ struct PressedTarget {
 enum NotificationSyncOp {
     SetDnd(bool),
     ClearAll,
+    ClearHistory,
+    RemoveHistory(u32),
+    AddLocal(Box<Notification>),
     Dismiss(u32),
     MarkSeen,
 }
@@ -878,7 +871,6 @@ pub struct ShellGuiState {
     wallpaper_palette_rx: Option<WallpaperPaletteRx>,
     async_tex_cache: kaze_render::core::async_cache::AsyncTextureCache,
     pending_theme_templates: Option<(Option<kaze_theme::palette::GeneratedPalette>, bool)>,
-    pending_save_encrypted_notifications: bool,
     theme_initialized: bool,
     setup_wizard_checked: bool,
     pending_mark_setup_complete: bool,
@@ -1458,7 +1450,6 @@ impl ShellGuiState {
             wallpaper_palette_rx: None,
             async_tex_cache: kaze_render::core::async_cache::AsyncTextureCache::new(),
             pending_theme_templates: None,
-            pending_save_encrypted_notifications: false,
             setup_wizard_checked: false,
             pending_mark_setup_complete: false,
             pending_config_reload: false,
@@ -2255,6 +2246,16 @@ impl ShellGuiState {
             }
             self.settings_overridden_paths = services.config.overridden_paths();
             if applied {
+                let current = services.config.config();
+                let previous = &self.settings.config;
+                if current.storage != previous.storage
+                    || current.shell.clipboard_enabled != previous.shell.clipboard_enabled
+                    || current.shell.clipboard_text_archive != previous.shell.clipboard_text_archive
+                    || current.shell.clipboard_text_archive_path
+                        != previous.shell.clipboard_text_archive_path
+                {
+                    self.pending_config_reload = true;
+                }
                 let wallpaper = Some(
                     services
                         .config
@@ -2283,7 +2284,7 @@ impl ShellGuiState {
                     summary,
                 );
             } else {
-                self.dismiss_notification(9950);
+                self.remove_notification_from_history(9950);
             }
         }
         self.sync_notifications_from_config(services);
@@ -2307,6 +2308,17 @@ impl ShellGuiState {
                     NotificationSyncOp::SetDnd(enabled) => {
                         services.notifications.set_dnd(enabled);
                     }
+                    NotificationSyncOp::ClearHistory => services.notifications.clear_history(),
+                    NotificationSyncOp::AddLocal(notification) => {
+                        if !services
+                            .notifications
+                            .all()
+                            .iter()
+                            .any(|item| item.id == notification.id)
+                        {
+                            services.notifications.add_local(*notification);
+                        }
+                    }
                     NotificationSyncOp::ClearAll => {
                         let ids: Vec<u32> = services
                             .notifications
@@ -2324,7 +2336,10 @@ impl ShellGuiState {
                             }
                         }
                     }
-                    NotificationSyncOp::Dismiss(id) => {
+                    NotificationSyncOp::Dismiss(id) | NotificationSyncOp::RemoveHistory(id) => {
+                        if matches!(op, NotificationSyncOp::RemoveHistory(_)) {
+                            services.notifications.remove_history(id);
+                        }
                         let _ = services.notifications.close(id, CloseReason::Dismissed);
                         if let Some(map) = dbus_map.as_deref_mut() {
                             let matched: Vec<u32> = map
@@ -2350,8 +2365,9 @@ impl ShellGuiState {
             self.sync_notifications_from_backend(services);
             let _ = services.notifications.take_events();
         }
-        if std::mem::take(&mut self.pending_save_encrypted_notifications) {
-            let _ = services.save_encrypted_notification_history();
+        if self.live_mode && services.notification_history_changed() {
+            let _ = services.sync_encrypted_notification_history();
+            self.load_notification_snapshot(services.notifications.history());
         }
     }
 
@@ -2382,8 +2398,7 @@ impl ShellGuiState {
     }
 
     fn has_pending_backend_work(&self) -> bool {
-        self.pending_save_encrypted_notifications
-            || !self.pending_wallpaper_writes.is_empty()
+        !self.pending_wallpaper_writes.is_empty()
             || !self.pending_wallpaper_favorite_ops.is_empty()
             || !self.pending_settings_patches.is_empty()
             || !self.pending_settings_clears.is_empty()
@@ -2729,6 +2744,9 @@ impl ShellGuiState {
     }
 
     pub(super) fn push_clipboard_text_entry(&mut self, text: String) {
+        if !self.settings.config.shell.clipboard_enabled {
+            return;
+        }
         let meta = ClipboardItemMeta {
             mime: "text/plain".to_owned(),
             metadata: format!("{} chars", text.len()),
@@ -2966,14 +2984,24 @@ impl ShellGuiState {
         }
     }
 
+    fn clear_clipboard_mirror(&mut self) {
+        self.clipboard.entries.clear();
+        self.clipboard_meta.clear();
+        self.clipboard.selected = 0;
+        self.clipboard_tex_cache.clear();
+        self.clipboard_tex_order.clear();
+        self.mark_panel_dirty();
+    }
+
     fn sync_clipboard_from_wayland(
         &mut self,
         service: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
     ) {
-        let history = service.history();
-        if history.is_empty() && !self.clipboard.entries.is_empty() {
+        if !service.history_retention() {
+            self.clear_clipboard_mirror();
             return;
         }
+        let history = service.history();
         let mut entries = Vec::with_capacity(history.len());
         let mut meta = Vec::with_capacity(history.len());
         for entry in history {
@@ -3802,6 +3830,11 @@ impl ShellGuiState {
         }
     }
 
+    fn revoke_lock_grace(&mut self) {
+        self.lock_grace_revoked = true;
+        self.lock_started_boottime_secs = None;
+    }
+
     fn begin_lock(&mut self, from_suspend: bool) -> bool {
         if !self.settings.config.lockscreen.enabled {
             return false;
@@ -3809,8 +3842,7 @@ impl ShellGuiState {
         let was_locked = self.locked;
         self.locked = true;
         if from_suspend {
-            self.lock_grace_revoked = true;
-            self.lock_started_boottime_secs = None;
+            self.revoke_lock_grace();
         } else if !was_locked {
             self.lock_grace_revoked = false;
             self.lock_started_boottime_secs = Some(live_session::clock_boottime_secs());
@@ -3903,7 +3935,6 @@ impl ShellGuiState {
         self.locked = false;
         self.lock_confirmed = false;
         self.lock_started_boottime_secs = None;
-        self.lock_grace_revoked = false;
         self.lock_last_pointer_pos = None;
         self.pending_suspend_after_lock = false;
         self.lockscreen_widgets_editing = false;
@@ -4555,6 +4586,9 @@ impl ShellGuiState {
         config: kaze_config::config_types::Config,
         wallpaper_path: Option<String>,
     ) {
+        if !config.shell.clipboard_enabled {
+            self.clear_clipboard_mirror();
+        }
         let bar_cfg = config.bars.first();
         let prev_wallpaper = self.wallpaper_path.clone();
         if wallpaper_path.is_some() {

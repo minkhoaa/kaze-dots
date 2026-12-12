@@ -1457,7 +1457,8 @@ impl ShellGuiState {
                 self.clear_all_toast_interactions();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
-                self.save_persisted_notifications();
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearHistory);
                 self.pending_notification_ops
                     .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();
@@ -1551,7 +1552,6 @@ impl ShellGuiState {
                 self.cc_reply_state = None;
             }
             self.cc_expanded_notifications.remove(&id);
-            self.save_persisted_notifications();
         }
         self.pending_notification_ops
             .push(NotificationSyncOp::Dismiss(id));
@@ -1578,9 +1578,8 @@ impl ShellGuiState {
         }
         self.cc_expanded_notifications.remove(&id);
         self.notification_history.retain(|item| item.id != id);
-        self.save_persisted_notifications();
         self.pending_notification_ops
-            .push(NotificationSyncOp::Dismiss(id));
+            .push(NotificationSyncOp::RemoveHistory(id));
         self.dirty = true;
         self.mark_toast_dirty();
         self.mark_bar_dirty();
@@ -3897,6 +3896,58 @@ mod cycle5c_tests {
         assert!(s5.parity_clipboard_action("delete:0").is_some());
         assert_eq!(s5.clipboard.entries.len(), 1);
         assert!(s5.clipboard_confirm_delete.is_none());
+    }
+
+    #[test]
+    fn notification_history_actions_update_manager_mirror_and_disk() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("key");
+        fs::write(&key, "cd".repeat(32))?;
+        fs::write(dir.path().join("config.toml"), format!("[storage]\nkey_source = 'file'\nkey_file = '{}'\n[notification]\nhistory_retention_hours = 1\n", key.display()))?;
+        let mut services = BackendServices::new_headless(dir.path()).expect("services");
+        let mut state = ShellGuiState::new();
+        state.live_mode = true;
+        state.settings.config.notification.keep_dismissed_in_history = true;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as i64;
+        let mut add = |name: &str, time| {
+            services.notifications.add_or_replace(
+                NotificationRequest {
+                    summary: name.to_owned(),
+                    ..Default::default()
+                },
+                Instant::now(),
+                time,
+            )
+        };
+        let delete = add("remove", now);
+        let keep = add("dismiss", now);
+        let expired = add("expired", now - 3_600_001);
+        services.notifications.close(expired, CloseReason::Expired);
+        services.save_encrypted_notification_history()?;
+        state.sync_notifications_from_backend(&services);
+        state.remove_notification_from_history(delete);
+        state.dismiss_notification(keep);
+        state.flush_backend_services(&mut services, None, None);
+        assert_eq!(state.notification_history.len(), 1);
+        assert_eq!(state.notification_history[0].id, keep);
+        let mut reopened = BackendServices::new_headless(dir.path()).expect("restart");
+        reopened.ensure_storage_key_provider();
+        reopened.sync_encrypted_notification_history()?;
+        assert_eq!(reopened.notifications.history().entries.len(), 1);
+        assert_eq!(
+            reopened.notifications.history().entries[0].notification.id,
+            keep
+        );
+        state
+            .handle_action("notifications-clear-history")
+            .expect("clear history");
+        state.flush_backend_services(&mut services, None, None);
+        assert!(state.notification_history.is_empty());
+        assert!(services.notifications.history().entries.is_empty());
+        Ok(())
     }
 
     #[test]

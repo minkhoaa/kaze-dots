@@ -7,7 +7,7 @@ use crate::{
 };
 use kaze_system::desktop_entry::DesktopEntry;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -39,9 +39,16 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 
 type Handler = Box<dyn FnMut(&str, &str)>;
 
+#[derive(Default)]
+struct PendingRestore {
+    cleared: bool,
+    removed: HashSet<u32>,
+}
+
 pub struct NotificationManager {
     live: VecDeque<Notification>,
     history: HistorySnapshot,
+    pending_restore: Option<PendingRestore>,
     suppressed: VecDeque<(u32, String)>,
     pending: HashMap<u32, String>,
     handlers: HashMap<u32, Handler>,
@@ -54,7 +61,10 @@ pub struct NotificationManager {
 
 impl Default for NotificationManager {
     fn default() -> Self {
-        Self::with_history(HistorySnapshot::default())
+        Self {
+            pending_restore: Some(PendingRestore::default()),
+            ..Self::with_history(HistorySnapshot::default())
+        }
     }
 }
 
@@ -63,6 +73,7 @@ impl NotificationManager {
         Self {
             live: VecDeque::new(),
             history,
+            pending_restore: None,
             suppressed: VecDeque::new(),
             pending: HashMap::new(),
             handlers: HashMap::new(),
@@ -80,6 +91,34 @@ impl NotificationManager {
     pub fn history(&self) -> &HistorySnapshot {
         &self.history
     }
+    pub fn merge_restored_history(&mut self, mut loaded: HistorySnapshot) {
+        let Some(pending) = self.pending_restore.take() else {
+            return;
+        };
+        let rebase =
+            self.history.next_id > 1 || !self.history.entries.is_empty() || !self.live.is_empty();
+        self.history.next_id = self.history.next_id.max(loaded.next_id);
+        self.history.change_serial = self.history.change_serial.max(loaded.change_serial);
+        loaded
+            .entries
+            .retain(|entry| !pending.cleared && !pending.removed.contains(&entry.notification.id));
+        if rebase {
+            for entry in &mut loaded.entries {
+                entry.notification.id = self.allocate_id();
+            }
+            for entry in &mut self.history.entries {
+                self.history.change_serial = self.history.change_serial.wrapping_add(1);
+                entry.event_serial = self.history.change_serial;
+            }
+        }
+        loaded.entries.append(&mut self.history.entries);
+        while loaded.entries.len() > MAX_HISTORY_ENTRIES {
+            loaded.entries.pop_front();
+        }
+        self.history.entries = loaded.entries;
+        self.push_event(NotificationEvent::HistoryChanged);
+    }
+
     pub fn take_events(&mut self) -> Vec<NotificationEvent> {
         std::mem::take(&mut self.events)
     }
@@ -152,6 +191,19 @@ impl NotificationManager {
         wall_ms: i64,
     ) -> u32 {
         self.add(request, now, wall_ms, None)
+    }
+
+    pub fn add_local(&mut self, notification: Notification) {
+        let mut request = notification.data;
+        request.origin = Origin::Internal;
+        request.replaces_id = notification.id;
+        request.persist_in_history = true;
+        self.add(
+            request,
+            Instant::now(),
+            notification.received_wall_ms,
+            Some(notification.id),
+        );
     }
 
     pub fn adopt_external(
@@ -259,7 +311,7 @@ impl NotificationManager {
                     id: request.replaces_id,
                     reason: CloseReason::ClosedByCall,
                 });
-                self.remove_history(request.replaces_id);
+                self.remove_known_history(request.replaces_id);
                 self.handlers.remove(&request.replaces_id);
             }
             let id = requested.unwrap_or_else(|| self.allocate_id());
@@ -344,7 +396,7 @@ impl NotificationManager {
                 }
             }
         } else {
-            self.remove_history(id);
+            self.remove_known_history(id);
         }
         if let Some(i) = replace {
             self.live[i] = notification;
@@ -380,6 +432,23 @@ impl NotificationManager {
     }
 
     pub fn remove_history(&mut self, id: u32) {
+        if !self
+            .history
+            .entries
+            .iter()
+            .any(|entry| entry.notification.id == id)
+            && self
+                .pending_restore
+                .as_mut()
+                .is_some_and(|pending| !pending.cleared && pending.removed.insert(id))
+        {
+            self.touch_history();
+            return;
+        }
+        self.remove_known_history(id);
+    }
+
+    fn remove_known_history(&mut self, id: u32) {
         let before = self.history.entries.len();
         self.history.entries.retain(|e| e.notification.id != id);
         if before != self.history.entries.len() {
@@ -389,7 +458,10 @@ impl NotificationManager {
     }
 
     pub fn clear_history(&mut self) {
-        if self.history.entries.is_empty() {
+        if let Some(pending) = &mut self.pending_restore {
+            pending.cleared = true;
+            pending.removed.clear();
+        } else if self.history.entries.is_empty() {
             return;
         }
         self.history.entries.clear();
@@ -413,7 +485,7 @@ impl NotificationManager {
             .map(|e| e.notification.id)
             .collect();
         for id in ids {
-            self.remove_history(id);
+            self.remove_known_history(id);
         }
     }
 
@@ -471,7 +543,7 @@ impl NotificationManager {
         }
         if let Some(i) = history {
             if reason == CloseReason::Dismissed && !self.keep_dismissed {
-                self.remove_history(id);
+                self.remove_known_history(id);
             } else {
                 let entry = &mut self.history.entries[i];
                 entry.active = false;

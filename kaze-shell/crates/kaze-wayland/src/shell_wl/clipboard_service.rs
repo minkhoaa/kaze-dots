@@ -1,6 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::Arc,
@@ -41,6 +42,7 @@ const SENSITIVE_MIMES: &[&str] = &[
 ];
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DESERIALIZE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARCHIVE_QUEUE: usize = 256;
 const MAX_WRITES: usize = 16;
 const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
@@ -87,14 +89,16 @@ fn encode_base64(input: &[u8]) -> String {
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length");
     }
-    let decoded_max = (bytes.len() / 4).saturating_mul(3);
-    if decoded_max > MAX_DESERIALIZE_BYTES {
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else {
+        usize::from(bytes.ends_with(b"="))
+    };
+    let decoded_len = bytes.len() / 4 * 3 - pad;
+    if decoded_len > MAX_DESERIALIZE_BYTES {
         return Err("base64 payload exceeds limit");
     }
     let val = |b: u8| -> Option<u8> {
@@ -107,15 +111,14 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
             _ => None,
         }
     };
-    let pad = bytes.iter().rev().take(2).filter(|&&b| b == b'=').count();
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 - pad);
+    let mut out = Vec::with_capacity(decoded_len);
     for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == bytes.len();
         let a = val(chunk[0]).ok_or("invalid base64 character")?;
         let b = val(chunk[1]).ok_or("invalid base64 character")?;
         out.push((a << 2) | (b >> 4));
         if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
+            if !is_last || chunk[3] != b'=' || b & 15 != 0 {
                 return Err("invalid base64 padding");
             }
             break;
@@ -123,7 +126,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
         let c = val(chunk[2]).ok_or("invalid base64 character")?;
         out.push((b << 4) | (c >> 2));
         if chunk[3] == b'=' {
-            if !is_last {
+            if !is_last || c & 3 != 0 {
                 return Err("invalid base64 padding");
             }
             break;
@@ -135,6 +138,9 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 fn serialize_data<S: serde::Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    if data.len() > MAX_DESERIALIZE_BYTES {
+        return Err(serde::ser::Error::custom("clipboard payload exceeds limit"));
+    }
     serializer.serialize_str(&encode_base64(data))
 }
 
@@ -176,6 +182,12 @@ fn deserialize_data<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ClipboardEntry {
+    fn fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (&self.mime_type, &self.data).hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub fn is_image(&self) -> bool {
         self.mime_type.starts_with("image/")
     }
@@ -209,6 +221,10 @@ pub enum ClipboardPersistenceState {
 }
 
 pub trait ClipboardPersistence {
+    fn generation(&self) -> u64 {
+        0
+    }
+    fn prepare_save(&mut self) {}
     fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState>;
     fn save(&mut self, entries: &VecDeque<ClipboardEntry>)
         -> Result<(), ClipboardPersistenceState>;
@@ -385,6 +401,10 @@ pub struct ClipboardService {
     last_archived_text: Option<String>,
     persistence: Option<Box<dyn ClipboardPersistence>>,
     persistence_state: ClipboardPersistenceState,
+    loaded_generation: Option<u64>,
+    cleared_before_restore: bool,
+    unpinned_cleared_before_restore: bool,
+    deleted_before_restore: HashSet<u64>,
     unsaved: bool,
 }
 
@@ -415,6 +435,10 @@ impl Default for ClipboardService {
             last_archived_text: None,
             persistence: None,
             persistence_state: ClipboardPersistenceState::Unavailable,
+            loaded_generation: None,
+            cleared_before_restore: false,
+            unpinned_cleared_before_restore: false,
+            deleted_before_restore: HashSet::new(),
             unsaved: false,
         }
     }
@@ -494,42 +518,83 @@ impl ClipboardService {
         self.orphan
     }
     pub fn persistence_state(&self) -> ClipboardPersistenceState {
+        if self.persistence_state == ClipboardPersistenceState::Ready && !self.has_baseline() {
+            return ClipboardPersistenceState::Opening;
+        }
         self.persistence_state
+    }
+
+    fn has_baseline(&self) -> bool {
+        self.persistence
+            .as_ref()
+            .is_some_and(|store| self.loaded_generation == Some(store.generation()))
     }
 
     pub fn set_persistence(&mut self, persistence: Box<dyn ClipboardPersistence>) {
         self.persistence = Some(persistence);
+        self.loaded_generation = None;
         self.retry_persistence();
     }
 
     pub fn retry_persistence(&mut self) {
-        let Some(persistence) = &mut self.persistence else {
+        if !self.retain {
+            return;
+        }
+        if self.has_baseline() {
+            self.persistence_state = ClipboardPersistenceState::Ready;
+            self.sync_persistence();
+            return;
+        }
+        let Some(store) = &mut self.persistence else {
             return;
         };
-        match persistence.load() {
-            Ok(entries) => {
-                self.persistence_state = ClipboardPersistenceState::Ready;
-                let live = std::mem::take(&mut self.history);
-                let had_live = !live.is_empty();
-                let loaded_len = entries.len();
-                for entry in entries.into_iter().rev() {
-                    self.add_history(entry);
-                }
-                let unchanged_load = !had_live && self.history.len() == loaded_len;
-                for entry in live.into_iter().rev() {
-                    self.add_history(entry);
-                }
-                if unchanged_load {
-                    self.unsaved = false;
-                }
+        let entries = match store.load() {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.persistence_state = error;
+                return;
             }
-            Err(error) => self.persistence_state = error,
+        };
+        let authoritative = self.loaded_generation.is_some() && self.unsaved;
+        self.loaded_generation = Some(store.generation());
+        self.persistence_state = ClipboardPersistenceState::Ready;
+        let live = std::mem::take(&mut self.history);
+        let loaded_len = entries.len();
+        if !self.cleared_before_restore && !authoritative {
+            for entry in entries.into_iter().rev() {
+                if (self.unpinned_cleared_before_restore && !entry.pinned)
+                    || (!self.deleted_before_restore.is_empty()
+                        && self.deleted_before_restore.contains(&entry.fingerprint()))
+                {
+                    continue;
+                }
+                self.add_history(entry);
+            }
+        }
+        self.deleted_before_restore.clear();
+        self.cleared_before_restore = false;
+        self.unpinned_cleared_before_restore = false;
+        self.unsaved = authoritative || self.history.len() != loaded_len;
+        for entry in live.into_iter().rev() {
+            self.add_history(entry);
         }
     }
 
     pub fn sync_persistence(&mut self) {
-        if !self.unsaved || self.persistence_state != ClipboardPersistenceState::Ready {
+        if !self.retain
+            || !self.unsaved
+            || self.persistence_state != ClipboardPersistenceState::Ready
+        {
             return;
+        }
+        if let Some(store) = &mut self.persistence {
+            store.prepare_save();
+        }
+        if !self.has_baseline() {
+            self.retry_persistence();
+            if !self.has_baseline() {
+                return;
+            }
         }
         if let Some(persistence) = &mut self.persistence {
             match persistence.save(&self.history) {
@@ -540,7 +605,24 @@ impl ClipboardService {
     }
 
     pub fn set_history_retention(&mut self, retain: bool) {
+        if self.retain == retain {
+            return;
+        }
         self.retain = retain;
+        self.revision += 1;
+        if retain {
+            self.retry_persistence();
+        } else {
+            let latest = self.history.drain(..).find(|entry| !entry.pinned);
+            self.history.extend(latest);
+            self.set_archive_capture_enabled(false);
+            self.loaded_generation = None;
+            self.persistence_state = ClipboardPersistenceState::Unavailable;
+            self.unsaved = false;
+        }
+    }
+    pub fn history_retention(&self) -> bool {
+        self.retain
     }
     pub fn paused(&self) -> bool {
         self.paused
@@ -572,13 +654,16 @@ impl ClipboardService {
         self.history_limit = entries;
         self.history_bytes = total_bytes;
         self.image_history_bytes = image_bytes.min(total_bytes);
+        let before = self.history.len();
         self.trim_history();
-        self.history_changed();
+        if self.history.len() != before {
+            self.history_changed();
+        }
     }
 
     pub fn set_archive_capture_enabled(&mut self, enabled: bool) {
-        self.archive_capture_enabled = enabled;
-        if !enabled {
+        self.archive_capture_enabled = enabled && self.retain;
+        if !self.archive_capture_enabled {
             self.pending_archived_texts.clear();
             self.last_archived_text = None;
         }
@@ -589,6 +674,9 @@ impl ClipboardService {
     }
 
     pub fn set_entry_pinned(&mut self, index: usize, pinned: bool) -> bool {
+        if !self.retain {
+            return false;
+        }
         let Some(entry) = self.history.get_mut(index) else {
             return false;
         };
@@ -609,7 +697,10 @@ impl ClipboardService {
     }
 
     pub fn remove_history_entry(&mut self, index: usize) -> bool {
-        if self.history.remove(index).is_some() {
+        if let Some(entry) = self.history.remove(index) {
+            if self.retain && !self.has_baseline() {
+                self.deleted_before_restore.insert(entry.fingerprint());
+            }
             self.history_changed();
             true
         } else {
@@ -617,10 +708,12 @@ impl ClipboardService {
         }
     }
     pub fn clear_unpinned_history(&mut self) {
+        self.unpinned_cleared_before_restore |= self.retain && !self.has_baseline();
         self.history.retain(|entry| entry.pinned);
         self.history_changed();
     }
     pub fn clear_history(&mut self) {
+        self.cleared_before_restore |= self.retain && !self.has_baseline();
         self.history.clear();
         self.history_changed();
     }
@@ -699,7 +792,7 @@ impl ClipboardService {
         self.backup = None;
         self.source = Some((source, entry.clone()));
         self.selection = Some(entry.clone());
-        if self.retain && !self.paused {
+        if !self.paused {
             if record_archive {
                 self.record_text_for_archive(&entry);
             }
@@ -902,7 +995,7 @@ impl ClipboardService {
                             if self.keep_from_closed_apps && !item.sensitive {
                                 self.backup = Some(entry.clone());
                             }
-                            if self.retain && !item.sensitive {
+                            if !item.sensitive {
                                 self.record_text_for_archive(&entry);
                                 self.add_history(entry.clone());
                             }
@@ -971,6 +1064,13 @@ impl ClipboardService {
         if !valid_payload(&entry.mime_type, &entry.data) {
             return;
         }
+        if !self.retain {
+            self.history.clear();
+            entry.pinned = false;
+            self.history.push_front(entry);
+            self.revision += 1;
+            return;
+        }
         let will_be_pinned = entry.pinned
             || self.history.iter().any(|item| {
                 item.pinned && item.mime_type == entry.mime_type && item.data == entry.data
@@ -995,14 +1095,16 @@ impl ClipboardService {
     }
 
     fn trim_history(&mut self) {
-        let mut bytes: usize = self.history.iter().map(|entry| entry.data.len()).sum();
-        let mut image_bytes: usize = self
-            .history
-            .iter()
-            .filter(|entry| entry.is_image())
-            .map(|entry| entry.data.len())
-            .sum();
-        let mut unpinned: usize = self.history.iter().filter(|entry| !entry.pinned).count();
+        let mut bytes = 0;
+        let mut image_bytes = 0;
+        let mut unpinned = 0usize;
+        for entry in self.history.iter().filter(|entry| !entry.pinned) {
+            unpinned += 1;
+            bytes += entry.data.len();
+            if entry.is_image() {
+                image_bytes += entry.data.len();
+            }
+        }
         while image_bytes > self.image_history_bytes {
             let Some(index) = self
                 .history
@@ -1043,7 +1145,7 @@ impl ClipboardService {
 
     fn history_changed(&mut self) {
         self.revision += 1;
-        self.unsaved = true;
+        self.unsaved = self.retain;
     }
 }
 
@@ -1070,9 +1172,9 @@ fn make_entry(mime: &str, data: impl Into<Arc<[u8]>>) -> ClipboardEntry {
 
 fn limit(mime: &str) -> usize {
     if mime.starts_with("image/") {
-        32 * 1024 * 1024
+        MAX_DESERIALIZE_BYTES
     } else {
-        4 * 1024 * 1024
+        MAX_CLIPBOARD_TEXT_BYTES
     }
 }
 
@@ -1171,10 +1273,10 @@ mod tests {
         assert!(service.set_entry_pinned(0, true));
         service.add_history(make_entry(TEXT[0], b"b".to_vec()));
         service.add_history(make_entry(TEXT[0], b"c".to_vec()));
-        assert_eq!(service.history()[1].data.as_ref(), b"a");
+        assert_eq!(service.history()[2].data.as_ref(), b"a");
         service.add_history(make_entry(TEXT[0], b"a".to_vec()));
         assert!(service.history()[0].pinned);
-        assert_eq!(service.history().len(), 2);
+        assert_eq!(service.history().len(), 3);
     }
 
     #[test]
@@ -1548,6 +1650,191 @@ mod tests {
             .read
             .as_ref()
             .is_some_and(|r| r.sensitive));
+    }
+
+    #[derive(Default)]
+    struct StoreState {
+        disk: Vec<ClipboardEntry>,
+        generation: u64,
+        loads: usize,
+        writes: usize,
+        locked: bool,
+        fail_write: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct TestStore(std::rc::Rc<std::cell::RefCell<StoreState>>);
+
+    impl ClipboardPersistence for TestStore {
+        fn generation(&self) -> u64 {
+            self.0.borrow().generation
+        }
+        fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
+            let mut state = self.0.borrow_mut();
+            state.loads += 1;
+            if state.locked {
+                return Err(ClipboardPersistenceState::DeniedOrLocked);
+            }
+            Ok(state.disk.clone())
+        }
+        fn save(
+            &mut self,
+            entries: &VecDeque<ClipboardEntry>,
+        ) -> Result<(), ClipboardPersistenceState> {
+            let mut state = self.0.borrow_mut();
+            state.writes += 1;
+            if state.fail_write {
+                return Err(ClipboardPersistenceState::BackendError);
+            }
+            state.disk = entries.iter().cloned().collect();
+            Ok(())
+        }
+    }
+
+    fn text(value: &str) -> ClipboardEntry {
+        make_entry(TEXT[0], value.as_bytes())
+    }
+
+    #[test]
+    fn disabled_retention_keeps_only_current_unpinned_copy_and_never_loads_saves_or_archives() {
+        let store = TestStore::default();
+        store.0.borrow_mut().disk = vec![text("disk")];
+        let mut service = ClipboardService::default();
+        service.add_history(text("old"));
+        service.add_history(text("new"));
+        service.add_history(text("pinned"));
+        service.set_entry_pinned(0, true);
+        service.set_archive_capture_enabled(true);
+        service.record_text_for_archive(&text("pending"));
+        service.set_history_retention(false);
+        assert_eq!(service.history.len(), 1);
+        assert_eq!(&*service.history[0].data, b"new");
+        service.set_persistence(Box::new(store.clone()));
+        service.set_archive_capture_enabled(true);
+        service.record_text_for_archive(&text("private"));
+        service.add_history(text("private"));
+        assert!(!service.set_entry_pinned(0, true));
+        service.retry_persistence();
+        service.sync_persistence();
+        assert!(service.drain_archived_texts().is_empty());
+        assert_eq!(service.history.len(), 1);
+        assert_eq!(store.0.borrow().loads, 0);
+        assert_eq!(store.0.borrow().writes, 0);
+        service.set_history_retention(true);
+        assert_eq!(store.0.borrow().loads, 1);
+        assert_eq!(&*service.history[1].data, b"disk");
+    }
+
+    #[test]
+    fn failed_save_retries_authoritative_deletion_or_empty_snapshot() {
+        for clear in [false, true] {
+            let store = TestStore::default();
+            store.0.borrow_mut().disk = vec![text("A"), text("B")];
+            let mut service = ClipboardService::default();
+            service.set_persistence(Box::new(store.clone()));
+            store.0.borrow_mut().fail_write = true;
+            service.set_entry_pinned(0, true);
+            service.sync_persistence();
+            assert_eq!(
+                service.persistence_state(),
+                ClipboardPersistenceState::BackendError
+            );
+            if clear {
+                service.clear_history();
+            } else {
+                assert!(service.remove_history_entry(0));
+            }
+            store.0.borrow_mut().fail_write = false;
+            service.retry_persistence();
+            assert_eq!(store.0.borrow().loads, 1);
+            assert_eq!(store.0.borrow().disk.len(), usize::from(!clear));
+            if !clear {
+                assert_eq!(&*store.0.borrow().disk[0].data, b"B");
+            }
+            store.0.borrow_mut().generation += 1;
+            store.0.borrow_mut().locked = true;
+            service.add_history(text("C"));
+            service.sync_persistence();
+            assert_eq!(store.0.borrow().loads, 2);
+            assert_eq!(store.0.borrow().writes, 2);
+            assert_eq!(
+                service.persistence_state(),
+                ClipboardPersistenceState::DeniedOrLocked
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_restore_respects_delete_clear_and_clear_unpinned() {
+        for operation in 0..3 {
+            let store = TestStore::default();
+            let mut pinned = text("B");
+            pinned.pinned = true;
+            store.0.borrow_mut().disk = vec![text("A"), pinned, text("C")];
+            store.0.borrow_mut().locked = true;
+            let mut service = ClipboardService::default();
+            service.set_persistence(Box::new(store.clone()));
+            service.add_history(text("A"));
+            match operation {
+                0 => assert!(service.remove_history_entry(0)),
+                1 => service.clear_history(),
+                _ => service.clear_unpinned_history(),
+            }
+            store.0.borrow_mut().locked = false;
+            service.retry_persistence();
+            service.sync_persistence();
+            assert_eq!(store.0.borrow().disk.len(), [2, 0, 1][operation]);
+            assert!(service.history.iter().all(|entry| &*entry.data != b"A"));
+        }
+    }
+
+    #[test]
+    fn pins_are_exempt_from_image_total_and_count_limits() {
+        const MIB: usize = 1024 * 1024;
+        let mut service = ClipboardService::default();
+        service.set_history_limits_split(3, 48 * MIB, 32 * MIB);
+        service.add_history(make_entry("image/webp", vec![1; 24 * MIB]));
+        service.set_entry_pinned(0, true);
+        service.add_history(make_entry("image/webp", vec![2; 9 * MIB]));
+        assert_eq!(service.history.len(), 2);
+        service.clear_history();
+        service.set_history_limits_split(2, 10, 8);
+        service.add_history(text("pinned"));
+        service.set_entry_pinned(0, true);
+        service.add_history(text("1234"));
+        service.add_history(make_entry("image/webp", vec![3; 6]));
+        assert_eq!(service.history.len(), 3);
+        service.add_history(make_entry("image/webp", vec![4; 5]));
+        assert_eq!(service.history[0].data[0], 4);
+        assert_eq!(&*service.history[1].data, b"1234");
+        assert!(service.history[2].pinned);
+        service.add_history(text("abcdef"));
+        assert!(service.history.iter().all(|entry| !entry.is_image()));
+        service.add_history(text("x"));
+        assert_eq!(&*service.history[1].data, b"abcdef");
+        assert!(service.history[2].pinned);
+    }
+
+    #[test]
+    fn base64_limit_uses_actual_padded_length() {
+        for size in [
+            MAX_DESERIALIZE_BYTES - 1,
+            MAX_DESERIALIZE_BYTES,
+            MAX_DESERIALIZE_BYTES + 1,
+        ] {
+            let data = vec![0xaf; size];
+            let encoded = encode_base64(&data);
+            if size > MAX_DESERIALIZE_BYTES {
+                assert!(decode_base64(&encoded).is_err());
+            } else {
+                assert_eq!(decode_base64(&encoded).expect("decode"), data);
+            }
+        }
+        for invalid in [
+            "", "A==", "AAA==", "A===", "AA=A", "AAAA=AAA", "AB==", "AAB=",
+        ] {
+            assert!(decode_base64(invalid).is_err());
+        }
     }
 
     #[test]

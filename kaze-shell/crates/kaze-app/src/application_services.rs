@@ -17,7 +17,7 @@ use kaze_idle as _;
 use kaze_ipc as _;
 use kaze_launcher as _;
 use kaze_net as _;
-use kaze_notification::notification_history_store::{HistorySnapshot, HistoryStore};
+use kaze_notification::notification_history_store::HistoryStore;
 use kaze_pipewire as _;
 use kaze_scripting as _;
 use kaze_security::{
@@ -36,6 +36,7 @@ const MAX_CLIPBOARD_PERSIST_BYTES: usize = 80 * 1024 * 1024;
 pub struct EncryptedClipboardPersistence {
     path: PathBuf,
     provider: Arc<StorageKeyProvider>,
+    authenticated_generation: Option<u64>,
 }
 
 impl EncryptedClipboardPersistence {
@@ -43,6 +44,7 @@ impl EncryptedClipboardPersistence {
         Self {
             path: path.into(),
             provider,
+            authenticated_generation: None,
         }
     }
 
@@ -67,7 +69,13 @@ impl EncryptedClipboardPersistence {
 }
 
 impl ClipboardPersistence for EncryptedClipboardPersistence {
+    fn generation(&self) -> u64 {
+        self.provider.generation()
+    }
+
     fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
+        self.authenticated_generation = None;
+        let generation = self.generation();
         let state = self.provider.state();
         if state != StorageKeyState::Ready {
             return Err(Self::map_state(state));
@@ -83,6 +91,7 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
             MAX_CLIPBOARD_PERSIST_BYTES,
         );
         if result.status == EncryptedReadStatus::NotFound {
+            self.authenticated_generation = Some(generation);
             return Ok(Vec::new());
         }
         if matches!(
@@ -99,8 +108,10 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
         if !result.succeeded() {
             return Err(ClipboardPersistenceState::BackendError);
         }
-        serde_json::from_slice(&result.plaintext)
-            .map_err(|_| ClipboardPersistenceState::RecoveryRequired)
+        let entries = serde_json::from_slice(&result.plaintext)
+            .map_err(|_| ClipboardPersistenceState::RecoveryRequired)?;
+        self.authenticated_generation = Some(generation);
+        Ok(entries)
     }
 
     fn save(
@@ -115,6 +126,9 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
             .provider
             .derive_key(StorageKeyPurpose::ClipboardHistory)
             .ok_or(ClipboardPersistenceState::MissingKey)?;
+        if self.authenticated_generation != Some(self.generation()) {
+            return Err(ClipboardPersistenceState::RecoveryRequired);
+        }
         let data =
             serde_json::to_vec(entries).map_err(|_| ClipboardPersistenceState::BackendError)?;
         if data.len() > MAX_CLIPBOARD_PERSIST_BYTES {
@@ -165,6 +179,7 @@ impl LazyStorageKeySlot {
 pub struct LazyEncryptedClipboardPersistence {
     path: PathBuf,
     legacy_path: PathBuf,
+    store: Option<EncryptedClipboardPersistence>,
     slot: Arc<Mutex<LazyStorageKeySlot>>,
 }
 
@@ -195,6 +210,7 @@ impl LazyEncryptedClipboardPersistence {
         Self {
             path: path.into(),
             legacy_path: legacy_path.into(),
+            store: None,
             slot,
         }
     }
@@ -212,44 +228,58 @@ impl LazyEncryptedClipboardPersistence {
 }
 
 impl ClipboardPersistence for LazyEncryptedClipboardPersistence {
+    fn generation(&self) -> u64 {
+        self.storage_key_provider()
+            .map_or(0, |provider| provider.generation())
+    }
+
+    fn prepare_save(&mut self) {
+        self.ensure_provider();
+    }
+
     fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
         let existing_provider = self.storage_key_provider();
         let provider = match existing_provider {
             Some(provider) => provider,
             None => {
-                if !self.path.is_file() && !self.legacy_path.is_file() {
+                if matches!(self.path.try_exists(), Ok(false)) && !self.legacy_path.is_file() {
                     return Ok(Vec::new());
                 }
                 self.ensure_provider()
                     .ok_or(ClipboardPersistenceState::BackendError)?
             }
         };
-        EncryptedClipboardPersistence::new(&self.path, provider).load()
+        self.store
+            .insert(EncryptedClipboardPersistence::new(&self.path, provider))
+            .load()
     }
 
     fn save(
         &mut self,
         entries: &VecDeque<ClipboardEntry>,
     ) -> Result<(), ClipboardPersistenceState> {
-        let existing_provider = self.storage_key_provider();
-        let provider = match existing_provider {
-            Some(provider) => provider,
-            None => {
-                if entries.is_empty() && !self.path.is_file() {
-                    return Ok(());
-                }
-                self.ensure_provider()
-                    .ok_or(ClipboardPersistenceState::BackendError)?
-            }
-        };
-        EncryptedClipboardPersistence::new(&self.path, provider).save(entries)
+        self.store
+            .as_mut()
+            .ok_or(ClipboardPersistenceState::Unavailable)?
+            .save(entries)
     }
+}
+
+#[derive(Default)]
+enum NotificationPersistence {
+    #[default]
+    Pending,
+    Ready(u64),
+    RecoveryRequired(u64),
 }
 
 pub struct BackendServices {
     pub config: ConfigService,
     pub config_root: PathBuf,
     pub notifications: kaze_notification::NotificationManager,
+    notification_persistence: NotificationPersistence,
+    notification_dirty: bool,
+    notification_serial: u64,
     pub idle: kaze_idle::idle_manager::IdleManager,
     pub aux_wayland_idle: bool,
     storage_key_slot: Arc<Mutex<LazyStorageKeySlot>>,
@@ -309,6 +339,9 @@ impl BackendServices {
             config,
             config_root,
             notifications: kaze_notification::NotificationManager::default(),
+            notification_persistence: NotificationPersistence::Pending,
+            notification_dirty: false,
+            notification_serial: 0,
             idle: kaze_idle::idle_manager::IdleManager::default(),
             aux_wayland_idle: false,
             storage_key_slot,
@@ -343,6 +376,48 @@ impl BackendServices {
             &self.state_dir(),
             &self.config.config().shell.clipboard_text_archive_path,
         )
+    }
+
+    pub fn clipboard_archive(&self) -> crate::clipboard_archive::ClipboardArchive {
+        let state = self.state_dir();
+        let paths = self.config.paths();
+        let mut reserved = vec![
+            self.storage_key_default_path(),
+            self.clipboard_history_path(),
+            self.notification_history_path(),
+            self.calendar_cache_path(),
+            state.join("clipboard.json"),
+            state.join("notification-history.json"),
+            paths.settings_path.clone(),
+            paths.state_path.clone(),
+            paths.setup_marker.clone(),
+            paths.config_dir.join("config.toml"),
+            state.join("layout-state.toml"),
+        ];
+        if let Some(parent) = state.parent() {
+            reserved.push(parent.join("kaze/layout-state.toml"));
+        }
+        let key = &self.config.config().storage.key_file;
+        if !key.trim().is_empty() {
+            reserved.push(kaze_security::storage_key_provider::resolve_key_file_path(
+                key,
+            ));
+        }
+        crate::clipboard_archive::ClipboardArchive {
+            path: self.clipboard_archive_path(),
+            reserved,
+        }
+    }
+
+    pub fn needs_storage_key(&self) -> bool {
+        (self.config.config().shell.clipboard_enabled && self.clipboard_history_path().is_file())
+            || self.notification_history_path().is_file()
+            || self
+                .notification_history_path()
+                .with_extension("json")
+                .is_file()
+            || self.calendar_cache_path().is_file()
+            || !self.config.config().calendar.accounts.is_empty()
     }
 
     pub fn storage_key_default_path(&self) -> PathBuf {
@@ -399,7 +474,11 @@ impl BackendServices {
             slot.key_file = key_file.clone();
             slot.encrypted_data_exists |= exists;
             if let Some(provider) = &slot.storage_key_provider {
+                let generation = provider.generation();
                 provider.configure(source, key_file, slot.encrypted_data_exists);
+                if provider.generation() != generation {
+                    self.notification_persistence = NotificationPersistence::Pending;
+                }
             }
         }
     }
@@ -471,28 +550,360 @@ impl BackendServices {
         HistoryStore::new(self.notification_history_path())
     }
 
-    pub fn load_encrypted_notification_history(&mut self) -> Option<HistorySnapshot> {
-        let provider = self.ensure_storage_key_provider();
-        let key = provider.derive_key(StorageKeyPurpose::NotificationHistory)?;
-        let store = self.notification_history_store().ok()?;
-        store.load(&key).ok()
+    pub fn notification_history_changed(&self) -> bool {
+        self.notification_serial != self.notifications.history().change_serial
+    }
+
+    pub fn notification_retention_deadline(&self) -> Option<i64> {
+        let hours = self.config.config().notification.history_retention_hours;
+        if hours <= 0 {
+            return None;
+        }
+        self.notifications
+            .history()
+            .entries
+            .iter()
+            .filter(|entry| !entry.active && entry.notification.received_wall_ms > 0)
+            .map(|entry| {
+                entry
+                    .notification
+                    .received_wall_ms
+                    .saturating_add(i64::from(hours) * 3_600_000)
+            })
+            .min()
+    }
+
+    pub fn prune_notification_history(&mut self, now_ms: i64) {
+        let hours = self.config.config().notification.history_retention_hours;
+        if hours > 0 {
+            self.notifications.prune_history(
+                now_ms
+                    .saturating_sub(i64::from(hours) * 3_600_000)
+                    .saturating_add(1),
+            );
+        }
     }
 
     pub fn save_encrypted_notification_history(&mut self) -> io::Result<bool> {
-        let provider = self.ensure_storage_key_provider();
+        self.notification_dirty = true;
+        self.sync_encrypted_notification_history()
+    }
+
+    pub fn sync_encrypted_notification_history(&mut self) -> io::Result<bool> {
+        self.notification_dirty |= self.notification_history_changed();
+        self.notification_serial = self.notifications.history().change_serial;
+        let provider = if self.notification_dirty {
+            self.ensure_storage_key_provider()
+        } else if let Some(provider) = self.storage_key_provider() {
+            provider
+        } else {
+            return Ok(false);
+        };
+        let generation = provider.generation();
         let Some(key) = provider.derive_key(StorageKeyPurpose::NotificationHistory) else {
+            self.notification_persistence = NotificationPersistence::Pending;
             return Ok(false);
         };
         let store = self.notification_history_store()?;
-        store.save(self.notifications.history(), &key)?;
-        provider.note_encrypted_data_exists();
-        Ok(true)
+        match self.notification_persistence {
+            NotificationPersistence::Ready(active) if active == generation => {}
+            NotificationPersistence::RecoveryRequired(active) if active == generation => {
+                return Ok(false)
+            }
+            _ => {
+                self.notification_persistence =
+                    NotificationPersistence::RecoveryRequired(generation);
+                let loaded = store.load(&key)?;
+                self.notifications.merge_restored_history(loaded);
+                self.notification_serial = self.notifications.history().change_serial;
+                self.notification_persistence = NotificationPersistence::Ready(generation);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        self.prune_notification_history(now.as_millis() as i64);
+        self.notification_dirty |= self.notification_history_changed();
+        self.notification_serial = self.notifications.history().change_serial;
+        if self.notification_dirty && generation == provider.generation() {
+            store.save(self.notifications.history(), &key)?;
+            provider.note_encrypted_data_exists();
+            self.notification_dirty = false;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::BackendServices;
+    use super::*;
+    use std::{
+        fs,
+        path::Path,
+        time::{Instant, SystemTime},
+    };
+
+    fn file_services(root: &Path) -> BackendServices {
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                "[storage]\nkey_source = 'file'\nkey_file = '{}'\n",
+                root.join("active.key").display()
+            ),
+        )
+        .expect("storage config");
+        let mut services = BackendServices::new_headless(root).expect("services");
+        assert_eq!(
+            services.config.config().storage.key_source,
+            ConfigStorageKeySource::File
+        );
+        services.ensure_storage_key_provider();
+        services
+    }
+
+    fn notify(services: &mut BackendServices, summary: &str, time: i64) -> u32 {
+        services.notifications.add_or_replace(
+            kaze_notification::NotificationRequest {
+                summary: summary.into(),
+                ..Default::default()
+            },
+            Instant::now(),
+            time,
+        )
+    }
+
+    fn image(size: usize) -> ClipboardEntry {
+        ClipboardEntry {
+            mime_type: "image/webp".into(),
+            mime_types: vec!["image/webp".into()],
+            data: vec![7; size].into(),
+            captured_at: SystemTime::now(),
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn encrypted_clipboard_round_trips_padded_maximum_images() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("active.key"), "ab".repeat(32))?;
+        let mut services = file_services(dir.path());
+        let mut store = services.encrypted_clipboard_persistence();
+        assert!(store.load().expect("absent").is_empty());
+        for size in [33_554_431, 33_554_432] {
+            let entries = VecDeque::from([image(size)]);
+            store.save(&entries).expect("save image");
+            assert_eq!(store.load().expect("load image")[0].data, entries[0].data);
+        }
+        assert!(store.save(&VecDeque::from([image(33_554_433)])).is_err());
+        assert_eq!(store.load().expect("preserved")[0].data.len(), 33_554_432);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_key_file_or_its_material_blocks_both_history_writers() -> io::Result<()> {
+        use kaze_wayland::shell_wl::clipboard_service::ClipboardService;
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("active.key"), "ab".repeat(32))?;
+        let mut services = file_services(dir.path());
+        let provider = services.ensure_storage_key_provider();
+        let mut store = services.encrypted_clipboard_persistence();
+        store.load().expect("baseline");
+        store.save(&VecDeque::from([image(10)])).expect("save");
+        let mut clipboard = ClipboardService::default();
+        clipboard.set_persistence(store);
+        notify(&mut services, "old", 100);
+        assert!(services.save_encrypted_notification_history()?);
+        let clip = fs::read(services.clipboard_history_path())?;
+        let notifications = fs::read(services.notification_history_path())?;
+        let generation = provider.generation();
+        let other = dir.path().join("other.key");
+        fs::write(&other, "cd".repeat(32))?;
+        fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[storage]\nkey_source = 'file'\nkey_file = '{}'\n",
+                other.display()
+            ),
+        )?;
+        services.config.force_reload();
+        services.reconfigure_storage_key_provider();
+        assert!(provider.generation() > generation);
+        assert_ne!(
+            clipboard.persistence_state(),
+            ClipboardPersistenceState::Ready
+        );
+        clipboard.clear_history();
+        clipboard.sync_persistence();
+        assert_eq!(
+            clipboard.persistence_state(),
+            ClipboardPersistenceState::RecoveryRequired
+        );
+        notify(&mut services, "new", 200);
+        assert!(services.save_encrypted_notification_history().is_err());
+        assert!(!services.save_encrypted_notification_history()?);
+        assert_eq!(fs::read(services.clipboard_history_path())?, clip);
+        assert_eq!(
+            fs::read(services.notification_history_path())?,
+            notifications
+        );
+        fs::write(other, "ab".repeat(32))?;
+        services.reconfigure_storage_key_provider();
+        clipboard.retry_persistence();
+        clipboard.sync_persistence();
+        assert!(services.sync_encrypted_notification_history()?);
+        assert_eq!(services.notifications.history().entries.len(), 2);
+        assert!(services
+            .encrypted_clipboard_persistence()
+            .load()
+            .expect("restored")
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_notifications_restore_before_flush_and_rebase_colliding_ids() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("active.key");
+        fs::write(&path, "ab".repeat(32))?;
+        let mut initial = file_services(dir.path());
+        let old = notify(&mut initial, "restored", 100);
+        initial.save_encrypted_notification_history()?;
+        let original = fs::read(initial.notification_history_path())?;
+        fs::remove_file(&path)?;
+        let mut locked = file_services(dir.path());
+        assert!(!locked.sync_encrypted_notification_history()?);
+        let live = notify(&mut locked, "live", 200);
+        assert_eq!(old, live);
+        assert!(!locked.save_encrypted_notification_history()?);
+        assert_eq!(fs::read(locked.notification_history_path())?, original);
+        fs::write(&path, "ab".repeat(32))?;
+        locked.reconfigure_storage_key_provider();
+        assert!(locked.sync_encrypted_notification_history()?);
+        assert_eq!(locked.notifications.all()[0].id, live);
+        let mut reopened = file_services(dir.path());
+        reopened.sync_encrypted_notification_history()?;
+        let entries = &reopened.notifications.history().entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].notification.data.summary, "restored");
+        assert_ne!(entries[0].notification.id, live);
+        assert_eq!(entries[1].notification.id, live);
+        assert!(entries[0].event_serial < entries[1].event_serial);
+        fs::remove_file(&path)?;
+        let mut removed = file_services(dir.path());
+        removed.notifications.remove_history(live);
+        assert!(!removed.sync_encrypted_notification_history()?);
+        fs::write(&path, "ab".repeat(32))?;
+        removed.reconfigure_storage_key_provider();
+        assert!(removed.sync_encrypted_notification_history()?);
+        assert_eq!(removed.notifications.history().entries.len(), 1);
+        assert_eq!(
+            removed.notifications.history().entries[0]
+                .notification
+                .data
+                .summary,
+            "restored"
+        );
+        fs::remove_file(&path)?;
+        let mut cleared = file_services(dir.path());
+        cleared.notifications.clear_history();
+        assert!(!cleared.sync_encrypted_notification_history()?);
+        fs::write(&path, "ab".repeat(32))?;
+        cleared.reconfigure_storage_key_provider();
+        assert!(cleared.sync_encrypted_notification_history()?);
+        assert!(cleared.notifications.history().entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_notification_envelopes_json_and_versions_are_write_protected() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("active.key"), "ab".repeat(32))?;
+        for payload in [
+            None,
+            Some("bad json"),
+            Some(r#"{"version":77,"entries":[]}"#),
+        ] {
+            let mut services = file_services(dir.path());
+            let path = services.notification_history_path();
+            if let Some(payload) = payload {
+                let key = services
+                    .derive_storage_key(StorageKeyPurpose::NotificationHistory)
+                    .expect("key");
+                let context = EncryptionContext {
+                    purpose: "notification-history-v1".into(),
+                    object_id: "history".into(),
+                };
+                assert!(write_encrypted_file(
+                    &path,
+                    payload.as_bytes(),
+                    &key,
+                    &context
+                ));
+            } else {
+                fs::write(&path, "corrupt header")?;
+            }
+            let initial = fs::read(&path)?;
+            notify(&mut services, "live", 100);
+            assert!(services.save_encrypted_notification_history().is_err());
+            services.notifications.clear_history();
+            assert!(!services.save_encrypted_notification_history()?);
+            assert_eq!(fs::read(path)?, initial);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn notification_delete_prune_dismiss_and_clear_survive_restart() -> io::Result<()> {
+        use kaze_notification::CloseReason;
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("active.key"), "ab".repeat(32))?;
+        let mut services = file_services(dir.path());
+        let expired = notify(&mut services, "expired", 10);
+        let delete = notify(&mut services, "delete", 100);
+        let keep = notify(&mut services, "kept", 200);
+        let dismiss = notify(&mut services, "dismiss", 300);
+        services.save_encrypted_notification_history()?;
+        services.notifications.close(expired, CloseReason::Expired);
+        services.notifications.close(keep, CloseReason::Dismissed);
+        services.notifications.remove_history(delete);
+        services.notifications.keep_dismissed = false;
+        services
+            .notifications
+            .close(dismiss, CloseReason::Dismissed);
+        services.notifications.prune_history(50);
+        assert!(services.sync_encrypted_notification_history()?);
+        let mut reopened = file_services(dir.path());
+        reopened.sync_encrypted_notification_history()?;
+        assert_eq!(reopened.notifications.history().entries.len(), 1);
+        assert_eq!(
+            reopened.notifications.history().entries[0].notification.id,
+            keep
+        );
+        reopened.notifications.clear_history();
+        assert!(reopened.sync_encrypted_notification_history()?);
+        let mut cleared = file_services(dir.path());
+        cleared.sync_encrypted_notification_history()?;
+        assert!(cleared.notifications.history().entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_cannot_create_the_configured_key_through_a_directory_alias() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias)?;
+        let path = dir.path().join("custom.key");
+        fs::write(dir.path().join("config.toml"), format!("[storage]\nkey_source = 'file'\nkey_file = '{}'\n[shell]\nclipboard_text_archive = true\nclipboard_text_archive_path = '{}'\n", alias.join("custom.key").display(), path.display()))?;
+        let services = BackendServices::new_headless(dir.path()).expect("services");
+        assert_eq!(services.clipboard_archive_path(), path);
+        assert!(services
+            .clipboard_archive()
+            .append_entry(SystemTime::now(), "text/plain", "no")
+            .is_err());
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn headless_services_initialize_without_live_backends() {
