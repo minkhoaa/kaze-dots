@@ -1237,6 +1237,8 @@ config_struct! {
         clipboard_keep_from_closed_apps: bool = true,
         clipboard_history_max_entries: i32 = CLIPBOARD_HISTORY_DEFAULT_ENTRIES as i32,
         clipboard_confirm_clear_history: bool = true,
+        clipboard_text_archive: bool,
+        clipboard_text_archive_path: String,
         screen_time_enabled: bool,
         screen_time_colorize_icons: bool,
         shared_gl_context: bool = true,

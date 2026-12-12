@@ -2017,6 +2017,7 @@ impl ShellGuiState {
                         self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
+                    LiveBackendEvent::SecretServiceChanged => {}
                     LiveBackendEvent::TrayMenuLoaded {
                         item_id,
                         menu_path,
@@ -2117,6 +2118,7 @@ impl ShellGuiState {
                         self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
+                    LiveBackendEvent::SecretServiceChanged => {}
                     LiveBackendEvent::TrayMenuLoaded {
                         item_id,
                         menu_path,

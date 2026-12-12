@@ -9,6 +9,7 @@ pub mod application_services;
 pub mod application_ui;
 pub mod build_info;
 pub mod cli_dispatch;
+pub mod clipboard_archive;
 pub mod deferred_call_poll_source;
 pub mod greeter_runtime;
 pub mod live_backends;

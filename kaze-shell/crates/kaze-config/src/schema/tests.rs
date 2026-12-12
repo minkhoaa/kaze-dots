@@ -240,3 +240,39 @@ fn validates_caelestia_screen_frame_and_widget_fields() -> Result<(), toml::de::
         .any(|entry| entry.path == "shell.screen_corners.frame_thickness"));
     Ok(())
 }
+
+#[test]
+fn validates_clipboard_text_archive_fields() -> Result<(), toml::de::Error> {
+    let valid: Table = r#"
+        [shell]
+        clipboard_text_archive = true
+        clipboard_text_archive_path = "~/.local/state/kaze-shell/clipboard-archive.jsonl"
+    "#
+    .parse()?;
+    let ok_diag = validate(&valid);
+    assert!(
+        ok_diag.entries.is_empty(),
+        "unexpected diagnostics for valid clipboard archive settings: {ok_diag}"
+    );
+    let invalid: Table = r#"
+        [shell]
+        clipboard_text_archive = true
+        clipboard_text_archive_path = "relative/archive.jsonl"
+    "#
+    .parse()?;
+    let bad_diag = validate(&invalid);
+    assert!(bad_diag
+        .entries
+        .iter()
+        .any(|entry| entry.path == "shell.clipboard_text_archive_path"
+            && entry.severity == Severity::Error));
+    assert!(super::is_known_config_path(&[
+        "shell",
+        "clipboard_text_archive"
+    ]));
+    assert!(super::is_known_config_path(&[
+        "shell",
+        "clipboard_text_archive_path"
+    ]));
+    Ok(())
+}

@@ -142,6 +142,11 @@ pub fn msg_command() -> Command {
                 false,
             )],
         ),
+        (
+            "clipboard-search",
+            "Search live clipboard history and optional text archive",
+            vec![join_pos("query", false)],
+        ),
         ("clipboard-text", "Get clipboard text", vec![]),
         ("color-pick", "Pick a color from the screen", vec![]),
         ("color-scheme-get", "Print active color scheme: <source> <name> (source is builtin, wallpaper, community, or custom)", vec![]),

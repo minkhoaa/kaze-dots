@@ -71,6 +71,9 @@ pub trait UiSurfaceHost: Send + Sync {
     fn owned_clipboard_selection(&self) -> Option<Option<String>> {
         None
     }
+    fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
+        Vec::new()
+    }
 }
 
 impl<T: UiSurfaceHost + ?Sized> crate::application_events::ShellActionHost for T {

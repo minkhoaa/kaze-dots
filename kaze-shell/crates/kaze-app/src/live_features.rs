@@ -2069,7 +2069,10 @@ impl LiveFeatures {
                 if single.is_empty() {
                     continue;
                 }
-                if sub.is_empty() || single.to_ascii_lowercase().contains(&sub) {
+                if sub.is_empty()
+                    || text.to_ascii_lowercase().contains(&sub)
+                    || single.to_ascii_lowercase().contains(&sub)
+                {
                     let base = (900.0 - rank as f64).max(100.0) + if *pinned { 50.0 } else { 0.0 };
                     out.push(LauncherResult {
                         id: format!("clip:{idx}"),

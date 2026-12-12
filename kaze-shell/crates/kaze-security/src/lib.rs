@@ -26,5 +26,6 @@ pub use secure_buffer::{
     SecureBuffer, SecureKey,
 };
 pub use storage_key_provider::{
-    derive_subkey, StorageKeyProvider, StorageKeyPurpose, StorageKeySource, StorageKeyState,
+    derive_subkey, lookup_master_key_sync, validate_key_file, write_key_file, StorageKeyProvider,
+    StorageKeyPurpose, StorageKeySource, StorageKeyState,
 };

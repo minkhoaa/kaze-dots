@@ -31,6 +31,8 @@ use kaze_wayland::shell_wl::clipboard_service::{
     ClipboardEntry, ClipboardPersistence, ClipboardPersistenceState,
 };
 
+const MAX_CLIPBOARD_PERSIST_BYTES: usize = 80 * 1024 * 1024;
+
 pub struct EncryptedClipboardPersistence {
     path: PathBuf,
     provider: Arc<StorageKeyProvider>,
@@ -74,7 +76,12 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
             .provider
             .derive_key(StorageKeyPurpose::ClipboardHistory)
             .ok_or(ClipboardPersistenceState::MissingKey)?;
-        let result = read_encrypted_file(&self.path, &key, &Self::context(), 32 * 1024 * 1024);
+        let result = read_encrypted_file(
+            &self.path,
+            &key,
+            &Self::context(),
+            MAX_CLIPBOARD_PERSIST_BYTES,
+        );
         if result.status == EncryptedReadStatus::NotFound {
             return Ok(Vec::new());
         }
@@ -110,7 +117,7 @@ impl ClipboardPersistence for EncryptedClipboardPersistence {
             .ok_or(ClipboardPersistenceState::MissingKey)?;
         let data =
             serde_json::to_vec(entries).map_err(|_| ClipboardPersistenceState::BackendError)?;
-        if data.len() > 32 * 1024 * 1024 {
+        if data.len() > MAX_CLIPBOARD_PERSIST_BYTES {
             return Err(ClipboardPersistenceState::BackendError);
         }
         if !write_encrypted_file(&self.path, &data, &key, &Self::context()) {
@@ -329,6 +336,17 @@ impl BackendServices {
 
     pub fn clipboard_history_path(&self) -> PathBuf {
         self.state_dir().join("clipboard-history.enc")
+    }
+
+    pub fn clipboard_archive_path(&self) -> PathBuf {
+        crate::clipboard_archive::resolve_archive_path(
+            &self.state_dir(),
+            &self.config.config().shell.clipboard_text_archive_path,
+        )
+    }
+
+    pub fn storage_key_default_path(&self) -> PathBuf {
+        self.state_dir().join("storage.key")
     }
 
     pub fn notification_history_path(&self) -> PathBuf {

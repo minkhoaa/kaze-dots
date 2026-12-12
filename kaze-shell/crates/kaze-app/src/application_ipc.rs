@@ -99,6 +99,7 @@ impl ApplicationIpc {
             "clipboard-clear",
             "clipboard-copy",
             "clipboard-pause",
+            "clipboard-search",
             "clipboard-text",
             "window-switcher",
             "panel-open",
@@ -1496,6 +1497,13 @@ impl ApplicationIpc {
                                 Ok(json!({}))
                             }
                         },
+                        "clipboard-search" => {
+                            if is_locked() {
+                                Err("clipboard-search refused while session is locked".to_owned())
+                            } else {
+                                handle_clipboard_search(args, ui.as_deref(), &backends)
+                            }
+                        },
                         "clipboard-text" => {
                             if is_locked() {
                                 Err("clipboard-text refused while session is locked".to_owned())
@@ -1619,6 +1627,42 @@ impl ApplicationIpc {
                                     "on\n".to_owned()
                                 } else {
                                     "off\n".to_owned()
+                                }
+                            }
+                            "clipboard-search" => {
+                                let entries = value
+                                    .get("entries")
+                                    .and_then(serde_json::Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if entries.is_empty() {
+                                    "(no matching clipboard entries)\n".to_owned()
+                                } else {
+                                    let mut out = String::new();
+                                    for item in entries {
+                                        let src = item
+                                            .get("source")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("live");
+                                        let pinned = item
+                                            .get("pinned")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false);
+                                        let text = item
+                                            .get("text")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("");
+                                        let one_line = text
+                                            .split_whitespace()
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        if pinned {
+                                            out.push_str(&format!("[{src}|pin] {one_line}\n"));
+                                        } else {
+                                            out.push_str(&format!("[{src}] {one_line}\n"));
+                                        }
+                                    }
+                                    out
                                 }
                             }
                             "clipboard-text" => value.get("text").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
@@ -1933,6 +1977,133 @@ fn plugin_paths_for(
             local: services.config_root.join("plugins"),
         }
     }
+}
+
+fn parse_clipboard_search_args(raw: &str) -> Result<(usize, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((25, String::new()));
+    }
+    let mut rest = trimmed;
+    let mut limit = 25usize;
+    if let Some(after) = rest
+        .strip_prefix("--limit=")
+        .or_else(|| rest.strip_prefix("-n="))
+    {
+        let (num_str, tail) = match after.find(char::is_whitespace) {
+            Some(pos) => (&after[..pos], after[pos..].trim()),
+            None => (after, ""),
+        };
+        let parsed = num_str
+            .parse::<usize>()
+            .map_err(|_| format!("invalid clipboard-search limit: {num_str}"))?;
+        if parsed == 0 {
+            return Err("clipboard-search limit must be at least 1".to_owned());
+        }
+        limit = parsed.min(200);
+        rest = tail;
+    } else if let Some(after) = rest
+        .strip_prefix("--limit")
+        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        .or_else(|| {
+            rest.strip_prefix("-n")
+                .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        })
+    {
+        let after = after.trim_start();
+        let (num_str, tail) = match after.find(char::is_whitespace) {
+            Some(pos) => (&after[..pos], after[pos..].trim()),
+            None => (after, ""),
+        };
+        if num_str.is_empty() {
+            return Err("clipboard-search requires a number after --limit".to_owned());
+        }
+        let parsed = num_str
+            .parse::<usize>()
+            .map_err(|_| format!("invalid clipboard-search limit: {num_str}"))?;
+        if parsed == 0 {
+            return Err("clipboard-search limit must be at least 1".to_owned());
+        }
+        limit = parsed.min(200);
+        rest = tail;
+    }
+    Ok((limit, rest.to_owned()))
+}
+
+fn handle_clipboard_search(
+    raw_args: &str,
+    ui: Option<&dyn crate::application_ui::UiSurfaceHost>,
+    backends: &Rc<RefCell<BackendServices>>,
+) -> Result<serde_json::Value, String> {
+    const MAX_TOTAL_TEXT_BYTES: usize = 1024 * 1024;
+    let (limit, query) = parse_clipboard_search_args(raw_args)?;
+    let needle = query.to_ascii_lowercase();
+    let (archive_enabled, archive_path) = match backends.try_borrow() {
+        Ok(services) => (
+            services.config.config().shell.clipboard_text_archive,
+            services.clipboard_archive_path(),
+        ),
+        Err(_) => return Err("backend services busy".to_owned()),
+    };
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    if let Some(host) = ui {
+        for (text, pinned) in host.clipboard_history_texts() {
+            if entries.len() >= limit {
+                break;
+            }
+            if !needle.is_empty() && !text.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            if total_bytes.saturating_add(text.len()) > MAX_TOTAL_TEXT_BYTES && !entries.is_empty()
+            {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(text.len());
+            entries.push(json!({
+                "source": "live",
+                "pinned": pinned,
+                "ts": serde_json::Value::Null,
+                "text": text,
+            }));
+        }
+    }
+    if archive_enabled && entries.len() < limit {
+        let fetch_limit = limit.saturating_add(entries.len()).min(256);
+        if let Ok(records) =
+            crate::clipboard_archive::search_archive(&archive_path, &query, fetch_limit)
+        {
+            for record in records {
+                if entries.len() >= limit {
+                    break;
+                }
+                if !seen.insert(record.text.clone()) {
+                    continue;
+                }
+                if total_bytes.saturating_add(record.text.len()) > MAX_TOTAL_TEXT_BYTES
+                    && !entries.is_empty()
+                {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(record.text.len());
+                entries.push(json!({
+                    "source": "archive",
+                    "pinned": false,
+                    "ts": record.ts,
+                    "text": record.text,
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "entries": entries,
+        "archive_enabled": archive_enabled,
+        "archive_path": archive_path.to_string_lossy(),
+    }))
 }
 
 fn list_plugins_json(services: &BackendServices) -> serde_json::Value {
@@ -2494,5 +2665,73 @@ mod wave2_ipc_tests {
         assert!(parse_timer_start_args(&words("5m extra --label A")).is_err());
         assert!(parse_timer_start_args(&words("5m extra --label=A")).is_err());
         assert!(parse_timer_start_args(&words("")).is_err());
+    }
+
+    #[test]
+    fn clipboard_search_parses_limits_and_merges_live_with_archive() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        assert_eq!(parse_clipboard_search_args(""), Ok((25, String::new())));
+        assert_eq!(
+            parse_clipboard_search_args("--limit 5 hello world"),
+            Ok((5, "hello world".to_owned()))
+        );
+        assert_eq!(
+            parse_clipboard_search_args("-n=300 needle"),
+            Ok((200, "needle".to_owned()))
+        );
+        assert!(parse_clipboard_search_args("--limit 0 foo").is_err());
+        assert!(parse_clipboard_search_args("--limit").is_err());
+
+        struct ClipHost(Vec<(String, bool)>);
+        impl crate::application_ui::UiSurfaceHost for ClipHost {
+            fn dispatch_action(&self, _action: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
+                Ok(crate::application_ui::UiStatusSnapshot::default())
+            }
+            fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
+                self.0.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[shell]\nclipboard_text_archive = true\n",
+        )
+        .expect("write config");
+        let services = BackendServices::new_headless(dir.path()).expect("services");
+        let archive_path = services.clipboard_archive_path();
+        crate::clipboard_archive::append_entry(
+            &archive_path,
+            UNIX_EPOCH + Duration::from_secs(10),
+            "text/plain",
+            "older archived token",
+        )
+        .expect("append archived 1");
+        crate::clipboard_archive::append_entry(
+            &archive_path,
+            UNIX_EPOCH + Duration::from_secs(20),
+            "text/plain",
+            "shared token",
+        )
+        .expect("append archived 2");
+
+        let host = ClipHost(vec![
+            ("shared token".to_owned(), true),
+            ("live only value".to_owned(), false),
+        ]);
+        let backends = Rc::new(RefCell::new(services));
+        let res = handle_clipboard_search("token", Some(&host), &backends).expect("search");
+        assert_eq!(res["archive_enabled"], serde_json::Value::Bool(true));
+        let rows = res["entries"].as_array().expect("entries array");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["source"], "live");
+        assert_eq!(rows[0]["pinned"], serde_json::Value::Bool(true));
+        assert_eq!(rows[0]["text"], "shared token");
+        assert_eq!(rows[1]["source"], "archive");
+        assert_eq!(rows[1]["text"], "older archived token");
     }
 }

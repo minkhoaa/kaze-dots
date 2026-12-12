@@ -43,6 +43,28 @@ impl UiSurfaceHost for SharedGuiHost {
             .and_then(|state| state.owned_clipboard_selection.clone())
     }
 
+    fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
+        self.gui
+            .lock()
+            .ok()
+            .map(|state| {
+                state
+                    .clipboard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        !state
+                            .clipboard_meta
+                            .get(*idx)
+                            .is_some_and(|meta| meta.mime.starts_with("image/"))
+                    })
+                    .map(|(_, entry)| (entry.text.clone(), entry.pinned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
         let state = self
             .gui
@@ -394,12 +416,27 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let max_entries =
                         usize::try_from(cfg.shell.clipboard_history_max_entries.max(1))
                             .unwrap_or(100);
+                    shell.state.clipboard.set_history_limits_split(
+                        max_entries,
+                        CLIPBOARD_HISTORY_MAX_BYTES,
+                        CLIPBOARD_IMAGE_HISTORY_MAX_BYTES,
+                    );
                     shell
                         .state
                         .clipboard
-                        .set_history_limits(max_entries, CLIPBOARD_HISTORY_MAX_BYTES);
+                        .set_archive_capture_enabled(cfg.shell.clipboard_text_archive);
                     let persistence = backends.borrow_mut().encrypted_clipboard_persistence();
                     shell.state.clipboard.set_persistence(persistence);
+                    if cfg.shell.clipboard_text_archive
+                        && shell.state.clipboard.persistence_state()
+                            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+                    {
+                        let archive_path = backends.borrow().clipboard_archive_path();
+                        let _ = crate::clipboard_archive::seed_from_entries_if_missing(
+                            &archive_path,
+                            shell.state.clipboard.history(),
+                        );
+                    }
                 }
                 Some((core, shell, serial))
             } else {
@@ -1334,6 +1371,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     if let Some(conn) = core.live_connection() {
                         let _ = conn.flush();
                     }
+                    flush_clipboard_archive(&backends, &mut shell.state.clipboard);
                     shell.state.clipboard.sync_persistence();
                 }
                 if let Ok(mut state) = gui.lock() {
@@ -1426,6 +1464,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             }
                         }
                     }
+                    flush_clipboard_archive(&backends, &mut shell.state.clipboard);
                     shell.state.clipboard.sync_persistence();
                 }
                 let idle_events = shell.drain_idle_events();
@@ -1476,6 +1515,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         if shell.state.clipboard.persistence_state()
                             == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
                         {
+                            if services.config.config().shell.clipboard_text_archive {
+                                let archive_path = services.clipboard_archive_path();
+                                let _ = crate::clipboard_archive::seed_from_entries_if_missing(
+                                    &archive_path,
+                                    shell.state.clipboard.history(),
+                                );
+                            }
                             shell.state.clipboard.sync_persistence();
                             *last_clip_serial = shell.state.clipboard.change_serial();
                             if let Ok(mut state) = gui.lock() {
@@ -1509,6 +1555,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             };
             if unlocked_now {
                 lock_auth.bump_generation();
+                retry_storage_key_if_needed(&backends);
             } else if restart_fp {
                 let sleeping = gui
                     .lock()
@@ -1646,6 +1693,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Some(index) = live_idx {
             if poll_fds[index].revents != 0 {
                 let events = live_backends.drain_events();
+                let secret_service_changed = events
+                    .iter()
+                    .any(|event| matches!(event, LiveBackendEvent::SecretServiceChanged));
                 if events.iter().any(|event| {
                     matches!(
                         event,
@@ -1663,6 +1713,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     } else {
                         state.apply_live_events(events, None, &mut dbus_to_mgr);
                     }
+                }
+                if secret_service_changed {
+                    retry_storage_key_if_needed(&backends);
                 }
             }
         }
@@ -2627,7 +2680,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let _ = live_features.reload_plugins(&cfg_clone);
                     hook_manager.reload(hooks_config_from(&cfg_clone.hooks));
                     services.aux_wayland_idle = aux_wayland.is_some();
-                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    if let Some((core, shell, last_clip_serial)) = aux_wayland.as_mut() {
                         shell
                             .state
                             .clipboard
@@ -2638,10 +2691,36 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         let max_entries =
                             usize::try_from(cfg_clone.shell.clipboard_history_max_entries.max(1))
                                 .unwrap_or(100);
+                        shell.state.clipboard.set_history_limits_split(
+                            max_entries,
+                            CLIPBOARD_HISTORY_MAX_BYTES,
+                            CLIPBOARD_IMAGE_HISTORY_MAX_BYTES,
+                        );
                         shell
                             .state
                             .clipboard
-                            .set_history_limits(max_entries, CLIPBOARD_HISTORY_MAX_BYTES);
+                            .set_archive_capture_enabled(cfg_clone.shell.clipboard_text_archive);
+                        if shell.state.clipboard.persistence_state()
+                            != kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+                        {
+                            shell.state.clipboard.retry_persistence();
+                            if shell.state.clipboard.persistence_state()
+                                == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+                            {
+                                shell.state.clipboard.sync_persistence();
+                                *last_clip_serial = shell.state.clipboard.change_serial();
+                                if let Ok(mut state) = gui.lock() {
+                                    state.sync_clipboard_from_wayland(&shell.state.clipboard);
+                                }
+                            }
+                        }
+                        if cfg_clone.shell.clipboard_text_archive {
+                            let archive_path = services.clipboard_archive_path();
+                            let _ = crate::clipboard_archive::seed_from_entries_if_missing(
+                                &archive_path,
+                                shell.state.clipboard.history(),
+                            );
+                        }
                         let behaviors = idle_behaviors_from_config(&cfg_clone.idle);
                         let fade = f64::from(cfg_clone.idle.pre_action_fade_seconds);
                         let mut notifier = AuxIdleNotifier {
@@ -3328,7 +3407,47 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     Ok(())
 }
 
-const CLIPBOARD_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const CLIPBOARD_HISTORY_MAX_BYTES: usize = 48 * 1024 * 1024;
+const CLIPBOARD_IMAGE_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn flush_clipboard_archive(
+    backends: &Rc<RefCell<BackendServices>>,
+    clipboard: &mut kaze_wayland::shell_wl::clipboard_service::ClipboardService,
+) {
+    let recorded = clipboard.drain_archived_texts();
+    if recorded.is_empty() {
+        return;
+    }
+    let Ok(services) = backends.try_borrow() else {
+        return;
+    };
+    if !services.config.config().shell.clipboard_text_archive {
+        return;
+    }
+    let archive_path = services.clipboard_archive_path();
+    for (captured_at, mime, text) in recorded {
+        let _ = crate::clipboard_archive::append_entry(&archive_path, captured_at, &mime, &text);
+    }
+}
+
+fn retry_storage_key_if_needed(backends: &Rc<RefCell<BackendServices>>) {
+    let Ok(services) = backends.try_borrow() else {
+        return;
+    };
+    if services.config.config().storage.key_source
+        != kaze_config::config_types::StorageKeySource::SecretService
+    {
+        return;
+    }
+    if let Some(provider) = services.storage_key_provider() {
+        if !matches!(
+            provider.state(),
+            kaze_security::StorageKeyState::Ready | kaze_security::StorageKeyState::Opening
+        ) {
+            provider.retry();
+        }
+    }
+}
 
 fn trim_process_heap() {
     #[cfg(target_env = "gnu")]

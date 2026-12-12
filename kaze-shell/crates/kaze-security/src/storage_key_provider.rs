@@ -1,12 +1,16 @@
-use std::fs::OpenOptions;
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use kaze_core::core::log::Logger;
 use serde::{Deserialize, Serialize};
 
-use crate::secret_store::{SecretId, SecretStore, SecretStoreOperation, SecretStoreStatus};
+use crate::secret_store::{
+    secret_store_attributes, SecretId, SecretStore, SecretStoreBackend, SecretStoreCancellation,
+    SecretStoreOperation, SecretStoreStatus,
+};
 use crate::secure_buffer::{security_primitives_ready, SecureBuffer, SecureKey};
 
 const LOG: Logger<'static> = Logger::new("storage-key");
@@ -127,16 +131,29 @@ enum Request {
     Create,
 }
 
+fn resolve_key_file_path(path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 fn read_key_file(path: &str) -> Result<SecureKey, StorageKeyState> {
-    if path.is_empty() {
+    if path.trim().is_empty() {
         LOG.warn(format_args!("file key source has no configured key file"));
         return Err(StorageKeyState::BackendError);
     }
 
+    let resolved = resolve_key_file_path(path);
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+        .open(&resolved)
         .map_err(|err| {
             LOG.warn(format_args!(
                 "failed to open configured storage key file: {err}"
@@ -188,6 +205,48 @@ fn read_key_file(path: &str) -> Result<SecureKey, StorageKeyState> {
         return Err(StorageKeyState::BackendError);
     }
     SecureKey::from_buffer(key).ok_or(StorageKeyState::BackendError)
+}
+
+pub fn validate_key_file(path: &str) -> Result<(), StorageKeyState> {
+    read_key_file(path).map(|_| ())
+}
+
+pub fn write_key_file(path: &Path, key: &SecureKey) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+        }
+    }
+    let hex_len = SecureKey::SIZE * 2;
+    let mut encoded = SecureBuffer::new(hex_len + 1);
+    hex::encode_to_slice(key.bytes(), &mut encoded.bytes_mut()[..hex_len])
+        .map_err(|_| io::Error::other("failed to hex-encode storage key"))?;
+    encoded.bytes_mut()[hex_len] = b'\n';
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(encoded.bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn lookup_master_key_sync(
+    backend: &dyn SecretStoreBackend,
+) -> Result<SecureKey, StorageKeyState> {
+    let attrs = secret_store_attributes(&storage_master_key_id());
+    let cancel = SecretStoreCancellation::new();
+    let result = backend.lookup(&attrs, &cancel);
+    match result.status {
+        SecretStoreStatus::Success => {
+            SecureKey::from_buffer(result.value).ok_or(StorageKeyState::BackendError)
+        }
+        status => Err(ProviderInner::state_for_secret_store_status(status)),
+    }
 }
 
 pub struct StorageKeyProvider {
@@ -564,5 +623,31 @@ mod tests {
         assert!(provider
             .derive_key(StorageKeyPurpose::CalendarEvents)
             .is_some());
+    }
+
+    #[test]
+    fn write_key_file_creates_0600_roundtrips_and_refuses_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(initialize_security_primitives());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("keys").join("storage.key");
+        let generated = SecureKey::generate().expect("generate key");
+
+        write_key_file(&key_path, &generated).expect("write key file");
+        let mode = fs::metadata(&key_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let dup = write_key_file(&key_path, &generated);
+        assert!(dup.is_err());
+
+        let path_str = key_path.to_string_lossy().into_owned();
+        assert_eq!(validate_key_file(&path_str), Ok(()));
+        let loaded = read_key_file(&path_str).expect("read key file");
+        assert_eq!(loaded.bytes(), generated.bytes());
     }
 }

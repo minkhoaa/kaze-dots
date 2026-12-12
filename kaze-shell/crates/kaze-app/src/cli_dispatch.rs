@@ -85,6 +85,7 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
             Err(message) => error(&message),
         },
         "greeter-sync" => run_greeter_sync(&args[1..]),
+        "storage-key-init" => run_storage_key_init(&args[1..]),
         "theme" => run_theme(&args[1..]),
         "firefox-theme" => run_firefox(&args[1..]),
         "firefox-native-host" => run_firefox_native_host(),
@@ -423,6 +424,122 @@ fn run_doctor_with_paths(
             (ExitCode::from(2), String::new(), format!("error: {msg}\n"))
         }
     }
+}
+
+fn run_storage_key_init(args: &[String]) -> ExitCode {
+    let mut custom_path: Option<PathBuf> = None;
+    let mut from_keyring = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--path" || arg == "-p" {
+            let Some(val) = args.get(idx + 1).filter(|v| !v.trim().is_empty()) else {
+                return error("storage-key-init requires a path after --path");
+            };
+            custom_path = Some(kaze_config::expand_config_path(val.trim()));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--path=") {
+            if val.trim().is_empty() {
+                return error("storage-key-init requires a path after --path=");
+            }
+            custom_path = Some(kaze_config::expand_config_path(val.trim()));
+            idx += 1;
+        } else if arg == "--from-keyring" {
+            from_keyring = true;
+            idx += 1;
+        } else if arg == "-h" || arg == "--help" {
+            println!("Usage: kaze-shell storage-key-init [--path <file>] [--from-keyring]");
+            return ExitCode::SUCCESS;
+        } else {
+            return error(&format!("unknown storage-key-init argument: {arg}"));
+        }
+    }
+    let state_dir = crate::application_services::BackendServices::new_live()
+        .map(|svc| svc.state_dir())
+        .unwrap_or_else(|_| {
+            let paths = kaze_config::ConfigPaths::from_environment();
+            paths
+                .state_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| paths.config_dir.join("state"), PathBuf::from)
+        });
+    let target = custom_path.unwrap_or_else(|| state_dir.join("storage.key"));
+    match init_storage_key_file_at(&target, &state_dir, from_keyring) {
+        Ok(created) => {
+            if created {
+                println!(
+                    "[OK] storage-key-init: wrote {} (mode 0600)",
+                    target.display()
+                );
+            } else {
+                println!(
+                    "[OK] storage-key-init: existing valid key at {}",
+                    target.display()
+                );
+            }
+            println!("[storage]");
+            println!("key_source = \"file\"");
+            println!("key_file = \"{}\"", target.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => error(&message),
+    }
+}
+
+pub fn init_storage_key_file_at(
+    target: &std::path::Path,
+    state_dir: &std::path::Path,
+    from_keyring: bool,
+) -> Result<bool, String> {
+    if !target.is_absolute() {
+        return Err("storage key path must be absolute".to_owned());
+    }
+    if !kaze_security::initialize_security_primitives() {
+        return Err("failed to initialize cryptographic primitives".to_owned());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink at storage key path {}",
+                target.display()
+            ));
+        }
+        let target_str = target.to_string_lossy();
+        return match kaze_security::validate_key_file(&target_str) {
+            Ok(()) => Ok(false),
+            Err(state) => Err(format!(
+                "existing file at {} is not a valid 64-char hex storage key ({state:?}); refusing to overwrite",
+                target.display()
+            )),
+        };
+    }
+    let has_encrypted_state = state_dir.join("clipboard-history.enc").is_file()
+        || state_dir.join("notification-history.enc").is_file()
+        || state_dir.join("calendar-cache.enc").is_file();
+    let key = if from_keyring || has_encrypted_state {
+        let backend = kaze_security::SecretToolBackend::default();
+        match kaze_security::lookup_master_key_sync(&backend) {
+            Ok(key) => key,
+            Err(kaze_security::StorageKeyState::MissingKey)
+                if !from_keyring && !has_encrypted_state =>
+            {
+                kaze_security::SecureKey::generate()
+                    .ok_or_else(|| "failed to generate storage key".to_owned())?
+            }
+            Err(state) => {
+                return Err(format!(
+                    "could not read existing storage master key from Secret Service ({state:?}); unlock your keyring first or remove stale .enc files before initializing a new key"
+                ));
+            }
+        }
+    } else {
+        kaze_security::SecureKey::generate()
+            .ok_or_else(|| "failed to generate storage key".to_owned())?
+    };
+    kaze_security::write_key_file(target, &key)
+        .map_err(|err| format!("failed to write storage key {}: {err}", target.display()))?;
+    Ok(true)
 }
 
 fn run_greeter_sync(args: &[String]) -> ExitCode {
@@ -1170,5 +1287,43 @@ mod tests {
         assert!(val_bad["problem"].as_str().is_some_and(|s| !s.is_empty()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn storage_key_init_creates_private_key_and_refuses_overwrite_or_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let key_path = state_dir.join("storage.key");
+
+        let created =
+            super::init_storage_key_file_at(&key_path, &state_dir, false).expect("create key");
+        assert!(created);
+        let mode = std::fs::metadata(&key_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let original = std::fs::read(&key_path).expect("read key");
+
+        let second =
+            super::init_storage_key_file_at(&key_path, &state_dir, false).expect("reuse key");
+        assert!(!second);
+        assert_eq!(std::fs::read(&key_path).expect("re-read key"), original);
+
+        let corrupt_path = state_dir.join("corrupt.key");
+        std::fs::write(&corrupt_path, "not-a-hex-key").expect("write corrupt");
+        assert!(super::init_storage_key_file_at(&corrupt_path, &state_dir, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_path).expect("corrupt untouched"),
+            "not-a-hex-key"
+        );
+
+        let symlink_path = state_dir.join("link.key");
+        std::os::unix::fs::symlink(&corrupt_path, &symlink_path).expect("symlink");
+        assert!(super::init_storage_key_file_at(&symlink_path, &state_dir, false).is_err());
     }
 }

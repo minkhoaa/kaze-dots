@@ -783,8 +783,16 @@ const DESCRIPTORS: &[Descriptor] = &[
         1,
         "shell.clipboard_history_max_entries",
         "Clipboard Max Entries",
-        "Maximum items kept in clipboard history",
-        Stepper(10, 1000)
+        "Maximum unpinned items kept in clipboard history",
+        Stepper(10, 10000)
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_text_archive",
+        "Clipboard Text Archive",
+        "Append copied plain text to clipboard-archive.jsonl (0600)",
+        Toggle
     ),
     row!(
         9,

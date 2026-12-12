@@ -41,6 +41,7 @@ const SENSITIVE_MIMES: &[&str] = &[
 ];
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DESERIALIZE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_QUEUE: usize = 256;
 const MAX_WRITES: usize = 16;
 const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
 const IO_BUDGET: usize = 256 * 1024;
@@ -177,6 +178,9 @@ fn deserialize_data<'de, D: serde::Deserializer<'de>>(
 impl ClipboardEntry {
     pub fn is_image(&self) -> bool {
         self.mime_type.starts_with("image/")
+    }
+    pub fn plain_text(&self) -> Option<String> {
+        entry_plain_text(self)
     }
     pub fn text_preview(&self) -> Option<String> {
         if self.is_image() {
@@ -375,6 +379,10 @@ pub struct ClipboardService {
     keep_from_closed_apps: bool,
     history_limit: usize,
     history_bytes: usize,
+    image_history_bytes: usize,
+    archive_capture_enabled: bool,
+    pending_archived_texts: VecDeque<(SystemTime, String, String)>,
+    last_archived_text: Option<String>,
     persistence: Option<Box<dyn ClipboardPersistence>>,
     persistence_state: ClipboardPersistenceState,
     unsaved: bool,
@@ -401,6 +409,10 @@ impl Default for ClipboardService {
             keep_from_closed_apps: true,
             history_limit: 100,
             history_bytes: HISTORY_BYTES,
+            image_history_bytes: HISTORY_BYTES,
+            archive_capture_enabled: false,
+            pending_archived_texts: VecDeque::new(),
+            last_archived_text: None,
             persistence: None,
             persistence_state: ClipboardPersistenceState::Unavailable,
             unsaved: false,
@@ -476,6 +488,7 @@ impl ClipboardService {
         self.history.shrink_to_fit();
         self.offers.shrink_to_fit();
         self.writes.shrink_to_fit();
+        self.pending_archived_texts.shrink_to_fit();
     }
     pub fn has_pending_orphan_adopt(&self) -> bool {
         self.orphan
@@ -547,10 +560,32 @@ impl ClipboardService {
         }
     }
     pub fn set_history_limits(&mut self, entries: usize, bytes: usize) {
+        self.set_history_limits_split(entries, bytes, bytes);
+    }
+
+    pub fn set_history_limits_split(
+        &mut self,
+        entries: usize,
+        total_bytes: usize,
+        image_bytes: usize,
+    ) {
         self.history_limit = entries;
-        self.history_bytes = bytes;
+        self.history_bytes = total_bytes;
+        self.image_history_bytes = image_bytes.min(total_bytes);
         self.trim_history();
         self.history_changed();
+    }
+
+    pub fn set_archive_capture_enabled(&mut self, enabled: bool) {
+        self.archive_capture_enabled = enabled;
+        if !enabled {
+            self.pending_archived_texts.clear();
+            self.last_archived_text = None;
+        }
+    }
+
+    pub fn drain_archived_texts(&mut self) -> Vec<(SystemTime, String, String)> {
+        self.pending_archived_texts.drain(..).collect()
     }
 
     pub fn set_entry_pinned(&mut self, index: usize, pinned: bool) -> bool {
@@ -614,6 +649,16 @@ impl ClipboardService {
         entry: ClipboardEntry,
         queue: &QueueHandle<S>,
     ) -> bool {
+        self.copy_entry_internal(globals, entry, queue, true)
+    }
+
+    fn copy_entry_internal<S: Dispatch<ExtSource, ()> + Dispatch<WlrSource, ()> + 'static>(
+        &mut self,
+        globals: &ClipboardGlobals,
+        entry: ClipboardEntry,
+        queue: &QueueHandle<S>,
+        record_archive: bool,
+    ) -> bool {
         if !valid_payload(&entry.mime_type, &entry.data) || !self.is_available() {
             return false;
         }
@@ -655,6 +700,9 @@ impl ClipboardService {
         self.source = Some((source, entry.clone()));
         self.selection = Some(entry.clone());
         if self.retain && !self.paused {
+            if record_archive {
+                self.record_text_for_archive(&entry);
+            }
             self.add_history(entry);
         }
         self.revision += 1;
@@ -671,7 +719,7 @@ impl ClipboardService {
         }
         self.backup
             .take()
-            .is_some_and(|entry| self.copy_entry(globals, entry, queue))
+            .is_some_and(|entry| self.copy_entry_internal(globals, entry, queue, false))
     }
 
     fn transfer(&mut self, fd: File) -> Transfer {
@@ -855,6 +903,7 @@ impl ClipboardService {
                                 self.backup = Some(entry.clone());
                             }
                             if self.retain && !item.sensitive {
+                                self.record_text_for_archive(&entry);
                                 self.add_history(entry.clone());
                             }
                             self.selection = Some(entry);
@@ -900,8 +949,36 @@ impl ClipboardService {
         }
     }
 
+    fn record_text_for_archive(&mut self, entry: &ClipboardEntry) {
+        if !self.archive_capture_enabled {
+            return;
+        }
+        let Some(text) = entry_plain_text(entry) else {
+            return;
+        };
+        if self.last_archived_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.last_archived_text = Some(text.clone());
+        while self.pending_archived_texts.len() >= MAX_ARCHIVE_QUEUE {
+            self.pending_archived_texts.pop_front();
+        }
+        self.pending_archived_texts
+            .push_back((entry.captured_at, entry.mime_type.clone(), text));
+    }
+
     fn add_history(&mut self, mut entry: ClipboardEntry) {
         if !valid_payload(&entry.mime_type, &entry.data) {
+            return;
+        }
+        let will_be_pinned = entry.pinned
+            || self.history.iter().any(|item| {
+                item.pinned && item.mime_type == entry.mime_type && item.data == entry.data
+            });
+        if !will_be_pinned
+            && (entry.data.len() > self.history_bytes
+                || (entry.is_image() && entry.data.len() > self.image_history_bytes))
+        {
             return;
         }
         let existing = self
@@ -918,17 +995,48 @@ impl ClipboardService {
     }
 
     fn trim_history(&mut self) {
-        let mut bytes = self
+        let mut bytes: usize = self.history.iter().map(|entry| entry.data.len()).sum();
+        let mut image_bytes: usize = self
             .history
             .iter()
+            .filter(|entry| entry.is_image())
             .map(|entry| entry.data.len())
-            .sum::<usize>();
-        while self.history.len() > self.history_limit || bytes > self.history_bytes {
-            let Some(index) = self.history.iter().rposition(|entry| !entry.pinned) else {
+            .sum();
+        let mut unpinned: usize = self.history.iter().filter(|entry| !entry.pinned).count();
+        while image_bytes > self.image_history_bytes {
+            let Some(index) = self
+                .history
+                .iter()
+                .rposition(|entry| !entry.pinned && entry.is_image())
+            else {
                 break;
             };
             if let Some(entry) = self.history.remove(index) {
                 bytes -= entry.data.len();
+                image_bytes -= entry.data.len();
+                unpinned -= 1;
+            }
+        }
+        while bytes > self.history_bytes {
+            let index = self
+                .history
+                .iter()
+                .rposition(|entry| !entry.pinned && entry.is_image())
+                .or_else(|| self.history.iter().rposition(|entry| !entry.pinned));
+            let Some(index) = index else {
+                break;
+            };
+            if let Some(entry) = self.history.remove(index) {
+                bytes -= entry.data.len();
+                unpinned -= 1;
+            }
+        }
+        while unpinned > self.history_limit {
+            let Some(index) = self.history.iter().rposition(|entry| !entry.pinned) else {
+                break;
+            };
+            if self.history.remove(index).is_some() {
+                unpinned -= 1;
             }
         }
     }
@@ -1440,5 +1548,90 @@ mod tests {
             .read
             .as_ref()
             .is_some_and(|r| r.sensitive));
+    }
+
+    #[test]
+    fn images_never_evict_text_and_oversized_image_never_wipes_history() {
+        let mut service = ClipboardService::default();
+        service.set_history_limits_split(5, 1200, 600);
+        for idx in 0..5 {
+            let text = format!("text-entry-{idx:02}-{}", "x".repeat(80));
+            service.add_history(make_entry(TEXT[0], text.into_bytes()));
+        }
+        assert!(service.set_entry_pinned(0, true));
+        service.add_history(make_entry(
+            TEXT[0],
+            format!("extra-{}", "y".repeat(40)).into_bytes(),
+        ));
+        assert_eq!(service.history().len(), 6);
+
+        let make_png = |tag: u8, len: usize| -> ClipboardEntry {
+            let trailer = b"\x00\x00\x00\x00IEND\xaeB\x60\x82";
+            let mut png = vec![tag; len];
+            png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            let end = png.len() - trailer.len();
+            png[end..].copy_from_slice(trailer);
+            make_entry("image/png", png)
+        };
+
+        for tag in 1u8..=4 {
+            service.add_history(make_png(tag, 250));
+        }
+        let surviving_texts: Vec<String> = service
+            .history()
+            .iter()
+            .filter_map(ClipboardEntry::plain_text)
+            .collect();
+        assert!(
+            surviving_texts.len() >= 4,
+            "images must evict older images instead of wiping text entries: got {}",
+            surviving_texts.len()
+        );
+        let before_oversized = service.history().len();
+        service.add_history(make_png(99, 700));
+        assert_eq!(service.history().len(), before_oversized);
+        assert!(service.history().iter().all(|e| e.data.len() <= 600));
+    }
+
+    #[test]
+    fn archive_capture_queues_unique_plain_text_and_skips_reload_and_images() {
+        let mut service = ClipboardService::default();
+        service.set_archive_capture_enabled(true);
+        let text_a = make_entry(TEXT[0], b"alpha".to_vec());
+        let text_b = make_entry(TEXT[0], b"beta".to_vec());
+        let nul_text = make_entry(TEXT[0], b"bad\0nul".to_vec());
+        let mut png = b"\x89PNG\r\n\x1a\n1234".to_vec();
+        png.extend_from_slice(b"\x00\x00\x00\x00IEND\xaeB\x60\x82");
+        let img = make_entry("image/png", png);
+
+        service.record_text_for_archive(&text_a);
+        service.record_text_for_archive(&text_a);
+        service.record_text_for_archive(&img);
+        service.record_text_for_archive(&nul_text);
+        service.record_text_for_archive(&text_b);
+
+        let drained = service.drain_archived_texts();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].2, "alpha");
+        assert_eq!(drained[1].2, "beta");
+        assert!(service.drain_archived_texts().is_empty());
+
+        struct LoadOnlyStore(Vec<ClipboardEntry>);
+        impl ClipboardPersistence for LoadOnlyStore {
+            fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
+                Ok(self.0.clone())
+            }
+            fn save(
+                &mut self,
+                _entries: &VecDeque<ClipboardEntry>,
+            ) -> Result<(), ClipboardPersistenceState> {
+                Ok(())
+            }
+        }
+        service.set_persistence(Box::new(LoadOnlyStore(vec![make_entry(
+            TEXT[0],
+            b"from-disk".to_vec(),
+        )])));
+        assert!(service.drain_archived_texts().is_empty());
     }
 }

@@ -96,6 +96,7 @@ pub enum LiveBackendEvent {
         serial: Option<u32>,
         items: Vec<TrayMenuItem>,
     },
+    SecretServiceChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1320,6 +1321,153 @@ async fn run_dbus(
     }
 }
 
+async fn watch_secret_service_unlock(
+    conn: kaze_dbus::zbus::Connection,
+    sender: Sender<LiveBackendEvent>,
+    wake_write: Option<Arc<OwnedFd>>,
+) {
+    use kaze_dbus::zbus::{
+        export::futures_core::Stream, message::Type as MsgType, zvariant::OwnedValue, MatchRule,
+        MessageStream,
+    };
+    use std::future::poll_fn;
+
+    let owner_rule = MatchRule::builder()
+        .msg_type(MsgType::Signal)
+        .sender("org.freedesktop.DBus")
+        .and_then(|b| b.interface("org.freedesktop.DBus"))
+        .and_then(|b| b.member("NameOwnerChanged"))
+        .and_then(|b| b.arg(0, "org.freedesktop.secrets"))
+        .ok()
+        .map(kaze_dbus::zbus::match_rule::Builder::build);
+    let props_rule = MatchRule::builder()
+        .msg_type(MsgType::Signal)
+        .interface("org.freedesktop.DBus.Properties")
+        .and_then(|b| b.member("PropertiesChanged"))
+        .and_then(|b| b.arg(0, "org.freedesktop.Secret.Collection"))
+        .ok()
+        .map(kaze_dbus::zbus::match_rule::Builder::build);
+    let coll_rule = MatchRule::builder()
+        .msg_type(MsgType::Signal)
+        .interface("org.freedesktop.Secret.Service")
+        .and_then(|b| b.member("CollectionChanged"))
+        .ok()
+        .map(kaze_dbus::zbus::match_rule::Builder::build);
+
+    let mut owner_stream = match owner_rule {
+        Some(rule) => MessageStream::for_match_rule(rule, &conn, Some(8))
+            .await
+            .ok(),
+        None => None,
+    };
+    let mut props_stream = match props_rule {
+        Some(rule) => MessageStream::for_match_rule(rule, &conn, Some(8))
+            .await
+            .ok(),
+        None => None,
+    };
+    let mut coll_stream = match coll_rule {
+        Some(rule) => MessageStream::for_match_rule(rule, &conn, Some(8))
+            .await
+            .ok(),
+        None => None,
+    };
+
+    if owner_stream.is_none() && props_stream.is_none() && coll_stream.is_none() {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            msg = async {
+                match owner_stream.as_mut() {
+                    Some(stream) => {
+                        let mut stream = std::pin::pin!(stream);
+                        poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if owner_stream.is_some() => {
+                match msg {
+                    Some(Ok(msg)) => {
+                        if let Ok((_, _, new_owner)) =
+                            msg.body().deserialize::<(String, String, String)>()
+                        {
+                            if !new_owner.is_empty() {
+                                signal(
+                                    &sender,
+                                    wake_write.as_ref(),
+                                    LiveBackendEvent::SecretServiceChanged,
+                                );
+                            }
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        owner_stream = None;
+                    }
+                }
+            }
+            msg = async {
+                match props_stream.as_mut() {
+                    Some(stream) => {
+                        let mut stream = std::pin::pin!(stream);
+                        poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if props_stream.is_some() => {
+                match msg {
+                    Some(Ok(msg)) => {
+                        if let Ok((_, mut changed, _)) = msg.body().deserialize::<(
+                            String,
+                            HashMap<String, OwnedValue>,
+                            Vec<String>,
+                        )>() {
+                            if changed
+                                .remove("Locked")
+                                .and_then(|v| bool::try_from(v).ok())
+                                == Some(false)
+                            {
+                                signal(
+                                    &sender,
+                                    wake_write.as_ref(),
+                                    LiveBackendEvent::SecretServiceChanged,
+                                );
+                            }
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        props_stream = None;
+                    }
+                }
+            }
+            msg = async {
+                match coll_stream.as_mut() {
+                    Some(stream) => {
+                        let mut stream = std::pin::pin!(stream);
+                        poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if coll_stream.is_some() => {
+                match msg {
+                    Some(Ok(_)) => {
+                        signal(
+                            &sender,
+                            wake_write.as_ref(),
+                            LiveBackendEvent::SecretServiceChanged,
+                        );
+                    }
+                    Some(Err(_)) | None => {
+                        coll_stream = None;
+                    }
+                }
+            }
+            else => break,
+        }
+    }
+}
+
 async fn run_dbus_connected(
     lease: BusLease<kaze_dbus::SessionBus>,
     session_rx: &mut tokio::sync::watch::Receiver<Option<BusLease<kaze_dbus::SessionBus>>>,
@@ -1347,6 +1495,9 @@ async fn run_dbus_connected(
     let mut tray_cmd_tx: Option<tokio::sync::mpsc::Sender<LiveTrayCommand>> = None;
     let had_tray_items = Arc::new(AtomicBool::new(false));
 
+    let mut secret_watch_task: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(
+        watch_secret_service_unlock(conn.clone(), sender.clone(), wake_write.clone()),
+    ));
     let tray_service = match TrayService::start_on(conn).await {
         Ok(service) => {
             let service = Arc::new(service);
@@ -1645,6 +1796,9 @@ async fn run_dbus_connected(
     }
 
     drop(tray_cmd_tx);
+    if let Some(task) = secret_watch_task.take() {
+        task.abort();
+    }
     if let Some(task) = tray_cmd_task.take() {
         task.abort();
     }
