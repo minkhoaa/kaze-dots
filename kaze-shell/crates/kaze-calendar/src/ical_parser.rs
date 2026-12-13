@@ -601,6 +601,103 @@ impl Occurrences<'_> {
     }
 }
 
+fn has_impossible_gregorian_monthday(
+    rscale: Option<&str>,
+    bymonth: Option<&str>,
+    bymonthday: Option<&str>,
+) -> bool {
+    const MAX_DAYS: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if rscale.is_some_and(|scale| !scale.eq_ignore_ascii_case("GREGORIAN")) {
+        return false;
+    }
+    let (Some(bymonth), Some(bymonthday)) = (bymonth, bymonthday) else {
+        return false;
+    };
+    let mut months = Vec::new();
+    for item in bymonth.split(',') {
+        let Ok(month) = item.trim().parse::<u8>() else {
+            return false;
+        };
+        if !(1..=12).contains(&month) {
+            return false;
+        }
+        months.push(month);
+    }
+    let mut days = Vec::new();
+    for item in bymonthday.split(',') {
+        let Ok(day) = item.trim().parse::<i8>() else {
+            return false;
+        };
+        if day == 0 || day.unsigned_abs() > 31 {
+            return false;
+        }
+        days.push(day);
+    }
+    if months.is_empty() || days.is_empty() {
+        return false;
+    }
+    !months.iter().any(|&month| {
+        let limit = MAX_DAYS[usize::from(month - 1)];
+        days.iter().any(|&day| day.unsigned_abs() <= limit)
+    })
+}
+
+fn check_rrule_safety(
+    raw: &str,
+    start: IcalTime,
+    lower: IcalTime,
+    control: &mut ParseControl<'_>,
+) -> Result<bool, ParseError> {
+    let mut freq: Option<&str> = None;
+    let mut rscale: Option<&str> = None;
+    let mut count: Option<u64> = None;
+    let mut has_until = false;
+    let mut bymonth: Option<&str> = None;
+    let mut bymonthday: Option<&str> = None;
+    for part in raw.split(';') {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("FREQ") {
+            freq = Some(val);
+        } else if key.eq_ignore_ascii_case("RSCALE") {
+            rscale = Some(val);
+        } else if key.eq_ignore_ascii_case("COUNT") {
+            count = val.parse::<u64>().ok();
+        } else if key.eq_ignore_ascii_case("UNTIL") {
+            has_until = !val.is_empty();
+        } else if key.eq_ignore_ascii_case("BYMONTH") {
+            bymonth = Some(val);
+        } else if key.eq_ignore_ascii_case("BYMONTHDAY") {
+            bymonthday = Some(val);
+        }
+    }
+    if has_impossible_gregorian_monthday(rscale, bymonth, bymonthday) {
+        if freq.is_some_and(|value| value.eq_ignore_ascii_case("MINUTELY")) {
+            control.consume_units(500)?;
+            if !has_until || count.is_some_and(|value| value > 20_000) {
+                return Err(ParseError::WorkBudgetExceeded);
+            }
+        }
+        return Ok(false);
+    }
+    if let Some(count) = count.filter(|&value| value > 0) {
+        if freq.is_some_and(|value| value.eq_ignore_ascii_case("MINUTELY"))
+            && (count > 20_000 || start.year.saturating_add(2) < lower.year)
+        {
+            return Err(ParseError::WorkBudgetExceeded);
+        }
+        if freq.is_some_and(|value| value.eq_ignore_ascii_case("HOURLY"))
+            && (count > 50_000 || start.year.saturating_add(20) < lower.year)
+        {
+            return Err(ParseError::WorkBudgetExceeded);
+        }
+    }
+    Ok(true)
+}
+
 pub fn parse_ical_events(
     text: &str,
     window: TimeWindow,
@@ -744,6 +841,10 @@ pub fn parse_ical_events(
             data.add(start, None, None)?;
         }
         for prop in rrules {
+            let raw_rrule = owned(unsafe { icalproperty_get_value_as_string(prop) });
+            if !check_rrule_safety(&raw_rrule, start, lower, control)? {
+                continue;
+            }
             let recur_start = Instant::now();
             let iter = NonNull::new(unsafe { kaze_ical_recur(prop, start, lower) }).map(Recurrence);
             rrule_us = rrule_us.saturating_add(recur_start.elapsed().as_micros());
@@ -969,5 +1070,42 @@ mod tests {
             Err(ParseError::Cancelled)
         );
         assert_eq!(control.consume_output_bytes(1), Err(ParseError::Cancelled));
+    }
+
+    #[test]
+    fn impossible_gregorian_monthday_and_far_minutely_count_guard() {
+        assert!(has_impossible_gregorian_monthday(
+            None,
+            Some("2"),
+            Some("30")
+        ));
+        assert!(has_impossible_gregorian_monthday(
+            Some("GREGORIAN"),
+            Some("4,6,9,11"),
+            Some("31,-31")
+        ));
+        assert!(!has_impossible_gregorian_monthday(
+            None,
+            Some("2"),
+            Some("29")
+        ));
+        assert!(!has_impossible_gregorian_monthday(
+            None,
+            Some("4,5"),
+            Some("31")
+        ));
+        assert!(!has_impossible_gregorian_monthday(
+            Some("HEBREW"),
+            Some("2"),
+            Some("30")
+        ));
+
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:leap-dos\r\nSUMMARY:Leap\r\nDTSTART:19700101T000000Z\r\nRRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=29;COUNT=100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let start = Instant::now();
+        assert_eq!(
+            parse_ical_events(text, WINDOW, &mut ParseControl::default()),
+            Err(ParseError::WorkBudgetExceeded)
+        );
+        assert!(start.elapsed() < std::time::Duration::from_millis(250));
     }
 }
