@@ -95,6 +95,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --frozen -- -D warnings
 
