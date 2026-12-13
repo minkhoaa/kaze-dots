@@ -1119,11 +1119,17 @@ mod cycle5c_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let main_probe = dir.path().join("main.sh");
         let main_out = dir.path().join("main.txt");
+        let main_tmp = dir.path().join("main.txt.tmp");
         let rogue_out = dir.path().join("rogue.txt");
         let rogue_probe = dir.path().join("rogue.sh");
         fs::write(
             &main_probe,
-            format!("#!/bin/sh\necho main > '{}'\n", main_out.display()),
+            format!(
+                "#!/bin/sh\necho main > '{}' && mv '{}' '{}'\n",
+                main_tmp.display(),
+                main_tmp.display(),
+                main_out.display()
+            ),
         )
         .expect("write main probe");
         fs::set_permissions(&main_probe, fs::Permissions::from_mode(0o755)).expect("chmod main");

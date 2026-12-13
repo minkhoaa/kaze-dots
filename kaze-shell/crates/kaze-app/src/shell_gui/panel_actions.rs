@@ -4542,9 +4542,12 @@ mod cycle5c_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probe = dir.path().join("probe.sh");
         let argv_out = dir.path().join("argv.txt");
+        let argv_tmp = dir.path().join("argv.txt.tmp");
         let pwned = dir.path().join("pwned");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}' && mv '{}' '{}'\n",
+            argv_tmp.display(),
+            argv_tmp.display(),
             argv_out.display()
         );
         fs::write(&probe, script).expect("write probe");
