@@ -4,7 +4,11 @@ mod __interfaces {
     use wayland_client::backend as wayland_backend;
     use wayland_client::protocol::__interfaces::*;
     struct SyncWrapper<T>(T);
-    unsafe impl<T> Sync for SyncWrapper<T> {}
+    unsafe impl<const N: usize> Sync
+        for SyncWrapper<[*const wayland_backend::protocol::wl_interface; N]>
+    {
+    }
+    unsafe impl<const N: usize> Sync for SyncWrapper<[wayland_backend::protocol::wl_message; N]> {}
     static types_null: SyncWrapper<[*const wayland_backend::protocol::wl_interface; 6]> =
         SyncWrapper([null::<wayland_backend::protocol::wl_interface>(); 6]);
     pub static ZDWL_IPC_MANAGER_V2_INTERFACE: wayland_backend::protocol::Interface =
@@ -54,7 +58,7 @@ mod __interfaces {
                     arg_interfaces: &[],
                 },
             ],
-            c_ptr: Some(unsafe { &zdwl_ipc_manager_v2_interface }),
+            c_ptr: Some(&zdwl_ipc_manager_v2_interface),
         };
     static zdwl_ipc_manager_v2_requests_get_output_types: SyncWrapper<
         [*const wayland_backend::protocol::wl_interface; 2],
@@ -339,7 +343,7 @@ mod __interfaces {
                     arg_interfaces: &[],
                 },
             ],
-            c_ptr: Some(unsafe { &zdwl_ipc_output_v2_interface }),
+            c_ptr: Some(&zdwl_ipc_output_v2_interface),
         };
     static zdwl_ipc_output_v2_requests: SyncWrapper<[wayland_backend::protocol::wl_message; 6]> =
         SyncWrapper([

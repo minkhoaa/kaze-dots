@@ -11,19 +11,19 @@ use crate::scene::graph::{
     GlyphPayload, PaintOp, PaintScene, TextAlign, TextBaselineMode, TextPayload, TextWrap,
 };
 use crate::scene::{Scene, SurfaceTransition};
-use crate::text::exact::TextSpec;
+use crate::text::exact::{RasterizedRun, TextSpec};
 
 use super::atlas::{
-    rgba_text_fingerprint, texture_fingerprint, AlphaEntryKey, AtlasStats, GpuResourceCache,
-    IconAtlasKey, TextAtlasKey, ALPHA_ATLAS_SIZE,
+    rgba_text_fingerprint, texture_fingerprint, AlphaEntry, AlphaEntryKey, AtlasStats,
+    GpuResourceCache, IconAtlasKey, TextAtlasKey, ALPHA_ATLAS_SIZE,
 };
 use super::loader::{
     GLint, GLsizei, GLuint, GlesApi, GL_ALPHA, GL_BLEND, GL_CLAMP_TO_EDGE, GL_COLOR_ATTACHMENT0,
     GL_COLOR_BUFFER_BIT, GL_CONSTANT_COLOR, GL_FLOAT, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
-    GL_LINEAR, GL_NEAREST, GL_ONE, GL_ONE_MINUS_CONSTANT_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA,
-    GL_SCISSOR_TEST, GL_TEXTURE0, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
-    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TRIANGLE_STRIP, GL_UNPACK_ALIGNMENT, GL_UNSIGNED_BYTE,
-    GL_ZERO,
+    GL_LINEAR, GL_NEAREST, GL_NO_ERROR, GL_ONE, GL_ONE_MINUS_CONSTANT_COLOR,
+    GL_ONE_MINUS_SRC_ALPHA, GL_RGBA, GL_SCISSOR_TEST, GL_TEXTURE0, GL_TEXTURE_2D,
+    GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
+    GL_TRIANGLE_STRIP, GL_UNPACK_ALIGNMENT, GL_UNSIGNED_BYTE, GL_ZERO,
 };
 use super::shaders::ShaderSet;
 use super::GpuRenderError;
@@ -293,8 +293,12 @@ pub struct GlesPaintRenderer {
 
 impl GlesPaintRenderer {
     pub fn new(gl: GlesApi) -> Result<Self, GpuRenderError> {
-        let shaders = ShaderSet::compile(&gl)?;
+        let mut shaders = ShaderSet::compile(&gl)?;
         let cache = GpuResourceCache::new(&gl);
+        if cache.alpha_texture() == 0 {
+            shaders.destroy(&gl);
+            return Err(GpuRenderError::UnsupportedOp("Alpha atlas allocation"));
+        }
         Ok(Self { gl, shaders, cache })
     }
 
@@ -379,7 +383,7 @@ impl GlesPaintRenderer {
                     false,
                     viewport_w,
                     viewport_h,
-                );
+                )?;
             } else if let Some(prev_scene) = transition.crossfade_from_scene.as_ref() {
                 let prev_paint = resolve_scene_paint(prev_scene, scale)?;
                 if prev_alpha >= 0.999 {
@@ -448,7 +452,7 @@ impl GlesPaintRenderer {
             {
                 self.draw_transient_rgba_pixmap(
                     frame, dx, dy, dw, dh, opacity, true, viewport_w, viewport_h,
-                );
+                )?;
             } else {
                 let paint = resolve_scene_paint(scene, scale)?;
                 let mut direct_done = false;
@@ -489,7 +493,7 @@ impl GlesPaintRenderer {
                                     scale,
                                     viewport_w,
                                     viewport_h,
-                                );
+                                )?;
                             }
                             direct_done = true;
                         }
@@ -546,7 +550,7 @@ impl GlesPaintRenderer {
                         (self.gl.enable)(GL_BLEND);
                         (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                     }
-                    if res.is_ok() {
+                    let res = res.and_then(|()| {
                         let verts = pixel_uv_quad_vertices(
                             dx,
                             dy,
@@ -556,20 +560,12 @@ impl GlesPaintRenderer {
                             viewport_w,
                             viewport_h,
                         );
-                        let reveal = transition.reveal.as_ref().and_then(|mask| {
-                            let t = &mask.thresholds;
-                            let id = self.cache.get_or_upload_rgba(
-                                &self.gl,
-                                texture_fingerprint(t),
-                                t.width,
-                                t.height,
-                                0,
-                                0,
-                                &t.pixels,
-                                true,
-                            )?;
-                            Some((id, mask.edges()))
-                        });
+                        let reveal = if let Some(mask) = &transition.reveal {
+                            self.upload_image(&mask.thresholds)?
+                                .map(|id| (id, mask.edges()))
+                        } else {
+                            None
+                        };
                         self.draw_textured_quad(
                             tex,
                             &verts,
@@ -578,7 +574,8 @@ impl GlesPaintRenderer {
                             true,
                             reveal,
                         );
-                    }
+                        Ok(())
+                    });
                     self.destroy_offscreen_fbo(fbo, tex);
                     res?;
                 }
@@ -690,7 +687,7 @@ impl GlesPaintRenderer {
         let mut opacity_stack: Vec<f32> = vec![1.0];
         let mut scissor_empty = false;
 
-        for op in &scene.ops {
+        let result = scene.ops.iter().try_for_each(|op| {
             let active_clip = clip_stack.last().copied();
             let active_opacity = opacity_stack.last().copied().unwrap_or(1.0);
             match op {
@@ -718,7 +715,7 @@ impl GlesPaintRenderer {
                     let rounded_layer = if eff_radius > 0.0 && !scissor_empty {
                         self.begin_rounded_clip(
                             *rect, eff_radius, next, target_fbo, scale, viewport_w, viewport_h,
-                        )
+                        )?
                     } else {
                         None
                     };
@@ -809,7 +806,7 @@ impl GlesPaintRenderer {
                     if !scissor_empty && adjusted.opacity > 0.0 {
                         self.draw_image(
                             *rect, texture, adjusted, *transform, scale, viewport_w, viewport_h,
-                        );
+                        )?;
                     }
                 }
                 PaintOp::Text {
@@ -826,7 +823,7 @@ impl GlesPaintRenderer {
                             scale,
                             viewport_w,
                             viewport_h,
-                        );
+                        )?;
                     }
                 }
                 PaintOp::Glyph {
@@ -843,13 +840,13 @@ impl GlesPaintRenderer {
                             scale,
                             viewport_w,
                             viewport_h,
-                        );
+                        )?;
                     }
                 }
                 PaintOp::BlurRegion { rect, radius } => {
                     if !scissor_empty && active_opacity > 0.0 && radius.is_finite() && *radius > 0.0
                     {
-                        if let Err(err) = self.draw_blur_region(
+                        self.draw_blur_region(
                             *rect,
                             *radius,
                             active_clip,
@@ -858,27 +855,24 @@ impl GlesPaintRenderer {
                             scale,
                             viewport_w,
                             viewport_h,
-                        ) {
-                            for layer in rounded_stack.into_iter().flatten() {
-                                self.destroy_offscreen_fbo(layer.fbo, layer.tex);
-                            }
-                            unsafe {
-                                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-                                (self.gl.viewport)(
-                                    0,
-                                    0,
-                                    viewport_w as GLsizei,
-                                    viewport_h as GLsizei,
-                                );
-                                (self.gl.disable)(GL_SCISSOR_TEST);
-                                (self.gl.enable)(GL_BLEND);
-                                (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                            }
-                            return Err(err);
-                        }
+                        )?;
                     }
                 }
             }
+            Ok(())
+        });
+        if let Err(err) = result {
+            for layer in rounded_stack.into_iter().flatten() {
+                self.destroy_offscreen_fbo(layer.fbo, layer.tex);
+            }
+            unsafe {
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (self.gl.viewport)(0, 0, viewport_w as GLsizei, viewport_h as GLsizei);
+                (self.gl.disable)(GL_SCISSOR_TEST);
+                (self.gl.enable)(GL_BLEND);
+                (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            }
+            return Err(err);
         }
 
         while let Some(entry) = rounded_stack.pop() {
@@ -922,7 +916,7 @@ impl GlesPaintRenderer {
         scale: f32,
         vw: u32,
         vh: u32,
-    ) -> Option<GpuRoundedClip> {
+    ) -> Result<Option<GpuRoundedClip>, GpuRenderError> {
         let x0 = (scissor.x * scale).floor().clamp(0.0, vw as f32) as u32;
         let y0 = (scissor.y * scale).floor().clamp(0.0, vh as f32) as u32;
         let x1 = (scissor.right() * scale).ceil().clamp(0.0, vw as f32) as u32;
@@ -930,37 +924,18 @@ impl GlesPaintRenderer {
         let rw = x1.saturating_sub(x0);
         let rh = y1.saturating_sub(y0);
         if rw == 0 || rh == 0 {
-            return None;
+            return Ok(None);
         }
-        let Some((fbo, tex)) = self.create_offscreen_fbo(rw, rh, false) else {
-            unsafe {
-                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-                (self.gl.viewport)(0, 0, vw as GLsizei, vh as GLsizei);
-            }
-            self.apply_scissor(Some(scissor), scale, vw, vh);
-            return None;
-        };
+        let (fbo, tex) = self
+            .create_offscreen_fbo(rw, rh, false)
+            .ok_or(GpuRenderError::UnsupportedOp("RoundedClip"))?;
         let gl_x = x0 as GLint;
         let gl_y = vh.saturating_sub(y1) as GLint;
-        unsafe {
-            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-            (self.gl.viewport)(0, 0, vw as GLsizei, vh as GLsizei);
-            (self.gl.active_texture)(GL_TEXTURE0);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
-            (self.gl.copy_tex_sub_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                gl_x,
-                gl_y,
-                rw as GLsizei,
-                rh as GLsizei,
-            );
-            (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
+        if let Err(err) = self.copy_framebuffer(target_fbo, tex, gl_x, gl_y, rw, rh) {
+            self.destroy_offscreen_fbo(fbo, tex);
+            return Err(err);
         }
-        self.apply_scissor(Some(scissor), scale, vw, vh);
-        Some(GpuRoundedClip {
+        Ok(Some(GpuRoundedClip {
             rect,
             radius,
             scissor,
@@ -970,7 +945,7 @@ impl GlesPaintRenderer {
             rh,
             fbo,
             tex,
-        })
+        }))
     }
 
     fn finish_rounded_clip(
@@ -1401,6 +1376,25 @@ impl GlesPaintRenderer {
         self.draw_quad(p.a_pos, p.a_local, &verts);
     }
 
+    fn upload_image(&mut self, texture: &Texture) -> Result<Option<GLuint>, GpuRenderError> {
+        if texture.width == 0 || texture.height == 0 || texture.pixels.is_empty() {
+            return Ok(None);
+        }
+        self.cache
+            .get_or_upload_rgba(
+                &self.gl,
+                texture_fingerprint(texture),
+                texture.width,
+                texture.height,
+                0,
+                0,
+                &texture.pixels,
+                true,
+            )
+            .map(Some)
+            .ok_or(GpuRenderError::UnsupportedOp("Image upload"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_image(
         &mut self,
@@ -1411,7 +1405,7 @@ impl GlesPaintRenderer {
         scale: f32,
         vw: u32,
         vh: u32,
-    ) {
+    ) -> Result<(), GpuRenderError> {
         let opacity = clamp01(style.opacity);
         if !rect_finite(rect)
             || rect.is_empty()
@@ -1420,7 +1414,7 @@ impl GlesPaintRenderer {
             || texture.height == 0
             || transform.inverse().is_none()
         {
-            return;
+            return Ok(());
         }
         let mut style = style;
         style.opacity = opacity;
@@ -1434,7 +1428,7 @@ impl GlesPaintRenderer {
         let ar = rect.width / rect.height;
         let tr = texture.width as f32 / texture.height.max(1) as f32;
         if !ar.is_finite() || ar <= 0.0 || !tr.is_finite() || tr <= 0.0 {
-            return;
+            return Ok(());
         }
         let (su, sv) = match style.fit_mode {
             ImageFitMode::Stretch => (1.0, 1.0),
@@ -1444,20 +1438,10 @@ impl GlesPaintRenderer {
             ImageFitMode::Contain => (ar / tr, 1.0),
         };
         if !su.is_finite() || !sv.is_finite() {
-            return;
+            return Ok(());
         }
-        let fp = texture_fingerprint(texture);
-        let Some(tex_id) = self.cache.get_or_upload_rgba(
-            &self.gl,
-            fp,
-            texture.width,
-            texture.height,
-            0,
-            0,
-            &texture.pixels,
-            true,
-        ) else {
-            return;
+        let Some(tex_id) = self.upload_image(texture)? else {
+            return Ok(());
         };
         let ou = (1.0 - su) * 0.5;
         let ov = (1.0 - sv) * 0.5;
@@ -1549,6 +1533,7 @@ impl GlesPaintRenderer {
             }
         }
         self.draw_quad(p.a_pos, p.a_local, &verts);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1561,13 +1546,13 @@ impl GlesPaintRenderer {
         scale: f32,
         vw: u32,
         vh: u32,
-    ) {
+    ) -> Result<(), GpuRenderError> {
         if !rect.x.is_finite() || !rect.y.is_finite() || transform.inverse().is_none() {
-            return;
+            return Ok(());
         }
         let (tx, ty) = transform.transform_point(rect.x, rect.y);
         if !tx.is_finite() || !ty.is_finite() {
-            return;
+            return Ok(());
         }
         let align = match payload.align {
             TextAlign::Start => 0,
@@ -1650,9 +1635,9 @@ impl GlesPaintRenderer {
                     false,
                     false,
                 );
-                return;
+                return Ok(());
             }
-            self.draw_rgba_text_run(
+            return self.draw_rgba_text_run(
                 &text_key,
                 &build_spec(),
                 rect,
@@ -1665,7 +1650,6 @@ impl GlesPaintRenderer {
                 vw,
                 vh,
             );
-            return;
         }
 
         let spec = build_spec();
@@ -1679,12 +1663,12 @@ impl GlesPaintRenderer {
                 ColorF::white(),
             )
         });
-        if run.width == 0 || run.height == 0 {
-            return;
+        if run.width == 0 || run.height == 0 || run.data.is_empty() {
+            return Ok(());
         }
         if run.is_rgba {
             self.cache.mark_rgba_text(alpha_key);
-            self.draw_rgba_text_run(
+            return self.draw_rgba_text_run(
                 &text_key,
                 &spec,
                 rect,
@@ -1697,19 +1681,10 @@ impl GlesPaintRenderer {
                 vw,
                 vh,
             );
-            return;
         }
         let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
         let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
-        if let Some(entry) = self.cache.insert_alpha(
-            &self.gl,
-            alpha_key,
-            run.width,
-            run.height,
-            run.offset_x,
-            run.offset_y,
-            &run.data,
-        ) {
+        if let Some(entry) = self.upload_alpha(alpha_key, &run)? {
             let uv = entry.region.uv(ALPHA_ATLAS_SIZE, ALPHA_ATLAS_SIZE);
             let verts = pixel_uv_quad_vertices(
                 dst_x as f32,
@@ -1737,8 +1712,9 @@ impl GlesPaintRenderer {
                 color.to_premultiplied(),
                 vw,
                 vh,
-            );
+            )?;
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1755,7 +1731,7 @@ impl GlesPaintRenderer {
         scale: f32,
         vw: u32,
         vh: u32,
-    ) {
+    ) -> Result<(), GpuRenderError> {
         let fp = rgba_text_fingerprint(text_key, pack_color_u32(color));
         let (tex, w, h, ox, oy) = if let Some(cached) = self.cache.get_rgba_entry(fp) {
             cached
@@ -1763,21 +1739,22 @@ impl GlesPaintRenderer {
             let run = with_exact_text(|engine| {
                 engine.rasterize_text(spec, rect.width, rect.height, align, baseline_mode, color)
             });
-            if run.width == 0 || run.height == 0 {
-                return;
+            if run.width == 0 || run.height == 0 || run.data.is_empty() {
+                return Ok(());
             }
-            let Some(tex) = self.cache.get_or_upload_rgba(
-                &self.gl,
-                fp,
-                run.width,
-                run.height,
-                run.offset_x,
-                run.offset_y,
-                &run.data,
-                false,
-            ) else {
-                return;
-            };
+            let tex = self
+                .cache
+                .get_or_upload_rgba(
+                    &self.gl,
+                    fp,
+                    run.width,
+                    run.height,
+                    run.offset_x,
+                    run.offset_y,
+                    &run.data,
+                    false,
+                )
+                .ok_or(GpuRenderError::UnsupportedOp("RGBA text upload"))?;
             (tex, run.width, run.height, run.offset_x, run.offset_y)
         };
         let dst_x = ((tx * scale).round() as i32).saturating_add(ox);
@@ -1792,6 +1769,7 @@ impl GlesPaintRenderer {
             vh,
         );
         self.draw_textured_glyph(tex, &verts, [1.0, 1.0, 1.0, 1.0], true, false);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1804,9 +1782,9 @@ impl GlesPaintRenderer {
         scale: f32,
         vw: u32,
         vh: u32,
-    ) {
+    ) -> Result<(), GpuRenderError> {
         if !rect.x.is_finite() || !rect.y.is_finite() || transform.inverse().is_none() {
-            return;
+            return Ok(());
         }
         let key = AlphaEntryKey::Icon(IconAtlasKey {
             name: payload.name.clone(),
@@ -1831,26 +1809,18 @@ impl GlesPaintRenderer {
                 rect.width,
                 rect.height,
             ) else {
-                return;
+                return Ok(());
             };
-            if run.width == 0 || run.height == 0 {
-                return;
+            if run.width == 0 || run.height == 0 || run.data.is_empty() {
+                return Ok(());
             }
-            match self.cache.insert_alpha(
-                &self.gl,
-                key,
-                run.width,
-                run.height,
-                run.offset_x,
-                run.offset_y,
-                &run.data,
-            ) {
+            match self.upload_alpha(key, &run)? {
                 Some(inserted) => inserted,
                 None => {
                     let (tx, ty) = transform.transform_point(rect.x, rect.y);
                     let dst_x = ((tx * scale).round() as i32).saturating_add(run.offset_x);
                     let dst_y = ((ty * scale).round() as i32).saturating_add(run.offset_y);
-                    self.draw_transient_alpha(
+                    return self.draw_transient_alpha(
                         dst_x as f32,
                         dst_y as f32,
                         run.width,
@@ -1860,7 +1830,6 @@ impl GlesPaintRenderer {
                         vw,
                         vh,
                     );
-                    return;
                 }
             }
         };
@@ -1868,7 +1837,7 @@ impl GlesPaintRenderer {
         if transform.is_unit_axis_aligned() && transform.m[0] > 0.0 && transform.m[4] > 0.0 {
             let (tx, ty) = transform.transform_point(rect.x, rect.y);
             if !tx.is_finite() || !ty.is_finite() {
-                return;
+                return Ok(());
             }
             let dst_x = ((tx * scale).round() as i32).saturating_add(entry.offset_x);
             let dst_y = ((ty * scale).round() as i32).saturating_add(entry.offset_y);
@@ -1904,6 +1873,7 @@ impl GlesPaintRenderer {
                 true,
             );
         }
+        Ok(())
     }
 
     fn draw_textured_glyph(
@@ -1962,6 +1932,28 @@ impl GlesPaintRenderer {
         }
     }
 
+    fn upload_alpha(
+        &mut self,
+        key: AlphaEntryKey,
+        run: &RasterizedRun,
+    ) -> Result<Option<AlphaEntry>, GpuRenderError> {
+        if run.width > ALPHA_ATLAS_SIZE - 2 || run.height > ALPHA_ATLAS_SIZE - 2 {
+            return Ok(None);
+        }
+        self.cache
+            .insert_alpha(
+                &self.gl,
+                key,
+                run.width,
+                run.height,
+                run.offset_x,
+                run.offset_y,
+                &run.data,
+            )
+            .map(Some)
+            .ok_or(GpuRenderError::UnsupportedOp("Alpha atlas upload"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_transient_alpha(
         &self,
@@ -1973,18 +1965,22 @@ impl GlesPaintRenderer {
         color_premul: [f32; 4],
         vw: u32,
         vh: u32,
-    ) {
-        let Some(need) = (w as usize).checked_mul(h as usize) else {
-            return;
-        };
-        if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 || pixels.len() < need {
-            return;
+    ) -> Result<(), GpuRenderError> {
+        if w == 0 || h == 0 || pixels.is_empty() {
+            return Ok(());
+        }
+        let need = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or(GpuRenderError::InvalidDimensions)?;
+        if w > i32::MAX as u32 || h > i32::MAX as u32 || pixels.len() < need {
+            return Err(GpuRenderError::InvalidDimensions);
         }
         let mut tex: GLuint = 0;
+        self.gl.clear_errors();
         unsafe {
             (self.gl.gen_textures)(1, &mut tex);
             if tex == 0 {
-                return;
+                return Err(GpuRenderError::UnsupportedOp("Alpha texture allocation"));
             }
             (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -2003,6 +1999,11 @@ impl GlesPaintRenderer {
                 GL_UNSIGNED_BYTE,
                 pixels.as_ptr().cast::<c_void>(),
             );
+            let error = (self.gl.get_error)();
+            if error != GL_NO_ERROR {
+                (self.gl.delete_textures)(1, &tex);
+                return Err(GpuRenderError::GlError(error));
+            }
         }
         let verts = pixel_uv_quad_vertices(
             dst_x,
@@ -2017,6 +2018,7 @@ impl GlesPaintRenderer {
         unsafe {
             (self.gl.delete_textures)(1, &tex);
         }
+        Ok(())
     }
 
     fn create_rgba_texture(
@@ -2038,6 +2040,7 @@ impl GlesPaintRenderer {
         let mut tex: GLuint = 0;
         let filter = if linear { GL_LINEAR } else { GL_NEAREST };
         let data_ptr = pixels.map_or(std::ptr::null(), |p| p.as_ptr().cast::<c_void>());
+        self.gl.clear_errors();
         unsafe {
             (self.gl.gen_textures)(1, &mut tex);
             if tex == 0 {
@@ -2060,6 +2063,10 @@ impl GlesPaintRenderer {
                 GL_UNSIGNED_BYTE,
                 data_ptr,
             );
+            if (self.gl.get_error)() != GL_NO_ERROR {
+                (self.gl.delete_textures)(1, &tex);
+                return None;
+            }
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
         Some(tex)
@@ -2083,7 +2090,7 @@ impl GlesPaintRenderer {
                 0,
             );
             let status = (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER);
-            if status != GL_FRAMEBUFFER_COMPLETE {
+            if status != GL_FRAMEBUFFER_COMPLETE || (self.gl.get_error)() != GL_NO_ERROR {
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
                 (self.gl.delete_framebuffers)(1, &fbo);
                 (self.gl.delete_textures)(1, &tex);
@@ -2112,11 +2119,13 @@ impl GlesPaintRenderer {
         linear: bool,
         vw: u32,
         vh: u32,
-    ) {
-        let Some(tex) = self.create_rgba_texture(pm.width(), pm.height(), Some(pm.data()), linear)
-        else {
-            return;
-        };
+    ) -> Result<(), GpuRenderError> {
+        if dst_w <= 0.0 || dst_h <= 0.0 || opacity <= 0.0 {
+            return Ok(());
+        }
+        let tex = self
+            .create_rgba_texture(pm.width(), pm.height(), Some(pm.data()), linear)
+            .ok_or(GpuRenderError::UnsupportedOp("Pixmap upload"))?;
         let verts =
             pixel_uv_quad_vertices(dst_x, dst_y, dst_w, dst_h, [0.0, 0.0, 1.0, 1.0], vw, vh);
         self.draw_textured_glyph(tex, &verts, [1.0, 1.0, 1.0, opacity], true, linear);
@@ -2124,6 +2133,40 @@ impl GlesPaintRenderer {
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
             (self.gl.delete_textures)(1, &tex);
         }
+        Ok(())
+    }
+
+    fn copy_framebuffer(
+        &self,
+        target_fbo: GLuint,
+        tex: GLuint,
+        gl_x: GLint,
+        gl_y: GLint,
+        rw: u32,
+        rh: u32,
+    ) -> Result<(), GpuRenderError> {
+        self.gl.clear_errors();
+        unsafe {
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (self.gl.copy_tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                gl_x,
+                gl_y,
+                rw as GLsizei,
+                rh as GLsizei,
+            );
+            let error = (self.gl.get_error)();
+            (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
+            if error != GL_NO_ERROR {
+                return Err(GpuRenderError::GlError(error));
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2171,21 +2214,11 @@ impl GlesPaintRenderer {
         let Some(tex_a) = self.create_rgba_texture(rw, rh, None, false) else {
             return Err(GpuRenderError::UnsupportedOp("BlurRegion"));
         };
-        unsafe {
-            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-            (self.gl.active_texture)(GL_TEXTURE0);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, tex_a);
-            (self.gl.copy_tex_sub_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                gl_x,
-                gl_y,
-                rw as GLsizei,
-                rh as GLsizei,
-            );
-            (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
+        if let Err(err) = self.copy_framebuffer(target_fbo, tex_a, gl_x, gl_y, rw, rh) {
+            unsafe {
+                (self.gl.delete_textures)(1, &tex_a);
+            }
+            return Err(err);
         }
 
         let Some((fbo_b, tex_b)) = self.create_offscreen_fbo(rw, rh, false) else {
@@ -2262,7 +2295,133 @@ impl GlesPaintRenderer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::loader::mock;
     use super::*;
+
+    #[test]
+    fn failed_framebuffer_copies_abort_before_drawing_and_release_resources() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static ERROR: AtomicU32 = AtomicU32::new(GL_NO_ERROR);
+        static DELETED_FBOS: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn fail_copy(
+            _: u32,
+            _: GLint,
+            _: GLint,
+            _: GLint,
+            _: GLint,
+            _: GLint,
+            _: GLsizei,
+            _: GLsizei,
+        ) {
+            ERROR.store(0x0502, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn get_error() -> u32 {
+            ERROR.swap(GL_NO_ERROR, Ordering::SeqCst)
+        }
+        unsafe extern "C" fn delete_framebuffers(n: GLsizei, _: *const GLuint) {
+            DELETED_FBOS.fetch_add(n as u32, Ordering::SeqCst);
+        }
+
+        let _guard = mock::TEST_GL_LOCK.lock().expect("mock GL lock");
+        mock::reset(false);
+        let mut gl = mock::api();
+        gl.copy_tex_sub_image_2d = fail_copy;
+        gl.get_error = get_error;
+        gl.delete_framebuffers = delete_framebuffers;
+        let mut renderer = GlesPaintRenderer::new(gl).expect("mock renderer");
+        let rect = Rect::new(0.0, 0.0, 8.0, 8.0);
+        for op in [
+            PaintOp::PushClip { rect, radius: 2.0 },
+            PaintOp::BlurRegion { rect, radius: 2.0 },
+        ] {
+            let scene = PaintScene {
+                width: 8,
+                height: 8,
+                scale: 1.0,
+                ops: vec![op],
+            };
+            assert!(matches!(
+                renderer.render(&scene, 8, 8, 1.0),
+                Err(GpuRenderError::GlError(0x0502))
+            ));
+        }
+        assert_eq!(mock::deleted_textures(), 2);
+        assert_eq!(DELETED_FBOS.load(Ordering::SeqCst), 1);
+        assert_eq!(mock::draw_calls(), 0);
+        renderer.destroy();
+    }
+
+    #[test]
+    fn failed_image_and_glyph_uploads_abort_the_frame() {
+        let _guard = mock::TEST_GL_LOCK.lock().expect("mock GL lock");
+        mock::reset(false);
+        let mut renderer = GlesPaintRenderer::new(mock::api()).expect("mock renderer");
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        for op in [
+            PaintOp::Image {
+                rect,
+                texture: Texture::new(1, 1, vec![255; 4]).expect("texture"),
+                style: ImageStyle::default(),
+                transform: Mat3::identity(),
+            },
+            PaintOp::Glyph {
+                rect,
+                payload: GlyphPayload {
+                    name: "close".to_owned(),
+                    size: 16.0,
+                    color: ColorF::white(),
+                },
+                transform: Mat3::identity(),
+            },
+        ] {
+            let scene = PaintScene {
+                width: 16,
+                height: 16,
+                scale: 1.0,
+                ops: vec![op],
+            };
+            mock::fail_next_texture_upload();
+            assert!(renderer.render(&scene, 16, 16, 1.0).is_err());
+        }
+        assert_eq!(mock::deleted_textures(), 2);
+        assert_eq!(mock::draw_calls(), 0);
+        renderer.destroy();
+    }
+
+    #[test]
+    fn failed_transient_uploads_delete_textures_without_drawing() {
+        let _guard = mock::TEST_GL_LOCK.lock().expect("mock GL lock");
+        mock::reset(false);
+        let mut renderer = GlesPaintRenderer::new(mock::api()).expect("mock renderer");
+        mock::fail_next_texture_upload();
+        assert!(renderer
+            .draw_transient_rgba_pixmap(
+                &tiny_skia::Pixmap::new(1, 1).expect("pixmap"),
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+                false,
+                8,
+                8
+            )
+            .is_err());
+        assert_eq!(mock::deleted_textures(), 1);
+
+        mock::fail_next_texture_upload();
+        assert!(renderer
+            .draw_transient_alpha(0.0, 0.0, 1, 1, &[255], [1.0; 4], 8, 8)
+            .is_err());
+        assert!(renderer
+            .draw_transient_alpha(0.0, 0.0, 0, 0, &[], [1.0; 4], 8, 8)
+            .is_ok());
+        assert_eq!(mock::deleted_textures(), 2);
+        assert_eq!(mock::draw_calls(), 0);
+        renderer.destroy();
+    }
 
     #[test]
     fn logical_ndc_and_scissor_match_top_left_origin() {

@@ -8,13 +8,14 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     ptr::{self, NonNull},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     time::Instant,
 };
 
 const MAX_COMPONENTS: usize = 50_000;
+const MAX_EXPANDED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 static ICAL: Mutex<()> = Mutex::new(());
 type Handle = *mut c_void;
@@ -134,19 +135,62 @@ pub enum ParseError {
     WorkBudgetExceeded,
 }
 
-pub struct ParseControl<'a> {
-    pub cancelled: Option<&'a AtomicBool>,
-    pub remaining_work: usize,
-}
-impl Default for ParseControl<'_> {
+#[derive(Clone)]
+pub struct OutputByteBudget(Arc<AtomicUsize>);
+
+impl Default for OutputByteBudget {
     fn default() -> Self {
-        Self {
-            cancelled: None,
-            remaining_work: 250_000,
+        Self::new(MAX_EXPANDED_OUTPUT_BYTES)
+    }
+}
+
+impl OutputByteBudget {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn consume(&self, bytes: usize) -> Result<(), ParseError> {
+        let mut remaining = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = remaining
+                .checked_sub(bytes)
+                .ok_or(ParseError::WorkBudgetExceeded)?;
+            match self.0.compare_exchange_weak(
+                remaining,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed) => remaining = observed,
+            }
         }
     }
 }
-impl ParseControl<'_> {
+
+pub struct ParseControl<'a> {
+    pub cancelled: Option<&'a AtomicBool>,
+    pub remaining_work: usize,
+    pub output_budget: OutputByteBudget,
+}
+impl Default for ParseControl<'_> {
+    fn default() -> Self {
+        Self::new(None, OutputByteBudget::default())
+    }
+}
+impl<'a> ParseControl<'a> {
+    pub(crate) fn new(cancelled: Option<&'a AtomicBool>, output_budget: OutputByteBudget) -> Self {
+        Self {
+            cancelled,
+            remaining_work: 250_000,
+            output_budget,
+        }
+    }
+
     pub fn check(&self) -> Result<(), ParseError> {
         if self
             .cancelled
@@ -168,6 +212,24 @@ impl ParseControl<'_> {
             .ok_or(ParseError::WorkBudgetExceeded)?;
         Ok(())
     }
+    pub fn consume_output_bytes(&mut self, bytes: usize) -> Result<(), ParseError> {
+        self.check()?;
+        self.output_budget.consume(bytes)
+    }
+}
+
+fn event_memory_bytes(event: &CalendarEvent) -> usize {
+    let reminders = event.reminder_lead_seconds.as_deref().unwrap_or_default();
+    size_of::<CalendarEvent>()
+        .saturating_add(event.id.len())
+        .saturating_add(event.title.len())
+        .saturating_add(event.calendar_name.len())
+        .saturating_add(event.color_hex.len())
+        .saturating_add(event.source_id.len())
+        .saturating_add(event.location.len())
+        .saturating_add(event.url.len())
+        .saturating_add(event.web_url.len())
+        .saturating_add(size_of_val(reminders))
 }
 
 fn owned(text: *const c_char) -> String {
@@ -490,6 +552,7 @@ struct Occurrences<'a> {
     duration: i64,
     window: TimeWindow,
     overrides: Option<&'a HashSet<i64>>,
+    max_instances: usize,
     instances: BTreeMap<i64, i64>,
 }
 
@@ -499,19 +562,22 @@ impl Occurrences<'_> {
         mut time: IcalTime,
         explicit_end: Option<IcalTime>,
         explicit_duration: Option<i64>,
-    ) {
+    ) -> Result<(), ParseError> {
         let Some(start) = time.unix() else {
-            return;
+            return Ok(());
         };
         if start < self.window.start
             || start > self.window.end
             || self.overrides.is_some_and(|ids| ids.contains(&start))
         {
-            return;
+            return Ok(());
         }
         let mut original = self.start;
         if unsafe { kaze_ical_excluded(self.component, &mut original, &mut time) } != 0 {
-            return;
+            return Ok(());
+        }
+        if self.instances.len() >= self.max_instances && !self.instances.contains_key(&start) {
+            return Err(ParseError::WorkBudgetExceeded);
         }
         let duration = explicit_duration.unwrap_or(self.duration);
         let end = explicit_end.and_then(IcalTime::unix).unwrap_or_else(|| {
@@ -531,6 +597,7 @@ impl Occurrences<'_> {
         } else {
             self.instances.entry(start).or_insert(end);
         }
+        Ok(())
     }
 }
 
@@ -540,7 +607,7 @@ pub fn parse_ical_events(
     control: &mut ParseControl<'_>,
 ) -> Result<Vec<CalendarEvent>, ParseError> {
     control.check()?;
-    if text.len() > 16 * 1024 * 1024 || window.start > window.end {
+    if text.len() > 16 * 1024 * 1024 || !window.valid_for_ical() {
         return Err(ParseError::InvalidCalendar);
     }
     let _guard = ICAL.lock().map_err(|_| ParseError::InvalidCalendar)?;
@@ -638,7 +705,9 @@ pub fn parse_ical_events(
             ..Default::default()
         };
         event.reminder_lead_seconds = alarms(component, &event, recurring);
+        let per_instance_bytes = event_memory_bytes(&event);
         if !recurring || !properties(component, c"RECURRENCE-ID").is_empty() {
+            control.consume_output_bytes(per_instance_bytes)?;
             events.push(event);
             continue;
         }
@@ -649,6 +718,9 @@ pub fn parse_ical_events(
                 icaltime_from_timet_with_zone(window.start, 0, start.zone)
             }
         };
+        if !lower.valid() {
+            return Err(ParseError::InvalidCalendar);
+        }
         lower.date = start.date;
         if lower.date != 0 {
             lower.hour = 0;
@@ -665,10 +737,11 @@ pub fn parse_ical_events(
             },
             window,
             overrides: overrides.get(&event.id),
+            max_instances: control.output_budget.remaining() / per_instance_bytes,
             instances: BTreeMap::new(),
         };
         if rrules.is_empty() {
-            data.add(start, None, None);
+            data.add(start, None, None)?;
         }
         for prop in rrules {
             let recur_start = Instant::now();
@@ -711,14 +784,14 @@ pub fn parse_ical_events(
                 if when > window.end {
                     break;
                 }
-                data.add(occurrence, None, None);
+                data.add(occurrence, None, None)?;
             }
         }
         for prop in rdates {
             control.consume()?;
             let rdate = unsafe { icalproperty_get_rdate(prop) };
             if rdate.time.valid() {
-                data.add(resolve_zone(rdate.time, root, prop), None, None);
+                data.add(resolve_zone(rdate.time, root, prop), None, None)?;
             } else if rdate.period.start.valid() {
                 let time = resolve_zone(rdate.period.start, root, prop);
                 let end = rdate
@@ -726,10 +799,12 @@ pub fn parse_ical_events(
                     .end
                     .valid()
                     .then(|| resolve_zone(rdate.period.end, root, prop));
-                data.add(time, end, Some(rdate.period.duration.seconds().max(0)));
+                data.add(time, end, Some(rdate.period.duration.seconds().max(0)))?;
             }
         }
         for (start, end) in data.instances {
+            control.consume()?;
+            control.consume_output_bytes(per_instance_bytes)?;
             events.push(CalendarEvent {
                 start,
                 end,
@@ -744,4 +819,155 @@ pub fn parse_ical_events(
         return Err(ParseError::InvalidCalendar);
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: TimeWindow = TimeWindow {
+        start: 1_709_856_000,
+        end: 1_710_028_800,
+    };
+
+    fn calendar(summary: &str, recurrence: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test\r\nSUMMARY:{summary}\r\n\
+             DTSTART:20240308T000000Z\r\nDTEND:20240308T000001Z\r\n{recurrence}\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    #[test]
+    fn extreme_windows_are_invalid() {
+        let text = calendar("Sync", "RRULE:FREQ=DAILY\r\n");
+        for (start, end) in [
+            (i64::MIN, WINDOW.end),
+            (WINDOW.start, i64::MAX),
+            (-62_135_596_801, WINDOW.end),
+            (WINDOW.start, 253_402_300_800),
+            (WINDOW.end, WINDOW.start),
+        ] {
+            assert_eq!(
+                parse_ical_events(
+                    &text,
+                    TimeWindow { start, end },
+                    &mut ParseControl::default()
+                ),
+                Err(ParseError::InvalidCalendar)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_recurrence_seeks_and_rejections() -> Result<(), ParseError> {
+        let window = TimeWindow {
+            start: WINDOW.end,
+            end: WINDOW.end,
+        };
+        for (rule, expected) in [
+            ("FREQ=DAILY", 1),
+            ("FREQ=DAILY;COUNT=2", 0),
+            ("FREQ=DAILY;UNTIL=20240310T000000Z", 1),
+            ("FREQ=DAILY;UNTIL=20240309T000000Z", 0),
+            ("FREQ=SECONDLY", 0),
+        ] {
+            let text = calendar("Sync", &format!("RRULE:{rule}\r\n"));
+            for _ in 0..32 {
+                let events = parse_ical_events(&text, window, &mut ParseControl::default())?;
+                assert_eq!(events.len(), expected, "{rule}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn monthly_set_position_survives_seek() -> Result<(), ParseError> {
+        let text = calendar("Sync", "RRULE:FREQ=MONTHLY;BYDAY=FR;BYSETPOS=2\r\n");
+        let window = TimeWindow {
+            start: WINDOW.start + 24 * 86400,
+            end: WINDOW.start + 54 * 86400,
+        };
+        let events = parse_ical_events(&text, window, &mut ParseControl::default())?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].start, WINDOW.start + 35 * 86400);
+        Ok(())
+    }
+
+    #[test]
+    fn large_recurrences_stop_before_materialization() {
+        let small = ParseControl::new(None, OutputByteBudget::new(4096));
+        for (summary_len, mut control) in [(1024, small), (8192, ParseControl::default())] {
+            let budget = control.output_budget.remaining();
+            let text = calendar(
+                &"x".repeat(summary_len),
+                "RRULE:FREQ=MINUTELY;COUNT=2048\r\n",
+            );
+            assert!(matches!(
+                parse_ical_events(&text, WINDOW, &mut control),
+                Err(ParseError::WorkBudgetExceeded)
+            ));
+            assert!(control.remaining_work > 0);
+            assert_eq!(control.output_budget.remaining(), budget);
+        }
+    }
+
+    #[test]
+    fn unique_instances_and_single_events_share_the_output_budget() -> Result<(), ParseError> {
+        let text = calendar(
+            "Sync",
+            "RRULE:FREQ=MINUTELY;COUNT=2\r\nRDATE:20240308T000100Z\r\n",
+        );
+        let bytes = size_of::<CalendarEvent>() + "test".len() + "Sync".len() + size_of::<i32>();
+        let mut control = ParseControl::new(None, OutputByteBudget::new(3 * bytes));
+        let single = calendar("Sync", "");
+        let first = parse_ical_events(&single, WINDOW, &mut control)?;
+        assert_eq!(control.output_budget.remaining(), 2 * bytes);
+        let events = parse_ical_events(&text, WINDOW, &mut control)?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(first, events[..1]);
+        for (offset, event) in events.iter().enumerate() {
+            assert_eq!(event.start, WINDOW.start + (offset as i64) * 60);
+            assert_eq!(event.end, event.start + 1);
+            assert_eq!(event.title, "Sync");
+            assert_eq!(event.reminder_lead_seconds.as_deref(), Some(&[300][..]));
+        }
+        assert_eq!(control.output_budget.remaining(), 0);
+        assert_eq!(
+            parse_ical_events(&single, WINDOW, &mut control),
+            Err(ParseError::WorkBudgetExceeded)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn materialization_checks_work_before_each_clone() {
+        let text = calendar("Sync", "RDATE:20240308T000001Z\r\n");
+        let mut control = ParseControl {
+            remaining_work: 3,
+            ..Default::default()
+        };
+        let budget = control.output_budget.remaining();
+        assert_eq!(
+            parse_ical_events(&text, WINDOW, &mut control),
+            Err(ParseError::WorkBudgetExceeded)
+        );
+        assert!(control.output_budget.remaining() < budget);
+    }
+
+    #[test]
+    fn cancellation_prevents_expansion_and_output_charges() {
+        let cancelled = AtomicBool::new(true);
+        let mut control = ParseControl {
+            cancelled: Some(&cancelled),
+            ..Default::default()
+        };
+        let text = calendar("Sync", "RRULE:FREQ=MINUTELY;COUNT=2\r\n");
+        assert_eq!(
+            parse_ical_events(&text, WINDOW, &mut control),
+            Err(ParseError::Cancelled)
+        );
+        assert_eq!(control.consume_output_bytes(1), Err(ParseError::Cancelled));
+    }
 }

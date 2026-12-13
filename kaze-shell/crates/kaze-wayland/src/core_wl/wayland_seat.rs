@@ -1,11 +1,11 @@
 use std::fs::File;
-use std::os::fd::RawFd;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use bitflags::bitflags;
 use kaze_core::core::input::key_modifiers::{ALT, CTRL, SHIFT, SUPER};
 use kaze_core::core::input::shortcut_keysym::{latin_shortcut_keysym, Keymap as ShortcutKeymap};
-use memmap2::MmapOptions;
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_client::protocol::wl_seat::Capability;
@@ -134,12 +134,11 @@ impl ShortcutKeymap for XkbShortcutKeymap<'_> {
         self.0.num_layouts_for_key(Keycode::new(keycode))
     }
 
-    fn keysyms_by_level(&self, keycode: u32, layout: u32, level: u32) -> &[u32] {
-        let syms = self
-            .0
-            .key_get_syms_by_level(Keycode::new(keycode), layout, level);
-        let ptr = syms.as_ptr().cast::<u32>();
-        unsafe { std::slice::from_raw_parts(ptr, syms.len()) }
+    fn first_keysym_by_level(&self, keycode: u32, layout: u32, level: u32) -> Option<u32> {
+        self.0
+            .key_get_syms_by_level(Keycode::new(keycode), layout, level)
+            .first()
+            .map(|sym| sym.raw())
     }
 }
 
@@ -832,26 +831,20 @@ impl WaylandSeat {
         }
     }
 
-    pub fn handle_keyboard_keymap_fd(&mut self, format: u32, fd: RawFd, size: usize) -> bool {
-        if fd < 0 || format != KeymapFormat::XkbV1 as u32 || size == 0 || size > 16 * 1024 * 1024 {
-            if fd >= 0 {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+    pub fn handle_keyboard_keymap_fd(&mut self, format: u32, fd: OwnedFd, size: usize) -> bool {
+        if format != KeymapFormat::XkbV1 as u32 || size == 0 || size > 16 * 1024 * 1024 {
             return false;
         }
-        let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-        let Ok(metadata) = file.metadata() else {
-            return false;
-        };
-        if metadata.len() < size as u64 {
+        let file = File::from(fd);
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
             return false;
         }
-        let Ok(mmap) = (unsafe { MmapOptions::new().len(size).map_copy_read_only(&file) }) else {
+        bytes.resize(size, 0);
+        if file.read_exact_at(&mut bytes, 0).is_err() {
             return false;
-        };
-        self.load_keymap_bytes(&mmap)
+        }
+        self.load_keymap_bytes(&bytes)
     }
 
     pub fn load_keymap_bytes(&mut self, bytes: &[u8]) -> bool {
@@ -1279,7 +1272,6 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io::Write;
-    use std::os::fd::IntoRawFd;
     use std::rc::Rc;
 
     #[test]
@@ -1378,7 +1370,7 @@ mod tests {
         let keymap_str = seat.xkb_keymap_data.clone();
         let mut tmp = tempfile::tempfile().expect("temp keymap file");
         tmp.write_all(&keymap_str).expect("write keymap");
-        let fd = tmp.into_raw_fd();
+        let fd = OwnedFd::from(tmp);
         let mut seat2 = WaylandSeat::new();
         seat2.bind(SeatId(2));
         seat2.handle_seat_capabilities(SeatCapabilities::KEYBOARD);
@@ -1503,7 +1495,25 @@ mod tests {
     }
 
     #[test]
-    fn handle_keyboard_keymap_fd_uses_private_map_and_rejects_short_fd() {
+    fn handle_keyboard_keymap_fd_drops_rejected_fd() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let mut seat = WaylandSeat::new();
+        for (format, size) in [(0, 1), (KeymapFormat::XkbV1 as u32, 0)] {
+            let (sender, mut receiver) = UnixStream::pair().expect("socket pair");
+            receiver
+                .set_nonblocking(true)
+                .expect("nonblocking receiver");
+            assert!(!seat.handle_keyboard_keymap_fd(format, OwnedFd::from(sender), size));
+            assert_eq!(receiver.read(&mut [0]).expect("closed peer"), 0);
+        }
+    }
+
+    #[test]
+    fn handle_keyboard_keymap_fd_reads_exact_snapshot_and_rejects_short_or_empty_fd() {
+        use std::io::Write;
+
         let mut seat = WaylandSeat::new();
         seat.bind(SeatId(1));
         seat.handle_seat_capabilities(SeatCapabilities::KEYBOARD);
@@ -1526,40 +1536,18 @@ mod tests {
         let valid_size = bytes.len();
         bytes.extend_from_slice(b"trailing_ignored_bytes");
 
-        let name = std::ffi::CString::new("kaze-seat-keymap-test").expect("cstr");
-        let fd = unsafe {
-            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
-        };
-        assert!(fd >= 0);
-        let mut written = 0usize;
-        while written < bytes.len() {
-            let n =
-                unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
-            assert!(n > 0);
-            written += n as usize;
-        }
-        assert_eq!(
-            unsafe {
-                libc::fcntl(
-                    fd,
-                    libc::F_ADD_SEALS,
-                    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
-                )
-            },
-            0
-        );
-        assert!(seat.handle_keyboard_keymap_fd(KeymapFormat::XkbV1 as u32, fd, valid_size));
+        let mut file = tempfile::tempfile().expect("keymap file");
+        file.write_all(&bytes).expect("write keymap");
+        let format = KeymapFormat::XkbV1 as u32;
+        let fd = file.try_clone().expect("duplicate keymap file").into();
+        assert!(seat.handle_keyboard_keymap_fd(format, fd, valid_size));
+        assert_eq!(seat.xkb_keymap_data.as_slice(), &bytes[..valid_size]);
 
-        let short_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(short_fd >= 0);
-        let short_payload = b"xkb_keymap";
-        let n =
-            unsafe { libc::write(short_fd, short_payload.as_ptr().cast(), short_payload.len()) };
-        assert_eq!(n as usize, short_payload.len());
-        assert!(!seat.handle_keyboard_keymap_fd(
-            KeymapFormat::XkbV1 as u32,
-            short_fd,
-            short_payload.len() + 64
-        ));
+        for len in [valid_size - 1, 0] {
+            file.set_len(len as u64).expect("truncate keymap");
+            let fd = file.try_clone().expect("duplicate keymap file").into();
+            assert!(!seat.handle_keyboard_keymap_fd(format, fd, valid_size));
+        }
+        assert_eq!(seat.xkb_keymap_data.as_slice(), &bytes[..valid_size]);
     }
 }

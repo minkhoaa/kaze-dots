@@ -1,7 +1,5 @@
-use std::ffi::CString;
-use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 const RESCAN_INTERVAL: usize = 60;
@@ -23,26 +21,22 @@ fn is_cpu_dir_name(name: &str) -> bool {
     name.len() > 3 && name.starts_with("cpu") && name[3..].bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn open_read_only(path: &Path) -> Option<OwnedFd> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        None
-    } else {
-        Some(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+fn open_read_only(path: &Path) -> Option<File> {
+    File::open(path).ok()
 }
 
-fn read_uint_fd(fd: Option<&OwnedFd>) -> ReadStatus {
-    let Some(fd) = fd else {
+fn read_uint_fd(file: Option<&File>) -> ReadStatus {
+    let Some(file) = file else {
         return ReadStatus::Missing;
     };
     let mut buf = [0u8; 32];
-    let n = unsafe { libc::pread(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n <= 0 {
+    let Ok(n) = file.read_at(&mut buf, 0) else {
+        return ReadStatus::Failed;
+    };
+    if n == 0 {
         return ReadStatus::Failed;
     }
-    let Ok(text) = std::str::from_utf8(&buf[..n as usize]) else {
+    let Ok(text) = std::str::from_utf8(&buf[..n]) else {
         return ReadStatus::Failed;
     };
     let trimmed = text.trim_end();
@@ -56,8 +50,8 @@ fn read_uint_fd(fd: Option<&OwnedFd>) -> ReadStatus {
 }
 
 struct Core {
-    cur_fd: Option<OwnedFd>,
-    max_fd: Option<OwnedFd>,
+    cur_fd: Option<File>,
+    max_fd: Option<File>,
 }
 
 pub struct Reader {

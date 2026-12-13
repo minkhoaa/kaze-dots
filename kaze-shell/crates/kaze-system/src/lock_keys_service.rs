@@ -1,7 +1,5 @@
-use std::ffi::CString;
-use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,26 +13,20 @@ pub struct LockKeysState {
     pub scroll_lock: bool,
 }
 
-fn read_brightness(fd: &OwnedFd) -> Option<bool> {
+fn read_brightness(file: &File) -> Option<bool> {
     let mut buf = [0u8; 16];
-    let n = unsafe { libc::pread(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n <= 0 {
+    let n = file.read_at(&mut buf, 0).ok()?;
+    if n == 0 {
         return None;
     }
-    let text = std::str::from_utf8(&buf[..n as usize]).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
     let trimmed = text.trim();
     let brightness = trimmed.parse::<i32>().ok()?;
     Some(brightness != 0)
 }
 
-fn open_read_only(path: &Path) -> Option<OwnedFd> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        None
-    } else {
-        Some(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+fn open_read_only(path: &Path) -> Option<File> {
+    File::open(path).ok()
 }
 
 pub type LockKeysChangeCallback = Box<dyn FnMut(LockKeysState, LockKeysState) + Send>;
@@ -50,9 +42,9 @@ pub struct LockKeysService {
     change_callback: Option<LockKeysChangeCallback>,
     fallback_provider: Option<FallbackStateProvider>,
     wayland_state: Option<LockKeysState>,
-    caps_lock_fds: Vec<OwnedFd>,
-    num_lock_fds: Vec<OwnedFd>,
-    scroll_lock_fds: Vec<OwnedFd>,
+    caps_lock_fds: Vec<File>,
+    num_lock_fds: Vec<File>,
+    scroll_lock_fds: Vec<File>,
 }
 
 impl Default for LockKeysService {

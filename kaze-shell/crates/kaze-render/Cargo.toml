@@ -15,7 +15,6 @@ gpu-gles = []
 cosmic-text.workspace = true
 image.workspace = true
 libc.workspace = true
-memmap2.workspace = true
 resvg.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true

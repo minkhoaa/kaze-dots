@@ -7,6 +7,7 @@
 #include <spa/param/audio/raw-utils.h>
 #include <spa/param/props.h>
 #include <spa/param/route.h>
+#include <spa/pod/builder.h>
 #include <spa/pod/iter.h>
 #include <spa/utils/result.h>
 #include <stdint.h>
@@ -408,26 +409,42 @@ int nt_media_property(struct media *m, uint32_t id, const char *key, const char 
     return m->metadata ? pw_metadata_set_property(m->metadata, id, key, type, val) : -ENOTCONN;
 }
 
-int nt_media_mixer_props(struct media *m, uint32_t id, uint32_t channels, const struct volume *value) {
-    if (!m || !value) return -EINVAL;
-    if ((value->present & 1) && (!isfinite(value->volume) || value->volume < 0.0f)) return -EINVAL;
-    struct binding *b = binding(m, id);
-    if (!b || !b->is_node) return -ENOENT;
-    uint8_t buffer[2048];
-    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+int nt_media_build_mixer_props_pod(void *buffer, uint32_t size, uint32_t channels, const struct volume *value) {
+    if (!buffer || !SPA_IS_ALIGNED(buffer, SPA_POD_ALIGN) || !value) return -EINVAL;
+    if ((value->present & 1) && (channels < 1 || channels > SPA_AUDIO_MAX_CHANNELS ||
+        !isfinite(value->volume) || value->volume < 0.0f)) return -EINVAL;
+
+    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, size);
     struct spa_pod_frame frame;
-    spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    if (spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props) < 0)
+        return -ENOMEM;
     if (value->present & 1) {
         float gains[SPA_AUDIO_MAX_CHANNELS];
-        if (channels < 1 || channels > SPA_AUDIO_MAX_CHANNELS) return -EINVAL;
         for (uint32_t i = 0; i < channels; ++i) gains[i] = value->volume;
-        spa_pod_builder_add(&builder, SPA_PROP_channelVolumes, SPA_POD_Array(sizeof(float), SPA_TYPE_Float, channels, gains), 0);
+        if (spa_pod_builder_prop(&builder, SPA_PROP_channelVolumes, 0) < 0 ||
+            spa_pod_builder_array(&builder, (uint32_t)sizeof(float), SPA_TYPE_Float, channels, gains) < 0)
+            return -ENOMEM;
     }
-    if (value->present & 2) spa_pod_builder_add(&builder, SPA_PROP_mute, SPA_POD_Bool(value->mute), 0);
-    if (value->present & 4) spa_pod_builder_add(&builder, SPA_PROP_monitorMute, SPA_POD_Bool(value->monitor), 0);
+    if (value->present & 2) {
+        if (spa_pod_builder_prop(&builder, SPA_PROP_mute, 0) < 0 ||
+            spa_pod_builder_bool(&builder, value->mute) < 0) return -ENOMEM;
+    }
+    if (value->present & 4) {
+        if (spa_pod_builder_prop(&builder, SPA_PROP_monitorMute, 0) < 0 ||
+            spa_pod_builder_bool(&builder, value->monitor) < 0) return -ENOMEM;
+    }
     const struct spa_pod *pod = spa_pod_builder_pop(&builder, &frame);
-    if (!pod) return -ENOMEM;
-    return pw_node_set_param((struct pw_node *)b->proxy, SPA_PARAM_Props, 0, pod);
+    return pod ? (int)SPA_POD_SIZE(pod) : -ENOMEM;
+}
+
+int nt_media_mixer_props(struct media *m, uint32_t id, uint32_t channels, const struct volume *value) {
+    if (!m) return -EINVAL;
+    _Alignas(SPA_POD_ALIGN) uint8_t buffer[2048];
+    int size = nt_media_build_mixer_props_pod(buffer, sizeof(buffer), channels, value);
+    if (size < 0) return size;
+    struct binding *b = binding(m, id);
+    if (!b || !b->is_node) return -ENOENT;
+    return pw_node_set_param((struct pw_node *)b->proxy, SPA_PARAM_Props, 0, (const struct spa_pod *)buffer);
 }
 
 struct stream_events {
@@ -492,9 +509,11 @@ static void stream_process(void *data) {
             }
         } else {
             if (d && d->data && d->chunk && d->maxsize && s->events.play &&
+                (d->type == SPA_DATA_MemPtr || d->type == SPA_DATA_MemFd) &&
+                ((d->flags & SPA_DATA_FLAG_WRITABLE) != 0) &&
                 s->channels > 0 && s->channels <= SPA_AUDIO_MAX_CHANNELS &&
                 ((uintptr_t)d->data % sizeof(float)) == 0) {
-                uint32_t frames = d->maxsize / (s->channels * sizeof(float));
+                uint32_t frames = d->maxsize / sizeof(float) / s->channels;
                 if (b->requested) frames = SPA_MIN(frames, b->requested);
                 uint32_t max_samples = frames * s->channels;
                 uint32_t samples = (s->ended || max_samples == 0) ? 0 : s->events.play(s->user, d->data, max_samples);
@@ -533,13 +552,49 @@ void nt_stream_free(struct media_stream *s) {
     free(s);
 }
 
+int nt_media_build_audio_raw_format_pod(void *buffer, uint32_t size, uint32_t rate, uint32_t channels) {
+    if (!buffer || !SPA_IS_ALIGNED(buffer, SPA_POD_ALIGN) || rate > INT32_MAX ||
+        channels > SPA_AUDIO_MAX_CHANNELS) return -EINVAL;
+
+    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, size);
+    struct spa_pod_frame frame;
+    if (spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat) < 0 ||
+        spa_pod_builder_prop(&builder, SPA_FORMAT_mediaType, 0) < 0 ||
+        spa_pod_builder_id(&builder, SPA_MEDIA_TYPE_audio) < 0 ||
+        spa_pod_builder_prop(&builder, SPA_FORMAT_mediaSubtype, 0) < 0 ||
+        spa_pod_builder_id(&builder, SPA_MEDIA_SUBTYPE_raw) < 0 ||
+        spa_pod_builder_prop(&builder, SPA_FORMAT_AUDIO_format, 0) < 0 ||
+        spa_pod_builder_id(&builder, SPA_AUDIO_FORMAT_F32) < 0) return -ENOMEM;
+    if (rate != 0) {
+        if (spa_pod_builder_prop(&builder, SPA_FORMAT_AUDIO_rate, 0) < 0 ||
+            spa_pod_builder_int(&builder, (int32_t)rate) < 0) return -ENOMEM;
+    }
+    if (channels != 0) {
+        if (spa_pod_builder_prop(&builder, SPA_FORMAT_AUDIO_channels, 0) < 0 ||
+            spa_pod_builder_int(&builder, (int32_t)channels) < 0) return -ENOMEM;
+    }
+    if (channels == 1 || channels == 2) {
+        const uint32_t positions[] = {
+            channels == 1 ? SPA_AUDIO_CHANNEL_MONO : SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR
+        };
+        if (spa_pod_builder_prop(&builder, SPA_FORMAT_AUDIO_position, 0) < 0 ||
+            spa_pod_builder_array(&builder, (uint32_t)sizeof(uint32_t), SPA_TYPE_Id, channels, positions) < 0)
+            return -ENOMEM;
+    }
+    const struct spa_pod *pod = spa_pod_builder_pop(&builder, &frame);
+    return pod ? (int)SPA_POD_SIZE(pod) : -ENOMEM;
+}
+
 struct media_stream *nt_stream_new(struct media *m, const struct stream_events *events, void *user,
     bool input, const char *name, const char *target, uint32_t rate, uint32_t channels, int *error) {
-    if (!m || !m->core || !events || !name || !error || channels > SPA_AUDIO_MAX_CHANNELS ||
-        (!input && (channels == 0 || rate == 0))) {
+    if (!m || !m->core || !events || !name || !error || (!input && (channels == 0 || rate == 0))) {
         if (error) *error = -EINVAL;
         return NULL;
     }
+    _Alignas(SPA_POD_ALIGN) uint8_t buffer[1024];
+    *error = nt_media_build_audio_raw_format_pod(buffer, sizeof(buffer), rate, channels);
+    if (*error < 0) return NULL;
+    const struct spa_pod *param = (const struct spa_pod *)buffer;
     struct media_stream *s = calloc(1, sizeof(*s));
     if (!s) { *error = -ENOMEM; return NULL; }
     s->input = input;
@@ -561,14 +616,6 @@ struct media_stream *nt_stream_new(struct media *m, const struct stream_events *
     s->stream = pw_stream_new(m->core, name, props);
     if (!s->stream) { *error = errno ? -errno : -EIO; free(s); return NULL; }
     pw_stream_add_listener(s->stream, &s->listener, &stream_events, s);
-    uint8_t buffer[1024];
-    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    struct spa_audio_info_raw audio = SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .rate = rate, .channels = channels);
-    if (channels == 1) audio.position[0] = SPA_AUDIO_CHANNEL_MONO;
-    else if (channels == 2) { audio.position[0] = SPA_AUDIO_CHANNEL_FL; audio.position[1] = SPA_AUDIO_CHANNEL_FR; }
-    else if (channels > 2) audio.flags = SPA_AUDIO_FLAG_UNPOSITIONED;
-    const struct spa_pod *param = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &audio);
-    if (!param) { *error = -ENOMEM; nt_stream_free(s); return NULL; }
     *error = pw_stream_connect(s->stream, input ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, &param, 1);
     if (*error < 0) { nt_stream_free(s); return NULL; }
@@ -578,6 +625,8 @@ struct media_stream *nt_stream_new(struct media *m, const struct stream_events *
 struct mixer {
     GMainContext *context;
     WpCore *core;
+    WpComponentLoader *loader;
+    guint pending;
     WpPlugin *volume;
     WpPlugin *defaults;
     GCancellable *cancel;
@@ -605,65 +654,81 @@ static void mixer_changed(WpPlugin *plugin, guint id, struct mixer *m) {
 }
 
 static void mixer_activated(GObject *object, GAsyncResult *result, gpointer data) {
-    WpCore *core = data;
-    struct mixer *m = g_object_get_data(G_OBJECT(core), mixer_key);
-    GError *error = NULL;
-    const gboolean ok = wp_object_activate_finish(WP_OBJECT(object), result, &error);
-    if (ok && m) {
-        if (object == G_OBJECT(m->volume)) {
-            g_object_set(object, "scale", 1, NULL);
-            m->flags |= 1;
-            g_signal_connect(object, "changed", G_CALLBACK(mixer_changed), m);
-        } else if (object == G_OBJECT(m->defaults)) {
-            m->flags |= 2;
-        }
+    (void)data;
+    struct mixer *m = g_object_steal_data(object, mixer_key);
+    gboolean ok = wp_object_activate_finish(WP_OBJECT(object), result, NULL);
+    if (!m) return;
+    m->pending--;
+    if (!ok || g_cancellable_is_cancelled(m->cancel)) return;
+    wp_core_register_object(m->core, g_object_ref(object));
+    if (object == G_OBJECT(m->volume)) {
+        g_object_set(object, "scale", 1, NULL);
+        m->flags |= 1;
+        g_signal_connect(object, "changed", G_CALLBACK(mixer_changed), m);
+    } else if (object == G_OBJECT(m->defaults)) {
+        m->flags |= 2;
     }
-    g_clear_error(&error);
-    g_object_unref(core);
 }
 
-static void load_api(GObject *object, GAsyncResult *result, bool volume) {
-    WpCore *core = WP_CORE(object);
+static gboolean module_loader(gconstpointer object, gconstpointer type) {
+    gpointer candidate = (gpointer)object;
+    return WP_IS_COMPONENT_LOADER(candidate) &&
+        WP_COMPONENT_LOADER_GET_IFACE(candidate)->supports_type(WP_COMPONENT_LOADER(candidate), type);
+}
+
+static void api_loaded(GObject *object, GAsyncResult *result, gpointer data) {
+    (void)data;
     struct mixer *m = g_object_get_data(object, mixer_key);
-    GError *error = NULL;
-    if (wp_core_load_component_finish(core, result, &error) && m) {
-        WpPlugin *plugin = wp_plugin_find(core, volume ? "mixer-api" : "default-nodes-api");
-        if (volume) m->volume = plugin;
-        else m->defaults = plugin;
-        if (plugin) wp_object_activate(WP_OBJECT(plugin), WP_PLUGIN_FEATURE_ENABLED, m->cancel, mixer_activated, g_object_ref(core));
-    }
-    g_clear_error(&error);
+    WpComponentLoader *loader = WP_COMPONENT_LOADER(object);
+    g_autoptr(GObject) plugin = WP_COMPONENT_LOADER_GET_IFACE(loader)->load_finish(loader, result, NULL);
+    if (!m) return;
+    m->pending--;
+    if (!WP_IS_PLUGIN(plugin) || g_cancellable_is_cancelled(m->cancel)) return;
+    const char *name = wp_plugin_get_name(WP_PLUGIN(plugin));
+    WpPlugin **slot;
+    if (g_strcmp0(name, "mixer-api") == 0) slot = &m->volume;
+    else if (g_strcmp0(name, "default-nodes-api") == 0) slot = &m->defaults;
+    else return;
+    if (*slot) return;
+    *slot = WP_PLUGIN(g_steal_pointer(&plugin));
+    g_object_set_data(G_OBJECT(*slot), mixer_key, m);
+    m->pending++;
+    wp_object_activate(WP_OBJECT(*slot), WP_PLUGIN_FEATURE_ENABLED, m->cancel, mixer_activated, NULL);
 }
 
-static void volume_loaded(GObject *object, GAsyncResult *result, gpointer data) {
-    (void)data;
-    load_api(object, result, true);
-}
-
-static void defaults_loaded(GObject *object, GAsyncResult *result, gpointer data) {
-    (void)data;
-    load_api(object, result, false);
+static void mixer_release(GObject *object) {
+    if (!object) return;
+    g_object_set_data(object, mixer_key, NULL);
+    g_object_unref(object);
 }
 
 void nt_mixer_free(struct mixer *m) {
     if (!m) return;
-    if (m->core) {
-        g_object_set_data(G_OBJECT(m->core), mixer_key, NULL);
-        g_signal_handlers_disconnect_by_data(m->core, m);
-    }
+    gboolean acquired = m->context && g_main_context_acquire(m->context);
+    if (acquired) g_main_context_push_thread_default(m->context);
+    if (m->core) g_signal_handlers_disconnect_by_data(m->core, m);
     if (m->cancel) g_cancellable_cancel(m->cancel);
-    if (m->volume) {
-        g_signal_handlers_disconnect_by_data(m->volume, m);
-        g_object_unref(m->volume);
+    WpPlugin *plugins[] = {m->volume, m->defaults};
+    for (size_t i = 0; i < G_N_ELEMENTS(plugins); ++i) {
+        if (!plugins[i]) continue;
+        g_signal_handlers_disconnect_by_data(plugins[i], m);
+        if (g_object_get_data(G_OBJECT(plugins[i]), mixer_key))
+            wp_object_abort_activation(WP_OBJECT(plugins[i]), "Mixer closed");
     }
-    if (m->defaults) g_object_unref(m->defaults);
-    if (m->core) {
-        wp_core_disconnect(m->core);
-        g_object_unref(m->core);
+    if (m->core) wp_core_disconnect(m->core);
+    if (acquired) {
+        gint64 deadline = g_get_monotonic_time() + 100 * G_TIME_SPAN_MILLISECOND;
+        while (g_get_monotonic_time() < deadline) {
+            if (g_main_context_iteration(m->context, FALSE)) continue;
+            if (!m->pending) break;
+            g_usleep(1000);
+        }
     }
-    if (m->context && g_main_context_acquire(m->context)) {
-        g_main_context_push_thread_default(m->context);
-        for (int i = 0; i < 64 && g_main_context_iteration(m->context, FALSE); ++i) {}
+    mixer_release(G_OBJECT(m->volume));
+    mixer_release(G_OBJECT(m->defaults));
+    mixer_release(G_OBJECT(m->loader));
+    if (m->core) g_object_unref(m->core);
+    if (acquired) {
         g_main_context_pop_thread_default(m->context);
         g_main_context_release(m->context);
     }
@@ -686,13 +751,16 @@ struct mixer *nt_mixer_new(void (*changed)(void *, uint32_t), void *user) {
     g_main_context_push_thread_default(m->context);
     m->core = wp_core_new(m->context, NULL, wp_properties_new("module.rt", "false", NULL));
     bool connected = false;
-    if (m->core) {
-        g_object_set_data(G_OBJECT(m->core), mixer_key, m);
+    if (m->core) m->loader = wp_core_find_object(m->core, module_loader, "module");
+    if (m->loader) {
+        g_object_set_data(G_OBJECT(m->loader), mixer_key, m);
         g_signal_connect(m->core, "disconnected", G_CALLBACK(mixer_disconnected), m);
         connected = wp_core_connect(m->core);
         if (connected) {
-            wp_core_load_component(m->core, "libwireplumber-module-mixer-api", "module", NULL, NULL, m->cancel, volume_loaded, NULL);
-            wp_core_load_component(m->core, "libwireplumber-module-default-nodes-api", "module", NULL, NULL, m->cancel, defaults_loaded, NULL);
+            WpComponentLoaderInterface *iface = WP_COMPONENT_LOADER_GET_IFACE(m->loader);
+            m->pending = 2;
+            iface->load(m->loader, m->core, "libwireplumber-module-mixer-api", "module", NULL, m->cancel, api_loaded, NULL);
+            iface->load(m->loader, m->core, "libwireplumber-module-default-nodes-api", "module", NULL, m->cancel, api_loaded, NULL);
         }
     }
     g_main_context_pop_thread_default(m->context);

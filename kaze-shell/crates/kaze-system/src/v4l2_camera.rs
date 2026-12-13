@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 const VIDEO_CLASS: &str = "/sys/class/video4linux";
 const UDEV_DATA: &str = "/run/udev/data";
 const COMM_MAX: usize = 15;
+const DEV_WATCH_MASK: u32 = libc::IN_ATTRIB | libc::IN_CREATE | libc::IN_MOVED_TO;
 
 fn is_number(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
@@ -129,6 +130,13 @@ pub fn v4l2_camera_apps_default() -> Vec<String> {
     )
 }
 
+fn is_transient_watch_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    ) || err.raw_os_error() == Some(libc::ENODEV)
+}
+
 pub struct V4l2CameraWatch {
     fd: OwnedFd,
     dev_wd: i32,
@@ -136,18 +144,27 @@ pub struct V4l2CameraWatch {
 
 impl V4l2CameraWatch {
     pub fn new() -> io::Result<Self> {
+        Self::new_in(Path::new("/dev"), true)
+    }
+
+    fn new_in(dev_dir: &Path, scan_existing: bool) -> io::Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let dev_path =
-            CString::new("/dev").map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let dev_path = CString::new(dev_dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
         let dev_wd = unsafe {
-            libc::inotify_add_watch(owned.as_raw_fd(), dev_path.as_ptr(), libc::IN_ATTRIB)
+            libc::inotify_add_watch(owned.as_raw_fd(), dev_path.as_ptr(), DEV_WATCH_MASK)
         };
+        if dev_wd < 0 {
+            return Err(io::Error::last_os_error());
+        }
         let mut watch = Self { fd: owned, dev_wd };
-        watch.watch_devices();
+        if scan_existing {
+            watch.watch_devices()?;
+        }
         Ok(watch)
     }
 
@@ -196,7 +213,7 @@ impl V4l2CameraWatch {
                     if let Ok(name_cstr) = CStr::from_bytes_until_nul(name_bytes) {
                         if let Ok(name) = name_cstr.to_str() {
                             if is_video_node_name(name) {
-                                self.watch_device(name);
+                                self.watch_device(name)?;
                                 changed = true;
                             }
                         }
@@ -208,41 +225,51 @@ impl V4l2CameraWatch {
             }
         }
         if overflow {
-            self.watch_devices();
+            self.watch_devices()?;
             changed = true;
         }
         Ok(changed)
     }
 
-    fn watch_devices(&mut self) {
-        let Ok(entries) = fs::read_dir(VIDEO_CLASS) else {
-            return;
+    fn watch_devices(&mut self) -> io::Result<()> {
+        let entries = match fs::read_dir(VIDEO_CLASS) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
         };
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                self.watch_device(name);
+        for entry in entries {
+            if let Some(name) = entry?.file_name().to_str() {
+                self.watch_device(name)?;
             }
         }
+        Ok(())
     }
 
-    fn watch_device(&mut self, name: &str) {
+    fn watch_device(&mut self, name: &str) -> io::Result<()> {
         if !is_video_node_name(name)
             || !is_capture_node(&Path::new(VIDEO_CLASS).join(name), Path::new(UDEV_DATA))
         {
-            return;
+            return Ok(());
         }
         let path = Path::new("/dev").join(name);
         if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
             if unsafe { libc::access(c_path.as_ptr(), libc::R_OK) } == 0 {
-                unsafe {
+                let wd = unsafe {
                     libc::inotify_add_watch(
                         self.fd.as_raw_fd(),
                         c_path.as_ptr(),
                         libc::IN_OPEN | libc::IN_CLOSE,
-                    );
+                    )
+                };
+                if wd < 0 {
+                    let err = io::Error::last_os_error();
+                    if !is_transient_watch_error(&err) {
+                        return Err(err);
+                    }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -303,5 +330,30 @@ mod tests {
         fs::write(proc.join("102/comm"), "ffmpeg\n").expect("c102");
 
         assert_eq!(v4l2_camera_apps(&v4l, &proc, &udev), vec!["firefox"]);
+    }
+
+    #[test]
+    fn only_hotplug_and_permission_watch_errors_are_transient() {
+        for errno in [libc::ENOENT, libc::EACCES, libc::ENODEV] {
+            assert!(is_transient_watch_error(&io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+        for errno in [libc::ENOSPC, libc::ENOMEM, libc::EBADF, libc::EINVAL] {
+            assert!(!is_transient_watch_error(&io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+    }
+
+    #[test]
+    fn watch_rejects_missing_dir_and_detects_created_video_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(V4l2CameraWatch::new_in(&dir.path().join("missing"), false).is_err());
+
+        let mut watch = V4l2CameraWatch::new_in(dir.path(), false).expect("watch");
+        fs::write(dir.path().join("video0"), b"").expect("create video0");
+        assert!(watch.drain().expect("drain"));
+        assert!(!watch.drain().expect("drain after event"));
     }
 }

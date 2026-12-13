@@ -408,10 +408,13 @@ pub fn first_non_blank_line(text: &str) -> String {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             let mut result = trimmed.to_string();
-            if let Some(first) = result.as_bytes().first().copied() {
-                if first.is_ascii_lowercase() {
-                    let bytes = unsafe { result.as_bytes_mut() };
-                    bytes[0] = first.to_ascii_uppercase();
+            if result
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase)
+            {
+                if let Some(first) = result.get_mut(..1) {
+                    first.make_ascii_uppercase();
                 }
             }
             return result;

@@ -88,7 +88,7 @@ pub(super) fn migrate(path: &Path, legacy: &Path, key: &SecureKey) -> io::Result
         return Err(io::ErrorKind::InvalidData.into());
     }
     entries.sort_by_key(|entry| !entry.pinned);
-    let data = serde_json::to_vec(&entries)?;
+    let data = zeroize::Zeroizing::new(serde_json::to_vec(&entries)?);
     let context = EncryptedClipboardPersistence::context();
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let stage = path.with_extension(format!("migration-{}", std::process::id()));

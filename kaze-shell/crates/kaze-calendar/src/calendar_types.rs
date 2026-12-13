@@ -48,6 +48,12 @@ pub struct TimeWindow {
 }
 
 impl TimeWindow {
+    pub(crate) fn valid_for_ical(self) -> bool {
+        const YEAR_1_START: i64 = -62_135_596_800;
+        const YEAR_10000_START: i64 = 253_402_300_800;
+        self.start >= YEAR_1_START && self.start <= self.end && self.end < YEAR_10000_START
+    }
+
     pub fn overlaps(self, event: &CalendarEvent) -> bool {
         event.start <= self.end && event.end >= self.start
     }

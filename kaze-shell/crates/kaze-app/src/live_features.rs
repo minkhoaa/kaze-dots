@@ -43,7 +43,9 @@ use kaze_launcher::{
 };
 use kaze_net::http_client::{HttpClient, HttpRequest};
 use kaze_scripting::{plugin_manager::PluginManager, plugin_source_paths::PluginPaths};
-use kaze_security::{SecureBuffer, StorageKeyProvider, StorageKeyPurpose};
+use kaze_security::{
+    fill_random as fill_random_bytes, SecureBuffer, StorageKeyProvider, StorageKeyPurpose,
+};
 use kaze_system::{
     location_service::{LocationConfig as SysLocationConfig, LocationService},
     screen_time_service::ScreenTimeService,
@@ -153,6 +155,28 @@ fn decode_clipboard_text_bytes(bytes: &[u8], truncated: bool) -> Option<String> 
     }
 }
 
+fn set_nonblocking_fd(fd: RawFd) -> io::Result<()> {
+    let flags = loop {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            break flags;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
+    loop {
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 fn read_child_pipes_bounded(
     child: &mut std::process::Child,
     max_stdout: usize,
@@ -164,17 +188,16 @@ fn read_child_pipes_bounded(
 
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take();
-    let set_nonblock = |fd: RawFd| {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 {
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-    };
-    set_nonblock(stdout.as_raw_fd());
-    if let Some(ref err_pipe) = stderr {
-        set_nonblock(err_pipe.as_raw_fd());
+    if set_nonblocking_fd(stdout.as_raw_fd()).is_err()
+        || stderr
+            .as_ref()
+            .is_some_and(|pipe| set_nonblocking_fd(pipe.as_raw_fd()).is_err())
+    {
+        drop(stdout);
+        drop(stderr);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     }
 
     let mut out_bytes = Vec::new();
@@ -432,12 +455,7 @@ fn read_pipe_text_bounded(
             return Some(String::new());
         }
         let fd = stdout.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 {
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
+        set_nonblocking_fd(fd).ok()?;
         let mut descriptor = libc::pollfd {
             fd,
             events: libc::POLLIN | libc::POLLHUP,
@@ -744,13 +762,101 @@ pub(crate) fn capture_wayland_image_cancellable(
     }
 }
 
+fn temporary_screenshot_file(base: &Path, uid: u32) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    if !base.is_absolute() {
+        return Err(io::Error::other("runtime directory must be absolute"));
+    }
+    let base: PathBuf = base.components().collect();
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&base) {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&base)?;
+    let metadata = dir.metadata()?;
+    if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::other("unsafe screenshot runtime directory"));
+    }
+    let nonce = generate_uuid_v4().ok_or_else(|| io::Error::other("randomness unavailable"))?;
+    let path = format!("/proc/self/fd/{}/kaze-screenshot-{nonce}", dir.as_raw_fd());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    fs::remove_file(path)?;
+    if file.metadata()?.nlink() != 0 {
+        return Err(io::Error::other("screenshot file has unexpected link"));
+    }
+    Ok(file)
+}
+
+enum ScreenshotDestination {
+    Saved(PathBuf),
+    Temporary(fs::File),
+}
+
+impl ScreenshotDestination {
+    fn write_encoded(&mut self, encoded: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+
+        match self {
+            Self::Saved(path) => fs::write(path, encoded),
+            Self::Temporary(file) => {
+                file.write_all(encoded)?;
+                file.flush()
+            }
+        }
+    }
+
+    fn run_grim(&mut self, command: &mut Command) -> io::Result<std::process::Output> {
+        use std::io::Seek;
+
+        let timeout = Duration::from_secs(30);
+        match self {
+            Self::Saved(path) => command_output_bounded(command.arg(path), timeout),
+            Self::Temporary(file) => {
+                file.set_len(0)?;
+                file.rewind()?;
+                command_output_with_stdout(
+                    command.arg("-"),
+                    timeout,
+                    None,
+                    file.try_clone()?.into(),
+                )
+            }
+        }
+    }
+
+    fn read_bytes(&mut self) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek};
+
+        match self {
+            Self::Saved(path) => fs::read(path),
+            Self::Temporary(file) => {
+                file.rewind()?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
 fn capture_wayland_output_to_file(
     target_output: Option<&str>,
     region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
     show_cursor: bool,
     jpeg: bool,
     quality: u8,
-    dest: &Path,
+    dest: &mut ScreenshotDestination,
 ) -> Result<(), String> {
     use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
 
@@ -762,57 +868,54 @@ fn capture_wayland_output_to_file(
     };
     let mut encoded = Vec::new();
     encode(&img, format, quality, &mut encoded).map_err(|err| err.to_string())?;
-    fs::write(dest, &encoded).map_err(|err| err.to_string())?;
-    Ok(())
+    dest.write_encoded(&encoded).map_err(|err| err.to_string())
 }
 
 fn finalize_captured_file(
-    capture_path: PathBuf,
+    mut dest: ScreenshotDestination,
     options: &kaze_capture::screenshot_service::OutputOptions,
     jpeg: bool,
-) -> PathBuf {
+) -> Result<PathBuf, String> {
     let need_bytes = options.copy_to_clipboard
         || (options.pipe_to_command && !options.pipe_command.trim().is_empty());
     if need_bytes {
-        if let Ok(bytes) = fs::read(&capture_path) {
-            if options.copy_to_clipboard {
-                let mime = if jpeg { "image/jpeg" } else { "image/png" };
-                if let Ok(mut child) = Command::new("wl-copy")
-                    .args(["--type", mime])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(&bytes);
-                    }
-                    let _ = child.wait();
+        let bytes = dest.read_bytes().map_err(|err| err.to_string())?;
+        if options.copy_to_clipboard {
+            let mime = if jpeg { "image/jpeg" } else { "image/png" };
+            if let Ok(mut child) = Command::new("wl-copy")
+                .args(["--type", mime])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(&bytes);
                 }
+                let _ = child.wait();
             }
-            if options.pipe_to_command && !options.pipe_command.trim().is_empty() {
-                if let Ok(mut child) = Command::new("/bin/sh")
-                    .args(["-c", &options.pipe_command])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(&bytes);
-                    }
-                    let _ = child.wait();
+        }
+        if options.pipe_to_command && !options.pipe_command.trim().is_empty() {
+            if let Ok(mut child) = Command::new("/bin/sh")
+                .args(["-c", &options.pipe_command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(&bytes);
                 }
+                let _ = child.wait();
             }
         }
     }
-    if !options.save_to_file && options.save_only_path.is_none() {
-        let _ = fs::remove_file(&capture_path);
-        return PathBuf::new();
-    }
-    capture_path
+    Ok(match dest {
+        ScreenshotDestination::Saved(path) => path,
+        ScreenshotDestination::Temporary(_) => PathBuf::new(),
+    })
 }
 
 pub(crate) fn command_output_bounded(
@@ -827,6 +930,15 @@ pub(crate) fn command_output_bounded_cancellable(
     timeout: Duration,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<std::process::Output> {
+    command_output_with_stdout(command, timeout, cancel, Stdio::piped())
+}
+
+fn command_output_with_stdout(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    stdout: Stdio,
+) -> io::Result<std::process::Output> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -842,7 +954,7 @@ pub(crate) fn command_output_bounded_cancellable(
     let mut child = command
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()?;
     let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
@@ -855,146 +967,101 @@ pub(crate) fn command_output_bounded_cancellable(
         let _ = child.kill();
         let _ = child.wait();
     };
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let set_nonblock = |fd: RawFd| unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    let deadline = Instant::now() + timeout;
+    let check_running = || {
+        if is_cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "command cancelled",
+            ))
+        } else if Instant::now() >= deadline {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"))
+        } else {
+            Ok(())
         }
     };
-    if let Some(ref p) = out_pipe {
-        set_nonblock(p.as_raw_fd());
-    }
-    if let Some(ref p) = err_pipe {
-        set_nonblock(p.as_raw_fd());
-    }
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let deadline = Instant::now() + timeout;
-    let mut buf = [0u8; 8192];
-    const MAX_OUT: usize = 32 * 1024 * 1024;
-    const MAX_ERR: usize = 1024 * 1024;
-    while out_pipe.is_some() || err_pipe.is_some() {
-        if is_cancelled() {
-            drop(out_pipe);
-            drop(err_pipe);
-            kill_group(&mut child);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "command cancelled",
-            ));
+    let result = (|| {
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        if let Some(pipe) = &out_pipe {
+            set_nonblocking_fd(pipe.as_raw_fd())?;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            drop(out_pipe);
-            drop(err_pipe);
-            kill_group(&mut child);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "command timed out",
-            ));
+        if let Some(pipe) = &err_pipe {
+            set_nonblocking_fd(pipe.as_raw_fd())?;
         }
-        let mut fds = [
-            libc::pollfd {
-                fd: out_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN | libc::POLLHUP,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: err_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN | libc::POLLHUP,
-                revents: 0,
-            },
-        ];
-        let wait_ms = remaining.as_millis().clamp(1, 50) as i32;
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if let Some(ref mut p) = out_pipe {
-            let mut eof = false;
-            loop {
-                match p.read(&mut buf) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut buf = [0u8; 8192];
+        const MAX_OUT: usize = 32 * 1024 * 1024;
+        const MAX_ERR: usize = 1024 * 1024;
+        let mut drain = |pipe: &mut dyn Read, bytes: &mut Vec<u8>, cap: usize| {
+            for _ in 0..16 {
+                check_running()?;
+                match pipe.read(&mut buf) {
+                    Ok(0) => return Ok(true),
                     Ok(n) => {
-                        let room = MAX_OUT.saturating_sub(stdout.len());
-                        if room > 0 {
-                            stdout.extend_from_slice(&buf[..n.min(room)]);
-                        }
+                        let room = cap.saturating_sub(bytes.len());
+                        bytes.extend_from_slice(&buf[..n.min(room)]);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        eof = true;
-                        break;
-                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                    Err(err) => return Err(err),
                 }
             }
-            if eof {
-                out_pipe = None;
+            Ok(false)
+        };
+        while out_pipe.is_some() || err_pipe.is_some() {
+            check_running()?;
+            let mut fds = [
+                libc::pollfd {
+                    fd: out_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: err_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                },
+            ];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = remaining.as_millis().clamp(1, 50) as i32;
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-        }
-        if let Some(ref mut p) = err_pipe {
-            let mut eof = false;
-            loop {
-                match p.read(&mut buf) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let room = MAX_ERR.saturating_sub(stderr.len());
-                        if room > 0 {
-                            stderr.extend_from_slice(&buf[..n.min(room)]);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        eof = true;
-                        break;
-                    }
+            if let Some(pipe) = out_pipe.as_mut().filter(|_| fds[0].revents != 0) {
+                if drain(pipe, &mut stdout, MAX_OUT)? {
+                    out_pipe = None;
                 }
             }
-            if eof {
-                err_pipe = None;
+            if let Some(pipe) = err_pipe.as_mut().filter(|_| fds[1].revents != 0) {
+                if drain(pipe, &mut stderr, MAX_ERR)? {
+                    err_pipe = None;
+                }
             }
         }
+        loop {
+            check_running()?;
+            if let Some(status) = child.try_wait()? {
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    })();
+    if result.is_err() {
+        kill_group(&mut child);
     }
-    drop(out_pipe);
-    drop(err_pipe);
-    loop {
-        if is_cancelled() {
-            kill_group(&mut child);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "command cancelled",
-            ));
-        }
-        if let Some(status) = child.try_wait()? {
-            return Ok(std::process::Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        if Instant::now() >= deadline {
-            kill_group(&mut child);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "command timed out",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    result
 }
 
 pub struct DmenuPrompt {
@@ -1534,6 +1601,40 @@ pub fn spawn_detached_shell_command(cmd: &str) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn resolved_caldav_endpoint(account: &kaze_config::config_types::CalendarAccount) -> &str {
+    if account.provider.eq_ignore_ascii_case("icloud") && account.server_url.is_empty() {
+        "https://caldav.icloud.com/"
+    } else {
+        account.server_url.as_str()
+    }
+}
+
+fn caldav_endpoint_allowed(account: &kaze_config::config_types::CalendarAccount) -> bool {
+    if account.username.is_empty()
+        && account.password_file.is_empty()
+        && account.credential_source != CalendarCredentialSource::SecretService
+    {
+        return true;
+    }
+    let endpoint = resolved_caldav_endpoint(account);
+    if endpoint.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => authority,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl LiveFeatures {
@@ -2602,9 +2703,15 @@ impl LiveFeatures {
                         access: None,
                     }
                 }
+                _ if !caldav_endpoint_allowed(acct) => {
+                    kaze_core::core::log::log_warn(format_args!(
+                        "Skipping CalDAV account: credentials require HTTPS or explicit loopback"
+                    ));
+                    continue;
+                }
                 _ => CalendarBackend::CalDav {
                     credentials: CalDavCredentials {
-                        endpoint: acct.server_url.clone(),
+                        endpoint: resolved_caldav_endpoint(acct).to_owned(),
                         username: acct.username.clone(),
                         password,
                         allow_redirect_auth: false,
@@ -3075,47 +3182,24 @@ impl LiveFeatures {
                 format!("{with_mode}.{ext}")
             }
         };
-        struct TempCaptureGuard(Option<PathBuf>);
-        impl Drop for TempCaptureGuard {
-            fn drop(&mut self) {
-                if let Some(path) = self.0.take() {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-        let mut temp_guard = TempCaptureGuard(None);
-        let capture_path = if let Some(explicit) = &options.save_only_path {
+        let mut dest = if let Some(explicit) = &options.save_only_path {
             if let Some(parent) = explicit.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("cannot create screenshot directory: {e}"))?;
             }
-            explicit.clone()
+            ScreenshotDestination::Saved(explicit.clone())
         } else if options.save_to_file {
-            dir.join(&fname)
+            ScreenshotDestination::Saved(dir.join(&fname))
         } else {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let uid = unsafe { libc::geteuid() };
             let base = std::env::var_os("XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let uid = unsafe { libc::geteuid() };
-                    let fallback = PathBuf::from(format!("/tmp/kaze-runtime-{uid}"));
-                    let _ = fs::create_dir_all(&fallback);
-                    let _ = fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700));
-                    fallback
-                });
-            let _ = fs::create_dir_all(&base);
-            let path = base.join(format!(
-                "kaze-screenshot-{}-{stamp}.{ext}",
-                std::process::id()
-            ));
-            let _ = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path);
-            temp_guard.0 = Some(path.clone());
-            path
+                .unwrap_or_else(|| PathBuf::from(format!("/tmp/kaze-runtime-{uid}")));
+            ScreenshotDestination::Temporary(
+                temporary_screenshot_file(&base, uid)
+                    .map_err(|err| format!("cannot create private screenshot: {err}"))?,
+            )
         };
         let mut grim_geometry: Option<String> = None;
         let mut grim_output: Option<String> = None;
@@ -3128,9 +3212,9 @@ impl LiveFeatures {
                 options.show_cursor,
                 jpeg,
                 quality,
-                &capture_path,
+                &mut dest,
             ) {
-                Ok(()) => return Ok(finalize_captured_file(capture_path, options, jpeg)),
+                Ok(()) => return finalize_captured_file(dest, options, jpeg),
                 Err(err) => wayland_error = Some(err),
             }
         }
@@ -3157,9 +3241,9 @@ impl LiveFeatures {
                         options.show_cursor,
                         jpeg,
                         quality,
-                        &capture_path,
+                        &mut dest,
                     ) {
-                        Ok(()) => return Ok(finalize_captured_file(capture_path, options, jpeg)),
+                        Ok(()) => return finalize_captured_file(dest, options, jpeg),
                         Err(err) => {
                             wayland_error = Some(err);
                             grim_geometry = Some(format!(
@@ -3185,11 +3269,9 @@ impl LiveFeatures {
                             options.show_cursor,
                             jpeg,
                             quality,
-                            &capture_path,
+                            &mut dest,
                         ) {
-                            Ok(()) => {
-                                return Ok(finalize_captured_file(capture_path, options, jpeg))
-                            }
+                            Ok(()) => return finalize_captured_file(dest, options, jpeg),
                             Err(err) => wayland_error = Some(err),
                         }
                     }
@@ -3215,9 +3297,9 @@ impl LiveFeatures {
                     options.show_cursor,
                     jpeg,
                     quality,
-                    &capture_path,
+                    &mut dest,
                 ) {
-                    Ok(()) => return Ok(finalize_captured_file(capture_path, options, jpeg)),
+                    Ok(()) => return finalize_captured_file(dest, options, jpeg),
                     Err(err) => wayland_error = Some(err),
                 }
                 grim_geometry = Some(format!(
@@ -3240,28 +3322,29 @@ impl LiveFeatures {
         if let Some(geom) = &grim_geometry {
             command.args(["-g", geom]);
         }
-        command.arg(&capture_path);
-        let output =
-            command_output_bounded(&mut command, Duration::from_secs(30)).map_err(|e| {
-                if let Some(wl) = wayland_error.as_deref() {
-                    format!("wayland screencopy failed ({wl}); grim fallback unavailable: {e}")
-                } else {
-                    format!("grim unavailable or timed out: {e}")
-                }
-            })?;
-        if !output.status.success() {
-            if !options.save_to_file {
-                let _ = fs::remove_file(&capture_path);
+        let output = dest.run_grim(&mut command).map_err(|e| {
+            if let Some(wl) = wayland_error.as_deref() {
+                format!("wayland screencopy failed ({wl}); grim fallback unavailable: {e}")
+            } else {
+                format!("grim unavailable or timed out: {e}")
             }
+        })?;
+        if !output.status.success() {
             return Err(format!(
                 "grim failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        if !capture_path.is_file() {
+        let written = match &dest {
+            ScreenshotDestination::Saved(path) => path.is_file(),
+            ScreenshotDestination::Temporary(file) => {
+                file.metadata().map_err(|e| e.to_string())?.len() > 0
+            }
+        };
+        if !written {
             return Err("grim reported success but did not write a screenshot".into());
         }
-        Ok(finalize_captured_file(capture_path, options, jpeg))
+        finalize_captured_file(dest, options, jpeg)
     }
 
     pub fn resolve_theme_style(config: &PublicConfig) -> ThemeStyle {
@@ -4571,12 +4654,18 @@ pub fn is_valid_systemd_unit(unit: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
 }
 
-fn read_proc_starttime_and_uid(pid: u32) -> Option<(u64, u32)> {
+pub(crate) fn proc_stat_starttime(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn read_proc_starttime_and_uid(pid: u32) -> Option<(u64, u32)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = stat.rfind(')')?;
-    let after = stat.get(rparen + 2..)?;
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    let starttime = fields.get(19)?.parse::<u64>().ok()?;
+    let starttime = proc_stat_starttime(&stat)?;
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let uid = status
         .lines()
@@ -4587,9 +4676,16 @@ fn read_proc_starttime_and_uid(pid: u32) -> Option<(u64, u32)> {
 }
 
 pub fn verify_and_kill_pid(pid: u32, expected_starttime: u64) -> Result<(), String> {
-    if pid <= 1 || pid == std::process::id() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    if pid <= 1 || pid == std::process::id() || pid > libc::pid_t::MAX as u32 {
         return Err("refusing to terminate protected PID".to_owned());
     }
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0usize) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
     let my_uid = unsafe { libc::getuid() };
     let (actual_start, owner_uid) =
         read_proc_starttime_and_uid(pid).ok_or_else(|| "process no longer exists".to_owned())?;
@@ -4599,7 +4695,15 @@ pub fn verify_and_kill_pid(pid: u32, expected_starttime: u64) -> Result<(), Stri
     if actual_start != expected_starttime {
         return Err("PID was reused before termination".to_owned());
     }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0usize,
+        )
+    };
     if rc == 0 {
         Ok(())
     } else {
@@ -4927,39 +5031,18 @@ fn query_user_services() -> Vec<(String, String, String)> {
     rows
 }
 
-fn fill_random_bytes(buf: &mut [u8]) {
-    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n == buf.len() as isize {
-        return;
-    }
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(buf).is_ok() {
-            return;
-        }
-    }
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0x9e37_79b9_7f4a_7c15u64, |d| d.as_nanos() as u64)
-        ^ u64::from(std::process::id());
-    for byte in buf.iter_mut() {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        *byte = (seed & 0xff) as u8;
-    }
-}
-
-fn generate_uuid_v4() -> String {
+fn generate_uuid_v4() -> Option<String> {
     let mut b = [0u8; 16];
-    fill_random_bytes(&mut b);
+    if !fill_random_bytes(&mut b) {
+        return None;
+    }
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
+    Some(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
         b[14], b[15]
-    )
+    ))
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -5359,14 +5442,29 @@ fn url_percent_decode(input: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn generate_password(len: usize) -> String {
-    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_+=";
-    let count = len.clamp(8, 64);
-    let mut raw = vec![0u8; count];
-    fill_random_bytes(&mut raw);
-    raw.into_iter()
-        .map(|b| CHARSET[(b as usize) % CHARSET.len()] as char)
-        .collect()
+const PASSWORD_CHARSET: &[u8] =
+    b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_+=";
+
+fn password_char(byte: u8) -> Option<char> {
+    let limit = (256 / PASSWORD_CHARSET.len()) * PASSWORD_CHARSET.len();
+    let index = usize::from(byte);
+    (index < limit).then(|| char::from(PASSWORD_CHARSET[index % PASSWORD_CHARSET.len()]))
+}
+
+fn generate_password(len: usize) -> Option<String> {
+    let mut password = String::with_capacity(len);
+    let mut raw = [0u8; 64];
+    while password.len() < len {
+        if !fill_random_bytes(&mut raw) {
+            return None;
+        }
+        password.extend(
+            raw.into_iter()
+                .filter_map(password_char)
+                .take(len - password.len()),
+        );
+    }
+    Some(password)
 }
 
 fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
@@ -5451,7 +5549,9 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
         );
     }
     if lower == "uuid" {
-        let uuid = generate_uuid_v4();
+        let Some(uuid) = generate_uuid_v4() else {
+            return Some(Vec::new());
+        };
         return Some(vec![copy_item(
             uuid,
             "UUID v4 - press Enter to copy",
@@ -5469,7 +5569,9 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
                 Err(_) => return Some(Vec::new()),
             }
         };
-        let pw = generate_password(len);
+        let Some(pw) = generate_password(len) else {
+            return Some(Vec::new());
+        };
         return Some(vec![copy_item(
             pw,
             &format!("Random {len}-char password - press Enter to copy"),
@@ -7265,6 +7367,123 @@ mod tests {
     }
 
     #[test]
+    fn pidfd_termination_requires_matching_unprotected_process() -> std::io::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        for pid in [0, 1, std::process::id(), u32::MAX] {
+            assert!(super::verify_and_kill_pid(pid, 0).is_err());
+        }
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn()?;
+        let pid = child.id();
+        let (start, uid) = super::read_proc_starttime_and_uid(pid).expect("live child");
+        assert_eq!(uid, unsafe { libc::getuid() });
+        assert!(super::verify_and_kill_pid(pid, start + 1).is_err());
+        assert!(child.try_wait()?.is_none());
+        super::verify_and_kill_pid(pid, start).expect("signal child through pidfd");
+        assert_eq!(child.wait()?.signal(), Some(libc::SIGTERM));
+        Ok(())
+    }
+
+    #[test]
+    fn password_sampling_rejects_the_incomplete_range() {
+        let charset = super::PASSWORD_CHARSET;
+        let accepted: Vec<_> = (0..=u8::MAX).filter_map(super::password_char).collect();
+        assert_eq!(accepted.len(), (256 / charset.len()) * charset.len());
+        assert!(super::password_char(accepted.len() as u8).is_none());
+        for &byte in charset {
+            let count = accepted.iter().filter(|&&c| c == char::from(byte)).count();
+            assert_eq!(count, 256 / charset.len());
+        }
+        for len in [8, 20, 64, 129] {
+            let password = super::generate_password(len).expect("secure password");
+            assert_eq!(password.len(), len);
+            assert!(password.bytes().all(|b| charset.contains(&b)));
+        }
+    }
+
+    #[test]
+    fn temporary_screenshots_reject_unsafe_directories() -> std::io::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("runtime");
+        let link = root.path().join("link");
+        let uid = unsafe { libc::geteuid() };
+        std::fs::create_dir(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        symlink(&dir, &link)?;
+        assert!(super::temporary_screenshot_file(&link, uid).is_err());
+        assert!(super::temporary_screenshot_file(&link.join(""), uid).is_err());
+        assert!(super::temporary_screenshot_file(&dir, uid.wrapping_add(1)).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        assert!(super::temporary_screenshot_file(&dir, uid).is_err());
+        assert!(super::temporary_screenshot_file(&dir.join("missing/subdir"), uid).is_err());
+        assert!(std::fs::read_dir(&dir)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_screenshots_use_one_unlinked_file_for_native_and_grim() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("runtime");
+        let file = super::temporary_screenshot_file(&dir, unsafe { libc::geteuid() })?;
+        assert_eq!(std::fs::metadata(&dir)?.mode() & 0o7777, 0o700);
+        assert_eq!(file.metadata()?.mode() & 0o7777, 0o600);
+        assert_eq!(file.metadata()?.nlink(), 0);
+        let mut dest = super::ScreenshotDestination::Temporary(file);
+        dest.write_encoded(b"native bytes")?;
+        assert_eq!(dest.read_bytes()?, b"native bytes");
+        let mut grim = std::process::Command::new("/bin/sh");
+        grim.args(["-c", r#"test "$1" = - && printf grim"#, "grim"]);
+        assert!(dest.run_grim(&mut grim)?.status.success());
+        assert_eq!(dest.read_bytes()?, b"grim");
+        assert!(std::fs::read_dir(&dir)?.next().is_none());
+        let read_only = std::fs::File::open(&dir)?;
+        let mut invalid = super::ScreenshotDestination::Temporary(read_only);
+        assert!(invalid.write_encoded(b"must fail").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn caldav_credentials_require_https_or_explicit_loopback() {
+        use kaze_config::config_types::{CalendarAccount, CalendarCredentialSource};
+
+        let mut account = CalendarAccount {
+            username: "user".into(),
+            credential_source: CalendarCredentialSource::File,
+            ..Default::default()
+        };
+        for url in [
+            "https://calendar.example/dav",
+            "http://localhost:8080/",
+            "http://127.0.0.1/dav",
+            "http://[::1]:8080/dav",
+        ] {
+            account.server_url = url.into();
+            assert!(super::caldav_endpoint_allowed(&account), "{url}");
+        }
+        for url in [
+            "http://localhost.example/",
+            "http://localhost:8080@remote.example/",
+            "http://127.0.0.1.example/",
+            "http://[::1]@remote.example/",
+            "http://remote.example/dav",
+        ] {
+            account.server_url = url.into();
+            assert!(!super::caldav_endpoint_allowed(&account), "{url}");
+        }
+        account.username.clear();
+        assert!(super::caldav_endpoint_allowed(&account));
+        account.password_file = "password".into();
+        assert!(!super::caldav_endpoint_allowed(&account));
+        account.password_file.clear();
+        account.credential_source = CalendarCredentialSource::SecretService;
+        assert!(!super::caldav_endpoint_allowed(&account));
+    }
+
+    #[test]
     fn screenshot_failure_reports_missing_grim_and_creates_output_dir() -> std::io::Result<()> {
         let directory = tempfile::tempdir()?;
         let output = directory.path().join("screenshots");
@@ -7614,6 +7833,63 @@ mod tests {
         assert_eq!(snaps[0].tag, "clean1");
         assert_eq!(snaps[0].date, "2026-01-01 00:00:00");
         assert_eq!(snaps[0].vm_size, "0 B");
+    }
+
+    #[test]
+    fn set_nonblocking_fd_rejects_invalid_fd() {
+        let err = super::set_nonblocking_fd(-1).expect_err("invalid descriptor");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn command_output_bounded_times_out_on_flooding_stdout() {
+        let timeout = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let err = super::command_output_bounded(
+            std::process::Command::new("/bin/cat").arg("/dev/zero"),
+            timeout,
+        )
+        .expect_err("flooding command should time out");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= timeout && elapsed < Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn command_output_bounded_cancels_on_flooding_stderr() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Release);
+            });
+            super::command_output_bounded_cancellable(
+                std::process::Command::new("/bin/sh").args(["-c", "exec /bin/cat /dev/zero >&2"]),
+                Duration::from_secs(2),
+                Some(&cancel),
+            )
+        });
+        let err = result.expect_err("flooding command should be cancelled");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn command_output_bounded_times_out_after_pipes_close() {
+        let started = std::time::Instant::now();
+        let err = super::command_output_bounded(
+            std::process::Command::new("/bin/sh").args(["-c", "exec /bin/sleep 5 1>&- 2>&-"]),
+            Duration::from_millis(100),
+        )
+        .expect_err("command should time out after closing both pipes");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

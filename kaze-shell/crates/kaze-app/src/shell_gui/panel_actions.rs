@@ -1342,16 +1342,17 @@ impl ShellGuiState {
                     .strip_prefix("sys-kill:")
                     .and_then(|s| s.parse::<u32>().ok())
                 {
-                    if let Ok(pid_t) = libc::pid_t::try_from(pid) {
-                        if pid_t > 1
-                            && pid != std::process::id()
-                            && self.top_processes.iter().any(|(p, _, _, _)| *p == pid)
-                        {
-                            let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
-                            self.top_processes.retain(|(p, _, _, _)| *p != pid);
-                            self.top_processes_all.retain(|(p, _, _, _)| *p != pid);
-                            self.dirty = true;
-                        }
+                    if !self.top_processes.iter().any(|(p, _, _, _)| *p == pid) {
+                        return None;
+                    }
+                    let expected_starttime = self.top_process_starttimes.get(&pid).copied()?;
+                    if crate::live_features::verify_and_kill_pid(pid, expected_starttime).is_ok()
+                        || matches!(Path::new(&format!("/proc/{pid}")).try_exists(), Ok(false))
+                    {
+                        self.top_processes.retain(|(p, _, _, _)| *p != pid);
+                        self.top_processes_all.retain(|(p, _, _, _)| *p != pid);
+                        self.top_process_starttimes.remove(&pid);
+                        self.dirty = true;
                     }
                     return None;
                 }
@@ -4583,6 +4584,34 @@ mod cycle5c_tests {
         let recorded = fs::read_to_string(&argv_out).expect("read argv");
         assert!(recorded.contains("$(touch"));
         assert!(!recorded.contains("%U"));
+    }
+
+    #[test]
+    fn sys_kill_requires_visible_sample_and_matching_starttime() -> std::io::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut state = ShellGuiState::new();
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn()?;
+        let pid = child.id();
+        let action = format!("sys-kill:{pid}");
+        state.sample_top_processes();
+        let starttime = state.top_process_starttimes[&pid];
+        state.top_processes.clear();
+        state.parity_control_action(&action);
+        state.top_processes = vec![(pid, "sleep".to_owned(), 0.0, 1)];
+        state.top_process_starttimes.remove(&pid);
+        state.parity_control_action(&action);
+        state.top_process_starttimes.insert(pid, starttime + 1);
+        state.parity_control_action(&action);
+        assert!(child.try_wait()?.is_none());
+        assert_eq!(state.top_processes.len(), 1);
+        state.top_process_starttimes.insert(pid, starttime);
+        state.parity_control_action(&action);
+        assert_eq!(child.wait()?.signal(), Some(libc::SIGTERM));
+        assert!(state.top_processes.is_empty());
+        assert!(state.top_processes_all.iter().all(|row| row.0 != pid));
+        assert!(!state.top_process_starttimes.contains_key(&pid));
+        Ok(())
     }
 
     #[test]

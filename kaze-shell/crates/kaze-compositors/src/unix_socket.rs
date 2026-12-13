@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::mem::{offset_of, size_of, zeroed};
+use std::mem::{offset_of, zeroed};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::{ffi::OsStrExt, net::UnixStream};
@@ -52,27 +52,6 @@ pub fn connect(path: &Path) -> io::Result<UnixStream> {
         }
     }
     Ok(fd.into())
-}
-
-pub fn socket_error(fd: BorrowedFd<'_>) -> io::Result<()> {
-    let mut value: libc::c_int = 0;
-    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&mut value as *mut libc::c_int).cast(),
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else if value != 0 {
-        Err(io::Error::from_raw_os_error(value))
-    } else {
-        Ok(())
-    }
 }
 
 pub(crate) fn too_large() -> io::Error {
@@ -146,7 +125,9 @@ impl Socket {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         if ready & libc::POLLERR != 0 {
-            socket_error(self.as_fd())?;
+            if let Some(err) = self.stream.take_error()? {
+                return Err(err);
+            }
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
         if ready & WRITABLE != 0 {

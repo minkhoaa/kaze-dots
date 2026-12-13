@@ -176,11 +176,24 @@ pub fn load_events(
     remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<Vec<CalendarEvent>> {
+    load_events_with_control(
+        collection,
+        window,
+        remaining,
+        &mut ParseControl {
+            cancelled: cancel,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn load_events_with_control(
+    collection: &VdirCollection,
+    window: TimeWindow,
+    remaining: &mut usize,
+    control: &mut ParseControl<'_>,
+) -> io::Result<Vec<CalendarEvent>> {
     let mut result = Vec::new();
-    let mut control = ParseControl {
-        cancelled: cancel,
-        ..Default::default()
-    };
     for path in ics_files(&collection.path)? {
         if *remaining == 0 {
             break;
@@ -189,7 +202,7 @@ pub fn load_events(
         let Ok(text) = read(&path, 16 * 1024 * 1024) else {
             continue;
         };
-        let mut events = match parse_ical_events(&text, window, &mut control) {
+        let mut events = match parse_ical_events(&text, window, control) {
             Ok(events) => events,
             Err(ParseError::InvalidCalendar) => continue,
             Err(error) => return Err(io::Error::other(error)),
@@ -197,6 +210,19 @@ pub fn load_events(
         events.truncate(*remaining);
         *remaining -= events.len();
         for event in &mut events {
+            let extra = collection
+                .source
+                .name
+                .len()
+                .saturating_add(collection.source.id.len())
+                .saturating_add(if event.color_hex.is_empty() {
+                    collection.color.len()
+                } else {
+                    0
+                });
+            control
+                .consume_output_bytes(extra)
+                .map_err(io::Error::other)?;
             event.calendar_name.clone_from(&collection.source.name);
             event.source_id.clone_from(&collection.source.id);
             if event.color_hex.is_empty() {

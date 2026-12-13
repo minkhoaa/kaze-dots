@@ -1,9 +1,7 @@
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -328,19 +326,18 @@ pub fn read_vram(device: &Device) -> Option<VramReading> {
     if device.driver != Driver::Xe || device.render_node.as_os_str().is_empty() {
         return None;
     }
-    let c_path = CString::new(device.render_node.as_os_str().as_bytes()).ok()?;
-    let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if raw_fd < 0 {
-        return None;
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&device.render_node)
+        .ok()?;
     let request = drm_iowr_xe_device_query();
 
     let mut query = DrmXeDeviceQuery {
         query: DRM_XE_QUERY_MEM_REGIONS,
         ..DrmXeDeviceQuery::default()
     };
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request, &mut query) };
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), request, &mut query) };
     let query_len = query.size as usize;
     if rc != 0 || query_len < size_of::<DrmXeQueryMemRegions>() || query_len > MAX_XE_QUERY_BYTES {
         return None;
@@ -349,7 +346,7 @@ pub fn read_vram(device: &Device) -> Option<VramReading> {
     let words = query_len.div_ceil(size_of::<u64>());
     let mut buffer = vec![0u64; words];
     query.data = buffer.as_mut_ptr() as usize as u64;
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request, &mut query) };
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), request, &mut query) };
     if rc != 0 {
         return None;
     }

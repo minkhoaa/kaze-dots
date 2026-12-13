@@ -4,9 +4,9 @@ use std::ffi::c_void;
 use crate::core::Texture;
 
 use super::loader::{
-    GLint, GLsizei, GLuint, GlesApi, GL_ALPHA, GL_CLAMP_TO_EDGE, GL_LINEAR, GL_NEAREST, GL_RGBA,
-    GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S,
-    GL_TEXTURE_WRAP_T, GL_UNPACK_ALIGNMENT, GL_UNSIGNED_BYTE,
+    GLint, GLsizei, GLuint, GlesApi, GL_ALPHA, GL_CLAMP_TO_EDGE, GL_LINEAR, GL_NEAREST,
+    GL_NO_ERROR, GL_RGBA, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
+    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_UNPACK_ALIGNMENT, GL_UNSIGNED_BYTE,
 };
 
 pub const ALPHA_ATLAS_SIZE: u32 = 1024;
@@ -236,6 +236,7 @@ pub struct GpuResourceCache {
 impl GpuResourceCache {
     pub fn new(gl: &GlesApi) -> Self {
         let mut tex: GLuint = 0;
+        gl.clear_errors();
         unsafe {
             (gl.gen_textures)(1, &mut tex);
             if tex != 0 {
@@ -257,7 +258,12 @@ impl GpuResourceCache {
                     GL_UNSIGNED_BYTE,
                     zeros.as_ptr().cast::<c_void>(),
                 );
-                (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                if (gl.get_error)() != GL_NO_ERROR {
+                    (gl.delete_textures)(1, &tex);
+                    tex = 0;
+                } else {
+                    (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                }
             }
         }
         Self {
@@ -323,6 +329,7 @@ impl GpuResourceCache {
                 self.alpha_entries.clear();
                 self.alpha_resets = self.alpha_resets.saturating_add(1);
                 let zeros = vec![0u8; (ALPHA_ATLAS_SIZE as usize) * (ALPHA_ATLAS_SIZE as usize)];
+                gl.clear_errors();
                 unsafe {
                     (gl.bind_texture)(GL_TEXTURE_2D, self.alpha_tex);
                     (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
@@ -337,10 +344,15 @@ impl GpuResourceCache {
                         GL_UNSIGNED_BYTE,
                         zeros.as_ptr().cast::<c_void>(),
                     );
+                    if (gl.get_error)() != GL_NO_ERROR {
+                        self.discard_alpha_texture(gl);
+                        return None;
+                    }
                 }
                 self.packer.allocate(w, h)?
             }
         };
+        gl.clear_errors();
         unsafe {
             (gl.bind_texture)(GL_TEXTURE_2D, self.alpha_tex);
             (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
@@ -355,6 +367,10 @@ impl GpuResourceCache {
                 GL_UNSIGNED_BYTE,
                 pixels.as_ptr().cast::<c_void>(),
             );
+            if (gl.get_error)() != GL_NO_ERROR {
+                self.discard_alpha_texture(gl);
+                return None;
+            }
         }
         let entry = AlphaEntry {
             region,
@@ -421,6 +437,7 @@ impl GpuResourceCache {
         }
         let mut tex: GLuint = 0;
         let filter = if linear { GL_LINEAR } else { GL_NEAREST };
+        gl.clear_errors();
         unsafe {
             (gl.gen_textures)(1, &mut tex);
             if tex == 0 {
@@ -443,6 +460,10 @@ impl GpuResourceCache {
                 GL_UNSIGNED_BYTE,
                 pixels.as_ptr().cast::<c_void>(),
             );
+            if (gl.get_error)() != GL_NO_ERROR {
+                (gl.delete_textures)(1, &tex);
+                return None;
+            }
             (gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
         if let Some(prev) = self.rgba_entries.insert(
@@ -527,13 +548,18 @@ impl GpuResourceCache {
         freed
     }
 
-    pub fn destroy(&mut self, gl: &GlesApi) {
+    fn discard_alpha_texture(&mut self, gl: &GlesApi) {
         if self.alpha_tex != 0 {
             unsafe {
                 (gl.delete_textures)(1, &self.alpha_tex);
             }
             self.alpha_tex = 0;
         }
+        self.alpha_entries.clear();
+    }
+
+    pub fn destroy(&mut self, gl: &GlesApi) {
+        self.discard_alpha_texture(gl);
         for (_, entry) in self.rgba_entries.drain() {
             if entry.tex != 0 {
                 unsafe {
@@ -541,13 +567,13 @@ impl GpuResourceCache {
                 }
             }
         }
-        self.alpha_entries.clear();
         self.rgba_bytes = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::loader::mock;
     use super::*;
 
     #[test]
@@ -633,6 +659,60 @@ mod tests {
             .is_none());
         assert_eq!(super::super::loader::mock::tex0_uploads(), 0);
         cache.destroy(&gl);
+    }
+
+    #[test]
+    fn failed_texture_allocations_delete_without_caching() {
+        let _guard = mock::TEST_GL_LOCK.lock().expect("mock GL lock");
+        mock::reset(false);
+        let gl = mock::api();
+        mock::fail_next_texture_upload();
+        let mut cache = GpuResourceCache::new(&gl);
+        assert_eq!(cache.alpha_texture(), 0);
+        assert_eq!(cache.stats().alpha_bytes, 0);
+        assert_eq!(mock::deleted_textures(), 1);
+
+        mock::fail_next_texture_upload();
+        assert!(cache
+            .get_or_upload_rgba(&gl, 77, 1, 1, 0, 0, &[255; 4], false)
+            .is_none());
+        assert!(cache.get_rgba_entry(77).is_none());
+        assert_eq!(cache.stats().rgba_bytes, 0);
+        cache.destroy(&gl);
+        assert_eq!(mock::deleted_textures(), 2);
+    }
+
+    #[test]
+    fn failed_alpha_sub_upload_discards_atlas_and_entries() {
+        let _guard = mock::TEST_GL_LOCK.lock().expect("mock GL lock");
+        let gl = mock::api();
+        let key = |name: &str| {
+            AlphaEntryKey::Icon(IconAtlasKey {
+                name: name.to_owned(),
+                size_q: 64,
+                scale_q: 64,
+                rect_w_q: 64,
+                rect_h_q: 64,
+            })
+        };
+        for reset_atlas in [false, true] {
+            mock::reset(false);
+            let mut cache = GpuResourceCache::new(&gl);
+            assert!(cache
+                .insert_alpha(&gl, key("first"), 1, 1, 0, 0, &[255])
+                .is_some());
+            if reset_atlas {
+                cache.packer.cursor_y = ALPHA_ATLAS_SIZE;
+            }
+            mock::fail_next_texture_upload();
+            assert!(cache
+                .insert_alpha(&gl, key("second"), 1, 1, 0, 0, &[255])
+                .is_none());
+            assert_eq!(cache.alpha_texture(), 0);
+            assert_eq!(cache.stats().alpha_entries, 0);
+            cache.destroy(&gl);
+            assert_eq!(mock::deleted_textures(), 1);
+        }
     }
 
     #[test]

@@ -4,7 +4,11 @@ mod __interfaces {
     use wayland_client::backend as wayland_backend;
     use wayland_client::protocol::__interfaces::*;
     struct SyncWrapper<T>(T);
-    unsafe impl<T> Sync for SyncWrapper<T> {}
+    unsafe impl<const N: usize> Sync
+        for SyncWrapper<[*const wayland_backend::protocol::wl_interface; N]>
+    {
+    }
+    unsafe impl<const N: usize> Sync for SyncWrapper<[wayland_backend::protocol::wl_message; N]> {}
     static types_null: SyncWrapper<[*const wayland_backend::protocol::wl_interface; 2]> =
         SyncWrapper([null::<wayland_backend::protocol::wl_interface>(); 2]);
     pub static ORG_KDE_PLASMA_VIRTUAL_DESKTOP_MANAGEMENT_INTERFACE:
@@ -90,7 +94,7 @@ mod __interfaces {
                 arg_interfaces: &[],
             },
         ],
-        c_ptr: Some(unsafe { &org_kde_plasma_virtual_desktop_management_interface }),
+        c_ptr: Some(&org_kde_plasma_virtual_desktop_management_interface),
     };
     static org_kde_plasma_virtual_desktop_management_requests_get_virtual_desktop_types:
         SyncWrapper<[*const wayland_backend::protocol::wl_interface; 2]> = SyncWrapper([
@@ -250,7 +254,7 @@ mod __interfaces {
                     arg_interfaces: &[],
                 },
             ],
-            c_ptr: Some(unsafe { &org_kde_plasma_virtual_desktop_interface }),
+            c_ptr: Some(&org_kde_plasma_virtual_desktop_interface),
         };
     static org_kde_plasma_virtual_desktop_requests: SyncWrapper<
         [wayland_backend::protocol::wl_message; 2],

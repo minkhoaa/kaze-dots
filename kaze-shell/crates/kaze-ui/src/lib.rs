@@ -31,14 +31,7 @@ pub use virtual_grid_layout::{GridSection, VirtualGridLayout};
 pub use widget::WidgetKind;
 
 pub(crate) fn zeroize_string(text: &mut String) {
-    let vec = unsafe { text.as_mut_vec() };
-    vec.clear();
-    for slot in vec.spare_capacity_mut() {
-        unsafe {
-            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize::Zeroize::zeroize(text);
 }
 
 #[cfg(test)]

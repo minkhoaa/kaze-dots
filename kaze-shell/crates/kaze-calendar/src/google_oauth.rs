@@ -3,6 +3,12 @@ use crate::{event_link::resolve_event_link, google_client::bearer, sync_failure:
 use kaze_net::http_client::{HttpClient, HttpRequest, HttpResponse};
 use kaze_security::SecureBuffer;
 use serde::Deserialize;
+use zeroize::Zeroizing;
+
+#[derive(serde::Serialize)]
+struct RefreshPayload<'a> {
+    refresh_token: &'a str,
+}
 
 #[derive(Deserialize)]
 pub struct OAuthStart {
@@ -51,15 +57,15 @@ fn decode_tokens(response: &HttpResponse, need_refresh: bool) -> Result<OAuthTok
     })
 }
 
-fn post(base: &str, path: &str, body: Vec<u8>) -> HttpRequest {
+fn post(base: &str, path: &str, body: Vec<u8>) -> Zeroizing<HttpRequest> {
     let base = base.trim_end_matches('/');
-    HttpRequest {
+    Zeroizing::new(HttpRequest {
         method: "POST".into(),
         url: format!("{base}/{path}"),
         headers: vec!["Content-Type: application/json".into()],
         body,
         ..Default::default()
-    }
+    })
 }
 
 pub fn start_with_endpoints(
@@ -153,17 +159,29 @@ pub fn poll(
 pub fn refresh_request_with_endpoints(
     endpoints: &GoogleEndpoints,
     token: &SecureBuffer,
-) -> Result<HttpRequest, SyncFailure> {
+) -> Result<Zeroizing<HttpRequest>, SyncFailure> {
     let token = std::str::from_utf8(token.bytes())
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or(SyncFailure::Credentials)?;
-    let body = serde_json::to_vec(&serde_json::json!({"refresh_token":token}))
-        .map_err(|_| SyncFailure::Credentials)?;
-    Ok(post(&endpoints.oauth_broker, "refresh", body))
+    let mut body = Zeroizing::new(Vec::with_capacity(
+        token.len().saturating_mul(6).saturating_add(32),
+    ));
+    serde_json::to_writer(
+        &mut *body,
+        &RefreshPayload {
+            refresh_token: token,
+        },
+    )
+    .map_err(|_| SyncFailure::Credentials)?;
+    Ok(post(
+        &endpoints.oauth_broker,
+        "refresh",
+        std::mem::take(&mut *body),
+    ))
 }
 
-pub fn refresh_request(token: &SecureBuffer) -> Result<HttpRequest, SyncFailure> {
+pub fn refresh_request(token: &SecureBuffer) -> Result<Zeroizing<HttpRequest>, SyncFailure> {
     refresh_request_with_endpoints(&GoogleEndpoints::default(), token)
 }
 
@@ -192,4 +210,20 @@ pub fn refresh(
     cb: impl FnOnce(Result<OAuthTokens, SyncFailure>) + Send + 'static,
 ) {
     refresh_with_endpoints(http, &GoogleEndpoints::default(), token, cb);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_payload_escapes_token_without_changing_json_format() -> Result<(), SyncFailure> {
+        let token = SecureBuffer::from_bytes(b"quote\"slash\\line\n\t\x01");
+        let request = refresh_request_with_endpoints(&GoogleEndpoints::default(), &token)?;
+        assert_eq!(
+            request.body.as_slice(),
+            br#"{"refresh_token":"quote\"slash\\line\n\t\u0001"}"#
+        );
+        Ok(())
+    }
 }

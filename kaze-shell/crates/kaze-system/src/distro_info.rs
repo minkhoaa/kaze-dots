@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -115,26 +114,9 @@ pub fn kernel_label() -> String {
 }
 
 fn statx_birth_seconds(path: &Path) -> Option<u64> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut sx = std::mem::MaybeUninit::<libc::statx>::zeroed();
-    let rc = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_BTIME,
-            sx.as_mut_ptr(),
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let sx = unsafe { sx.assume_init() };
-    if (sx.stx_mask & libc::STATX_BTIME) != 0 && sx.stx_btime.tv_sec > 0 {
-        Some(sx.stx_btime.tv_sec as u64)
-    } else {
-        None
-    }
+    let created = fs::symlink_metadata(path).ok()?.created().ok()?;
+    let secs = created.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (secs > 0).then_some(secs)
 }
 
 pub fn format_os_age_seconds(seconds: u64) -> String {

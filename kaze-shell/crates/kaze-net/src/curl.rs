@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use libc::{c_char, c_int, c_long, c_short, c_void, pollfd};
+use zeroize::{Zeroize, Zeroizing};
 
 const OK: c_int = 0;
 const CURL_GLOBAL_DEFAULT: c_long = 3;
@@ -19,35 +20,44 @@ const SELECT_OUT: c_int = 2;
 const SELECT_ERR: c_int = 4;
 const PROTOCOL_HTTP_HTTPS: c_long = 3;
 
-pub(crate) const TIMEOUT: c_int = 13;
-pub(crate) const FAIL_ON_ERROR: c_int = 45;
-pub(crate) const POST: c_int = 47;
-pub(crate) const FOLLOW_LOCATION: c_int = 52;
-pub(crate) const SSL_VERIFY_PEER: c_int = 64;
-pub(crate) const FRESH_CONNECT: c_int = 74;
-pub(crate) const FORBID_REUSE: c_int = 75;
-pub(crate) const CONNECT_TIMEOUT: c_int = 78;
-pub(crate) const SSL_VERIFY_HOST: c_int = 81;
-const NO_SIGNAL: c_int = 99;
-pub(crate) const UNRESTRICTED_AUTH: c_int = 105;
-pub(crate) const HTTP_AUTH: c_int = 107;
-const PROTOCOLS: c_int = 181;
-const REDIR_PROTOCOLS: c_int = 182;
-const QUICK_EXIT: c_int = 322;
-pub(crate) const NO_BODY: c_int = 44;
+#[repr(i32)]
+pub(crate) enum LongOption {
+    Timeout = 13,
+    NoBody = 44,
+    FailOnError = 45,
+    Post = 47,
+    FollowLocation = 52,
+    SslVerifyPeer = 64,
+    FreshConnect = 74,
+    ForbidReuse = 75,
+    ConnectTimeout = 78,
+    SslVerifyHost = 81,
+    NoSignal = 99,
+    UnrestrictedAuth = 105,
+    HttpAuth = 107,
+    Protocols = 181,
+    RedirProtocols = 182,
+    DisallowUsernameInUrl = 278,
+    QuickExit = 322,
+}
+
+#[repr(i32)]
+pub(crate) enum StringOption {
+    Url = 10002,
+    Proxy = 10004,
+    UserAgent = 10018,
+    SslCert = 10025,
+    CustomRequest = 10036,
+    CaInfo = 10065,
+    SslKey = 10087,
+    Username = 10173,
+    Password = 10174,
+}
 
 const WRITE_DATA: c_int = 10001;
-pub(crate) const URL: c_int = 10002;
 const POST_FIELDS: c_int = 10015;
-const USER_AGENT: c_int = 10018;
 const HTTP_HEADER: c_int = 10023;
-pub(crate) const SSL_CERT: c_int = 10025;
 const HEADER_DATA: c_int = 10029;
-pub(crate) const CUSTOM_REQUEST: c_int = 10036;
-pub(crate) const CA_INFO: c_int = 10065;
-pub(crate) const SSL_KEY: c_int = 10087;
-pub(crate) const USERNAME: c_int = 10173;
-pub(crate) const PASSWORD: c_int = 10174;
 const WRITE_FUNCTION: c_int = 20011;
 const HEADER_FUNCTION: c_int = 20079;
 const MAX_FILE_SIZE_LARGE: c_int = 30117;
@@ -71,8 +81,9 @@ struct RawMulti {
 }
 
 #[repr(C)]
-struct RawList {
-    opaque: [u8; 0],
+struct CurlSlist {
+    data: *mut c_char,
+    next: *mut CurlSlist,
 }
 
 #[repr(C)]
@@ -103,8 +114,8 @@ extern "C" {
     fn curl_easy_setopt(easy: *mut RawEasy, option: c_int, ...) -> Code;
     fn curl_easy_getinfo(easy: *mut RawEasy, info: c_int, ...) -> Code;
     fn curl_easy_strerror(code: Code) -> *const c_char;
-    fn curl_slist_append(list: *mut RawList, value: *const c_char) -> *mut RawList;
-    fn curl_slist_free_all(list: *mut RawList);
+    fn curl_slist_append(list: *mut CurlSlist, value: *const c_char) -> *mut CurlSlist;
+    fn curl_slist_free_all(list: *mut CurlSlist);
     fn curl_multi_init() -> *mut RawMulti;
     fn curl_multi_cleanup(multi: *mut RawMulti) -> Code;
     fn curl_multi_setopt(multi: *mut RawMulti, option: c_int, ...) -> Code;
@@ -168,18 +179,71 @@ impl<T> Drop for Stable<T> {
     }
 }
 
+fn nul_terminated(value: &[u8]) -> Result<Zeroizing<Vec<u8>>, Code> {
+    if value.contains(&0) {
+        return Err(BAD_FUNCTION_ARGUMENT);
+    }
+    let mut buffer = Zeroizing::new(Vec::with_capacity(value.len() + 1));
+    buffer.extend_from_slice(value);
+    buffer.push(0);
+    Ok(buffer)
+}
+
+struct Slist(*mut CurlSlist);
+
+impl Slist {
+    fn from_headers(headers: &[String]) -> Result<Self, Code> {
+        let mut list = Self(ptr::null_mut());
+        for header in headers {
+            let header = nul_terminated(header.as_bytes())?;
+            let head = unsafe { curl_slist_append(list.0, header.as_ptr().cast()) };
+            if head.is_null() {
+                return Err(27);
+            }
+            list.0 = head;
+        }
+        Ok(list)
+    }
+}
+
+unsafe fn scrub_slist_contents(mut node: *mut CurlSlist) {
+    while !node.is_null() {
+        unsafe {
+            let data = (*node).data;
+            if !data.is_null() {
+                let len = libc::strlen(data);
+                std::slice::from_raw_parts_mut(data.cast::<u8>(), len).zeroize();
+            }
+            node = (*node).next;
+        }
+    }
+}
+
+unsafe fn scrub_and_free_slist(head: *mut CurlSlist) {
+    unsafe {
+        scrub_slist_contents(head);
+        curl_slist_free_all(head);
+    }
+}
+
+impl Drop for Slist {
+    fn drop(&mut self) {
+        unsafe { scrub_and_free_slist(self.0) };
+    }
+}
+
 pub(crate) struct Easy {
     handle: Handle,
-    headers: *mut RawList,
-    upload: Vec<u8>,
+    headers: Slist,
+    upload: Zeroizing<Vec<u8>>,
 }
 
 impl Easy {
     pub(crate) fn new() -> Option<Self> {
         Some(Self {
             handle: NonNull::new(unsafe { curl_easy_init() })?,
-            headers: ptr::null_mut(),
-            upload: Vec::new(),
+            headers: Slist(ptr::null_mut()),
+            upload: Zeroizing::default(),
         })
     }
 
@@ -188,58 +252,51 @@ impl Easy {
     }
 
     pub(crate) fn set_common(&mut self) -> Result<(), Code> {
-        let user_agent = concat!("kaze-shell/", env!("CARGO_PKG_VERSION"), "\0");
-        self.set_cstr(
-            USER_AGENT,
-            CStr::from_bytes_with_nul(user_agent.as_bytes()).map_err(|_| BAD_FUNCTION_ARGUMENT)?,
-        )?;
-        self.set_long(NO_SIGNAL, 1)?;
-        self.set_long(PROTOCOLS, PROTOCOL_HTTP_HTTPS)?;
-        self.set_long(REDIR_PROTOCOLS, PROTOCOL_HTTP_HTTPS)?;
-        match self.set_long(QUICK_EXIT, 1) {
+        let user_agent = concat!("kaze-shell/", env!("CARGO_PKG_VERSION"));
+        self.set_string(StringOption::UserAgent, user_agent.as_bytes())?;
+        self.set_long(LongOption::NoSignal, 1)?;
+        self.set_long(LongOption::Protocols, PROTOCOL_HTTP_HTTPS)?;
+        self.set_long(LongOption::RedirProtocols, PROTOCOL_HTTP_HTTPS)?;
+        match self.set_long(LongOption::QuickExit, 1) {
             Err(UNKNOWN_OPTION) => Ok(()),
             result => result,
         }
     }
 
-    pub(crate) fn set_long(&mut self, option: c_int, value: c_long) -> Result<(), Code> {
-        checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), option, value) })
+    pub(crate) fn set_long(&mut self, option: LongOption, value: c_long) -> Result<(), Code> {
+        checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), option as c_int, value) })
     }
 
-    pub(crate) fn set_string(&mut self, option: c_int, value: &[u8]) -> Result<(), Code> {
-        let value = CString::new(value).map_err(|_| BAD_FUNCTION_ARGUMENT)?;
-        self.set_cstr(option, &value)
+    pub(crate) fn set_string(&mut self, option: StringOption, value: &[u8]) -> Result<(), Code> {
+        let value = nul_terminated(value)?;
+        checked(unsafe {
+            curl_easy_setopt(
+                self.handle.as_ptr(),
+                option as c_int,
+                value.as_ptr().cast::<c_char>(),
+            )
+        })
     }
 
-    fn set_cstr(&mut self, option: c_int, value: &CStr) -> Result<(), Code> {
-        checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), option, value.as_ptr()) })
-    }
-
-    pub(crate) fn set_headers(&mut self, headers: Vec<String>) -> Result<(), Code> {
-        for header in headers {
-            let header = CString::new(header).map_err(|_| BAD_FUNCTION_ARGUMENT)?;
-            let list = unsafe { curl_slist_append(self.headers, header.as_ptr()) };
-            if list.is_null() {
-                return Err(27);
-            }
-            self.headers = list;
-        }
-        if !self.headers.is_null() {
-            checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), HTTP_HEADER, self.headers) })?;
-        }
+    pub(crate) fn set_headers(&mut self, headers: &[String]) -> Result<(), Code> {
+        let list = Slist::from_headers(headers)?;
+        checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), HTTP_HEADER, list.0) })?;
+        self.headers = list;
         Ok(())
     }
 
     pub(crate) fn set_upload(&mut self, body: Vec<u8>) -> Result<(), Code> {
+        let body = Zeroizing::new(body);
         let length = i64::try_from(body.len()).map_err(|_| BAD_FUNCTION_ARGUMENT)?;
         checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), POST_FIELD_SIZE_LARGE, length) })?;
-        self.upload = body;
-        let body = if self.upload.is_empty() {
+        let data = if body.is_empty() {
             c"".as_ptr()
         } else {
-            self.upload.as_ptr().cast()
+            body.as_ptr().cast()
         };
-        checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), POST_FIELDS, body) })
+        checked(unsafe { curl_easy_setopt(self.handle.as_ptr(), POST_FIELDS, data) })?;
+        self.upload = body;
+        Ok(())
     }
 
     pub(crate) fn set_max_size(&mut self, bytes: i64) -> Result<(), Code> {
@@ -297,10 +354,7 @@ impl Easy {
 
 impl Drop for Easy {
     fn drop(&mut self) {
-        unsafe {
-            curl_easy_cleanup(self.handle.as_ptr());
-            curl_slist_free_all(self.headers);
-        }
+        unsafe { curl_easy_cleanup(self.handle.as_ptr()) };
     }
 }
 
@@ -379,12 +433,12 @@ impl Multi {
         Some(multi)
     }
 
-    pub(crate) fn add(&mut self, easy: Handle) -> Result<(), Code> {
-        checked(unsafe { curl_multi_add_handle(self.handle.as_ptr(), easy.as_ptr()) })
+    pub(crate) fn add(&mut self, easy: &Easy) -> Result<(), Code> {
+        checked(unsafe { curl_multi_add_handle(self.handle.as_ptr(), easy.handle.as_ptr()) })
     }
 
-    pub(crate) fn remove(&mut self, easy: Handle) {
-        unsafe { curl_multi_remove_handle(self.handle.as_ptr(), easy.as_ptr()) };
+    pub(crate) fn remove(&mut self, easy: &Easy) -> Result<(), Code> {
+        checked(unsafe { curl_multi_remove_handle(self.handle.as_ptr(), easy.handle.as_ptr()) })
     }
 
     pub(crate) fn append_poll_fds(&self, fds: &mut Vec<pollfd>) {
@@ -469,5 +523,74 @@ impl Multi {
 impl Drop for Multi {
     fn drop(&mut self) {
         unsafe { curl_multi_cleanup(self.handle.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubs_every_native_header_before_freeing() -> Result<(), Code> {
+        let _multi = Multi::new().ok_or(BAD_FUNCTION_ARGUMENT)?;
+        let headers = [
+            "Authorization: Bearer token".into(),
+            "Authorization: Basic secret".into(),
+        ];
+        let list = Slist::from_headers(&headers)?;
+        unsafe { scrub_slist_contents(list.0) };
+        let mut node = list.0;
+        for header in headers {
+            assert!(!node.is_null());
+            unsafe {
+                let data = (*node).data;
+                assert!(!data.is_null());
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), header.len());
+                assert!(bytes.iter().all(|&byte| byte == 0));
+                node = (*node).next;
+            }
+        }
+        assert!(node.is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_options_and_headers_reject_interior_nuls() -> Result<(), Code> {
+        let mut easy = Easy::new().ok_or(BAD_FUNCTION_ARGUMENT)?;
+        easy.set_long(LongOption::Timeout, 10)?;
+        easy.set_string(StringOption::Username, b"alice")?;
+        assert_eq!(
+            easy.set_string(StringOption::Password, b"secret\0suffix"),
+            Err(BAD_FUNCTION_ARGUMENT)
+        );
+        assert_eq!(
+            easy.set_headers(&["Authorization: Bearer token\0suffix".into()]),
+            Err(BAD_FUNCTION_ARGUMENT)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upload_keeps_the_original_allocation_in_a_zeroizing_guard() -> Result<(), Code> {
+        let mut easy = Easy::new().ok_or(BAD_FUNCTION_ARGUMENT)?;
+        let body = b"refresh_token=secret".to_vec();
+        let original = body.as_ptr();
+        easy.set_upload(body)?;
+        let mut upload: Zeroizing<Vec<u8>> = std::mem::take(&mut easy.upload);
+        drop(easy);
+        assert_eq!(upload.as_ptr(), original);
+        upload.zeroize();
+        assert!(upload.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_from_the_wrong_multi_reports_the_error() -> Result<(), Code> {
+        let easy = Easy::new().ok_or(BAD_FUNCTION_ARGUMENT)?;
+        let mut owner = Multi::new().ok_or(BAD_FUNCTION_ARGUMENT)?;
+        let mut other = Multi::new().ok_or(BAD_FUNCTION_ARGUMENT)?;
+        owner.add(&easy)?;
+        assert_eq!(other.remove(&easy), Err(2));
+        owner.remove(&easy)
     }
 }

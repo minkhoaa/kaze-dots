@@ -11,7 +11,6 @@ workspace = true
 bitflags.workspace = true
 image.workspace = true
 libc.workspace = true
-memmap2.workspace = true
 kaze-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +21,7 @@ wayland-protocols-misc.workspace = true
 wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
 xkeysym.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2,13 +2,13 @@ use super::keysym_data::LATIN_LOWER;
 
 pub trait Keymap {
     fn num_layouts_for_key(&self, keycode: u32) -> u32;
-    fn keysyms_by_level(&self, keycode: u32, layout: u32, level: u32) -> &[u32];
+    fn first_keysym_by_level(&self, keycode: u32, layout: u32, level: u32) -> Option<u32>;
 }
 
 pub fn latin_shortcut_keysym(keymap: Option<&dyn Keymap>, keycode: u32) -> Option<u32> {
     let keymap = keymap?;
     (0..keymap.num_layouts_for_key(keycode)).find_map(|layout| {
-        let &sym = keymap.keysyms_by_level(keycode, layout, 0).first()?;
+        let sym = keymap.first_keysym_by_level(keycode, layout, 0)?;
         let lower = LATIN_LOWER
             .binary_search_by_key(&sym, |(value, _)| *value)
             .map_or(sym, |index| LATIN_LOWER[index].1);
@@ -30,13 +30,13 @@ mod tests {
             4
         }
 
-        fn keysyms_by_level(&self, _: u32, layout: u32, level: u32) -> &[u32] {
+        fn first_keysym_by_level(&self, _: u32, layout: u32, level: u32) -> Option<u32> {
             assert_eq!(level, 0);
             match layout {
-                0 => &[],
-                1 => &[key::Cyrillic_ef, key::z],
-                2 => &[key::A],
-                _ => &[key::B],
+                0 => None,
+                1 => Some(key::Cyrillic_ef),
+                2 => Some(key::A),
+                _ => Some(key::B),
             }
         }
     }

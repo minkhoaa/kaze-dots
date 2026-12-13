@@ -81,7 +81,7 @@ impl HistoryStore {
         let is_legacy = data.status == EncryptedReadStatus::NotFound;
         let content = if is_legacy {
             match read_legacy(&legacy_path) {
-                Ok(bytes) => bytes,
+                Ok(bytes) => bytes.into(),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return Ok(HistorySnapshot::default())
                 }
@@ -117,7 +117,7 @@ impl HistoryStore {
                         if !valid_legacy_asset(&name) {
                             return None;
                         }
-                        read_legacy(&self.assets().join(&name)).ok()?
+                        read_legacy(&self.assets().join(&name)).ok()?.into()
                     } else {
                         if !valid_asset(&name) {
                             return None;
@@ -136,7 +136,7 @@ impl HistoryStore {
                     if name.ends_with(".webp") || name.ends_with(".webp.enc") {
                         return NotificationImageData::decode(&bytes, 96);
                     }
-                    image.data = std::mem::take(&mut bytes);
+                    image.data = std::mem::take(&mut *bytes);
                     image.shrink(96).then_some(image)
                 });
             }

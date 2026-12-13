@@ -107,6 +107,34 @@ fn check_digest_time(value: &Value, path: &str, diag: &mut Diagnostics) {
     }
 }
 
+fn valid_caldav_server_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return false;
+    }
+    match scheme {
+        "https" => true,
+        "http" => {
+            const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+            LOOPBACK_HOSTS.contains(&authority)
+                || authority.rsplit_once(':').is_some_and(|(host, port)| {
+                    LOOPBACK_HOSTS.contains(&host)
+                        && port.bytes().all(|byte| byte.is_ascii_digit())
+                        && port.parse::<u16>().is_ok_and(|port| port != 0)
+                })
+        }
+        _ => false,
+    }
+}
+
 fn check_account(value: &Value, path: &str, diag: &mut Diagnostics) {
     let Some(account) = value.as_table() else {
         return;
@@ -195,10 +223,56 @@ fn check_account(value: &Value, path: &str, diag: &mut Diagnostics) {
             join_path(path, "server_url"),
             "custom caldav accounts require server_url",
         ),
+        "custom" if !valid_caldav_server_url(server) => diag.error(
+            join_path(path, "server_url"),
+            "custom caldav server_url must use HTTPS or HTTP on 127.0.0.1, localhost, or [::1]",
+        ),
         "icloud" | "custom" => {}
         _ => diag.error(
             join_path(path, "provider"),
             format!("unknown caldav provider {provider:?}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{validate, Severity};
+
+    #[test]
+    fn custom_caldav_server_url_requires_https_or_loopback() -> Result<(), toml::de::Error> {
+        for (url, valid) in [
+            ("http://example.com/dav/", false),
+            ("http://localhost.evil.com/dav/", false),
+            ("http://127.0.0.1.evil.com/dav/", false),
+            ("http://user@127.0.0.1/dav/", false),
+            ("http://localhost:bad/dav/", false),
+            ("http://localhost/dav/ with-space", false),
+            ("http://localhost\\evil.com/dav/", false),
+            ("https://example.com/dav/", true),
+            ("http://127.0.0.1:8080/dav/", true),
+            ("http://localhost/dav/", true),
+            ("http://[::1]:8080/dav/", true),
+        ] {
+            let url = Value::String(url.into());
+            let table = format!(
+                "[calendar.account.test]\ntype = \"caldav\"\nprovider = \"custom\"\nserver_url = {url}\n"
+            )
+            .parse()?;
+            let diagnostics = validate(&table);
+            if valid {
+                assert!(diagnostics.entries.is_empty(), "{url}: {diagnostics}");
+            } else {
+                assert!(
+                    diagnostics.entries.iter().any(|entry| {
+                        entry.path == "calendar.account.test.server_url"
+                            && entry.severity == Severity::Error
+                    }),
+                    "{url}: {diagnostics}"
+                );
+            }
+        }
+        Ok(())
     }
 }

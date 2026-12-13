@@ -1,9 +1,76 @@
 use super::*;
+use crate::deferred_call_poll_source::DeferredCallPollSource;
+use kaze_core::core::poll_source::{readable, PollSource};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, AtomicUsize};
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    SIGNAL_STOP.store(true, Ordering::Release);
+    SIGNAL_WRITERS.fetch_add(1, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        SIGNAL_STOP.store(true, Ordering::Release);
+        unsafe {
+            let errno = libc::__errno_location();
+            let saved = *errno;
+            libc::write(fd, std::ptr::from_ref(&1u8).cast(), 1);
+            *errno = saved;
+        }
+    }
+    SIGNAL_WRITERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+struct TerminationSignals {
+    read: OwnedFd,
+    _write: Arc<OwnedFd>,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl TerminationSignals {
+    fn install() -> io::Result<Self> {
+        let (read, write) = create_wakeup_pipe()?;
+        SIGNAL_WAKE_FD
+            .compare_exchange(-1, write.as_raw_fd(), Ordering::SeqCst, Ordering::Relaxed)
+            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "signal pipe active"))?;
+        let mut guard = Self {
+            read,
+            _write: write,
+            previous: Vec::with_capacity(2),
+        };
+        SIGNAL_STOP.store(false, Ordering::Release);
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handle_termination_signal as *const () as libc::sighandler_t;
+        if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let mut old = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(signal, &action, &mut old) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            guard.previous.push((signal, old));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminationSignals {
+    fn drop(&mut self) {
+        for (signal, old) in self.previous.iter().rev() {
+            if unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) } != 0 {
+                let err = io::Error::last_os_error();
+                eprintln!("kaze-shell: failed to restore signal {signal}: {err}");
+            }
+        }
+        SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+        while SIGNAL_WRITERS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
 }
 
 pub(super) struct SharedGuiHost {
@@ -276,17 +343,8 @@ pub fn run_live_wayland_shell_with_ready(
     ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     crate::shell_identity::shell_application_identity();
-    SIGNAL_STOP.store(false, Ordering::Release);
-    unsafe {
-        libc::signal(
-            libc::SIGINT,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGTERM,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-    }
+    let signals = TerminationSignals::install()
+        .map_err(|err| format!("failed to install termination handlers: {err}"))?;
 
     let mut presenter = WaylandPresenter::connect()?;
     let (mut monitor_w, mut monitor_h) = presenter
@@ -461,7 +519,7 @@ pub fn run_live_wayland_shell_with_ready(
 
     let mut hook_manager = build_hook_manager(backends.borrow().config.config());
     hook_manager.fire(kaze_hooks::HookKind::Started);
-    let img_pipe = create_wakeup_pipe();
+    let img_pipe = create_wakeup_pipe().ok();
     let _async_wakeup_guard = AsyncWakeupGuard {
         gui: Arc::clone(&gui),
     };
@@ -485,9 +543,7 @@ pub fn run_live_wayland_shell_with_ready(
             if let Some(mut shell) = ShellWayland::new(&core, aux_compositor_kind) {
                 shell.synchronize(&mut core);
                 let _ = shell.dispatch_pending();
-                if let Some(conn) = core.live_connection() {
-                    let _ = conn.flush();
-                }
+                let _ = core.flush_nonblocking();
                 let serial = shell.state.clipboard.change_serial();
                 {
                     let cfg = backends.borrow().config.config().clone();
@@ -593,6 +649,7 @@ pub fn run_live_wayland_shell_with_ready(
         monitor_h,
     )?;
 
+    let mut deferred_calls = DeferredCallPollSource::new();
     ready()?;
     while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         let loop_now = Instant::now();
@@ -669,11 +726,11 @@ pub fn run_live_wayland_shell_with_ready(
             }
         }
         ipc.flush_deferred();
-        let mut poll_fds = vec![libc::pollfd {
-            fd: presenter.wayland_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
+        let mut poll_fds = vec![
+            readable(presenter.wayland_fd()),
+            readable(signals.read.as_raw_fd()),
+        ];
+        let deferred_start = deferred_calls.add_poll_fds(&mut poll_fds);
         let mut ipc_pfds = Vec::new();
         ipc.append_poll_fds(&mut ipc_pfds);
         let ipc_start = poll_fds.len();
@@ -784,11 +841,11 @@ pub fn run_live_wayland_shell_with_ready(
                 } else {
                     let wl_idx = core.poll_fd().map(|fd| {
                         let index = poll_fds.len();
-                        poll_fds.push(libc::pollfd {
-                            fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        });
+                        let mut pfd = readable(fd);
+                        if core.needs_flush() {
+                            pfd.events |= libc::POLLOUT;
+                        }
+                        poll_fds.push(pfd);
                         index
                     });
                     let before = poll_fds.len();
@@ -815,7 +872,6 @@ pub fn run_live_wayland_shell_with_ready(
         let thumb_start = poll_fds.len();
         if let Some(ref thumb) = clipboard_thumbnailer {
             for bfd in thumb.pending_fds() {
-                use std::os::fd::AsRawFd;
                 poll_fds.push(libc::pollfd {
                     fd: bfd.as_raw_fd(),
                     events: libc::POLLIN,
@@ -1020,14 +1076,15 @@ pub fn run_live_wayland_shell_with_ready(
                 timeout_ms = timeout_ms.min(33);
             }
         }
-        if ipc_timeout >= 0 {
-            timeout_ms = timeout_ms.min(ipc_timeout);
-        }
-        if dmenu_timeout >= 0 {
-            timeout_ms = timeout_ms.min(dmenu_timeout);
-        }
-        if net_timeout >= 0 {
-            timeout_ms = timeout_ms.min(net_timeout);
+        for source_timeout in [
+            ipc_timeout,
+            dmenu_timeout,
+            net_timeout,
+            deferred_calls.poll_timeout_ms(),
+        ] {
+            if source_timeout >= 0 {
+                timeout_ms = timeout_ms.min(source_timeout);
+            }
         }
         let pw_timeout = pw_plan.timeout_ms(loop_now);
         if pw_timeout >= 0 {
@@ -1067,7 +1124,7 @@ pub fn run_live_wayland_shell_with_ready(
         if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
-        presenter.flush_nonblocking()?;
+        poll_fds[0].events = presenter.poll_events();
         let ready = unsafe {
             libc::poll(
                 poll_fds.as_mut_ptr(),
@@ -1082,10 +1139,21 @@ pub fn run_live_wayland_shell_with_ready(
             }
             return Err(err.to_string());
         }
-        if poll_fds[0].revents != 0 {
-            if (poll_fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                return Err("primary Wayland display socket error".to_owned());
-            }
+        if poll_fds[1].revents & libc::POLLIN != 0 {
+            drain_wakeup_pipe(signals.read.as_raw_fd());
+        }
+        if SIGNAL_STOP.load(Ordering::Acquire) {
+            break;
+        }
+        deferred_calls.dispatch(&poll_fds, deferred_start);
+        let revents = poll_fds[0].revents;
+        if revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err("primary Wayland display socket error".to_owned());
+        }
+        if revents & libc::POLLOUT != 0 {
+            presenter.flush()?;
+        }
+        if revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             presenter.read_and_dispatch()?;
             if let Ok(mut state) = gui.lock() {
                 state.render_telemetry = presenter.render_telemetry();
@@ -1429,12 +1497,15 @@ pub fn run_live_wayland_shell_with_ready(
                 .map(|index| poll_fds[index].revents)
                 .filter(|&revents| revents != 0)
             {
-                if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
-                    || core.read_events_nonblocking().is_err()
-                    || core.dispatch_pending().is_err()
+                let read_ready = revents & (libc::POLLIN | libc::POLLHUP) != 0;
+                if revents & (libc::POLLERR | libc::POLLNVAL) != 0
+                    || (revents & libc::POLLOUT != 0 && core.flush_nonblocking().is_err())
+                    || (read_ready
+                        && (core.read_events_nonblocking().is_err()
+                            || core.dispatch_pending().is_err()))
                 {
                     aux_wayland_drop = true;
-                } else {
+                } else if read_ready {
                     shell.synchronize(core);
                     if shell.dispatch_pending().is_err()
                         || ((revents & libc::POLLHUP) != 0
@@ -1587,9 +1658,7 @@ pub fn run_live_wayland_shell_with_ready(
                             }
                         }
                     }
-                    if let Some(conn) = core.live_connection() {
-                        let _ = conn.flush();
-                    }
+                    let _ = core.flush_nonblocking();
                     flush_clipboard_archive(&backends, &mut shell.state.clipboard);
                     shell.state.clipboard.sync_persistence();
                 }
@@ -1630,7 +1699,7 @@ pub fn run_live_wayland_shell_with_ready(
                                 conn,
                                 &qh,
                             );
-                            let _ = conn.flush();
+                            let _ = core.flush_nonblocking();
                         }
                     }
                 }
@@ -3897,21 +3966,23 @@ pub(super) fn clipboard_thumbnail_id(data: &[u8]) -> String {
     format!("clip:{}:{hash:016x}", data.len())
 }
 
-fn create_wakeup_pipe() -> Option<(std::os::fd::OwnedFd, Arc<std::os::fd::OwnedFd>)> {
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
-        let read = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[0]) };
-        let write = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[1]) };
-        Some((read, Arc::new(write)))
-    } else {
-        None
+fn create_wakeup_pipe() -> io::Result<(OwnedFd, Arc<OwnedFd>)> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read, Arc::new(write)))
 }
 
 fn drain_wakeup_pipe(fd: libc::c_int) {
     let mut buf = [0_u8; 64];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
         if n <= 0 {
             break;
         }
@@ -4104,8 +4175,6 @@ fn wait_child_process_group_bounded(
     timeout: Duration,
     allow_pidfd: bool,
 ) -> bool {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
     let deadline = Instant::now() + timeout;
     let raw_pidfd = if allow_pidfd && pid > 0 {
         unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) }
@@ -5615,6 +5684,70 @@ mod tests {
     use kaze_shell_panels::osd::{Osd, OsdKind};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn termination_pipe_wakes_and_restores_handlers() -> std::io::Result<()> {
+        use super::{handle_termination_signal, TerminationSignals, SIGNAL_STOP, SIGNAL_WAKE_FD};
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering;
+
+        fn disposition(signal: libc::c_int) -> libc::sigaction {
+            let mut action = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+                0
+            );
+            action
+        }
+
+        let signals = [libc::SIGINT, libc::SIGTERM];
+        let previous = signals.map(disposition);
+        let guard = TerminationSignals::install()?;
+        for signal in signals {
+            let action = disposition(signal);
+            assert_eq!(
+                action.sa_sigaction,
+                handle_termination_signal as *const () as libc::sighandler_t
+            );
+            assert_eq!(action.sa_flags & libc::SA_RESTART, 0);
+        }
+        let mut fd = super::readable(guard.read.as_raw_fd());
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        handle_termination_signal(libc::SIGTERM);
+        assert!(SIGNAL_STOP.load(Ordering::Acquire));
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        assert_ne!(fd.revents & libc::POLLIN, 0);
+        super::drain_wakeup_pipe(fd.fd);
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        drop(guard);
+        assert_eq!(SIGNAL_WAKE_FD.load(Ordering::Acquire), -1);
+        for (signal, old) in signals.into_iter().zip(previous) {
+            assert_eq!(disposition(signal).sa_sigaction, old.sa_sigaction);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_call_wakes_poll_and_dispatches_without_wayland() {
+        use super::{DeferredCallPollSource, PollSource};
+        use kaze_core::core::deferred_call::DeferredCall;
+
+        let mut source = DeferredCallPollSource::new();
+        let mut fds = vec![super::readable(-1), super::readable(-1)];
+        let start = source.add_poll_fds(&mut fds);
+        assert_eq!(source.poll_timeout_ms(), -1);
+        let (send, receive) = std::sync::mpsc::channel();
+        DeferredCall::call_later(move || send.send(()).expect("deferred callback"));
+
+        source.dispatch(&fds, start);
+        assert!(receive.try_recv().is_err());
+        assert_eq!(
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) },
+            1
+        );
+        source.dispatch(&fds, start);
+        assert_eq!(receive.try_recv(), Ok(()));
+    }
 
     #[test]
     fn requested_lock_and_unlock_never_ack_sleep_and_frame_fallback_is_bounded() {

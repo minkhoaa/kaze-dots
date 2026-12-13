@@ -7,7 +7,11 @@ mod __interfaces {
     use wayland_protocols::ext::foreign_toplevel_list::v1::client::__interfaces::*;
     use wayland_protocols_wlr::foreign_toplevel::v1::client::__interfaces::*;
     struct SyncWrapper<T>(T);
-    unsafe impl<T> Sync for SyncWrapper<T> {}
+    unsafe impl<const N: usize> Sync
+        for SyncWrapper<[*const wayland_backend::protocol::wl_interface; N]>
+    {
+    }
+    unsafe impl<const N: usize> Sync for SyncWrapper<[wayland_backend::protocol::wl_message; N]> {}
     static types_null: SyncWrapper<[*const wayland_backend::protocol::wl_interface; 2]> =
         SyncWrapper([null::<wayland_backend::protocol::wl_interface>(); 2]);
     pub static HYPRLAND_TOPLEVEL_MAPPING_MANAGER_V1_INTERFACE:
@@ -51,7 +55,7 @@ mod __interfaces {
             },
         ],
         events: &[],
-        c_ptr: Some(unsafe { &hyprland_toplevel_mapping_manager_v1_interface }),
+        c_ptr: Some(&hyprland_toplevel_mapping_manager_v1_interface),
     };
     static hyprland_toplevel_mapping_manager_v1_requests_get_window_for_toplevel_types:
         SyncWrapper<[*const wayland_backend::protocol::wl_interface; 2]> = SyncWrapper([
@@ -131,7 +135,7 @@ mod __interfaces {
                 arg_interfaces: &[],
             },
         ],
-        c_ptr: Some(unsafe { &hyprland_toplevel_window_mapping_handle_v1_interface }),
+        c_ptr: Some(&hyprland_toplevel_window_mapping_handle_v1_interface),
     };
     static hyprland_toplevel_window_mapping_handle_v1_requests: SyncWrapper<
         [wayland_backend::protocol::wl_message; 1],

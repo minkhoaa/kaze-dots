@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashSet, VecDeque},
-    os::fd::IntoRawFd,
-};
+use std::collections::{HashSet, VecDeque};
 
 use wayland_client::{
     backend::ObjectId,
@@ -742,11 +739,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandConnection {
         use wl_keyboard::Event::*;
         match event {
             Keymap { format, fd, size } => {
-                state.seat.handle_keyboard_keymap_fd(
-                    format.into(),
-                    fd.into_raw_fd(),
-                    size as usize,
-                );
+                state
+                    .seat
+                    .handle_keyboard_keymap_fd(format.into(), fd, size as usize);
             }
             Enter {
                 serial, surface, ..

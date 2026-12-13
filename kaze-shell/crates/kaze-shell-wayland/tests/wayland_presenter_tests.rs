@@ -71,17 +71,14 @@ fn draw_bridge_rasterizes_draw_list_into_memfd_storage() {
     });
     let scene = ui_draw_list_to_scene(&list, 12, 8);
     assert_eq!(scene.commands.len(), 1);
-    let pixels = SoftwareRenderer::new(1.0).render_argb8888(&scene, None);
-    assert!(pixels.is_ok());
-    assert!(pixels.is_ok_and(|value| value.iter().any(|pixel| *pixel != 0)));
-    let buffer = kaze_shell_wayland::shm_pool::ShmSlot::new(12, 8);
-    assert!(buffer.is_ok());
-    let mut buffer = match buffer {
-        Ok(value) => value,
-        Err(_) => return,
-    };
-    assert!(buffer.render(&scene, 1.0).is_ok());
-    assert!(buffer.bytes().iter().any(|pixel| *pixel != 0));
+    let pixels = SoftwareRenderer::new(1.0)
+        .render_argb8888(&scene, None)
+        .expect("render reference pixels");
+    assert!(pixels.iter().any(|pixel| *pixel != 0));
+    let mut buffer = kaze_shell_wayland::shm_pool::ShmSlot::new(12, 8).expect("shm slot");
+    buffer.render(&scene, 1.0).expect("render to memfd");
+    assert_eq!(buffer.byte_len(), pixels.len());
+    assert_eq!(buffer.read_bytes().expect("read rendered pixels"), pixels);
 }
 
 #[test]

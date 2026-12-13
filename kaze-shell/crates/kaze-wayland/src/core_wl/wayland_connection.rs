@@ -1,5 +1,6 @@
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -233,27 +234,48 @@ pub struct DispatchTarget<'a> {
     pub role: &'a str,
 }
 
+fn unique_dispatch_targets<'a>(
+    targets: &'a [DispatchTarget<'a>],
+) -> Vec<(RawFd, &'a DispatchTarget<'a>)> {
+    let mut seen = HashSet::new();
+    let mut unique: Vec<_> = targets
+        .iter()
+        .map(|target| (target.connection.as_fd().as_raw_fd(), target))
+        .filter(|(fd, _)| seen.insert(*fd))
+        .collect();
+    unique.sort_by_key(|(fd, _)| *fd);
+    unique
+}
+
 pub fn dispatch_until(
     targets: &[DispatchTarget<'_>],
     deadline: Instant,
     mut completed: impl FnMut() -> bool,
 ) -> DispatchResult {
-    if completed() {
-        return DispatchResult::completed();
-    }
     if targets.is_empty() {
-        return DispatchResult {
-            status: DispatchStatus::PollFailed,
-            failed_role: None,
-            error: "no Wayland connections available for event dispatch".to_owned(),
+        return if completed() {
+            DispatchResult::completed()
+        } else {
+            DispatchResult {
+                status: DispatchStatus::PollFailed,
+                failed_role: None,
+                error: "no Wayland connections available for event dispatch".to_owned(),
+            }
         };
     }
 
-    while !completed() {
-        let mut guards = Vec::with_capacity(targets.len());
-        let mut poll_fds = Vec::with_capacity(targets.len());
+    let unique_targets = unique_dispatch_targets(targets);
+    'wait: loop {
+        if completed() {
+            return DispatchResult::completed();
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut guards = Vec::with_capacity(unique_targets.len());
+        let mut poll_fds = Vec::with_capacity(unique_targets.len());
 
-        for target in targets {
+        for &(fd, target) in &unique_targets {
             let mut events = libc::POLLIN;
             if let Err(err) = target.connection.flush() {
                 let raw = match &err {
@@ -270,8 +292,19 @@ pub fn dispatch_until(
                     };
                 }
             }
-            let guard = target.connection.prepare_read();
-            let fd = target.connection.as_fd().as_raw_fd();
+            let Some(guard) = target.connection.prepare_read() else {
+                drop(guards);
+                for target in targets {
+                    if let Err(err) = target.connection.backend().dispatch_inner_queue() {
+                        return DispatchResult {
+                            status: DispatchStatus::ConnectionFailed,
+                            failed_role: Some(target.role.to_owned()),
+                            error: format!("Wayland dispatch failed on {}: {err}", target.role),
+                        };
+                    }
+                }
+                continue 'wait;
+            };
             guards.push(guard);
             poll_fds.push(libc::pollfd {
                 fd,
@@ -302,12 +335,7 @@ pub fn dispatch_until(
         };
 
         if ready == 0 {
-            drop(guards);
-            return DispatchResult {
-                status: DispatchStatus::TimedOut,
-                failed_role: None,
-                error: "Wayland event wait timed out".to_owned(),
-            };
+            break;
         }
         if ready < 0 {
             let err = std::io::Error::last_os_error();
@@ -319,33 +347,63 @@ pub fn dispatch_until(
             };
         }
 
-        for (idx, guard_opt) in guards.into_iter().enumerate() {
+        let mut read_indices = Vec::new();
+        for (idx, guard) in guards.into_iter().enumerate() {
+            let role = unique_targets[idx].1.role;
             let revents = poll_fds[idx].revents;
-            if let Some(guard) = guard_opt {
-                if (revents & libc::POLLIN) != 0 {
-                    if let Err(err) = guard.read() {
-                        return DispatchResult {
-                            status: DispatchStatus::ConnectionFailed,
-                            failed_role: Some(targets[idx].role.to_owned()),
-                            error: format!("Wayland read failed on {}: {err}", targets[idx].role),
-                        };
-                    }
+            if (revents & libc::POLLIN) != 0 {
+                if let Err(err) = guard.read_without_dispatch() {
+                    return DispatchResult {
+                        status: DispatchStatus::ConnectionFailed,
+                        failed_role: Some(role.to_owned()),
+                        error: format!("Wayland read failed on {role}: {err}"),
+                    };
                 }
+                read_indices.push(idx);
             }
             if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 return DispatchResult {
                     status: DispatchStatus::ConnectionFailed,
-                    failed_role: Some(targets[idx].role.to_owned()),
-                    error: format!(
-                        "Wayland connection failed during event wait on {}",
-                        targets[idx].role
-                    ),
+                    failed_role: Some(role.to_owned()),
+                    error: format!("Wayland connection failed during event wait on {role}"),
+                };
+            }
+        }
+        for idx in read_indices {
+            let target = unique_targets[idx].1;
+            if let Err(err) = target.connection.backend().dispatch_inner_queue() {
+                return DispatchResult {
+                    status: DispatchStatus::ConnectionFailed,
+                    failed_role: Some(target.role.to_owned()),
+                    error: format!("Wayland dispatch failed on {}: {err}", target.role),
                 };
             }
         }
     }
 
-    DispatchResult::completed()
+    DispatchResult {
+        status: DispatchStatus::TimedOut,
+        failed_role: None,
+        error: "Wayland event wait timed out".to_owned(),
+    }
+}
+
+fn validate_wayland_peer(
+    peer: &libc::sockaddr_un,
+    peer_len: libc::socklen_t,
+) -> Result<(), WaylandError> {
+    if (peer_len as usize) > std::mem::size_of_val(peer) {
+        return Err(WaylandError::ConnectFailed(
+            "truncated Wayland peer address".to_owned(),
+        ));
+    }
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path) as libc::socklen_t;
+    if i32::from(peer.sun_family) != libc::AF_UNIX || peer_len <= path_offset {
+        return Err(WaylandError::ConnectFailed(
+            "primary Wayland connection has no reconnectable endpoint".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn connect_sibling_socket(
@@ -367,12 +425,7 @@ pub fn connect_sibling_socket(
             std::io::Error::last_os_error()
         )));
     }
-    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path) as libc::socklen_t;
-    if i32::from(peer.sun_family) != libc::AF_UNIX || peer_len <= path_offset {
-        return Err(WaylandError::ConnectFailed(
-            "primary Wayland connection has no reconnectable endpoint".to_owned(),
-        ));
-    }
+    validate_wayland_peer(&peer, peer_len)?;
 
     let fd = unsafe {
         libc::socket(
@@ -532,6 +585,7 @@ impl<T: WaylandExtension + 'static> StoredExtension for T {
 pub struct WaylandConnection {
     purpose: ConnectionPurpose,
     live_connection: Option<Connection>,
+    flush_pending: Cell<bool>,
     wire: Wire,
     queue: Option<wayland_client::EventQueue<Self>>,
     connected: bool,
@@ -566,6 +620,7 @@ impl WaylandConnection {
         Self {
             purpose,
             live_connection: None,
+            flush_pending: Cell::new(false),
             wire: Wire::default(),
             queue: None,
             connected: false,
@@ -655,22 +710,28 @@ impl WaylandConnection {
         self.live_connection.as_ref()
     }
 
+    pub fn needs_flush(&self) -> bool {
+        self.flush_pending.get()
+    }
+
     pub fn flush_nonblocking(&self) -> Result<(), String> {
         let Some(conn) = self.live_connection.as_ref() else {
             return Ok(());
         };
-        match conn.flush() {
-            Ok(()) => Ok(()),
+        let pending = match conn.flush() {
+            Ok(()) => false,
             Err(wayland_client::backend::WaylandError::Io(io_err))
                 if matches!(
                     io_err.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                 ) =>
             {
-                Ok(())
+                true
             }
-            Err(error) => Err(error.to_string()),
-        }
+            Err(error) => return Err(error.to_string()),
+        };
+        self.flush_pending.set(pending);
+        Ok(())
     }
 
     pub fn read_events_nonblocking(&self) -> Result<(), String> {
@@ -1415,6 +1476,7 @@ impl WaylandConnection {
         self.wire = Wire::default();
         self.queue = None;
         self.live_connection = None;
+        self.flush_pending.set(false);
         self.connected = false;
     }
 }
@@ -1585,13 +1647,74 @@ mod tests {
     }
 
     #[test]
-    fn read_events_nonblocking_detects_peer_disconnect_after_queued_event() {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
+    fn unique_dispatch_targets_keep_the_first_role_per_socket() {
+        let (primary, _primary_peer) = UnixStream::pair().expect("primary socketpair");
+        let (sibling, _sibling_peer) = UnixStream::pair().expect("sibling socketpair");
+        let primary = Connection::from_socket(primary).expect("primary connection");
+        let sibling = Connection::from_socket(sibling).expect("sibling connection");
+        let primary_clone = primary.clone();
+        let targets = [
+            DispatchTarget {
+                connection: &primary,
+                role: "primary",
+            },
+            DispatchTarget {
+                connection: &primary_clone,
+                role: "duplicate",
+            },
+            DispatchTarget {
+                connection: &sibling,
+                role: "sibling",
+            },
+        ];
+        let unique: Vec<_> = unique_dispatch_targets(&targets)
+            .into_iter()
+            .map(|(fd, target)| (fd, target.role))
+            .collect();
+        let mut expected = [
+            (primary.as_fd().as_raw_fd(), "primary"),
+            (sibling.as_fd().as_raw_fd(), "sibling"),
+        ];
+        expected.sort_by_key(|(fd, _)| *fd);
+        assert_eq!(unique, expected);
+    }
 
-        let (client_sock, mut server_sock) = UnixStream::pair().expect("socketpair");
-        let live = Connection::from_socket(client_sock).expect("wayland connection");
-        let mut conn = WaylandConnection::from_connection(live, ConnectionPurpose::Primary);
+    #[test]
+    fn validate_wayland_peer_rejects_oversized_length() {
+        let peer = libc::sockaddr_un {
+            sun_family: libc::AF_UNIX as libc::sa_family_t,
+            sun_path: [0; 108],
+        };
+        let len = std::mem::size_of_val(&peer) as libc::socklen_t;
+        assert!(validate_wayland_peer(&peer, len).is_ok());
+        assert!(matches!(
+            validate_wayland_peer(&peer, len + 1),
+            Err(WaylandError::ConnectFailed(message)) if message == "truncated Wayland peer address"
+        ));
+    }
+
+    #[test]
+    fn blocked_flush_stays_pending_until_socket_drains() {
+        let (mut client, mut peer) = UnixStream::pair().expect("socket pair");
+        client.set_nonblocking(true).expect("nonblocking client");
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let full = std::io::copy(&mut std::io::repeat(0), &mut client).expect_err("full socket");
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+
+        let live = Connection::from_socket(client).expect("wayland connection");
+        let conn = WaylandConnection::from_connection(live, ConnectionPurpose::Primary);
+        assert!(!conn.needs_flush());
+        conn.flush_nonblocking().expect("blocked");
+        assert!(conn.needs_flush());
+
+        let drained = std::io::copy(&mut peer, &mut std::io::sink()).expect_err("empty socket");
+        assert_eq!(drained.kind(), std::io::ErrorKind::WouldBlock);
+        conn.flush_nonblocking().expect("writable");
+        assert!(!conn.needs_flush());
+    }
+
+    fn send_shm_global(mut server_sock: &UnixStream) {
+        use std::io::Write;
 
         let mut msg = Vec::new();
         msg.extend_from_slice(&2u32.to_ne_bytes());
@@ -1601,6 +1724,41 @@ mod tests {
         msg.extend_from_slice(b"wl_shm\0\0");
         msg.extend_from_slice(&1u32.to_ne_bytes());
         server_sock.write_all(&msg).expect("send global event");
+    }
+
+    #[test]
+    fn dispatch_until_drains_the_backend_queue_before_polling() {
+        let (client_sock, server_sock) = UnixStream::pair().expect("socketpair");
+        let live = Connection::from_socket(client_sock).expect("wayland connection");
+        let mut conn = WaylandConnection::from_connection(live.clone(), ConnectionPurpose::Primary);
+
+        send_shm_global(&server_sock);
+        live.prepare_read()
+            .expect("prepare read")
+            .read_without_dispatch()
+            .expect("queue global event");
+        assert!(live.prepare_read().is_none());
+
+        let result = dispatch_until(
+            &[DispatchTarget {
+                connection: &live,
+                role: "primary",
+            }],
+            Instant::now() + Duration::from_secs(1),
+            || live.prepare_read().is_some(),
+        );
+        assert_eq!(result.status, DispatchStatus::Completed);
+        assert!(conn.dispatch_pending().expect("dispatch queued global") >= 1);
+        assert!(conn.has_shm());
+    }
+
+    #[test]
+    fn read_events_nonblocking_detects_peer_disconnect_after_queued_event() {
+        let (client_sock, server_sock) = UnixStream::pair().expect("socketpair");
+        let live = Connection::from_socket(client_sock).expect("wayland connection");
+        let mut conn = WaylandConnection::from_connection(live, ConnectionPurpose::Primary);
+
+        send_shm_global(&server_sock);
         drop(server_sock);
 
         assert!(conn.read_events_nonblocking().is_ok());

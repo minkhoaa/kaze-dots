@@ -1,12 +1,14 @@
 use crate::day_night_schedule::{self, GeoCoordinates, LocationConfig as ScheduleLocationConfig};
 use crate::night_light_temperature_override::NightLightTemperatureOverride;
 use std::ffi::CString;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::fs::File;
+use std::io::{self, Seek, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::time::{Duration, SystemTime};
 
 pub const TEMPERATURE_MIN: i32 = 1000;
 pub const TEMPERATURE_MAX: i32 = 10000;
+pub const MAX_GAMMA_SIZE: u32 = 65_536;
 const RAMP_DURATION: Duration = Duration::from_secs(60 * 60);
 const SCHEDULE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const TARGET_STEP_KELVIN: i32 = 50;
@@ -79,7 +81,7 @@ pub fn kelvin_to_rgb(kelvin: i32) -> RgbMultipliers {
 }
 
 pub fn fill_gamma_ramp(size: u32, mul: RgbMultipliers) -> Vec<u16> {
-    if size == 0 {
+    if size == 0 || size > MAX_GAMMA_SIZE {
         return Vec::new();
     }
     let count = size as usize;
@@ -99,7 +101,7 @@ pub fn fill_gamma_ramp(size: u32, mul: RgbMultipliers) -> Vec<u16> {
 }
 
 pub fn create_gamma_memfd(size: u32, kelvin: i32) -> io::Result<OwnedFd> {
-    if size == 0 {
+    if size == 0 || size > MAX_GAMMA_SIZE {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     let name = CString::new("gamma").map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -110,31 +112,11 @@ pub fn create_gamma_memfd(size: u32, kelvin: i32) -> io::Result<OwnedFd> {
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let ramp = fill_gamma_ramp(size, kelvin_to_rgb(kelvin));
     let bytes: Vec<u8> = ramp.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len() as libc::off_t) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let n = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                bytes[written..].as_ptr().cast(),
-                bytes.len() - written,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        written += n as usize;
-    }
-    unsafe {
-        libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
-    }
-    Ok(fd)
+    let mut file = File::from(fd);
+    file.set_len(bytes.len() as u64)?;
+    file.write_all(&bytes)?;
+    file.rewind()?;
+    Ok(file.into())
 }
 
 #[derive(Default)]
@@ -566,7 +548,17 @@ mod tests {
         assert_eq!(ramp[11], 0);
 
         let fd = create_gamma_memfd(256, 4000).expect("memfd");
-        assert!(fd.as_raw_fd() >= 0);
+        assert!(std::os::fd::AsRawFd::as_raw_fd(&fd) >= 0);
+        assert!(fill_gamma_ramp(
+            MAX_GAMMA_SIZE + 1,
+            RgbMultipliers {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0
+            }
+        )
+        .is_empty());
+        assert!(create_gamma_memfd(MAX_GAMMA_SIZE + 1, 4000).is_err());
     }
 
     #[test]

@@ -1,9 +1,6 @@
-use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::Write;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const RFKILL_TYPE_WLAN: u8 = 1;
@@ -139,50 +136,25 @@ fn rfkill_index_for_net_interface_in(net_root: &Path, ifname: &str) -> Option<u3
 }
 
 fn write_rfkill_event_to(dev_path: &Path, ev: &RfkillEvent) -> RfkillSwitchResult {
-    let Ok(c_path) = CString::new(dev_path.as_os_str().as_bytes()) else {
-        return RfkillSwitchResult {
-            success: false,
-            hard_blocked: false,
-            detail: "invalid rfkill device path".to_string(),
-        };
-    };
-    let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if raw_fd < 0 {
-        return RfkillSwitchResult {
-            success: false,
-            hard_blocked: false,
-            detail: format!(
-                "cannot open {}: {}",
-                dev_path.display(),
-                io::Error::last_os_error()
-            ),
-        };
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            (ev as *const RfkillEvent).cast::<u8>(),
-            size_of::<RfkillEvent>(),
-        )
-    };
-    let mut written: isize;
-    loop {
-        written = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
-        if written < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
+    let mut file = match fs::OpenOptions::new().write(true).open(dev_path) {
+        Ok(file) => file,
+        Err(err) => {
+            return RfkillSwitchResult {
+                success: false,
+                hard_blocked: false,
+                detail: format!("cannot open {}: {err}", dev_path.display()),
+            };
         }
-        break;
-    }
-    if written != bytes.len() as isize {
-        let detail = if written < 0 {
-            io::Error::last_os_error().to_string()
-        } else {
-            "short write to /dev/rfkill".to_string()
-        };
+    };
+    let idx = ev.idx.to_ne_bytes();
+    let bytes = [
+        idx[0], idx[1], idx[2], idx[3], ev.r#type, ev.op, ev.soft, ev.hard,
+    ];
+    if let Err(err) = file.write_all(&bytes) {
         return RfkillSwitchResult {
             success: false,
             hard_blocked: false,
-            detail,
+            detail: err.to_string(),
         };
     }
     RfkillSwitchResult {

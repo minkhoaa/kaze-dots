@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -146,11 +146,19 @@ fn lock_socket_directory(path: &Path) -> io::Result<fs::File> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let directory = fs::File::open(parent)?;
-    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPC socket directory"))?;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent.components().as_path())?;
+    let metadata = directory.metadata()?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe IPC socket directory",
+        ));
     }
+    directory.try_lock().map_err(io::Error::from)?;
     Ok(directory)
 }
 
@@ -835,6 +843,34 @@ mod tests {
         }
         assert_eq!(reply, vec![b'x'; 1024 * 1024]);
         assert_eq!(source.poll_timeout_ms(), -1);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_blocks_stale_socket_cleanup_until_released() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        drop(UnixListener::bind(&path)?);
+        let inode = fs::symlink_metadata(&path)?.ino();
+        let lock = lock_socket_directory(&path)?;
+        let mut service = IpcService::new();
+        assert!(
+            matches!(service.start_at(&path), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(fs::symlink_metadata(&path)?.ino(), inode);
+        drop(lock);
+        service.start_at(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_or_symlinked_socket_directory() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link)?;
+        let mut service = IpcService::new();
+        assert!(service.start_at("kaze-shell.sock").is_err());
+        assert!(service.start_at(link.join("ipc.sock")).is_err());
         Ok(())
     }
 

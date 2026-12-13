@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use wayland_client::{
     backend::ObjectId, protocol::wl_seat::WlSeat, Connection, Dispatch, Proxy, QueueHandle,
 };
+use zeroize::Zeroize;
 
 use super::clipboard_globals::{ext, wlr, ClipboardGlobals, ExtDevice, WlrDevice};
 use ext::{
@@ -327,14 +328,12 @@ struct SecretText(Vec<u8>);
 
 impl Drop for SecretText {
     fn drop(&mut self) {
-        scrub(&mut self.0);
+        self.0.zeroize();
     }
 }
 
 fn scrub(bytes: &mut [u8]) {
-    for byte in bytes {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
+    bytes.zeroize();
 }
 
 fn receive_mime(mimes: &[String], sensitive: bool) -> Option<&'static str> {

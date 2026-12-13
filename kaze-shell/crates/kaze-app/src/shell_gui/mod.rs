@@ -1278,6 +1278,7 @@ pub struct ShellGuiState {
     sys_disks: Vec<(String, f32, String)>,
     top_processes: Vec<(u32, String, f32, u64)>,
     top_processes_all: Vec<(u32, String, f32, u64)>,
+    top_process_starttimes: HashMap<u32, u64>,
     process_sort_ram: bool,
     proc_prev_ticks: HashMap<u32, u64>,
     proc_prev_total_ticks: u64,
@@ -1955,6 +1956,7 @@ impl ShellGuiState {
             sys_disks: Vec::new(),
             top_processes: Vec::new(),
             top_processes_all: Vec::new(),
+            top_process_starttimes: HashMap::new(),
             process_sort_ram: false,
             proc_prev_ticks: HashMap::new(),
             proc_prev_total_ticks: 0,
@@ -3159,6 +3161,7 @@ impl ShellGuiState {
         }
         let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
         let mut next_ticks = HashMap::new();
+        self.top_process_starttimes.clear();
         let mut rows: Vec<(u32, String, f32, u64)> = Vec::new();
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
@@ -3175,6 +3178,10 @@ impl ShellGuiState {
                 let Some((name, proc_ticks, rss_pages)) = parse_proc_stat_line(&stat) else {
                     continue;
                 };
+                let Some(starttime) = crate::live_features::proc_stat_starttime(&stat) else {
+                    continue;
+                };
+                self.top_process_starttimes.insert(pid, starttime);
                 let cpu_pct = if delta_total > 0 {
                     if let Some(&prev) = self.proc_prev_ticks.get(&pid) {
                         ((proc_ticks.saturating_sub(prev) as f64 / delta_total as f64) * 100.0)

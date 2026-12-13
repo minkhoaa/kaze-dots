@@ -3,6 +3,7 @@ use libc::{c_char, c_int, c_void};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
+use std::mem::MaybeUninit;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -240,20 +241,19 @@ pub(crate) struct Context {
 
 impl Context {
     pub fn connect() -> Result<Rc<Self>, PipeWireError> {
-        let queue_ptr = Box::into_raw(Box::<Queue>::default());
+        let queue = NonNull::from(Box::leak(Box::<Queue>::default()));
         let mut error = 0;
         let native = unsafe {
             nt_media_new(
                 ptr::from_ref(&CALLBACKS).cast(),
-                queue_ptr.cast(),
+                queue.as_ptr().cast(),
                 &mut error,
             )
         };
         let Some(native) = NonNull::new(native) else {
-            unsafe { drop(Box::from_raw(queue_ptr)) };
+            unsafe { drop(Box::from_raw(queue.as_ptr())) };
             return Err(PipeWireError::native("connect", error));
         };
-        let queue = unsafe { NonNull::new_unchecked(queue_ptr) };
         Ok(Rc::new(Self { native, queue }))
     }
 
@@ -302,10 +302,10 @@ impl Drop for Context {
     }
 }
 
-pub(crate) trait StreamData {
+pub(crate) trait StreamData: 'static {
     fn state(&mut self, state: i32);
     fn capture(&mut self, samples: &[f32], channels: usize, rate: u32);
-    fn play(&mut self, samples: &mut [f32]) -> usize;
+    fn play(&mut self, samples: &mut [MaybeUninit<f32>]) -> usize;
     fn drained(&mut self);
 }
 
@@ -335,14 +335,14 @@ impl<T: StreamData> Stream<T> {
         spec: StreamSpec<'_>,
         data: T,
     ) -> Result<Self, PipeWireError> {
-        let data_ptr = Box::into_raw(Box::new(RefCell::new(data)));
+        let data = NonNull::from(Box::leak(Box::new(RefCell::new(data))));
         let mut error = 0;
         let target = spec.target.map_or(ptr::null(), CStr::as_ptr);
         let native = unsafe {
             nt_stream_new(
                 context.native.as_ptr(),
                 &Self::CALLBACKS,
-                data_ptr.cast(),
+                data.as_ptr().cast(),
                 spec.target.is_some(),
                 spec.name.as_ptr(),
                 target,
@@ -352,10 +352,9 @@ impl<T: StreamData> Stream<T> {
             )
         };
         let Some(native) = NonNull::new(native) else {
-            unsafe { drop(Box::from_raw(data_ptr)) };
+            unsafe { drop(Box::from_raw(data.as_ptr())) };
             return Err(PipeWireError::native("stream connect", error));
         };
-        let data = unsafe { NonNull::new_unchecked(data_ptr) };
         Ok(Self {
             native,
             data,
@@ -405,7 +404,7 @@ impl<T: StreamData> Stream<T> {
         if data.is_null() {
             return 0;
         }
-        let samples: &mut [f32] = if len == 0 {
+        let samples: &mut [MaybeUninit<f32>] = if len == 0 {
             &mut []
         } else if output.is_null()
             || !output.is_aligned()
@@ -413,7 +412,9 @@ impl<T: StreamData> Stream<T> {
         {
             return 0;
         } else {
-            unsafe { std::slice::from_raw_parts_mut(output, len as usize) }
+            unsafe {
+                std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<f32>>(), len as usize)
+            }
         };
         let Ok(mut guard) = (unsafe { (*data.cast::<RefCell<T>>()).try_borrow_mut() }) else {
             return 0;
@@ -445,6 +446,255 @@ impl<T: StreamData> Drop for Stream<T> {
 mod tests {
     use super::*;
 
+    const SPA_AUDIO_MAX_CHANNELS: u32 = 64;
+    const SPA_TYPE_BOOL: u32 = 2;
+    const SPA_TYPE_ID: u32 = 3;
+    const SPA_TYPE_INT: u32 = 4;
+    const SPA_TYPE_FLOAT: u32 = 6;
+    const SPA_TYPE_ARRAY: u32 = 13;
+    const SPA_TYPE_OBJECT: u32 = 15;
+    const SPA_TYPE_OBJECT_PROPS: u32 = 0x40002;
+    const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
+    const SPA_PARAM_PROPS: u32 = 2;
+    const SPA_PARAM_ENUM_FORMAT: u32 = 3;
+    const SPA_AUDIO_FORMAT_F32: u32 = if cfg!(target_endian = "little") {
+        0x11b
+    } else {
+        0x11c
+    };
+    const SPA_PROP_MUTE: u32 = 0x10004;
+    const SPA_PROP_CHANNEL_VOLUMES: u32 = 0x10008;
+    const SPA_PROP_MONITOR_MUTE: u32 = 0x1000c;
+
+    unsafe extern "C" {
+        fn nt_media_build_audio_raw_format_pod(
+            buffer: *mut c_void,
+            size: u32,
+            rate: u32,
+            channels: u32,
+        ) -> c_int;
+        fn nt_media_build_mixer_props_pod(
+            buffer: *mut c_void,
+            size: u32,
+            channels: u32,
+            props: *const Volume,
+        ) -> c_int;
+    }
+
+    #[repr(C, align(8))]
+    struct PodBuffer([u32; 512]);
+
+    fn audio_format(buffer: &mut [u32], rate: u32, channels: u32) -> Result<&[u32], c_int> {
+        let size = unsafe {
+            nt_media_build_audio_raw_format_pod(
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer) as u32,
+                rate,
+                channels,
+            )
+        };
+        if size < 0 {
+            return Err(size);
+        }
+        assert_eq!(size % 8, 0);
+        let pod = &buffer[..size as usize / size_of::<u32>()];
+        assert_eq!(
+            pod[..4],
+            [
+                size as u32 - 8,
+                SPA_TYPE_OBJECT,
+                SPA_TYPE_OBJECT_FORMAT,
+                SPA_PARAM_ENUM_FORMAT
+            ]
+        );
+        Ok(&pod[4..])
+    }
+
+    #[test]
+    fn audio_format_pod_encodes_only_negotiated_fields_and_positions() {
+        let mut buffer = PodBuffer([u32::MAX; 512]);
+        for (rate, channels) in [(0, 0), (44_100, 1), (48_000, 2), (96_000, 6)] {
+            let fields = audio_format(&mut buffer.0, rate, channels).expect("audio format POD");
+            assert_eq!(fields[..6], [1, 0, 4, SPA_TYPE_ID, 1, 0]);
+            assert_eq!(fields[6..12], [2, 0, 4, SPA_TYPE_ID, 1, 0]);
+            assert_eq!(
+                fields[12..18],
+                [0x10001, 0, 4, SPA_TYPE_ID, SPA_AUDIO_FORMAT_F32, 0]
+            );
+            if channels == 0 {
+                assert_eq!(fields.len(), 18);
+                continue;
+            }
+            assert_eq!(fields[18..24], [0x10003, 0, 4, SPA_TYPE_INT, rate, 0]);
+            assert_eq!(fields[24..30], [0x10004, 0, 4, SPA_TYPE_INT, channels, 0]);
+            let positions = &fields[30..];
+            match channels {
+                1 => assert_eq!(
+                    positions,
+                    [0x10005, 0, 12, SPA_TYPE_ARRAY, 4, SPA_TYPE_ID, 2, 0]
+                ),
+                2 => assert_eq!(
+                    positions,
+                    [0x10005, 0, 16, SPA_TYPE_ARRAY, 4, SPA_TYPE_ID, 3, 4]
+                ),
+                _ => assert!(positions.is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn audio_format_pod_rejects_invalid_buffers_and_dimensions() {
+        let mut buffer = PodBuffer([0; 512]);
+        for words in 0..42 {
+            assert_eq!(
+                audio_format(&mut buffer.0[..words], 48_000, 2),
+                Err(-libc::ENOMEM)
+            );
+        }
+        assert!(audio_format(&mut buffer.0[..42], 48_000, 2).is_ok());
+        assert_eq!(
+            audio_format(&mut buffer.0[1..], 48_000, 2),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(audio_format(&mut buffer.0, u32::MAX, 2), Err(-libc::EINVAL));
+        assert_eq!(
+            audio_format(&mut buffer.0, 48_000, SPA_AUDIO_MAX_CHANNELS + 1),
+            Err(-libc::EINVAL)
+        );
+    }
+
+    fn mixer_properties(buffer: &mut [u32], channels: u32, props: Volume) -> Result<&[u32], c_int> {
+        let size = unsafe {
+            nt_media_build_mixer_props_pod(
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer) as u32,
+                channels,
+                &props,
+            )
+        };
+        if size < 0 {
+            return Err(size);
+        }
+        assert_eq!(size % 8, 0);
+        let pod = &buffer[..size as usize / size_of::<u32>()];
+        assert_eq!(
+            pod[..4],
+            [
+                size as u32 - 8,
+                SPA_TYPE_OBJECT,
+                SPA_TYPE_OBJECT_PROPS,
+                SPA_PARAM_PROPS
+            ]
+        );
+        Ok(&pod[4..])
+    }
+
+    #[test]
+    fn mixer_pod_encodes_each_channel_and_both_mutes() {
+        let mut buffer = PodBuffer([0; 512]);
+        for (channels, gain, mute, monitor) in [
+            (1, 0.25, 1, 0),
+            (2, 0.0, 0, 1),
+            (8, 1.5, 1, 1),
+            (SPA_AUDIO_MAX_CHANNELS, 0.75, 0, 0),
+        ] {
+            let props = Volume {
+                present: 7,
+                gain,
+                mute,
+                monitor,
+                ..Volume::default()
+            };
+            let fields = mixer_properties(&mut buffer.0, channels, props).expect("mixer POD");
+            assert_eq!(
+                fields[..6],
+                [
+                    SPA_PROP_CHANNEL_VOLUMES,
+                    0,
+                    8 + 4 * channels,
+                    SPA_TYPE_ARRAY,
+                    4,
+                    SPA_TYPE_FLOAT
+                ]
+            );
+            let end = 6 + channels as usize;
+            assert_eq!(fields[6..end], vec![gain.to_bits(); channels as usize]);
+            let mutes = &fields[end.next_multiple_of(2)..];
+            assert_eq!(mutes[..6], [SPA_PROP_MUTE, 0, 4, SPA_TYPE_BOOL, mute, 0]);
+            assert_eq!(
+                mutes[6..],
+                [SPA_PROP_MONITOR_MUTE, 0, 4, SPA_TYPE_BOOL, monitor, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn mixer_pod_emits_only_requested_properties() {
+        let mut buffer = PodBuffer([0; 512]);
+        let props = Volume {
+            present: 1,
+            gain: 0.5,
+            ..Volume::default()
+        };
+        let fields = mixer_properties(&mut buffer.0, 2, props).expect("volume only");
+        assert_eq!(fields.len(), 8);
+        assert_eq!(fields[0], SPA_PROP_CHANNEL_VOLUMES);
+
+        for (present, key) in [(2, SPA_PROP_MUTE), (4, SPA_PROP_MONITOR_MUTE)] {
+            let props = Volume {
+                present,
+                gain: f32::NAN,
+                mute: 1,
+                monitor: 1,
+                ..Volume::default()
+            };
+            let fields = mixer_properties(&mut buffer.0, 0, props).expect("mute only");
+            assert_eq!(fields, [key, 0, 4, SPA_TYPE_BOOL, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn mixer_pod_rejects_invalid_channels_and_gains() {
+        let mut buffer = PodBuffer([0; 512]);
+        for (channels, gain) in [
+            (0, 0.5),
+            (SPA_AUDIO_MAX_CHANNELS + 1, 0.5),
+            (2, -0.1),
+            (2, f32::NAN),
+            (2, f32::INFINITY),
+        ] {
+            let props = Volume {
+                present: 1,
+                gain,
+                ..Volume::default()
+            };
+            assert_eq!(
+                mixer_properties(&mut buffer.0, channels, props),
+                Err(-libc::EINVAL)
+            );
+        }
+    }
+
+    #[test]
+    fn mixer_pod_rejects_short_or_misaligned_buffers() {
+        let mut buffer = PodBuffer([0; 512]);
+        let props = Volume {
+            present: 7,
+            ..Volume::default()
+        };
+        for words in 0..24 {
+            assert_eq!(
+                mixer_properties(&mut buffer.0[..words], 1, props),
+                Err(-libc::ENOMEM)
+            );
+        }
+        assert!(mixer_properties(&mut buffer.0[..24], 1, props).is_ok());
+        assert_eq!(
+            mixer_properties(&mut buffer.0[1..], 1, props),
+            Err(-libc::EINVAL)
+        );
+    }
+
     #[derive(Default)]
     struct DummyStream {
         capture_calls: usize,
@@ -461,18 +711,37 @@ mod tests {
             }
         }
 
-        fn play(&mut self, output: &mut [f32]) -> usize {
-            if output.is_empty() {
-                self.play_calls += 1;
-            }
+        fn play(&mut self, output: &mut [MaybeUninit<f32>]) -> usize {
+            self.play_calls += 1;
             if self.overreport_play {
-                output.len().saturating_add(128)
-            } else {
-                0
+                output.fill(MaybeUninit::new(0.0));
+                return output.len().saturating_add(128);
             }
+            let Some(first) = output.first_mut() else {
+                return 0;
+            };
+            first.write(0.25);
+            1
         }
 
         fn drained(&mut self) {}
+    }
+
+    #[test]
+    fn playback_callback_writes_only_the_reported_prefix() {
+        let mut data = RefCell::new(DummyStream::default());
+        let mut output = [MaybeUninit::<f32>::uninit(); 4];
+        output[1].write(f32::from_bits(u32::MAX));
+        let written = unsafe {
+            Stream::<DummyStream>::play(
+                ptr::from_mut(&mut data).cast(),
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+            )
+        };
+        assert_eq!(written, 1);
+        assert_eq!(unsafe { output[0].assume_init() }, 0.25);
+        assert_eq!(unsafe { output[1].assume_init() }.to_bits(), u32::MAX);
     }
 
     #[test]

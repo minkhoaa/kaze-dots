@@ -1,9 +1,11 @@
 use crate::{canvas, CaptureError, Result, ScreencopyImage};
-use memmap2::{MmapMut, MmapOptions};
 use std::{
     fs::File,
     io,
-    os::fd::{AsFd, BorrowedFd, FromRawFd},
+    os::{
+        fd::{AsFd, BorrowedFd, FromRawFd},
+        unix::fs::FileExt,
+    },
     time::Instant,
 };
 
@@ -173,7 +175,7 @@ impl BufferSpec {
 pub struct ShmBuffer {
     spec: BufferSpec,
     file: File,
-    mapping: MmapMut,
+    len: usize,
 }
 
 impl ShmBuffer {
@@ -200,11 +202,10 @@ impl ShmBuffer {
         {
             return Err(io::Error::last_os_error().into());
         }
-        let mapping = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
         Ok(Self {
             spec,
             file,
-            mapping,
+            len: size,
         })
     }
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -214,13 +215,15 @@ impl ShmBuffer {
         self.spec
     }
     pub fn len(&self) -> usize {
-        self.mapping.len()
+        self.len
     }
     pub fn is_empty(&self) -> bool {
-        self.mapping.is_empty()
+        self.len == 0
     }
     pub fn decode(&self, y_invert: bool, premultiplied: bool) -> Result<ScreencopyImage> {
-        self.spec.decode(&self.mapping, y_invert, premultiplied)
+        let mut bytes = vec![0u8; self.len];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        self.spec.decode(&bytes, y_invert, premultiplied)
     }
 }
 

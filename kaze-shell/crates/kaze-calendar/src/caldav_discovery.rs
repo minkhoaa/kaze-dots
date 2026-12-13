@@ -1,6 +1,6 @@
 use crate::{ical_parser::normalize_color, sync_failure::SyncFailure, CalendarSource};
 use kaze_net::{
-    http_client::{HttpRequest, HttpResponse, HttpTlsClientCert},
+    http_client::{allows_authenticated_url, HttpRequest, HttpResponse, HttpTlsClientCert},
     uri::decode_component,
 };
 use kaze_security::SecureBuffer;
@@ -210,7 +210,11 @@ pub fn resolve_href(base: &str, href: &str) -> Option<String> {
     }
     let origin_base = origin(base)?;
     if href.contains("://") {
-        return origin(href).map(|_| href.to_owned());
+        let target = origin(href)?;
+        if origin_base.starts_with("https://") && target.starts_with("http://") {
+            return None;
+        }
+        return Some(href.to_owned());
     }
     let url = if href.starts_with('/') {
         format!("{origin_base}{href}")
@@ -307,7 +311,13 @@ impl CalDavCredentials {
         depth: u8,
         body: String,
     ) -> Result<HttpRequest, SyncFailure> {
+        if !allows_authenticated_url(&self.endpoint) {
+            return Err(SyncFailure::Configuration);
+        }
         let from = origin(&self.endpoint).ok_or(SyncFailure::Configuration)?;
+        if !allows_authenticated_url(url) {
+            return Err(SyncFailure::AccessDenied);
+        }
         let to = origin(url).ok_or(SyncFailure::InvalidResponse)?;
         if from.starts_with("https://") && !to.starts_with("https://") {
             return Err(SyncFailure::AccessDenied);
@@ -315,14 +325,7 @@ impl CalDavCredentials {
         if !from.eq_ignore_ascii_case(to) && !self.allow_redirect_auth {
             return Err(SyncFailure::AccessDenied);
         }
-        let password = self
-            .password
-            .as_ref()
-            .map(|s| std::str::from_utf8(s.bytes()))
-            .transpose()
-            .map_err(|_| SyncFailure::Credentials)?
-            .unwrap_or_default();
-        Ok(HttpRequest {
+        let mut request = HttpRequest {
             method: method.into(),
             url: url.into(),
             headers: vec![
@@ -331,10 +334,15 @@ impl CalDavCredentials {
             ],
             body: body.into_bytes(),
             basic_username: self.username.clone(),
-            basic_password: password.into(),
             tls_client_cert: self.tls.clone(),
             ..Default::default()
-        })
+        };
+        if let Some(password) = &self.password {
+            let password =
+                std::str::from_utf8(password.bytes()).map_err(|_| SyncFailure::Credentials)?;
+            request.basic_password.push_str(password);
+        }
+        Ok(request)
     }
 }
 
@@ -420,5 +428,78 @@ impl Discovery {
         };
         self.redirects = 0;
         self.request().map(DiscoveryStep::Request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caldav_checks_endpoint_and_request_transport() -> Result<(), SyncFailure> {
+        let mut credentials = CalDavCredentials {
+            endpoint: "http://127.0.0.1:8080/dav/".into(),
+            username: "alice".into(),
+            password: None,
+            allow_redirect_auth: true,
+            tls: None,
+        };
+        for url in [
+            "http://127.0.0.1:8080/dav/",
+            "http://localhost/dav/",
+            "http://[::1]:8080/dav/",
+            "https://example.com/dav/",
+        ] {
+            credentials.endpoint = url.into();
+            let request = credentials.request("PROPFIND", url, 0, String::new())?;
+            assert_eq!(request.basic_username, "alice");
+        }
+        assert!(matches!(
+            credentials.request("PROPFIND", "http://127.0.0.1:8080/dav/", 0, String::new()),
+            Err(SyncFailure::AccessDenied)
+        ));
+        for url in [
+            "http://example.com/dav/",
+            "http://localhost.evil.com/dav/",
+            "http://127.0.0.1.evil.com/dav/",
+            "http://user@127.0.0.1/dav/",
+        ] {
+            credentials.endpoint = "http://127.0.0.1:8080/dav/".into();
+            assert!(matches!(
+                credentials.request("PROPFIND", url, 0, String::new()),
+                Err(SyncFailure::AccessDenied)
+            ));
+            credentials.endpoint = url.into();
+            assert!(matches!(
+                credentials.request("PROPFIND", url, 0, String::new()),
+                Err(SyncFailure::Configuration)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_rejects_a_downgrade_after_upgrading_from_loopback() {
+        let mut discovery = Discovery::new(CalDavCredentials {
+            endpoint: "http://127.0.0.1:8080/dav/".into(),
+            username: "alice".into(),
+            password: None,
+            allow_redirect_auth: true,
+            tls: None,
+        });
+        let redirect = |location: &str| HttpResponse {
+            transport_ok: true,
+            status: 302,
+            headers: [("location".into(), location.as_bytes().to_vec())].into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            discovery.advance(&redirect("https://example.com/dav/")),
+            Ok(DiscoveryStep::Request(_))
+        ));
+        assert!(matches!(
+            discovery.advance(&redirect("http://127.0.0.1:8080/dav/")),
+            Err(SyncFailure::InvalidResponse)
+        ));
     }
 }

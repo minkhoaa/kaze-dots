@@ -1,13 +1,13 @@
-use std::io::{BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use kaze_shell_session::parity_session::{
     MirrorGroupView, MirrorLeaderView, MirrorRankedRowView, OptimizerView,
 };
+use kaze_system::process::{run_streaming, Cancellation, OutputStream, RunOptions};
 
 type WakeupCb = Option<Arc<dyn Fn() + Send + Sync>>;
 
@@ -15,7 +15,7 @@ const BW_STEPS: &[u32] = &[
     10, 25, 50, 100, 200, 300, 500, 1000, 2500, 5000, 10000, 25000, 40000, 100000,
 ];
 const RTT_STEPS: &[u32] = &[10, 20, 30, 50, 80, 120, 180, 250];
-const MAX_STDERR_BYTES: u64 = 32 * 1024;
+const MAX_STDERR_BYTES: usize = 32 * 1024;
 const MAX_PENDING_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -109,12 +109,16 @@ enum OptimizerEvent {
     TuneActionFinished(Result<ActionOutcome, String>),
 }
 
+struct MirrorScan {
+    cancellation: Arc<Cancellation>,
+    worker: std::thread::JoinHandle<()>,
+}
+
 pub(super) struct OptimizerState {
     pub view: OptimizerView,
     tx: mpsc::Sender<OptimizerEvent>,
     rx: mpsc::Receiver<OptimizerEvent>,
-    mirror_cancel: Arc<AtomicBool>,
-    mirror_child_pgid: Arc<AtomicI32>,
+    mirror_scan: Option<MirrorScan>,
     mirror_status_gen: u64,
     mirror_refresh_queued: bool,
     tune_gen: u64,
@@ -123,22 +127,9 @@ pub(super) struct OptimizerState {
 
 impl Drop for OptimizerState {
     fn drop(&mut self) {
-        self.mirror_cancel.store(true, Ordering::SeqCst);
-        let pgid = self.mirror_child_pgid.swap(0, Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-            }
-            for _ in 0..4 {
-                let alive = unsafe { libc::kill(-pgid, 0) } == 0;
-                if !alive {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
-            }
+        if let Some(scan) = self.mirror_scan.take() {
+            scan.cancellation.cancel();
+            let _ = scan.worker.join();
         }
     }
 }
@@ -153,8 +144,7 @@ impl OptimizerState {
             view,
             tx,
             rx,
-            mirror_cancel: Arc::new(AtomicBool::new(false)),
-            mirror_child_pgid: Arc::new(AtomicI32::new(0)),
+            mirror_scan: None,
             mirror_status_gen: 0,
             mirror_refresh_queued: false,
             tune_gen: 0,
@@ -247,24 +237,7 @@ impl OptimizerState {
             grp.live_state.clear();
             grp.live_detail.clear();
         }
-        self.mirror_cancel.store(false, Ordering::SeqCst);
-        self.mirror_child_pgid.store(0, Ordering::SeqCst);
-
-        let tx = self.tx.clone();
-        let wake = wakeup.clone();
-        let cancel = self.mirror_cancel.clone();
-        let pgid_slot = self.mirror_child_pgid.clone();
-        if let Err(err) = std::thread::Builder::new()
-            .name("kaze-opt-mscan".to_owned())
-            .spawn(move || {
-                let result =
-                    run_mirror_scan_streaming(&extra_args, &tx, &wake, &cancel, &pgid_slot);
-                let cancelled = cancel.load(Ordering::SeqCst);
-                pgid_slot.store(0, Ordering::SeqCst);
-                let _ = tx.send(OptimizerEvent::MirrorScanFinished { result, cancelled });
-                notify_wakeup(&wake);
-            })
-        {
+        if let Err(err) = self.spawn_mirror_scan("kaze-mirror", extra_args, wakeup) {
             self.view.mirror.running = false;
             self.view.mirror.cancellable = false;
             self.view.mirror.phase.clear();
@@ -272,38 +245,40 @@ impl OptimizerState {
         }
     }
 
+    fn spawn_mirror_scan(
+        &mut self,
+        program: &'static str,
+        args: Vec<&'static str>,
+        wakeup: &WakeupCb,
+    ) -> std::io::Result<()> {
+        let cancellation = Arc::new(Cancellation::new()?);
+        let cancel = cancellation.clone();
+        let tx = self.tx.clone();
+        let wake = wakeup.clone();
+        let worker = std::thread::Builder::new()
+            .name("kaze-opt-mscan".to_owned())
+            .spawn(move || {
+                let bin = resolve_kaze_helper(program);
+                let argv: Vec<_> = std::iter::once(bin.as_os_str())
+                    .chain(args.iter().map(OsStr::new))
+                    .collect();
+                let result = run_mirror_scan_streaming(&argv, &tx, &wake, &cancel);
+                let cancelled = cancel.wait_timeout(Duration::ZERO);
+                let _ = tx.send(OptimizerEvent::MirrorScanFinished { result, cancelled });
+                notify_wakeup(&wake);
+            })?;
+        self.mirror_scan = Some(MirrorScan {
+            cancellation,
+            worker,
+        });
+        Ok(())
+    }
+
     pub fn cancel_mirror_scan(&mut self) {
-        if !self.view.mirror.running || !self.view.mirror.cancellable {
-            return;
+        if let Some(scan) = &self.mirror_scan {
+            scan.cancellation.cancel();
+            self.view.mirror.phase = "Cancelling scan...".to_owned();
         }
-        self.mirror_cancel.store(true, Ordering::SeqCst);
-        let pgid = self.mirror_child_pgid.load(Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-            }
-            let slot = self.mirror_child_pgid.clone();
-            let _ = std::thread::Builder::new()
-                .name("kaze-opt-mkill".to_owned())
-                .spawn(move || {
-                    for _ in 0..8 {
-                        if slot.load(Ordering::SeqCst) != pgid {
-                            return;
-                        }
-                        let alive = unsafe { libc::kill(-pgid, 0) } == 0;
-                        if !alive {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    if slot.load(Ordering::SeqCst) == pgid {
-                        unsafe {
-                            let _ = libc::kill(-pgid, libc::SIGKILL);
-                        }
-                    }
-                });
-        }
-        self.view.mirror.phase = "Cancelling scan...".to_owned();
     }
 
     pub fn apply_mirror_staged(&mut self, wakeup: &WakeupCb) {
@@ -597,6 +572,7 @@ impl OptimizerState {
                     }
                 }
                 OptimizerEvent::MirrorScanFinished { result, cancelled } => {
+                    self.mirror_scan = None;
                     self.view.mirror.running = false;
                     self.view.mirror.cancellable = false;
                     self.view.mirror.leaders.clear();
@@ -950,182 +926,90 @@ fn run_mirror_status() -> Result<MirrorStatusPayload, String> {
 }
 
 fn run_mirror_scan_streaming(
-    args: &[&str],
+    args: &[&OsStr],
     tx: &mpsc::Sender<OptimizerEvent>,
     wake: &WakeupCb,
-    cancel: &Arc<AtomicBool>,
-    pgid_slot: &Arc<AtomicI32>,
+    cancel: &Cancellation,
 ) -> Result<MirrorReportPayload, String> {
-    let bin = resolve_kaze_helper("kaze-mirror");
-    let mut cmd = Command::new(&bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    if cancel.load(Ordering::SeqCst) {
+    if cancel.wait_timeout(Duration::ZERO) {
         return Err("cancelled".to_owned());
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start kaze-mirror: {e}"))?;
-    pgid_slot.store(child.id() as i32, Ordering::SeqCst);
-    if cancel.load(Ordering::SeqCst) {
-        let pgid = pgid_slot.load(Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("cancelled".to_owned());
-    }
-
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let mut limited = BufReader::new(err_pipe).take(MAX_STDERR_BYTES);
-            let _ = limited.read_to_string(&mut s);
-            s
-        })
-    });
-
-    let mut final_report: Option<MirrorReportPayload> = None;
+    let mut final_report = None;
     let mut pending_json = String::new();
-    let mut read_err: Option<String> = None;
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line_res in reader.lines() {
-            if cancel.load(Ordering::SeqCst) {
-                break;
+    let mut on_line = |bytes: &[u8]| -> Result<(), String> {
+        let trimmed = std::str::from_utf8(bytes)
+            .map_err(|e| format!("stdout read error: {e}"))?
+            .trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if pending_json.len() + trimmed.len() + 1 > MAX_PENDING_JSON_BYTES {
+            return Err("mirror JSON exceeds size limit".to_owned());
+        }
+        pending_json.push_str(trimmed);
+        pending_json.push('\n');
+        let parsed = match serde_json::from_str::<serde_json::Value>(&pending_json) {
+            Ok(val) => parse_mirror_ndjson_value(&val),
+            Err(e) if e.is_eof() && pending_json.starts_with('{') => return Ok(()),
+            Err(_) => parse_mirror_ndjson_line(trimmed),
+        };
+        pending_json.clear();
+        match parsed {
+            Some(MirrorStreamLine::Progress(p)) => {
+                let _ = tx.send(OptimizerEvent::MirrorProgress(p));
+                notify_wakeup(wake);
             }
-            let line = match line_res {
-                Ok(l) => l,
-                Err(e) => {
-                    read_err = Some(format!("stdout read error: {e}"));
+            Some(MirrorStreamLine::Report(r)) => final_report = Some(r),
+            None => {}
+        }
+        Ok(())
+    };
+
+    let mut line = Vec::new();
+    let mut read_err = None;
+    let output = run_streaming(
+        args,
+        &RunOptions {
+            cancel: Some(cancel),
+            max_output_bytes: MAX_STDERR_BYTES,
+            ..RunOptions::default()
+        },
+        |stream, bytes| {
+            if stream != OutputStream::Stdout || read_err.is_some() {
+                return;
+            }
+            for part in bytes.split_inclusive(|&b| b == b'\n') {
+                if line.len() + part.len() > MAX_PENDING_JSON_BYTES {
+                    read_err = Some("mirror output line exceeds size limit".to_owned());
                     break;
                 }
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let parsed = if pending_json.is_empty() {
-                match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(val) => parse_mirror_ndjson_value(&val),
-                    Err(e) if e.is_eof() && trimmed.starts_with('{') => {
-                        pending_json.push_str(trimmed);
-                        pending_json.push('\n');
-                        None
+                line.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    if let Err(err) = on_line(&line) {
+                        read_err = Some(err);
+                        break;
                     }
-                    Err(_) => None,
-                }
-            } else {
-                if pending_json.len() + trimmed.len() + 1 > MAX_PENDING_JSON_BYTES {
-                    pending_json.clear();
-                    None
-                } else {
-                    pending_json.push_str(trimmed);
-                    pending_json.push('\n');
-                    match serde_json::from_str::<serde_json::Value>(&pending_json) {
-                        Ok(val) => {
-                            pending_json.clear();
-                            parse_mirror_ndjson_value(&val)
-                        }
-                        Err(e) if e.is_eof() => None,
-                        Err(_) => {
-                            pending_json.clear();
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                parse_mirror_ndjson_value(&val)
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(item) = parsed {
-                match item {
-                    MirrorStreamLine::Progress(p) => {
-                        let _ = tx.send(OptimizerEvent::MirrorProgress(p));
-                        notify_wakeup(wake);
-                    }
-                    MirrorStreamLine::Report(r) => {
-                        final_report = Some(r);
-                    }
+                    line.clear();
                 }
             }
-        }
-    }
-    if final_report.is_none() && !pending_json.is_empty() {
-        if let Some(MirrorStreamLine::Report(r)) = parse_mirror_ndjson_line(&pending_json) {
-            final_report = Some(r);
-        }
-    }
-
-    if cancel.load(Ordering::SeqCst) {
-        let pgid = pgid_slot.load(Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-            }
-        }
-        let mut exited = false;
-        for _ in 0..8 {
-            if let Ok(Some(_)) = child.try_wait() {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        if !exited {
-            if pgid > 0 {
-                unsafe {
-                    let _ = libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if pgid > 0 {
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = stderr_handle.and_then(|h| h.join().ok());
+        },
+    )
+    .map_err(|e| format!("failed to run kaze-mirror: {e}"))?;
+    if output.timed_out {
         return Err("cancelled".to_owned());
     }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting for kaze-mirror: {e}"))?;
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    if cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".to_owned());
-    }
-    if !status.success() {
+    if !output.success() {
         return Err(extract_best_error_line(
-            &stderr_text,
+            &String::from_utf8_lossy(&output.err),
             "kaze-mirror scan failed",
         ));
     }
-    if let Some(rerr) = read_err {
-        if final_report.is_none() {
-            return Err(rerr);
-        }
+    if read_err.is_none() && !line.is_empty() {
+        read_err = on_line(&line).err();
     }
-    final_report.ok_or_else(|| "kaze-mirror did not emit a final report".to_owned())
+    final_report.ok_or_else(|| {
+        read_err.unwrap_or_else(|| "kaze-mirror did not emit a final report".to_owned())
+    })
 }
 
 fn run_mirror_action(
@@ -2030,4 +1914,72 @@ pub(super) fn parse_tune_status_json(raw: &str) -> Result<TuneStatusPayload, Str
         planned_files,
         remove_files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_and_drop_reap_silent_mirror_workers() -> std::io::Result<()> {
+        for cancel_first in [true, false] {
+            let mut state = OptimizerState::new();
+            state.spawn_mirror_scan(
+                "/bin/sh",
+                vec![
+                    "-c",
+                    r#"trap '' TERM; printf '{"type":"progress","phase":"%s"}\n{' "$$"; exec /bin/sleep 5"#,
+                ],
+                &None,
+            )?;
+            let timeout = Duration::from_secs(2);
+            let Ok(OptimizerEvent::MirrorProgress(progress)) = state.rx.recv_timeout(timeout)
+            else {
+                panic!("missing progress from test child");
+            };
+            let pid = progress.phase.parse::<u32>().expect("child pid");
+            let proc = PathBuf::from(format!("/proc/{pid}"));
+            assert!(proc.exists());
+            if cancel_first {
+                state.cancel_mirror_scan();
+                assert!(matches!(
+                    state.rx.recv_timeout(timeout),
+                    Ok(OptimizerEvent::MirrorScanFinished {
+                        cancelled: true,
+                        ..
+                    })
+                ));
+                assert!(!proc.exists());
+                state.cancel_mirror_scan();
+            }
+            drop(state);
+            assert!(!proc.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_cancel_after_normal_exit_has_only_the_completed_scan_event() -> std::io::Result<()> {
+        let mut state = OptimizerState::new();
+        state.spawn_mirror_scan(
+            "/bin/sh",
+            vec!["-c", r#"printf '{"type":"progress",\n"phase":"%s"}' "$$""#],
+            &None,
+        )?;
+        let timeout = Duration::from_secs(2);
+        let Ok(OptimizerEvent::MirrorProgress(progress)) = state.rx.recv_timeout(timeout) else {
+            panic!("missing final unterminated progress line");
+        };
+        assert!(matches!(
+            state.rx.recv_timeout(timeout),
+            Ok(OptimizerEvent::MirrorScanFinished {
+                cancelled: false,
+                ..
+            })
+        ));
+        assert!(!PathBuf::from(format!("/proc/{}", progress.phase)).exists());
+        state.cancel_mirror_scan();
+        drop(state);
+        Ok(())
+    }
 }

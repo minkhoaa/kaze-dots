@@ -1,9 +1,9 @@
-use std::ffi::CString;
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ pub const MAX_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcClientError {
-    #[error("XDG_RUNTIME_DIR is not set")]
+    #[error("no safe runtime directory available")]
     RuntimeDirNotSet,
     #[error("socket path too long")]
     PathTooLong,
@@ -54,30 +54,49 @@ pub fn sanitize_wayland_display(display: &str) -> String {
     }
 }
 
-fn ensure_safe_runtime_dir(dir: &Path, uid: u32) -> Option<PathBuf> {
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
-    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
+fn open_runtime_dir(dir: &Path, uid: u32, create: bool) -> io::Result<()> {
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "runtime directory must be absolute",
+        ));
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
-        return None;
+    if create {
+        match DirBuilder::new().mode(0o700).create(dir) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => (),
+        }
     }
-    if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR || stat.st_uid != uid {
-        return None;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.components().as_path())?;
+    let metadata = file.metadata()?;
+    if metadata.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory UID mismatch",
+        ));
     }
-    if (stat.st_mode & 0o7777) != 0o700 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
-        return None;
+    if metadata.mode() & 0o7777 != 0o700 {
+        if !create {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "runtime directory must have mode 0700",
+            ));
+        }
+        file.set_permissions(Permissions::from_mode(0o700))?;
     }
-    Some(dir.to_path_buf())
+    Ok(())
+}
+
+pub fn validate_runtime_dir(dir: &Path) -> io::Result<()> {
+    open_runtime_dir(dir, unsafe { libc::geteuid() }, false)
+}
+
+fn ensure_safe_runtime_dir(dir: PathBuf, uid: u32) -> Option<PathBuf> {
+    open_runtime_dir(&dir, uid, true).ok()?;
+    Some(dir)
 }
 
 pub(crate) fn peer_matches_euid(fd: RawFd) -> bool {
@@ -98,45 +117,29 @@ pub(crate) fn peer_matches_euid(fd: RawFd) -> bool {
 }
 
 pub fn safe_runtime_dir() -> Option<PathBuf> {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(runtime));
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        if validate_runtime_dir(&runtime).is_ok() {
+            return Some(runtime);
+        }
     }
     let uid = unsafe { libc::geteuid() };
-    let dir = PathBuf::from(format!("/tmp/kaze-runtime-{uid}"));
-    ensure_safe_runtime_dir(&dir, uid)
-}
-
-pub fn runtime_dir_or_uid_fallback() -> PathBuf {
-    if let Some(dir) = safe_runtime_dir() {
-        return dir;
+    let name = format!("kaze-runtime-{uid}");
+    if let Some(dir) = ensure_safe_runtime_dir(Path::new("/tmp").join(&name), uid) {
+        return Some(dir);
     }
-    let uid = unsafe { libc::geteuid() };
-    if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
+    let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".cache"))
-        })
-    {
-        let fallback = base.join(format!("kaze-runtime-{uid}"));
-        if let Some(dir) = ensure_safe_runtime_dir(&fallback, uid) {
-            return dir;
-        }
-    }
-    let pid = std::process::id();
-    for attempt in 0u32..16 {
-        let candidate = if attempt == 0 {
-            PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{pid}"))
-        } else {
-            PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{pid}-{attempt}"))
-        };
-        if let Some(dir) = ensure_safe_runtime_dir(&candidate, uid) {
-            return dir;
-        }
-    }
-    PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{pid}-fallback"))
+        })?;
+    ensure_safe_runtime_dir(base.join(name), uid)
+}
+
+pub fn runtime_dir_or_uid_fallback() -> PathBuf {
+    safe_runtime_dir().unwrap_or_default()
 }
 
 pub fn resolve_socket_path() -> Option<PathBuf> {
@@ -252,7 +255,7 @@ impl IpcClient {
 
     pub fn send_with_timeout(command: &str, timeout: Duration) -> i32 {
         let Some(path) = resolve_socket_path() else {
-            eprintln!("error: XDG_RUNTIME_DIR is not set");
+            eprintln!("error: {}", IpcClientError::RuntimeDirNotSet);
             return 1;
         };
         match Self::send_to(&path, command, timeout) {
@@ -523,26 +526,30 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let uid = unsafe { libc::geteuid() };
         let valid = dir.path().join("valid");
-        assert_eq!(ensure_safe_runtime_dir(&valid, uid), Some(valid.clone()));
-        assert_eq!(ensure_safe_runtime_dir(&valid, uid.wrapping_add(1)), None);
+        assert_eq!(
+            ensure_safe_runtime_dir(valid.clone(), uid),
+            Some(valid.clone())
+        );
+        validate_runtime_dir(&valid)?;
+        assert!(open_runtime_dir(&valid, uid.wrapping_add(1), false).is_err());
 
         let file = dir.path().join("regular");
         std::fs::write(&file, b"x")?;
-        assert_eq!(ensure_safe_runtime_dir(&file, uid), None);
+        assert!(validate_runtime_dir(&file).is_err());
 
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&valid, &link)?;
-        assert_eq!(ensure_safe_runtime_dir(&link, uid), None);
+        assert!(validate_runtime_dir(&link.join(".")).is_err());
+        assert_eq!(ensure_safe_runtime_dir(link, uid), None);
 
-        use std::os::unix::fs::PermissionsExt;
-        let wide = dir.path().join("wide");
-        std::fs::create_dir(&wide)?;
-        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755))?;
-        assert_eq!(ensure_safe_runtime_dir(&wide, uid), Some(wide.clone()));
+        std::fs::set_permissions(&valid, Permissions::from_mode(0o755))?;
+        assert!(validate_runtime_dir(&valid).is_err());
+        assert_eq!(std::fs::metadata(&valid)?.mode() & 0o7777, 0o755);
         assert_eq!(
-            std::fs::symlink_metadata(&wide)?.permissions().mode() & 0o7777,
-            0o700
+            ensure_safe_runtime_dir(valid.clone(), uid),
+            Some(valid.clone())
         );
+        validate_runtime_dir(&valid)?;
         Ok(())
     }
 

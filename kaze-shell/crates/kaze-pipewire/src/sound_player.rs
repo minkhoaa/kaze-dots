@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::fs;
 use std::io::Read;
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -336,11 +337,11 @@ impl StreamData for Playback {
 
     fn capture(&mut self, _: &[f32], _: usize, _: u32) {}
 
-    fn play(&mut self, output: &mut [f32]) -> usize {
+    fn play(&mut self, output: &mut [MaybeUninit<f32>]) -> usize {
         let remaining = &self.audio.samples[self.offset..];
         let count = remaining.len().min(output.len());
-        for (out, input) in output.iter_mut().zip(remaining).take(count) {
-            *out = input * self.gain;
+        for (out, input) in output.iter_mut().zip(remaining) {
+            out.write(input * self.gain);
         }
         self.offset += count;
         count
@@ -552,6 +553,37 @@ impl SoundPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_initializes_only_remaining_samples_with_gain() {
+        let mut playback = Playback {
+            audio: Rc::new(SoundBuffer {
+                rate: 48_000,
+                channels: 2,
+                samples: vec![1.0, -1.0, 0.5, -0.25],
+            }),
+            offset: 0,
+            gain: 0.5,
+            finished: false,
+            started: false,
+        };
+        let mut first = [MaybeUninit::uninit(); 2];
+        assert_eq!(playback.play(&mut first), 2);
+        assert_eq!(
+            first.map(|sample| unsafe { sample.assume_init() }),
+            [0.5, -0.5]
+        );
+
+        let poison = 0x7f80_0001;
+        let mut last = [MaybeUninit::new(f32::from_bits(poison)); 4];
+        assert_eq!(playback.play(&mut last), 2);
+        assert_eq!(playback.offset, 4);
+        assert_eq!(unsafe { last[0].assume_init() }, 0.25);
+        assert_eq!(unsafe { last[1].assume_init() }, -0.125);
+        assert_eq!(unsafe { last[2].assume_init() }.to_bits(), poison);
+        assert_eq!(unsafe { last[3].assume_init() }.to_bits(), poison);
+        assert_eq!(playback.play(&mut last), 0);
+    }
 
     #[test]
     fn resolves_inheritance_dash_fallback_and_disabled_marker() -> std::io::Result<()> {

@@ -14,7 +14,6 @@ gpu-gles = ["kaze-render/gpu-gles"]
 [dependencies]
 bitflags.workspace = true
 libc.workspace = true
-memmap2.workspace = true
 kaze-core.workspace = true
 kaze-render.workspace = true
 kaze-theme.workspace = true

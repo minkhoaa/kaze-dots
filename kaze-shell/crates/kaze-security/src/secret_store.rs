@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Write};
-use std::os::fd::RawFd;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use kaze_core::core::deferred_call::DeferredCall;
 use kaze_core::core::log::Logger;
 use kaze_core::core::poll_source::{readable, PollFd, PollSource};
 use kaze_core::util::base64;
-use zeroize::Zeroize;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::encrypted_file_store::{
     read_encrypted_file, write_encrypted_file, EncryptedReadStatus, EncryptionContext,
@@ -20,6 +21,7 @@ use crate::secure_buffer::{SecureBuffer, SecureKey};
 const LOG: Logger<'static> = Logger::new("secret-store");
 const REPEATED_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_FALLBACK_STORE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SECRET_TOOL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
 const SECRET_SERVICE_PATH: &str = "/org/freedesktop/secrets";
 const SECRET_SERVICE_INTERFACE: &str = "org.freedesktop.Secret.Service";
@@ -296,6 +298,31 @@ fn attribute_storage_key(attributes: &SecretStoreAttributes) -> String {
     )
 }
 
+#[derive(serde::Deserialize, serde::Serialize, ZeroizeOnDrop)]
+#[serde(transparent)]
+struct SecretMapValue(String);
+
+type SecretMap = BTreeMap<String, SecretMapValue>;
+
+struct SecretWriter<'a>(&'a mut Zeroizing<Vec<u8>>);
+
+impl Write for SecretWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut grown = Zeroizing::new(Vec::with_capacity(needed.next_power_of_two()));
+            grown.extend_from_slice(self.0);
+            *self.0 = grown;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct EncryptedFileSecretBackend {
     path: PathBuf,
     key: SecureKey,
@@ -318,7 +345,7 @@ impl EncryptedFileSecretBackend {
         }
     }
 
-    fn load_map(&self) -> Result<BTreeMap<String, String>, SecretStoreBackendResult> {
+    fn load_map(&self) -> Result<SecretMap, SecretStoreBackendResult> {
         let result = read_encrypted_file(
             &self.path,
             &self.key,
@@ -327,14 +354,13 @@ impl EncryptedFileSecretBackend {
         );
         match result.status {
             EncryptedReadStatus::NotFound => Ok(BTreeMap::new()),
-            EncryptedReadStatus::Success => serde_json::from_slice::<BTreeMap<String, String>>(
-                &result.plaintext,
-            )
-            .map_err(|_| SecretStoreBackendResult {
-                status: SecretStoreStatus::BackendError,
-                error_category: SecretStoreErrorCategory::Protocol,
-                ..SecretStoreBackendResult::default()
-            }),
+            EncryptedReadStatus::Success => {
+                serde_json::from_slice(&result.plaintext).map_err(|_| SecretStoreBackendResult {
+                    status: SecretStoreStatus::BackendError,
+                    error_category: SecretStoreErrorCategory::Protocol,
+                    ..SecretStoreBackendResult::default()
+                })
+            }
             EncryptedReadStatus::AuthenticationFailed => Err(SecretStoreBackendResult {
                 status: SecretStoreStatus::DeniedOrLocked,
                 error_category: SecretStoreErrorCategory::Locked,
@@ -348,12 +374,11 @@ impl EncryptedFileSecretBackend {
         }
     }
 
-    fn save_map(&self, map: &BTreeMap<String, String>) -> Result<(), SecretStoreBackendResult> {
-        let mut encoded =
-            serde_json::to_vec(map).map_err(|_| SecretStoreBackendResult::default())?;
-        let ok = write_encrypted_file(&self.path, &encoded, &self.key, &Self::context());
-        encoded.zeroize();
-        if ok {
+    fn save_map(&self, map: &SecretMap) -> Result<(), SecretStoreBackendResult> {
+        let mut encoded = Zeroizing::new(Vec::new());
+        serde_json::to_writer(SecretWriter(&mut encoded), map)
+            .map_err(|_| SecretStoreBackendResult::default())?;
+        if write_encrypted_file(&self.path, &encoded, &self.key, &Self::context()) {
             Ok(())
         } else {
             Err(SecretStoreBackendResult::default())
@@ -395,7 +420,7 @@ impl SecretStoreBackend for EncryptedFileSecretBackend {
         let Some(encoded) = map.get(&key) else {
             return SecretStoreBackendResult::not_found();
         };
-        let mut decoded = base64::decode(encoded);
+        let decoded = Zeroizing::new(base64::decode(&encoded.0));
         if decoded.is_empty() {
             return SecretStoreBackendResult {
                 status: SecretStoreStatus::DeniedOrLocked,
@@ -403,9 +428,7 @@ impl SecretStoreBackend for EncryptedFileSecretBackend {
                 ..SecretStoreBackendResult::default()
             };
         }
-        let value = SecureBuffer::from_bytes(&decoded);
-        decoded.zeroize();
-        SecretStoreBackendResult::success_with_value(value)
+        SecretStoreBackendResult::success_with_value(SecureBuffer::from_bytes(&decoded))
     }
 
     fn store(
@@ -426,7 +449,10 @@ impl SecretStoreBackend for EncryptedFileSecretBackend {
             Ok(map) => map,
             Err(err) => return err,
         };
-        map.insert(attribute_storage_key(attributes), base64::encode(value));
+        map.insert(
+            attribute_storage_key(attributes),
+            SecretMapValue(base64::encode(value)),
+        );
         match self.save_map(&map) {
             Ok(()) => SecretStoreBackendResult::success(),
             Err(err) => err,
@@ -460,6 +486,157 @@ pub struct SecretToolBackend {
     binary: String,
 }
 
+struct SecretToolOutput {
+    status: ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Zeroizing<Vec<u8>>,
+}
+
+impl SecretToolOutput {
+    fn stderr_is_empty(&self) -> bool {
+        std::str::from_utf8(&self.stderr).is_ok_and(|text| text.trim().is_empty())
+    }
+}
+
+fn retry_syscall(mut call: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
+    loop {
+        let result = call();
+        if result >= 0 {
+            return Ok(result);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn kill_by_pidfd(pidfd: &OwnedFd) -> io::Result<()> {
+    retry_syscall(|| unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0usize,
+        ) as libc::c_int
+    })?;
+    Ok(())
+}
+
+fn register_tool_cancellation(
+    child: &Child,
+    cancellation: &SecretStoreCancellation,
+) -> io::Result<Arc<OwnedFd>> {
+    let pid = child.id() as libc::pid_t;
+    let fd = retry_syscall(|| unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as RawFd })?;
+    let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+    let cancel_fd = Arc::clone(&pidfd);
+    cancellation.set_cancel_callback(move || {
+        let _ = kill_by_pidfd(&cancel_fd);
+    });
+    Ok(pidfd)
+}
+
+fn read_tool_pipe(
+    pipe: &mut impl Read,
+    event: &mut PollFd,
+    output: &mut Zeroizing<Vec<u8>>,
+    exited: bool,
+    allow_truncation: bool,
+) -> io::Result<()> {
+    if event.fd < 0 || (event.revents == 0 && !exited) {
+        return Ok(());
+    }
+    let mut chunk = Zeroizing::new([0u8; 8192]);
+    match pipe.read(&mut chunk[..]) {
+        Ok(0) => event.fd = -1,
+        Ok(count) => {
+            let keep = count.min(MAX_SECRET_TOOL_OUTPUT_BYTES - output.len());
+            if keep < count && !allow_truncation {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            SecretWriter(output).write_all(&chunk[..keep])?;
+        }
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            if exited {
+                event.fd = -1;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::Interrupted => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
+fn exchange_tool_pipes(
+    child: &mut Child,
+    pidfd: &OwnedFd,
+    stdin_bytes: Option<&[u8]>,
+    stdout: &mut Zeroizing<Vec<u8>>,
+    stderr: &mut Zeroizing<Vec<u8>>,
+) -> io::Result<()> {
+    let mut stdin = child.stdin.take();
+    if stdin_bytes.is_some() && stdin.is_none() {
+        return Err(ErrorKind::BrokenPipe.into());
+    }
+    let mut input = stdin_bytes.unwrap_or_default();
+    let mut out = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    let mut err = child.stderr.take().ok_or(ErrorKind::BrokenPipe)?;
+    let mut fds = [
+        readable(pidfd.as_raw_fd()),
+        readable(out.as_raw_fd()),
+        readable(err.as_raw_fd()),
+        PollFd {
+            fd: stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLOUT,
+            revents: 0,
+        },
+    ];
+    for fd in fds[1..].iter().map(|p| p.fd).filter(|&fd| fd >= 0) {
+        let flags = retry_syscall(|| unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+        retry_syscall(|| unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+    }
+    let mut post_exit_drains = 0usize;
+    loop {
+        if input.is_empty() {
+            if let Some(mut writer) = stdin.take() {
+                writer.flush()?;
+                fds[3].fd = -1;
+            }
+        }
+        if fds[1..].iter().all(|p| p.fd < 0) {
+            return Ok(());
+        }
+        retry_syscall(|| unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) })?;
+        let [process, out_event, err_event, in_event] = &mut fds;
+        let exited = process.revents != 0;
+        read_tool_pipe(&mut out, out_event, stdout, exited, stdin_bytes.is_some())?;
+        read_tool_pipe(&mut err, err_event, stderr, exited, true)?;
+        if exited {
+            post_exit_drains += 1;
+            if post_exit_drains >= 256 {
+                out_event.fd = -1;
+                err_event.fd = -1;
+            }
+        }
+        let Some(writer) = &mut stdin else {
+            continue;
+        };
+        if exited || in_event.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        if in_event.revents & libc::POLLOUT != 0 {
+            match writer.write(input) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => input = &input[n..],
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl Default for SecretToolBackend {
     fn default() -> Self {
         Self::new("secret-tool")
@@ -488,17 +665,22 @@ impl SecretToolBackend {
         ]
     }
 
-    fn classify_stderr(stderr: &str) -> SecretStoreBackendResult {
-        let lower = stderr.to_ascii_lowercase();
-        if lower.contains("serviceunknown")
-            || lower.contains("namehasnoowner")
-            || lower.contains("cannot autolaunch d-bus")
-            || lower.contains("no such interface")
-            || lower.contains("failed to connect to bus")
+    fn classify_stderr(mut stderr: Zeroizing<Vec<u8>>) -> SecretStoreBackendResult {
+        stderr.make_ascii_lowercase();
+        let contains = |needle: &str| {
+            stderr
+                .windows(needle.len())
+                .any(|part| part == needle.as_bytes())
+        };
+        if contains("serviceunknown")
+            || contains("namehasnoowner")
+            || contains("cannot autolaunch d-bus")
+            || contains("no such interface")
+            || contains("failed to connect to bus")
         {
             return SecretStoreBackendResult::unavailable();
         }
-        if lower.contains("locked") {
+        if contains("locked") {
             return SecretStoreBackendResult {
                 status: SecretStoreStatus::DeniedOrLocked,
                 error_category: SecretStoreErrorCategory::Locked,
@@ -506,14 +688,14 @@ impl SecretToolBackend {
                 value: SecureBuffer::default(),
             };
         }
-        if lower.contains("accessdenied") || lower.contains("permission denied") {
+        if contains("accessdenied") || contains("permission denied") {
             return SecretStoreBackendResult {
                 status: SecretStoreStatus::DeniedOrLocked,
                 error_category: SecretStoreErrorCategory::PermissionDenied,
                 ..SecretStoreBackendResult::default()
             };
         }
-        if lower.contains("cancelled") || lower.contains("canceled") {
+        if contains("cancelled") || contains("canceled") {
             return SecretStoreBackendResult::cancelled();
         }
         SecretStoreBackendResult {
@@ -528,7 +710,7 @@ impl SecretToolBackend {
         args: &[String],
         stdin_bytes: Option<&[u8]>,
         cancellation: &SecretStoreCancellation,
-    ) -> Result<std::process::Output, SecretStoreBackendResult> {
+    ) -> Result<SecretToolOutput, SecretStoreBackendResult> {
         if cancellation.cancelled() {
             return Err(SecretStoreBackendResult::cancelled());
         }
@@ -543,9 +725,11 @@ impl SecretToolBackend {
                 Stdio::null()
             });
 
+        let mut stdout = Zeroizing::new(Vec::new());
+        let mut stderr = Zeroizing::new(Vec::new());
         let mut child = match command.spawn() {
             Ok(child) => child,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(SecretStoreBackendResult::unavailable());
             }
             Err(_) => {
@@ -553,25 +737,26 @@ impl SecretToolBackend {
             }
         };
 
-        let pid = child.id() as libc::pid_t;
-        cancellation.set_cancel_callback(move || unsafe {
-            libc::kill(pid, libc::SIGKILL);
+        let exchange = register_tool_cancellation(&child, cancellation).and_then(|pidfd| {
+            exchange_tool_pipes(&mut child, &pidfd, stdin_bytes, &mut stdout, &mut stderr)
         });
-
-        if let Some(input) = stdin_bytes {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(input);
-            }
+        if exchange.is_err() {
+            let _ = child.kill();
         }
-
-        let output = child.wait_with_output();
+        let status = child.wait();
         cancellation.clear_cancel_callback();
 
         if cancellation.cancelled() {
             return Err(SecretStoreBackendResult::cancelled());
         }
 
-        output.map_err(|_| SecretStoreBackendResult::default())
+        Ok(SecretToolOutput {
+            status: exchange
+                .and(status)
+                .map_err(|_| SecretStoreBackendResult::default())?,
+            stdout,
+            stderr,
+        })
     }
 
     fn passive_collection_guard(
@@ -923,14 +1108,10 @@ impl SecretStoreBackend for SecretToolBackend {
         ];
         match self.run_command(&args, None, cancellation) {
             Ok(output) => {
-                if output.status.success() {
-                    return SecretStoreBackendResult::success();
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if stderr.trim().is_empty() {
+                if output.status.success() || output.stderr_is_empty() {
                     SecretStoreBackendResult::success()
                 } else {
-                    Self::classify_stderr(&stderr)
+                    Self::classify_stderr(output.stderr)
                 }
             }
             Err(err) => err,
@@ -948,7 +1129,7 @@ impl SecretStoreBackend for SecretToolBackend {
         let mut args = vec!["lookup".to_owned()];
         args.extend(Self::attribute_args(attributes));
         match self.run_command(&args, None, cancellation) {
-            Ok(mut output) => {
+            Ok(output) => {
                 if output.status.success() {
                     if output.stdout.is_empty() {
                         return SecretStoreBackendResult {
@@ -957,25 +1138,18 @@ impl SecretStoreBackend for SecretToolBackend {
                             ..SecretStoreBackendResult::default()
                         };
                     }
-                    let mut raw = output.stdout.clone();
-                    output.stdout.zeroize();
-                    let decoded = if let Some(b64) = raw.strip_prefix(b"b64:") {
-                        let bytes = base64::decode(b64);
-                        raw.zeroize();
-                        bytes
+                    let value = if let Some(b64) = output.stdout.strip_prefix(b"b64:") {
+                        let decoded = Zeroizing::new(base64::decode(b64));
+                        SecureBuffer::from_bytes(&decoded)
                     } else {
-                        raw
+                        SecureBuffer::from_bytes(&output.stdout)
                     };
-                    let mut decoded = decoded;
-                    let value = SecureBuffer::from_bytes(&decoded);
-                    decoded.zeroize();
                     return SecretStoreBackendResult::success_with_value(value);
                 }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if stderr.trim().is_empty() {
+                if output.stderr_is_empty() {
                     SecretStoreBackendResult::not_found()
                 } else {
-                    Self::classify_stderr(&stderr)
+                    Self::classify_stderr(output.stderr)
                 }
             }
             Err(err) => err,
@@ -997,15 +1171,23 @@ impl SecretStoreBackend for SecretToolBackend {
         }
         let mut args = vec!["store".to_owned(), format!("--label={label}")];
         args.extend(Self::attribute_args(attributes));
-        let mut encoded = format!("b64:{}", base64::encode(value)).into_bytes();
+        let b64 = Zeroizing::new(base64::encode(value));
+        let encoded_len = 4usize.saturating_add(b64.len());
+        if encoded_len > MAX_SECRET_TOOL_OUTPUT_BYTES {
+            return SecretStoreBackendResult::invalid_request();
+        }
+        let mut encoded = Zeroizing::new(Vec::with_capacity(encoded_len));
+        encoded.extend_from_slice(b"b64:");
+        encoded.extend_from_slice(b64.as_bytes());
+        drop(b64);
         let result = self.run_command(&args, Some(&encoded), cancellation);
-        encoded.zeroize();
+        drop(encoded);
         match result {
             Ok(output) => {
                 if output.status.success() {
                     SecretStoreBackendResult::success()
                 } else {
-                    Self::classify_stderr(&String::from_utf8_lossy(&output.stderr))
+                    Self::classify_stderr(output.stderr)
                 }
             }
             Err(err) => err,
@@ -1026,13 +1208,10 @@ impl SecretStoreBackend for SecretToolBackend {
             Ok(output) => {
                 if output.status.success() {
                     SecretStoreBackendResult::success()
+                } else if output.stderr_is_empty() {
+                    SecretStoreBackendResult::not_found()
                 } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if stderr.trim().is_empty() {
-                        SecretStoreBackendResult::not_found()
-                    } else {
-                        Self::classify_stderr(&stderr)
-                    }
+                    Self::classify_stderr(output.stderr)
                 }
             }
             Err(err) => err,
@@ -1197,8 +1376,7 @@ struct DispatchState {
 }
 
 struct SharedState {
-    backend: Box<dyn SecretStoreBackend>,
-    event_fd: RawFd,
+    event_fd: Option<OwnedFd>,
     queue: Mutex<QueueState>,
     queue_cv: Condvar,
     completions: Mutex<VecDeque<Completion>>,
@@ -1206,43 +1384,51 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn signal_main(&self) {
-        let one: u64 = 1;
-        let written = unsafe {
-            libc::write(
-                self.event_fd,
-                (&raw const one).cast(),
-                std::mem::size_of::<u64>(),
-            )
+    fn eventfd_io(&self, mut operation: impl FnMut(RawFd) -> libc::c_int) {
+        let Some(fd) = &self.event_fd else {
+            return;
         };
-        if written < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EAGAIN) {
-                LOG.warn(format_args!(
-                    "failed to signal SecretStore eventfd: {}",
-                    err
-                ));
+        if let Err(err) = retry_syscall(|| operation(fd.as_raw_fd())) {
+            if err.kind() != ErrorKind::WouldBlock {
+                LOG.warn(format_args!("SecretStore eventfd I/O failed: {err}"));
             }
         }
+    }
+
+    fn signal_main(&self) {
+        self.eventfd_io(|fd| unsafe { libc::eventfd_write(fd, 1) });
     }
 
     fn drain_event_fd(&self) {
-        let mut ignored: u64 = 0;
-        loop {
-            let n = unsafe {
-                libc::read(
-                    self.event_fd,
-                    (&raw mut ignored).cast(),
-                    std::mem::size_of::<u64>(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
+        let mut count = 0;
+        self.eventfd_io(|fd| unsafe { libc::eventfd_read(fd, &mut count) });
+    }
+
+    fn complete(self: &Arc<Self>, request: Request, result: SecretStoreBackendResult) {
+        self.completions
+            .lock()
+            .expect("completions lock")
+            .push_back(Completion {
+                kind: request.kind,
+                id: request.id,
+                result,
+                lookup_callback: request.lookup_callback,
+                status_callback: request.status_callback,
+                cancellation: request.cancellation,
+            });
+        if self.event_fd.is_some() {
+            self.signal_main();
+        } else {
+            let shared = Arc::downgrade(self);
+            DeferredCall::call_later(move || {
+                if let Some(shared) = shared.upgrade() {
+                    shared.dispatch_completions();
+                }
+            });
         }
     }
 
-    fn worker_loop(&self) {
+    fn worker_loop(self: &Arc<Self>, backend: &dyn SecretStoreBackend) {
         loop {
             let request = {
                 let mut queue = self.queue.lock().expect("queue lock");
@@ -1265,19 +1451,19 @@ impl SharedState {
                 SecretStoreBackendResult::cancelled()
             } else {
                 match request.kind {
-                    OperationKind::Probe => self.backend.probe(&request.cancellation),
-                    OperationKind::Lookup => self
-                        .backend
-                        .lookup(&request.attributes, &request.cancellation),
-                    OperationKind::Store => self.backend.store(
+                    OperationKind::Probe => backend.probe(&request.cancellation),
+                    OperationKind::Lookup => {
+                        backend.lookup(&request.attributes, &request.cancellation)
+                    }
+                    OperationKind::Store => backend.store(
                         &request.attributes,
                         request.value.bytes(),
                         &request.label,
                         &request.cancellation,
                     ),
-                    OperationKind::Erase => self
-                        .backend
-                        .erase(&request.attributes, &request.cancellation),
+                    OperationKind::Erase => {
+                        backend.erase(&request.attributes, &request.cancellation)
+                    }
                 }
             };
 
@@ -1289,18 +1475,7 @@ impl SharedState {
                 }
             }
 
-            {
-                let mut completions = self.completions.lock().expect("completions lock");
-                completions.push_back(Completion {
-                    kind: request.kind,
-                    id: request.id,
-                    result,
-                    lookup_callback: request.lookup_callback,
-                    status_callback: request.status_callback,
-                    cancellation: request.cancellation,
-                });
-            }
-            self.signal_main();
+            self.complete(request, result);
         }
     }
 
@@ -1355,7 +1530,7 @@ impl SharedState {
 
 pub struct SecretStore {
     shared: Arc<SharedState>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Default for SecretStore {
@@ -1369,52 +1544,71 @@ impl SecretStore {
         Self::with_backend(Box::new(crate::libsecret_backend::LibsecretBackend))
     }
 
-    pub fn with_backend(backend: Box<dyn SecretStoreBackend>) -> Self {
-        let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        assert!(event_fd >= 0, "failed to create SecretStore eventfd");
+    pub fn try_new() -> io::Result<Self> {
+        Self::try_with_backend(Box::new(crate::libsecret_backend::LibsecretBackend))
+    }
 
+    pub fn with_backend(backend: Box<dyn SecretStoreBackend>) -> Self {
+        Self::try_with_backend(backend).unwrap_or_else(|err| {
+            LOG.warn(format_args!("SecretStore unavailable: {err}"));
+            Self::unstarted(None)
+        })
+    }
+
+    fn try_with_backend(backend: Box<dyn SecretStoreBackend>) -> io::Result<Self> {
+        let fd =
+            retry_syscall(|| unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+        let mut store = Self::unstarted(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
+        let shared = Arc::clone(&store.shared);
+        store.worker = Some(
+            thread::Builder::new()
+                .name("kaze-secret-store".to_owned())
+                .spawn(move || shared.worker_loop(backend.as_ref()))?,
+        );
+        Ok(store)
+    }
+
+    fn unstarted(event_fd: Option<OwnedFd>) -> Self {
+        let disabled = event_fd.is_none();
         let shared = Arc::new(SharedState {
-            backend,
             event_fd,
             queue: Mutex::new(QueueState {
                 requests: VecDeque::new(),
                 active_cancellation: None,
-                shutdown: false,
+                shutdown: disabled,
             }),
             queue_cv: Condvar::new(),
             completions: Mutex::new(VecDeque::new()),
             dispatch_state: Mutex::new(DispatchState {
-                availability_status: None,
+                availability_status: disabled.then_some(SecretStoreStatus::Unavailable),
                 last_logged_status: None,
                 last_error_log: None,
             }),
         });
 
-        let worker_shared = Arc::clone(&shared);
-        let handle = thread::Builder::new()
-            .name("kaze-secret-store".to_owned())
-            .spawn(move || worker_shared.worker_loop())
-            .expect("spawn SecretStore worker thread");
-
         Self {
             shared,
-            worker: Mutex::new(Some(handle)),
+            worker: None,
         }
     }
 
     fn enqueue(&self, request: Request) -> SecretStoreOperation {
         let cancellation = Arc::clone(&request.cancellation);
-        {
-            let mut queue = self.shared.queue.lock().expect("queue lock");
-            if queue.shutdown {
-                drop(queue);
-                cancellation.cancel();
-                return SecretStoreOperation::new(Arc::downgrade(&cancellation));
-            }
+        let mut queue = self.shared.queue.lock().expect("queue lock");
+        if queue.shutdown {
+            drop(queue);
+            self.shared
+                .complete(request, SecretStoreBackendResult::unavailable());
+        } else {
             queue.requests.push_back(request);
+            drop(queue);
+            self.shared.queue_cv.notify_one();
         }
-        self.shared.queue_cv.notify_one();
         SecretStoreOperation::new(Arc::downgrade(&cancellation))
+    }
+
+    pub fn is_available(&self) -> bool {
+        !self.shared.queue.lock().expect("queue lock").shutdown
     }
 
     pub fn lookup<F>(&self, id: &SecretId, callback: F) -> SecretStoreOperation
@@ -1502,8 +1696,12 @@ impl SecretStore {
             .availability_status
     }
 
+    pub fn wake_fd(&self) -> RawFd {
+        self.shared.event_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
+
     pub fn poll_fd(&self) -> RawFd {
-        self.shared.event_fd
+        self.wake_fd()
     }
 
     pub fn dispatch_ready(&self, fds: &[PollFd], start: usize) {
@@ -1514,9 +1712,14 @@ impl SecretStore {
             return;
         }
         self.shared.drain_event_fd();
+        self.shared.dispatch_completions();
+    }
+}
 
+impl SharedState {
+    fn dispatch_completions(&self) {
         let completions = {
-            let mut guard = self.shared.completions.lock().expect("completions lock");
+            let mut guard = self.completions.lock().expect("completions lock");
             std::mem::take(&mut *guard)
         };
 
@@ -1525,18 +1728,14 @@ impl SecretStore {
                 continue;
             }
             {
-                let mut state = self
-                    .shared
-                    .dispatch_state
-                    .lock()
-                    .expect("dispatch state lock");
+                let mut state = self.dispatch_state.lock().expect("dispatch state lock");
                 let status = completion.result.status;
                 state.availability_status = Some(if status == SecretStoreStatus::NotFound {
                     SecretStoreStatus::Success
                 } else {
                     status
                 });
-                self.shared.log_result(&mut state, &completion);
+                self.log_result(&mut state, &completion);
             }
             if completion.kind == OperationKind::Lookup {
                 if let Some(callback) = completion.lookup_callback {
@@ -1586,7 +1785,7 @@ impl Drop for SecretStore {
             active.cancel();
         }
         self.shared.queue_cv.notify_all();
-        if let Some(handle) = self.worker.lock().expect("worker lock").take() {
+        if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
         self.shared
@@ -1594,9 +1793,6 @@ impl Drop for SecretStore {
             .lock()
             .expect("completions lock")
             .clear();
-        unsafe {
-            libc::close(self.shared.event_fd);
-        }
     }
 }
 
@@ -1755,6 +1951,103 @@ mod tests {
     }
 
     #[test]
+    fn try_new_wakes_and_drains_the_owned_eventfd() -> io::Result<()> {
+        let mut store = SecretStore::try_new()?;
+        let fd = store.wake_fd();
+        assert!(fd >= 0);
+        assert_eq!(store.poll_fd(), fd);
+        store.shared.signal_main();
+        store.shared.signal_main();
+        dispatch_completion(&mut store);
+        let mut event = readable(fd);
+        assert_eq!(
+            retry_syscall(|| unsafe { libc::poll(&mut event, 1, 0) })?,
+            0
+        );
+        store.shared.drain_event_fd();
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_store_defers_unavailable_completions_without_an_eventfd() {
+        let store = SecretStore::unstarted(None);
+        assert_eq!(store.wake_fd(), -1);
+        assert_eq!(
+            store.availability_status(),
+            Some(SecretStoreStatus::Unavailable)
+        );
+        let id = SecretId {
+            scope: "storage".into(),
+            owner: "encrypted-state".into(),
+            name: "master-key".into(),
+        };
+        let (send, receive) = std::sync::mpsc::channel();
+        let lookup = send.clone();
+        store.lookup(&id, move |status, value| {
+            assert!(value.is_empty());
+            lookup.send(status).expect("lookup status");
+        });
+        let put = send.clone();
+        store.store(&id, SecureBuffer::default(), "test", move |status| {
+            put.send(status).expect("store status");
+        });
+        let erase = send.clone();
+        store.erase(&id, move |status| {
+            erase.send(status).expect("erase status");
+        });
+        store.retry_availability_check(move |status| send.send(status).expect("probe status"));
+        store
+            .erase(&id, |_| panic!("cancelled callback ran"))
+            .cancel();
+
+        assert!(receive.try_recv().is_err());
+        DeferredCall::drain_wake_fd();
+        for callback in DeferredCall::take_pending() {
+            callback();
+        }
+        assert_eq!(
+            receive.try_iter().collect::<Vec<_>>(),
+            [SecretStoreStatus::Unavailable; 4]
+        );
+    }
+
+    #[test]
+    fn shutdown_store_signals_unavailable_completion_on_eventfd() -> io::Result<()> {
+        let fd =
+            retry_syscall(|| unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+        let mut store = SecretStore::unstarted(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
+        store.shared.queue.lock().expect("queue lock").shutdown = true;
+        let (send, receive) = std::sync::mpsc::channel();
+        store.retry_availability_check(move |status| send.send(status).expect("probe status"));
+
+        dispatch_completion(&mut store);
+        assert_eq!(receive.try_recv(), Ok(SecretStoreStatus::Unavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn storage_key_provider_finishes_without_a_secret_store_worker() {
+        use crate::storage_key_provider::{StorageKeyProvider, StorageKeySource, StorageKeyState};
+
+        assert!(crate::secure_buffer::initialize_security_primitives());
+        let provider = StorageKeyProvider::new(Arc::new(SecretStore::unstarted(None)));
+        provider.configure(StorageKeySource::SecretService, String::new(), false);
+        assert_eq!(provider.state(), StorageKeyState::Unavailable);
+
+        let generation = provider.generation();
+        provider.retry();
+        assert_eq!(provider.generation(), generation + 1);
+        assert_eq!(provider.state(), StorageKeyState::Unavailable);
+
+        let (send, receive) = std::sync::mpsc::channel();
+        provider.reset_after_encrypted_data_cleared(move |ready| {
+            send.send(ready).expect("reset status");
+        });
+        assert_eq!(receive.try_recv(), Ok(false));
+        assert_eq!(provider.state(), StorageKeyState::Unavailable);
+    }
+
+    #[test]
     fn validates_secret_ids_and_attributes() {
         let id = SecretId {
             scope: "calendar".to_owned(),
@@ -1888,6 +2181,103 @@ mod tests {
     }
 
     #[test]
+    fn delayed_secret_tool_cancellation_keeps_the_reaped_child_pidfd() {
+        let cancellation = SecretStoreCancellation::new();
+        let mut child = Command::new("/bin/true").spawn().expect("spawn helper");
+        let pidfd = register_tool_cancellation(&child, &cancellation).expect("open pidfd");
+        let held = Arc::downgrade(&pidfd);
+        let callback = cancellation
+            .state
+            .lock()
+            .expect("cancellation lock")
+            .callback
+            .take()
+            .expect("registered callback");
+        drop(pidfd);
+        assert!(child.wait().expect("reap helper").success());
+        cancellation.clear_cancel_callback();
+
+        let error = kill_by_pidfd(&held.upgrade().expect("callback owns pidfd"))
+            .expect_err("cannot signal a reaped helper");
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        callback();
+        drop(callback);
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    fn secret_tool_classifies_mixed_case_errors_with_invalid_utf8() {
+        let stderr = Zeroizing::new(b"\xff: Permission Denied".to_vec());
+        let result = SecretToolBackend::classify_stderr(stderr);
+        assert_eq!(
+            result.error_category,
+            SecretStoreErrorCategory::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn secret_tool_store_rejects_incomplete_input_despite_zero_exit() {
+        let cancellation = SecretStoreCancellation::new();
+        let result = SecretToolBackend::new("/bin/true").store(
+            &SecretStoreAttributes::default(),
+            &vec![42; 2 * 1024 * 1024],
+            "test",
+            &cancellation,
+        );
+        assert_eq!(result.status, SecretStoreStatus::BackendError);
+        assert_eq!(result.error_category, SecretStoreErrorCategory::Other);
+        assert!(cancellation
+            .state
+            .lock()
+            .expect("cancellation lock")
+            .callback
+            .is_none());
+    }
+
+    #[test]
+    fn secret_tool_drains_both_outputs_while_delivering_input() {
+        let input = vec![42; 1024 * 1024];
+        let args = [
+            "10".to_owned(),
+            "sh".to_owned(),
+            "-ec".to_owned(),
+            format!(
+                "head -c {} /dev/zero; head -c {} /dev/zero >&2; cat",
+                input.len(),
+                MAX_SECRET_TOOL_OUTPUT_BYTES + 1
+            ),
+        ];
+        let output = SecretToolBackend::new("timeout")
+            .run_command(&args, Some(&input), &SecretStoreCancellation::new())
+            .expect("exchange helper input and output");
+        assert!(output.status.success());
+        assert_eq!(output.stderr.len(), MAX_SECRET_TOOL_OUTPUT_BYTES);
+        assert_eq!(output.stdout.len(), input.len() * 2);
+        assert!(output.stdout.ends_with(&input));
+    }
+
+    #[test]
+    fn secret_tool_rejects_oversized_lookup_output() {
+        let args = [
+            "-c".to_owned(),
+            (MAX_SECRET_TOOL_OUTPUT_BYTES + 1).to_string(),
+            "/dev/zero".to_owned(),
+        ];
+        let result = SecretToolBackend::new("head").run_command(
+            &args,
+            None,
+            &SecretStoreCancellation::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(SecretStoreBackendResult {
+                status: SecretStoreStatus::BackendError,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn cancellation_prevents_callback_delivery() {
         let (backend, state) = FakeBackend::new();
         state.0.lock().expect("fake lock").blocked = true;
@@ -1917,6 +2307,39 @@ mod tests {
         dispatch_completion(&mut store);
         assert!(op.cancelled());
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn encrypted_backend_replaces_and_erases_binary_secrets() {
+        assert!(initialize_security_primitives());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = SecureKey::generate().expect("key");
+        let backend = EncryptedFileSecretBackend::new(dir.path().join("secrets.enc"), key);
+        let attributes = secret_store_attributes(&SecretId {
+            scope: "calendar".to_owned(),
+            owner: "personal".to_owned(),
+            name: "password".to_owned(),
+        });
+        let cancellation = SecretStoreCancellation::new();
+        for value in [b"first\0".as_slice(), b"\xff\0second"] {
+            assert_eq!(
+                backend
+                    .store(&attributes, value, "Password", &cancellation)
+                    .status,
+                SecretStoreStatus::Success
+            );
+            let result = backend.lookup(&attributes, &cancellation);
+            assert_eq!(result.status, SecretStoreStatus::Success);
+            assert_eq!(result.value.bytes(), value);
+        }
+        assert_eq!(
+            backend.erase(&attributes, &cancellation).status,
+            SecretStoreStatus::Success
+        );
+        assert_eq!(
+            backend.lookup(&attributes, &cancellation).status,
+            SecretStoreStatus::NotFound
+        );
     }
 
     #[test]

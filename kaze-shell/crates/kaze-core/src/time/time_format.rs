@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::fmt::Write;
+use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
@@ -282,24 +283,27 @@ fn strftime_compat(format: &str, fields: &TimeFields, unix: Option<i64>) -> Opti
     found.then_some(out)
 }
 
-struct Locale(libc::locale_t);
+struct Locale(NonNull<libc::c_void>);
 
 impl Locale {
+    fn from_raw(locale: libc::locale_t) -> Option<Self> {
+        NonNull::new(locale).map(Self)
+    }
+
     fn from_environment() -> Option<Self> {
         let locale =
             unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut()) };
-        if !locale.is_null() {
-            return Some(Self(locale));
-        }
-        let fallback =
-            unsafe { libc::newlocale(libc::LC_ALL_MASK, c"C".as_ptr(), std::ptr::null_mut()) };
-        (!fallback.is_null()).then_some(Self(fallback))
+        Self::from_raw(locale).or_else(|| {
+            let fallback =
+                unsafe { libc::newlocale(libc::LC_ALL_MASK, c"C".as_ptr(), std::ptr::null_mut()) };
+            Self::from_raw(fallback)
+        })
     }
 }
 
 impl Drop for Locale {
     fn drop(&mut self) {
-        unsafe { libc::freelocale(self.0) };
+        unsafe { libc::freelocale(self.0.as_ptr()) };
     }
 }
 
@@ -392,7 +396,7 @@ fn chrono_format(mut format: &str, tm: &libc::tm) -> Option<String> {
                 (None | Some(false), "0") => mode = Some(false),
                 _ => return None,
             }
-            let field_out = chrono_field(spec, tm, locale.0)?;
+            let field_out = chrono_field(spec, tm, locale.0.as_ptr())?;
             if out.len().saturating_add(field_out.len()) > MAX_STRFTIME_BYTES {
                 return None;
             }
@@ -607,6 +611,11 @@ pub fn format_duration(seconds: i64) -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn failed_locale_lookup_never_creates_an_owned_handle() {
+        assert!(Locale::from_raw(std::ptr::null_mut()).is_none());
+    }
 
     #[test]
     fn detects_second_directives_and_ignores_literal_percents() {

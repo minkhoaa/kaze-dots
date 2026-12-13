@@ -13,12 +13,32 @@ impl State {
     fn pipe(&mut self) -> io::Result<&[OwnedFd; 2]> {
         if self.pipe.is_none() {
             let mut fds = [-1; 2];
-            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-                return Err(io::Error::last_os_error());
+            loop {
+                if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0
+                {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
-            self.pipe = Some(fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }));
+            let pipe = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+            if !self.pending.is_empty() {
+                Self::signal(&pipe[1]);
+            }
+            self.pipe = Some(pipe);
         }
         Ok(self.pipe.as_ref().expect("initialized wake pipe"))
+    }
+
+    fn signal(writer: &OwnedFd) {
+        let byte = 1u8;
+        while unsafe { libc::write(writer.as_raw_fd(), (&raw const byte).cast(), 1) } < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
     }
 }
 
@@ -33,13 +53,10 @@ impl DeferredCall {
     pub fn call_later(callback: impl FnOnce() + Send + 'static) {
         let mut state = STATE.lock().expect("deferred call lock");
         state.pending.push(Box::new(callback));
-        if let Ok(pipe) = state.pipe() {
-            let byte = 1u8;
-            while unsafe { libc::write(pipe[1].as_raw_fd(), (&raw const byte).cast(), 1) } < 0 {
-                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    break;
-                }
-            }
+        if let Some(pipe) = &state.pipe {
+            State::signal(&pipe[1]);
+        } else {
+            let _ = state.pipe();
         }
     }
 

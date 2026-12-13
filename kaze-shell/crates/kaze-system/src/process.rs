@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const TOKEN_NAMES: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
 
+unsafe extern "C" {
+    fn _Fork() -> libc::pid_t;
+}
+
 pub type EnvOverride = (OsString, Option<OsString>);
 
 #[derive(Debug, Default)]
@@ -206,7 +210,7 @@ pub fn launch_detached<S: AsRef<OsStr>>(
             if libc::setsid() < 0 {
                 report_error(status_fd, errno());
             }
-            let worker = libc::fork();
+            let worker = _Fork();
             if worker < 0 {
                 report_error(status_fd, errno());
             }
@@ -870,17 +874,26 @@ mod tests {
     }
 
     #[test]
-    fn detached_sets_cwd_and_tokens_and_executes_plain_script() {
+    fn detached_sets_session_cwd_and_tokens_and_executes_plain_script() {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("script");
-        fs::write(&path, "printf '%s:%s:%s' \"$PWD\" \"$XDG_ACTIVATION_TOKEN\" \"$DESKTOP_STARTUP_ID\" > tmp; mv tmp result").expect("write script");
+        fs::write(
+            &path,
+            concat!(
+                "read -r pid comm state ppid pgid sid rest < /proc/$$/stat && ",
+                "printf '%s %s\\n%s:%s:%s' \"$pid\" \"$sid\" \"$PWD\" ",
+                "\"$XDG_ACTIVATION_TOKEN\" \"$DESKTOP_STARTUP_ID\" > tmp && exec mv tmp result"
+            ),
+        )
+        .expect("write script");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("make executable");
         let options = LaunchOptions {
             activation_token: "token with spaces",
             working_dir: Some(directory.path()),
             ..Default::default()
         };
-        assert!(launch_detached(&["./script"], &options).expect("detached script") > 0);
+        let pid = launch_detached(&["./script"], &options).expect("detached script");
+        assert!(pid > 0);
         let start = Instant::now();
         let output = loop {
             match fs::read_to_string(directory.path().join("result")) {
@@ -894,6 +907,12 @@ mod tests {
                 Err(e) => panic!("script output: {e}"),
             }
         };
+        let (ids, output) = output.split_once('\n').expect("script process IDs");
+        let (child_pid, session) = ids.split_once(' ').expect("script PID and session ID");
+        assert_eq!(child_pid.parse::<libc::pid_t>(), Ok(pid));
+        let session = session.parse::<libc::pid_t>().expect("valid session ID");
+        assert!(session > 0 && session != pid);
+        assert_ne!(session, unsafe { libc::getsid(0) });
         assert_eq!(
             output,
             format!(
@@ -901,6 +920,17 @@ mod tests {
                 directory.path().display()
             )
         );
+    }
+
+    #[test]
+    fn async_signal_safe_fork_child_exits_cleanly() {
+        let pid = unsafe { _Fork() };
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        assert!(pid > 0, "_Fork: {}", io::Error::last_os_error());
+        let status = wait_pid(pid).expect("reap _Fork child");
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 
     #[test]

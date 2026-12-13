@@ -13,8 +13,13 @@ type EGLBoolean = c_uint;
 type EGLenum = c_uint;
 type EGLint = i32;
 type EGLAttrib = isize;
+type EglProc = Option<unsafe extern "C" fn()>;
+type SwapBuffersWithDamage =
+    unsafe extern "C" fn(EGLDisplay, EGLSurface, *const EGLint, EGLint) -> EGLBoolean;
 
+const EGL_NO_DISPLAY: EGLDisplay = ptr::null_mut();
 const EGL_FALSE: EGLBoolean = 0;
+const EGL_TRUE: EGLBoolean = 1;
 const EGL_ALPHA_SIZE: EGLint = 0x3021;
 const EGL_BLUE_SIZE: EGLint = 0x3022;
 const EGL_GREEN_SIZE: EGLint = 0x3023;
@@ -49,6 +54,13 @@ impl EglCallError {
         }
     }
 
+    fn teardown(op: &str, code: EGLint) -> Self {
+        match Self::from_egl_code(op, code) {
+            Self::Surface(message) => Self::Fatal(message),
+            error => error,
+        }
+    }
+
     pub fn is_fatal(&self) -> bool {
         matches!(self, Self::ContextLost | Self::Fatal(_))
     }
@@ -69,7 +81,7 @@ struct EglApi {
     wl_egl_window_create: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *mut c_void,
     wl_egl_window_destroy: unsafe extern "C" fn(*mut c_void),
     wl_egl_window_resize: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int),
-    egl_get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    egl_get_proc_address: unsafe extern "C" fn(*const c_char) -> EglProc,
     egl_get_display: unsafe extern "C" fn(*mut c_void) -> EGLDisplay,
     egl_get_platform_display:
         Option<unsafe extern "C" fn(EGLenum, *mut c_void, *const EGLAttrib) -> EGLDisplay>,
@@ -94,12 +106,27 @@ struct EglApi {
         unsafe extern "C" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> EGLBoolean,
     egl_swap_interval: unsafe extern "C" fn(EGLDisplay, EGLint) -> EGLBoolean,
     egl_swap_buffers: unsafe extern "C" fn(EGLDisplay, EGLSurface) -> EGLBoolean,
-    egl_swap_buffers_with_damage:
-        Option<unsafe extern "C" fn(EGLDisplay, EGLSurface, *const EGLint, EGLint) -> EGLBoolean>,
+    egl_swap_buffers_with_damage: Option<SwapBuffersWithDamage>,
     egl_get_error: unsafe extern "C" fn() -> EGLint,
 }
 
-unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
+trait EglFn: Copy {}
+
+macro_rules! impl_egl_fn {
+    ($($arg:ident),*) => {
+        impl<R, $($arg),*> EglFn for unsafe extern "C" fn($($arg),*) -> R {}
+    };
+}
+
+impl_egl_fn!();
+impl_egl_fn!(A);
+impl_egl_fn!(A, B);
+impl_egl_fn!(A, B, C);
+impl_egl_fn!(A, B, C, D);
+impl_egl_fn!(A, B, C, D, E);
+
+unsafe fn load_sym<T: EglFn>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>()) };
     let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
     if ptr.is_null() {
         return Err(format!("missing symbol {}", name.to_string_lossy()));
@@ -107,13 +134,8 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
-unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
-    let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute_copy(&ptr) })
-    }
+fn has_extension(extensions: &str, name: &str) -> bool {
+    extensions.split_ascii_whitespace().any(|ext| ext == name)
 }
 
 impl EglApi {
@@ -145,7 +167,7 @@ impl EglApi {
                     wl_egl_window_resize: load_sym(lib_wlegl, c"wl_egl_window_resize")?,
                     egl_get_proc_address: load_sym(lib_egl, c"eglGetProcAddress")?,
                     egl_get_display: load_sym(lib_egl, c"eglGetDisplay")?,
-                    egl_get_platform_display: load_opt_sym(lib_egl, c"eglGetPlatformDisplay"),
+                    egl_get_platform_display: load_sym(lib_egl, c"eglGetPlatformDisplay").ok(),
                     egl_initialize: load_sym(lib_egl, c"eglInitialize")?,
                     egl_terminate: load_sym(lib_egl, c"eglTerminate")?,
                     egl_query_string: load_sym(lib_egl, c"eglQueryString")?,
@@ -184,7 +206,7 @@ impl EglApi {
         )
     }
 
-    fn proc_addr(&self, name: &CStr) -> *mut c_void {
+    fn proc_addr(&self, name: &CStr) -> EglProc {
         unsafe { (self.egl_get_proc_address)(name.as_ptr()) }
     }
 }
@@ -224,6 +246,7 @@ pub struct EglRuntime {
     renderer_name: String,
     allow_software_gl: bool,
     terminated: bool,
+    deferred_destroy_windows: Vec<EglWindow>,
 }
 
 pub fn has_drm_render_node() -> bool {
@@ -289,17 +312,22 @@ impl EglRuntime {
         let exts = api
             .query_string(display, EGL_EXTENSIONS)
             .unwrap_or_default();
-        if exts.contains("EGL_KHR_swap_buffers_with_damage") {
-            let ptr = api.proc_addr(c"eglSwapBuffersWithDamageKHR");
-            if !ptr.is_null() {
-                api.egl_swap_buffers_with_damage = Some(unsafe { std::mem::transmute_copy(&ptr) });
-            }
-        } else if exts.contains("EGL_EXT_swap_buffers_with_damage") {
-            let ptr = api.proc_addr(c"eglSwapBuffersWithDamageEXT");
-            if !ptr.is_null() {
-                api.egl_swap_buffers_with_damage = Some(unsafe { std::mem::transmute_copy(&ptr) });
-            }
-        }
+        api.egl_swap_buffers_with_damage = [
+            (
+                "EGL_KHR_swap_buffers_with_damage",
+                c"eglSwapBuffersWithDamageKHR",
+            ),
+            (
+                "EGL_EXT_swap_buffers_with_damage",
+                c"eglSwapBuffersWithDamageEXT",
+            ),
+        ]
+        .into_iter()
+        .filter(|(ext, _)| has_extension(&exts, ext))
+        .find_map(|(_, name)| api.proc_addr(name))
+        .map(|proc| unsafe {
+            std::mem::transmute::<unsafe extern "C" fn(), SwapBuffersWithDamage>(proc)
+        });
 
         if unsafe { (api.egl_bind_api)(EGL_OPENGL_ES_API) } == EGL_FALSE {
             unsafe {
@@ -359,19 +387,37 @@ impl EglRuntime {
             renderer_name: String::new(),
             allow_software_gl,
             terminated: false,
+            deferred_destroy_windows: Vec::new(),
         })
     }
 
     fn is_software_egl_device(api: &EglApi, display: EGLDisplay) -> bool {
-        let query_dpy_ptr = api.proc_addr(c"eglQueryDisplayAttribEXT");
-        let query_dev_ptr = api.proc_addr(c"eglQueryDeviceStringEXT");
-        if query_dpy_ptr.is_null() || query_dev_ptr.is_null() {
+        let Some(exts) = api.query_string(EGL_NO_DISPLAY, EGL_EXTENSIONS) else {
+            return false;
+        };
+        if !has_extension(&exts, "EGL_EXT_device_query")
+            && !has_extension(&exts, "EGL_EXT_device_base")
+        {
             return false;
         }
-        let query_dpy: unsafe extern "C" fn(EGLDisplay, EGLint, *mut EGLAttrib) -> EGLBoolean =
-            unsafe { std::mem::transmute_copy(&query_dpy_ptr) };
-        let query_dev: unsafe extern "C" fn(EGLDeviceEXT, EGLint) -> *const c_char =
-            unsafe { std::mem::transmute_copy(&query_dev_ptr) };
+        let (Some(query_dpy), Some(query_dev)) = (
+            api.proc_addr(c"eglQueryDisplayAttribEXT"),
+            api.proc_addr(c"eglQueryDeviceStringEXT"),
+        ) else {
+            return false;
+        };
+        let query_dpy = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(EGLDisplay, EGLint, *mut EGLAttrib) -> EGLBoolean,
+            >(query_dpy)
+        };
+        let query_dev = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(EGLDeviceEXT, EGLint) -> *const c_char,
+            >(query_dev)
+        };
         let mut dev: EGLAttrib = 0;
         if unsafe { query_dpy(display, EGL_DEVICE_EXT, &mut dev) } == EGL_FALSE || dev == 0 {
             return false;
@@ -381,26 +427,23 @@ impl EglRuntime {
             return false;
         }
         let dev_exts = unsafe { CStr::from_ptr(ext_ptr) }.to_string_lossy();
-        dev_exts.contains("EGL_MESA_device_software")
+        has_extension(&dev_exts, "EGL_MESA_device_software")
     }
 
     pub fn renderer_name(&self) -> &str {
         &self.renderer_name
     }
 
-    pub fn trim_idle_caches(&mut self, win: &mut EglWindow) -> usize {
+    pub fn trim_idle_caches(&mut self, win: &mut EglWindow) -> Result<usize, EglCallError> {
         if self.terminated
             || !self
                 .renderer
                 .as_ref()
                 .is_some_and(GlesPaintRenderer::has_idle_trim_work)
         {
-            return 0;
+            return Ok(0);
         }
-        match self.ensure_current_renderer(win) {
-            Ok(renderer) => renderer.trim_idle_caches(),
-            Err(_) => 0,
-        }
+        Ok(self.ensure_current_renderer(win)?.trim_idle_caches())
     }
 
     pub(crate) unsafe fn create_window(
@@ -458,26 +501,36 @@ impl EglRuntime {
         }
     }
 
+    fn make_current(&mut self, surface: EGLSurface) -> Result<(), EglCallError> {
+        if self.terminated {
+            return Err(EglCallError::ContextLost);
+        }
+        if self.current_surface == surface {
+            return Ok(());
+        }
+        let context = if surface.is_null() {
+            ptr::null_mut()
+        } else {
+            self.context
+        };
+        let ok = unsafe { (self.api.egl_make_current)(self.display, surface, surface, context) };
+        if ok != EGL_TRUE {
+            let code = unsafe { (self.api.egl_get_error)() };
+            return Err(if surface.is_null() {
+                EglCallError::teardown("eglMakeCurrent(unbind)", code)
+            } else {
+                EglCallError::from_egl_code("eglMakeCurrent", code)
+            });
+        }
+        self.current_surface = surface;
+        Ok(())
+    }
+
     fn ensure_current_renderer(
         &mut self,
         win: &mut EglWindow,
     ) -> Result<&mut GlesPaintRenderer, EglCallError> {
-        if self.current_surface != win.egl_surface {
-            let ok = unsafe {
-                (self.api.egl_make_current)(
-                    self.display,
-                    win.egl_surface,
-                    win.egl_surface,
-                    self.context,
-                )
-            };
-            if ok == EGL_FALSE {
-                let code = unsafe { (self.api.egl_get_error)() };
-                self.current_surface = ptr::null_mut();
-                return Err(EglCallError::from_egl_code("eglMakeCurrent", code));
-            }
-            self.current_surface = win.egl_surface;
-        }
+        self.make_current(win.egl_surface)?;
         if !win.swap_interval_set {
             unsafe {
                 (self.api.egl_swap_interval)(self.display, 0);
@@ -559,34 +612,30 @@ impl EglRuntime {
         Ok(())
     }
 
-    pub fn clear_current(&mut self) {
-        if !self.current_surface.is_null() && !self.terminated {
-            unsafe {
-                (self.api.egl_make_current)(
-                    self.display,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-            }
-            self.current_surface = ptr::null_mut();
-        }
+    pub fn clear_current(&mut self) -> Result<(), EglCallError> {
+        self.make_current(ptr::null_mut())
     }
 
-    pub fn destroy_window(&mut self, win: EglWindow) {
+    pub fn destroy_window(&mut self, win: EglWindow) -> Result<(), EglCallError> {
+        if self.terminated {
+            self.deferred_destroy_windows.push(win);
+            return Err(EglCallError::ContextLost);
+        }
         if self.current_surface == win.egl_surface {
-            self.clear_current();
-        }
-        if !self.terminated && !win.egl_surface.is_null() {
-            unsafe {
-                (self.api.egl_destroy_surface)(self.display, win.egl_surface);
+            if let Err(err) = self.clear_current() {
+                self.deferred_destroy_windows.push(win);
+                return Err(err);
             }
         }
-        if !win.wl_window.is_null() {
-            unsafe {
-                (self.api.wl_egl_window_destroy)(win.wl_window);
-            }
+        if unsafe { (self.api.egl_destroy_surface)(self.display, win.egl_surface) } != EGL_TRUE {
+            let code = unsafe { (self.api.egl_get_error)() };
+            self.deferred_destroy_windows.push(win);
+            return Err(EglCallError::teardown("eglDestroySurface", code));
         }
+        unsafe {
+            (self.api.wl_egl_window_destroy)(win.wl_window);
+        }
+        Ok(())
     }
 
     pub fn shutdown(&mut self) {
@@ -598,7 +647,12 @@ impl EglRuntime {
                 renderer.destroy();
             }
         }
-        self.clear_current();
+        if self.clear_current().is_err() {
+            self.terminated = true;
+            self.api.lib_egl = ptr::null_mut();
+            self.api.lib_wlegl = ptr::null_mut();
+            return;
+        }
         if !self.context.is_null() {
             unsafe {
                 (self.api.egl_destroy_context)(self.display, self.context);
@@ -610,6 +664,11 @@ impl EglRuntime {
                 (self.api.egl_terminate)(self.display);
             }
             self.display = ptr::null_mut();
+        }
+        for win in self.deferred_destroy_windows.drain(..) {
+            unsafe {
+                (self.api.wl_egl_window_destroy)(win.wl_window);
+            }
         }
         self.terminated = true;
     }
@@ -624,6 +683,80 @@ impl Drop for EglRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_bind_and_teardown_preserve_native_window_lifetime() {
+        unsafe extern "C" fn fail_bind(
+            _: EGLDisplay,
+            _: EGLSurface,
+            _: EGLSurface,
+            _: EGLContext,
+        ) -> EGLBoolean {
+            EGL_FALSE
+        }
+        unsafe extern "C" fn fail_destroy(_: EGLDisplay, surface: EGLSurface) -> EGLBoolean {
+            unsafe { *surface.cast::<bool>() = true };
+            EGL_FALSE
+        }
+        unsafe extern "C" fn destroy_native(window: *mut c_void) {
+            unsafe { *window.cast::<bool>() = true };
+        }
+        unsafe extern "C" fn get_error() -> EGLint {
+            0x300D
+        }
+
+        let mut api = EglApi::load().expect("EGL entry points");
+        api.egl_make_current = fail_bind;
+        api.egl_destroy_surface = fail_destroy;
+        api.wl_egl_window_destroy = destroy_native;
+        api.egl_get_error = get_error;
+        let mut destroy_attempted = false;
+        let mut native_destroyed = false;
+        let surface = ptr::from_mut(&mut destroy_attempted).cast();
+        let native = ptr::from_mut(&mut native_destroyed).cast();
+        let window = || EglWindow {
+            egl_surface: surface,
+            wl_window: native,
+            width: 1,
+            height: 1,
+            swap_interval_set: false,
+        };
+        let mut runtime = EglRuntime {
+            api,
+            display: ptr::null_mut(),
+            config: ptr::null_mut(),
+            context: ptr::null_mut(),
+            current_surface: surface,
+            renderer: None,
+            renderer_name: String::new(),
+            allow_software_gl: false,
+            terminated: false,
+            deferred_destroy_windows: Vec::new(),
+        };
+        let assert_fatal = |result: Result<(), EglCallError>| {
+            assert!(result.is_err_and(|err| err.is_fatal()));
+        };
+        assert!(runtime.make_current(native).is_err());
+        assert_eq!(runtime.current_surface, surface);
+        assert_fatal(runtime.clear_current());
+        assert_eq!(runtime.current_surface, surface);
+        assert_fatal(runtime.destroy_window(window()));
+        assert_eq!(runtime.current_surface, surface);
+        assert!(!destroy_attempted);
+        assert!(!native_destroyed);
+
+        runtime.current_surface = ptr::null_mut();
+        assert_fatal(runtime.destroy_window(window()));
+        assert!(destroy_attempted);
+        assert!(!native_destroyed);
+    }
+
+    #[test]
+    fn egl_extension_names_require_exact_tokens() {
+        let exts = "EGL_EXT_device_enumeration EGL_EXT_device_query_extra EGL_EXT_device_base";
+        assert!(!has_extension(exts, "EGL_EXT_device_query"));
+        assert!(has_extension(exts, "EGL_EXT_device_base"));
+    }
 
     #[test]
     fn software_renderer_names_and_egl_damage_y_flip() {
