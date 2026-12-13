@@ -460,11 +460,11 @@ mod tests {
         let first_meta = fs::symlink_metadata(&path)?;
         let first_id = (first_meta.dev(), first_meta.ino());
         fs::remove_file(&path)?;
-        drop(first);
 
         let mut ipc = DmenuIpc::bind(&path)?;
         remove_socket_if_matches(&path, first_id);
         assert!(path.exists());
+        drop(first);
 
         let (c1_server, _c1_client) = UnixStream::pair()?;
         let (c2_server, mut c2_client) = UnixStream::pair()?;

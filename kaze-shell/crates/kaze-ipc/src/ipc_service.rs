@@ -1187,7 +1187,6 @@ mod tests {
         let first_meta = fs::symlink_metadata(&path)?;
         let first_id = (first_meta.dev(), first_meta.ino());
         fs::remove_file(&path)?;
-        drop(first);
 
         let replacement = UnixListener::bind(&path)?;
         let replacement_meta = fs::symlink_metadata(&path)?;
@@ -1200,6 +1199,7 @@ mod tests {
         remove_bound_socket_if_matches(&path, replacement_id);
         assert!(!path.exists());
         drop(replacement);
+        drop(first);
         Ok(())
     }
 }
