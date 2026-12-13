@@ -87,6 +87,8 @@ jobs:
             libpcre2-dev \
             libcurl4-gnutls-dev \
             libsndfile1-dev \
+            libsecret-1-0 \
+            libsodium23 \
             fonts-dejavu \
             fonts-noto-core
 
