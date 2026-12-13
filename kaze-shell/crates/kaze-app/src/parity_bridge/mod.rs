@@ -220,7 +220,15 @@ fn launcher_render_config_sized(
 ) -> LauncherRenderConfig {
     let launcher = &config.shell.launcher;
     let (layout, mut width, mut height): (LauncherLayout, f32, f32) = match launcher.layout {
-        ConfigLauncherLayout::Simple => (LauncherLayout::Simple, 560.0, 500.0),
+        ConfigLauncherLayout::Simple => {
+            let simple_w =
+                if launcher.width == kaze_config::config_types::LauncherConfig::DEFAULT_WIDTH {
+                    560.0
+                } else {
+                    launcher.width.max(1) as f32
+                };
+            (LauncherLayout::Simple, simple_w, 500.0)
+        }
         ConfigLauncherLayout::Full => (
             if launcher.app_grid {
                 LauncherLayout::Grid
@@ -251,6 +259,8 @@ fn launcher_render_config_sized(
         show_session_button: launcher.show_session_button,
         show_settings_button: launcher.show_settings_button,
         show_sort_button: launcher.track_usage,
+        show_icons: launcher.show_icons,
+        show_navigation_labels: launcher.show_navigation_labels,
         categories: if launcher.categories {
             categories.to_vec()
         } else {
@@ -363,17 +373,34 @@ pub fn render_control_center_panel_parity_sized(
         width = width.min((max_w / scale).max(320.0));
         height = height.min((max_h / scale).max(240.0));
     }
+    let sidebar_section_mode = match control_center.sidebar_section_mode {
+        ControlCenterSidebarMode::Compact => SidebarMode::Compact,
+        ControlCenterSidebarMode::Full => SidebarMode::Full,
+        ControlCenterSidebarMode::None => SidebarMode::None,
+    };
     let render_config = ControlCenterRenderConfig {
         width,
         height,
         sidebar,
+        sidebar_section_mode: Some(sidebar_section_mode),
         hidden_tabs: control_center
             .hidden_tabs
             .iter()
             .filter_map(|tab| ControlCenterTab::parse(tab.trim()))
             .collect(),
+        sidebar_order: control_center
+            .sidebar_order
+            .iter()
+            .filter_map(|tab| ControlCenterTab::parse(tab.trim()))
+            .collect(),
         shadow_enabled: config.shell.panel.shadow,
         border_width: config.shell.panel.border_width,
+        show_shortcut_labels: control_center.show_shortcut_labels,
+        show_session_button: control_center.show_session_button,
+        show_avatar_border: control_center.show_avatar_border,
+        calendar_show_week_numbers: control_center.calendar_tab.show_week_numbers,
+        calendar_show_events_card: control_center.calendar_tab.show_events_card,
+        media_show_visualizer: control_center.media_tab.show_visualizer,
         wallpaper_path: metadata.wallpaper_path.map(Path::to_path_buf),
         avatar_path: avatar_path(config),
         username: std::env::var("USER").unwrap_or_default(),

@@ -599,6 +599,7 @@ const BAR_FIELDS: &[(&str, &[Setting])] = &[
             choice("display_mode", &["none", "glyph", "graphic"]),
             simple("show_label", Bool),
             choice("label_content", &["percent", "time", "rate"]),
+            bounded("warning_threshold", Int, 0.0, 100.0),
             simple("hide_when_plugged", Bool),
             simple("hide_when_full", Bool),
             simple("device", Text),

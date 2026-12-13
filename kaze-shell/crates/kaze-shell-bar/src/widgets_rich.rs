@@ -223,7 +223,13 @@ fn media_view(widget: &RichWidget, snapshot: &BarSnapshot) -> WidgetView {
     let artist_first = config.is_none_or(|c| c.get_bool("artist_first", true));
     let show_progress = config.is_some_and(|c| c.get_bool("show_progress", false));
     let album_art_only = config.is_some_and(|c| c.get_bool("album_art_only", false));
-    let show_art = config.is_none_or(|c| c.get_bool("show_art", true));
+    let show_art = config.is_none_or(|c| {
+        if let Some(hide) = c.find_setting("hide_album_art").and_then(|v| v.as_bool()) {
+            !hide
+        } else {
+            c.get_bool("show_art", true)
+        }
+    });
     let visible = if snapshot.media_has_player {
         !hide_when_idle || snapshot.media_playing
     } else {

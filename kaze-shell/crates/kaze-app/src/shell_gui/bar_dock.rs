@@ -248,6 +248,8 @@ impl ShellGuiState {
                 .map(|w| w.app_id.clone())
                 .unwrap_or_default(),
             clock: self.clock_text.clone(),
+            clock_time_format: normalize_shell_time_format(&self.settings.config.shell.time_format)
+                .to_owned(),
             date: self.date_text.clone(),
             unix_seconds: self.clock_unix_seconds,
             clock_utc_offset_secs: self.clock_utc_offset_secs,

@@ -126,7 +126,7 @@ fn settings_default_matches_window_and_controls() {
     assert_eq!((scene.width, scene.height), (1080, 918));
     assert_eq!(
         hits.iter().filter(|hit| hit.id.starts_with("tab:")).count(),
-        12
+        SETTINGS_TABS.len()
     );
     assert_eq!(
         hits.iter()
@@ -1760,4 +1760,217 @@ fn caelestia_fixes_disabled_contrast_borderless_inputs_confirming_rings_and_ligh
         &light,
     );
     paint(&wz_scene, Some("caelestia_wizard_light.png"));
+}
+
+#[test]
+fn settings_optimizer_tab_renders_mirror_tune_progress_and_hits() {
+    let cfg = Config::default();
+    let mut opt = OptimizerView::default();
+    opt.mirror.loaded = true;
+    opt.mirror.parallel_downloads = 5;
+    opt.mirror.recommended_pd = Some(8);
+    opt.mirror.recommended_pd_heuristic = true;
+    opt.mirror.backup_count = 3;
+    opt.mirror.has_rollback = true;
+    opt.mirror.staged_writes = 2;
+    opt.mirror.active_timers = vec!["reflector.timer".to_owned()];
+    opt.mirror.last_scan_summary = "Last Bench: 420 Mbps (staged)".to_owned();
+    opt.mirror.bench_summary =
+        "Stage 3 A/B: Pre 260 Mbps | PD=5 (310 Mbps) | PD=8 (420 Mbps) | PD=12 (395 Mbps)"
+            .to_owned();
+    opt.mirror.groups = vec![
+        MirrorGroupView {
+            basename: "cachyos-v3-mirrorlist".to_owned(),
+            repos_summary: "cachyos-v3, cachyos-extra-v3".to_owned(),
+            primary_host: "mirror5.krfoss.org".to_owned(),
+            server_count: 17,
+            gain_pct: Some(0.0),
+            changed: false,
+            urgent: false,
+            multi_streams: 4,
+            reason: String::new(),
+            live_state: "done".to_owned(),
+            live_detail: "#1 cdn77.cachyos.org (510 Mbps)".to_owned(),
+            ranked: vec![MirrorRankedRowView {
+                rank: 1,
+                host: "cdn77.cachyos.org".to_owned(),
+                score: 505.0,
+                b_eff_mbps: 510.2,
+                b4_mbps: Some(920.0),
+                ttfb_ms: 14.0,
+                is_current: true,
+                burst_throttled: false,
+            }],
+        },
+        MirrorGroupView {
+            basename: "mirrorlist".to_owned(),
+            repos_summary: "core, extra, multilib".to_owned(),
+            primary_host: "mirror.old.example".to_owned(),
+            server_count: 26,
+            gain_pct: Some(42.5),
+            changed: true,
+            urgent: false,
+            multi_streams: 6,
+            reason: String::new(),
+            live_state: "active".to_owned(),
+            live_detail: "2A stream 3/6".to_owned(),
+            ranked: vec![
+                MirrorRankedRowView {
+                    rank: 1,
+                    host: "mirror.fast.example".to_owned(),
+                    score: 410.0,
+                    b_eff_mbps: 420.5,
+                    b4_mbps: Some(850.0),
+                    ttfb_ms: 18.0,
+                    is_current: false,
+                    burst_throttled: false,
+                },
+                MirrorRankedRowView {
+                    rank: 2,
+                    host: "mirror.old.example".to_owned(),
+                    score: 290.0,
+                    b_eff_mbps: 295.0,
+                    b4_mbps: None,
+                    ttfb_ms: 32.0,
+                    is_current: true,
+                    burst_throttled: false,
+                },
+            ],
+        },
+    ];
+    opt.tune.loaded = true;
+    opt.tune.applied = true;
+    opt.tune.hardware_summary = "16 threads | 32.0 GiB RAM | zram".to_owned();
+    opt.tune.network_summary = "enp5s0 | 1000 Mbps @ 40 ms | bbr+fq | TCP 16.0 MiB".to_owned();
+    opt.tune.storage_summary = "nvme0n1 (nvme)".to_owned();
+    opt.tune.detected_bw_mbps = 1000;
+    opt.tune.effective_rtt_ms = 40;
+    opt.tune.wifi_powersave = "auto".to_owned();
+    opt.tune.planned_files = vec![
+        "90-kaze-tune.conf".to_owned(),
+        "90-kaze-io.rules".to_owned(),
+    ];
+
+    let state = SettingsParity {
+        tab: SETTINGS_OPTIMIZER_TAB,
+        ..SettingsParity::default()
+    };
+    let extras = SettingsParityExtras {
+        optimizer: Some(&opt),
+        ..SettingsParityExtras::default()
+    };
+    let extent = settings_content_extent(&cfg, &state, &extras, 1080, 918);
+    assert!(
+        extent > 520.0,
+        "expected substantial optimizer extent, got {extent}"
+    );
+
+    let (scene, hits) =
+        render_settings_parity_with_extras(&cfg, &state, &extras, &palette(), 1080, 918);
+    paint(&scene, None);
+
+    let m3_cfg = caelestia_config();
+    let (scene_m3, _) = render_settings_parity_with_extras(
+        &m3_cfg,
+        &state,
+        &extras,
+        &caelestia_palette(),
+        1080,
+        918,
+    );
+    paint(&scene_m3, None);
+
+    let (scene_light, _) = render_settings_parity_with_extras(
+        &m3_cfg,
+        &state,
+        &extras,
+        &caelestia_light_palette(),
+        1080,
+        918,
+    );
+    paint(&scene_light, None);
+
+    let (scene_640, _) =
+        render_settings_parity_with_extras(&cfg, &state, &extras, &palette(), 640, 900);
+    paint(&scene_640, None);
+
+    let scrolled_state = SettingsParity {
+        tab: SETTINGS_OPTIMIZER_TAB,
+        content_scroll: (extent - 780.0).max(0.0),
+        ..SettingsParity::default()
+    };
+    let (scroll_scene, _) =
+        render_settings_parity_with_extras(&cfg, &scrolled_state, &extras, &palette(), 1080, 918);
+    paint(&scroll_scene, None);
+
+    for id in [
+        "opt:mirror:fast",
+        "opt:mirror:deep",
+        "opt:mirror:bench",
+        "opt:mirror:apply",
+        "opt:mirror:rollback",
+        "opt:mirror:refresh",
+        "opt:mirror:tui",
+        "opt:tune:bw-dec",
+        "opt:tune:bw-inc",
+        "opt:tune:bw-auto",
+        "opt:tune:rtt-dec",
+        "opt:tune:rtt-inc",
+        "opt:tune:rtt-auto",
+        "opt:tune:wifi:auto",
+        "opt:tune:wifi:off",
+        "opt:tune:wifi:keep",
+        "opt:tune:apply",
+        "opt:tune:rollback",
+        "opt:tune:refresh",
+    ] {
+        hit(&hits, id);
+    }
+
+    opt.mirror.running = true;
+    opt.mirror.cancellable = true;
+    opt.mirror.running_label = "Fast Scan".to_owned();
+    opt.mirror.progress_pct = 64;
+    opt.mirror.phase = "mirrorlist: Phase 2A: sustained (3/6)".to_owned();
+    opt.mirror.elapsed_secs = 4.2;
+    opt.mirror.leaders = vec![
+        MirrorLeaderView {
+            host: "mirror.fast.example".to_owned(),
+            mbps: 420.5,
+            ttfb_ms: 18.0,
+        },
+        MirrorLeaderView {
+            host: "mirror.second.example".to_owned(),
+            mbps: 310.0,
+            ttfb_ms: 24.0,
+        },
+    ];
+    let running_extras = SettingsParityExtras {
+        optimizer: Some(&opt),
+        ..SettingsParityExtras::default()
+    };
+    let (run_scene_wide, _) =
+        render_settings_parity_with_extras(&cfg, &state, &running_extras, &palette(), 1080, 918);
+    paint(&run_scene_wide, None);
+
+    let (run_scene, run_hits) =
+        render_settings_parity_with_extras(&cfg, &state, &running_extras, &palette(), 640, 720);
+    paint(&run_scene, None);
+    hit(&run_hits, "opt:mirror:cancel");
+    assert!(
+        !run_hits.iter().any(|h| h.id == "opt:mirror:fast"),
+        "scan triggers should be replaced by Cancel while running"
+    );
+
+    opt.mirror.cancellable = false;
+    let commit_extras = SettingsParityExtras {
+        optimizer: Some(&opt),
+        ..SettingsParityExtras::default()
+    };
+    let (_, commit_hits) =
+        render_settings_parity_with_extras(&cfg, &state, &commit_extras, &palette(), 640, 720);
+    assert!(
+        !commit_hits.iter().any(|h| h.id == "opt:mirror:cancel"),
+        "non-cancellable commit must not show Cancel button"
+    );
 }

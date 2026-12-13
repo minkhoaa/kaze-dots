@@ -262,6 +262,16 @@ impl ConfigService {
         &self.config
     }
 
+    pub fn override_only_bars(&self) -> HashSet<String> {
+        let ctx = self.override_context();
+        self.config
+            .bars
+            .iter()
+            .filter(|bar| ctx.is_override_only_bar(&bar.name))
+            .map(|bar| bar.name.clone())
+            .collect()
+    }
+
     pub fn config_table(&self) -> Arc<Table> {
         Arc::clone(&self.effective)
     }
@@ -1193,10 +1203,46 @@ fn build_layers(
         return Err(problem);
     }
     deep_merge(&mut merged, effective_overrides.clone());
+    propagate_radius_override(&mut merged, &effective_overrides);
     merged.remove(CONFIG_VERSION_KEY);
     let mut issues = LegacyConfigIssues::default();
     normalize_legacy_config(&mut merged, &mut issues, Some(&effective_overrides));
     Ok((merged, migrated, issues))
+}
+
+fn propagate_radius_override(merged: &mut Table, overrides: &Table) {
+    const CORNERS: [&str; 4] = [
+        "radius_top_left",
+        "radius_top_right",
+        "radius_bottom_left",
+        "radius_bottom_right",
+    ];
+    let sync_table = |target: &mut Table, ovr: &Table| {
+        let Some(radius) = ovr.get("radius") else {
+            return;
+        };
+        for corner in CORNERS {
+            if !ovr.contains_key(corner) {
+                target.insert(corner.to_owned(), radius.clone());
+            }
+        }
+    };
+    if let (Some(Value::Table(merged_dock)), Some(Value::Table(ovr_dock))) =
+        (merged.get_mut("dock"), overrides.get("dock"))
+    {
+        sync_table(merged_dock, ovr_dock);
+    }
+    if let (Some(Value::Table(merged_bar)), Some(Value::Table(ovr_bar))) =
+        (merged.get_mut("bar"), overrides.get("bar"))
+    {
+        for (name, ovr_val) in ovr_bar {
+            if let (Some(Value::Table(target_bar)), Some(ovr_tbl)) =
+                (merged_bar.get_mut(name), ovr_val.as_table())
+            {
+                sync_table(target_bar, ovr_tbl);
+            }
+        }
+    }
 }
 
 fn parse_config(merged: Table) -> Result<Config, ConfigProblem> {

@@ -370,6 +370,7 @@ pub fn run_live_wayland_shell_with_ready(
         let _ = live_features.reload_plugins(services.config.config());
         initial_gui.calendar.events = live_features.calendar_events().to_vec();
         initial_gui.settings_overridden_paths = services.config.overridden_paths();
+        initial_gui.settings_renameable_bars = services.config.override_only_bars();
         initial_gui.sync_wallpaper_favorites(services.config.wallpaper());
         initial_gui.apply_config(services.config.config().clone(), wallpaper);
         initial_gui.sync_plugin_widgets(&live_features);
@@ -381,7 +382,8 @@ pub fn run_live_wayland_shell_with_ready(
             &services.config.config().brightness,
         )));
         power_services.send_command(LivePowerCommand::SetLockBeforeSuspend(
-            services.config.config().lockscreen.lock_before_suspend,
+            services.config.config().lockscreen.enabled
+                && services.config.config().lockscreen.lock_before_suspend,
         ));
         initial_gui.sync_notifications_from_config(&mut services);
         initial_gui.sync_notifications_from_backend(&services);
@@ -440,7 +442,9 @@ pub fn run_live_wayland_shell_with_ready(
     let mut preparing_for_sleep = false;
     let mut lock_auth =
         live_session::AsyncLockAuth::new_with_runtime(live_runtime.handle().clone());
-    let mut monitor = SystemMonitorService::new(MonitorConfig::default());
+    let mut monitor = SystemMonitorService::new(monitor_config_from(
+        &backends.borrow().config.config().system.monitor,
+    ));
     monitor.retain_cpu_temp();
     monitor.retain_cpu_cores();
     monitor.retain_gpu_usage();
@@ -877,6 +881,7 @@ pub fn run_live_wayland_shell_with_ready(
                 || state.pending_theme_templates.is_some()
                 || state.storage_action.is_some()
                 || !state.pending_notification_ops.is_empty()
+                || state.has_pending_live_backends()
                 || state.pending_eyedropper_capture
                 || state.pending_region_capture
                 || state.pending_annotation_capture
@@ -1749,11 +1754,13 @@ pub fn run_live_wayland_shell_with_ready(
                 drain_wakeup_pipe(std::os::fd::AsRawFd::as_raw_fd(img_r));
             }
             if let Ok(mut state) = gui.lock() {
+                let mut had_non_opt = false;
                 let scanned = state
                     .wallpaper_scan_rx
                     .as_ref()
                     .and_then(|rx| rx.try_recv().ok());
                 if let Some(entries) = scanned {
+                    had_non_opt = true;
                     state.wallpaper_scan_rx = None;
                     state.apply_scanned_wallpapers(entries);
                 }
@@ -1762,6 +1769,7 @@ pub fn run_live_wayland_shell_with_ready(
                     .as_ref()
                     .and_then(|rx| rx.try_recv().ok())
                 {
+                    had_non_opt = true;
                     state.wallpaper_palette_rx = None;
                     if state.wallpaper_path.as_deref() == Some(wp_path.as_str()) {
                         state.style = style;
@@ -1796,8 +1804,10 @@ pub fn run_live_wayland_shell_with_ready(
                 let mut had_capture_jobs = false;
                 while let Ok(job) = state.capture_job_rx.try_recv() {
                     had_capture_jobs = true;
+                    had_non_opt = true;
                     state.apply_background_job(job);
                 }
+                let opt_changed = state.drain_optimizer_events();
                 if had_capture_jobs {
                     state.flush_live_backends(
                         &mut live_backends,
@@ -1806,12 +1816,14 @@ pub fn run_live_wayland_shell_with_ready(
                         &power_services,
                     );
                 }
-                state.mark_panel_dirty();
-                state.mark_dock_dirty();
-                state.mark_toast_dirty();
-                state.mark_wallpaper_dirty();
-                if state.locked {
-                    state.mark_lock_dirty();
+                if !opt_changed || had_non_opt {
+                    state.mark_panel_dirty();
+                    state.mark_dock_dirty();
+                    state.mark_toast_dirty();
+                    state.mark_wallpaper_dirty();
+                    if state.locked {
+                        state.mark_lock_dirty();
+                    }
                 }
             }
         }
@@ -2378,11 +2390,17 @@ pub fn run_live_wayland_shell_with_ready(
                                     state.polkit_authenticating = false;
                                     state.polkit.error_message.clear();
                                     state.polkit.set_password("");
+                                    let restore = state.polkit_return_panel.take();
                                     if matches!(
                                         state.panel_manager.active(),
                                         Some(PanelId::Custom(name)) if name == "polkit"
                                     ) {
-                                        state.close_panel_and_sync();
+                                        if let Some(prev_panel) = restore.filter(|_| !state.locked)
+                                        {
+                                            state.open_panel_and_sync(prev_panel);
+                                        } else {
+                                            state.close_panel_and_sync();
+                                        }
                                     }
                                     state.mark_panel_dirty();
                                 }
@@ -2845,6 +2863,7 @@ pub fn run_live_wayland_shell_with_ready(
                     live_features.reload_launcher_providers(&cfg_clone);
                     let _ = live_features.reload_plugins(&cfg_clone);
                     hook_manager.reload(hooks_config_from(&cfg_clone.hooks));
+                    monitor.apply_config(monitor_config_from(&cfg_clone.system.monitor));
                     services.aux_wayland_idle = aux_wayland.is_some();
                     if let Some((core, shell, last_clip_serial)) = aux_wayland.as_mut() {
                         shell
@@ -2890,10 +2909,17 @@ pub fn run_live_wayland_shell_with_ready(
                     if let Ok(mut state) = gui.lock() {
                         state.pending_config_reload = false;
                         state.settings_overridden_paths = services.config.overridden_paths();
+                        state.settings_renameable_bars = services.config.override_only_bars();
                         state.calendar.events = live_features.calendar_events().to_vec();
                         state.sync_wallpaper_favorites(services.config.wallpaper());
+                        let brightness_or_loc_changed = cfg_clone.brightness
+                            != state.settings.config.brightness
+                            || cfg_clone.location != state.settings.config.location;
                         let lock_dnd = state.lock_dnd_enabled();
                         state.apply_config(cfg_clone, wallpaper);
+                        if brightness_or_loc_changed {
+                            state.pending_monitor_refresh = true;
+                        }
                         if state.lock_confirmed && lock_dnd != state.lock_dnd_enabled() {
                             state.sync_lock_dnd(true, &mut services.notifications);
                         }
@@ -2982,9 +3008,14 @@ pub fn run_live_wayland_shell_with_ready(
             let b_now = Instant::now();
             let b_wall = SystemTime::now();
             if monitor_refresh {
-                let b_cfg = gui
+                let (b_cfg, loc_cfg) = gui
                     .lock()
-                    .map(|state| brightness_config_from(&state.settings.config.brightness))
+                    .map(|state| {
+                        (
+                            brightness_config_from(&state.settings.config.brightness),
+                            gamma_configs_from(&state.settings.config).1.schedule,
+                        )
+                    })
                     .unwrap_or_default();
                 let b_outputs: Vec<BrightnessOutput> = presenter
                     .outputs()
@@ -3006,7 +3037,7 @@ pub fn run_live_wayland_shell_with_ready(
                     .collect();
                 power_services
                     .brightness
-                    .reload(b_cfg, LocationConfig::default(), b_now, b_wall);
+                    .reload(b_cfg, loc_cfg, b_now, b_wall);
                 if let Ok(mut state) = gui.lock() {
                     state.brightness_outputs.clone_from(&b_outputs);
                 }
@@ -3062,7 +3093,7 @@ pub fn run_live_wayland_shell_with_ready(
             capture_region_post,
         )?;
         if let Ok(mut state) = gui.lock() {
-            if state.pending_screenshot.is_some() || state.pending_theme_templates.is_some() {
+            if state.has_pending_live_backends() {
                 state.flush_live_backends(
                     &mut live_backends,
                     &mut live_features,
@@ -3753,6 +3784,11 @@ pub(super) fn apply_polkit_requested(
     state.polkit.set_password("");
     state.polkit.identities = identities.into_iter().map(resolve_uid_username).collect();
     state.polkit.select_identity(0);
+    if let Some(active) = state.panel_manager.active() {
+        if !matches!(active, PanelId::Custom(name) if name == "polkit") {
+            state.polkit_return_panel = Some(active.clone());
+        }
+    }
     state.open_panel_and_sync(PanelId::Custom("polkit".into()));
     state.begin_polkit_attempt();
     state.mark_panel_dirty();
@@ -4021,6 +4057,18 @@ fn gamma_configs_from(
         address: cfg.location.address.clone(),
     };
     (nl, loc)
+}
+
+fn monitor_config_from(cfg: &kaze_config::config_types::SystemMonitorConfig) -> MonitorConfig {
+    MonitorConfig {
+        enabled: cfg.enabled,
+        cpu_temp_sensor_path: cfg.cpu_temp_sensor_path.clone(),
+        cpu_poll_seconds: cfg.cpu_poll_seconds,
+        gpu_poll_seconds: cfg.gpu_poll_seconds,
+        memory_poll_seconds: cfg.memory_poll_seconds,
+        network_poll_seconds: cfg.network_poll_seconds,
+        disk_poll_seconds: cfg.disk_poll_seconds,
+    }
 }
 
 fn hooks_config_from(cfg: &kaze_config::config_types::HooksConfig) -> kaze_hooks::HooksConfig {
@@ -5005,15 +5053,80 @@ fn reconcile_surfaces(
         }
         let bar_cfg =
             state.primary_bar_config_for_output(target_output.as_deref(), target_w, target_h);
-        let bar_blur = bar_cfg.compositor_blur
-            && bar_cfg.background_opacity > 0.01
-            && bar_cfg.background_opacity < 0.99;
-        let bar_radius = bar_cfg.radius.max(0) as f32;
-        let dock_blur = state.settings.config.dock.compositor_blur;
-        let dock_blur_rect = state.dock_blur_rect;
         let panel_blur = state.settings.config.shell.panel.transparency_mode
             != kaze_config::config_types::PanelTransparencyMode::Solid;
+        let settings_panel_active = matches!(
+            state.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "settings"
+        );
         let panel_blur_rect = state.panel_blur_rect;
+        type SurfaceBlurRect = (i32, i32, i32, i32, f32);
+        let mut surface_blur_map: HashMap<String, Option<SurfaceBlurRect>> = HashMap::new();
+        for (spec, out_opt, _) in &desired {
+            let (ow, oh) = out_opt
+                .as_deref()
+                .and_then(|o| state.output_sizes.get(o).copied())
+                .unwrap_or((target_w, target_h));
+            if spec.id == "kaze-bar" || spec.id.starts_with("kaze-bar:") {
+                let bar_idx = spec
+                    .id
+                    .strip_prefix("kaze-bar:")
+                    .and_then(|rest| rest.rsplit_once(':'))
+                    .and_then(|(_, idx)| idx.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let resolved_bar = state
+                    .matching_bars_for_output(out_opt.as_deref(), ow, oh)
+                    .into_iter()
+                    .find(|(idx, _)| *idx == bar_idx)
+                    .map(|(_, cfg)| cfg)
+                    .unwrap_or_else(|| {
+                        state.primary_bar_config_for_output(out_opt.as_deref(), ow, oh)
+                    });
+                let enabled = resolved_bar.compositor_blur
+                    && resolved_bar.background_opacity > 0.01
+                    && resolved_bar.background_opacity < 0.99;
+                let radius = resolved_bar.radius.max(0) as f32;
+                surface_blur_map.insert(
+                    spec.id.clone(),
+                    enabled.then_some((0, 0, spec.width as i32, spec.height as i32, radius)),
+                );
+            } else if spec.id == "kaze-dock" || spec.id.starts_with("kaze-dock:") {
+                let resolved_dock = match out_opt.as_deref() {
+                    Some(out) => ConfigService::resolve_dock_for_output(
+                        &state.settings.config.dock,
+                        &ShellGuiState::output_identity(out),
+                    ),
+                    None => state.settings.config.dock.clone(),
+                };
+                let enabled = resolved_dock.compositor_blur
+                    && resolved_dock.background_opacity > 0.01
+                    && resolved_dock.background_opacity < 0.99
+                    && spec.width > 2
+                    && spec.height > 2;
+                let radius = resolved_dock.radius.max(0) as f32;
+                surface_blur_map.insert(
+                    spec.id.clone(),
+                    enabled.then_some((0, 0, spec.width as i32, spec.height as i32, radius)),
+                );
+            } else if spec.id == "kaze-panel" {
+                let enable_blur = if settings_panel_active {
+                    state.settings.config.shell.settings_window_translucent
+                } else {
+                    panel_blur
+                };
+                surface_blur_map.insert(
+                    spec.id.clone(),
+                    if enable_blur {
+                        panel_blur_rect.or_else(|| {
+                            spec.input_rect
+                                .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
+                        })
+                    } else {
+                        None
+                    },
+                );
+            }
+        }
         let non_settings_panel = !state.locked
             && state
                 .panel_manager
@@ -5080,12 +5193,8 @@ fn reconcile_surfaces(
             tooltip_meta,
             anim_flags,
             (
-                bar_blur,
-                bar_radius,
-                dock_blur,
-                dock_blur_rect,
+                surface_blur_map,
                 panel_blur,
-                panel_blur_rect,
                 need_grab,
                 ime_en,
                 ime_pw,
@@ -5096,19 +5205,8 @@ fn reconcile_surfaces(
             ),
         )
     };
-    let (
-        bar_blur,
-        bar_radius,
-        dock_blur,
-        dock_blur_rect,
-        panel_blur,
-        panel_blur_rect,
-        need_grab,
-        ime_enabled,
-        ime_password,
-        ime_rect,
-        surrounding,
-    ) = blur_meta;
+    let (surface_blur_map, panel_blur, need_grab, ime_enabled, ime_password, ime_rect, surrounding) =
+        blur_meta;
     let is_popup_surface = |id: &str| {
         id == "kaze-tray-menu" || id.starts_with("kaze-tray-submenu-") || id == "kaze-tooltip"
     };
@@ -5330,26 +5428,7 @@ fn reconcile_surfaces(
             || !active_ids.contains(&surface_id)
             || cached_specs.get(&surface_id) != Some(&spec);
         let blur_rect_for_surface = if supports_blur {
-            if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
-                Some(bar_blur.then_some((0, 0, spec.width as i32, spec.height as i32, bar_radius)))
-            } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
-                Some(if dock_blur {
-                    dock_blur_rect.or(Some((0, 0, spec.width as i32, spec.height as i32, 12.0)))
-                } else {
-                    None
-                })
-            } else if surface_id == "kaze-panel" {
-                Some(if panel_blur {
-                    panel_blur_rect.or_else(|| {
-                        spec.input_rect
-                            .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
-                    })
-                } else {
-                    None
-                })
-            } else {
-                None
-            }
+            surface_blur_map.get(&surface_id).copied()
         } else {
             None
         };

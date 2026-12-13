@@ -1218,7 +1218,7 @@ config_struct! {
         umbriel_audio_provider_enabled: bool,
         niri_overview_close_on_launch_enabled: bool,
         umbriel_overview_close_on_launch_enabled: bool,
-        polkit_agent: bool,
+        polkit_agent: bool = true,
         polkit_colorize_icons: bool,
         #[serde(rename = "password_style")]
         password_mask_style: PasswordMaskStyle,

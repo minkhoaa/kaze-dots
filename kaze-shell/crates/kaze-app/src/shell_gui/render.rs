@@ -1183,6 +1183,7 @@ impl ShellGuiState {
             || !config.control_center.show_session_button
             || !config.control_center.show_avatar_border
             || config.control_center.calendar_tab.show_week_numbers
+            || !config.control_center.calendar_tab.show_events_card
             || !config.control_center.media_tab.show_visualizer;
         if !needs_direct {
             return parity_bridge::render_control_center_panel_parity_sized(
@@ -1261,6 +1262,7 @@ impl ShellGuiState {
             runtime,
             font_family: shell.font_family.clone(),
             content_scale: config.accessibility.ui_scale,
+            font_scale: config.accessibility.font_scale,
             background_opacity: bg_opacity,
             card_opacity,
             shadow: shadow_style,
@@ -1297,6 +1299,7 @@ impl ShellGuiState {
             show_avatar_border: cc_cfg.show_avatar_border,
             shortcuts: custom_shortcuts,
             calendar_show_week_numbers: cc_cfg.calendar_tab.show_week_numbers,
+            calendar_show_events_card: cc_cfg.calendar_tab.show_events_card,
             calendar_first_weekday: 0,
             media_show_visualizer: cc_cfg.media_tab.show_visualizer,
             wallpaper_path: metadata.wallpaper_path.map(Path::to_path_buf),
@@ -2112,18 +2115,28 @@ impl ShellGuiState {
                     menu_open: self.settings_menu_open,
                     menu_progress,
                     subview,
+                    optimizer: Some(&self.optimizer.view),
                     scrollbar_hovered: matches!(
                         self.panel_hover.as_deref(),
                         Some("settings-scrollbar" | "content-scroll")
                     ),
                     sidebar_scrollbar_hovered: matches!(
                         self.panel_hover.as_deref(),
-                        Some("settings-sidebar-scrollbar" | "sidebar-scroll")
+                        Some("sidebar-scrollbar" | "sidebar-scroll")
                     ),
                     sidebar_indicator_y,
                     content_offset_x,
                     content_offset_y,
                     content_fade,
+                    can_rename_bar: {
+                        let active_bar_name = self
+                            .settings_target_bar
+                            .as_deref()
+                            .or_else(|| self.settings.config.bars.first().map(|b| b.name.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default");
+                        self.settings_renameable_bars.contains(active_bar_name)
+                    },
                 };
                 let (w, h) = self
                     .settings_window_size
@@ -2937,7 +2950,7 @@ impl ShellGuiState {
         let max_visible = if notif_cfg.max_visible <= 0 {
             5
         } else {
-            (notif_cfg.max_visible as usize).min(10)
+            (notif_cfg.max_visible as usize).min(20)
         };
         let pos = notif_cfg.position.as_str();
         let bottom_edge = pos.starts_with("bottom");
@@ -2947,6 +2960,7 @@ impl ShellGuiState {
             "bottom_left" => Anchor::BOTTOM | Anchor::LEFT,
             "bottom_center" => Anchor::BOTTOM,
             "bottom_right" => Anchor::BOTTOM | Anchor::RIGHT,
+            "center" => Anchor::empty(),
             _ => Anchor::TOP | Anchor::RIGHT,
         };
         let layer_role = if notif_cfg.layer == "overlay" {
@@ -3631,7 +3645,7 @@ impl ShellGuiState {
         output_name: Option<&str>,
         monitor_w: u32,
         monitor_h: u32,
-        is_primary: bool,
+        _is_primary: bool,
     ) -> ((u32, u32, u32, u32), Option<f32>) {
         let mut bar_top = 0_u32;
         let mut bar_right = 0_u32;
@@ -3646,15 +3660,11 @@ impl ShellGuiState {
             } else {
                 monitor_w as i32
             };
-            let (thickness, margin_edge, margin_ends) = if is_primary {
-                (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
-            } else {
-                (
-                    kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32,
-                    bar_cfg.margin_edge.max(0),
-                    bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
-                )
-            };
+            let (thickness, margin_edge, margin_ends) = (
+                kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32,
+                bar_cfg.margin_edge.max(0),
+                bar_cfg.margin_ends.resolve(extent).max(0),
+            );
             if bar_cfg.enabled
                 && !bar_cfg.auto_hide
                 && !bar_cfg.smart_auto_hide
@@ -4616,7 +4626,11 @@ impl ShellGuiState {
                     input_rect: panel.input_rect,
                 };
                 self.panel_blur_rect = if is_settings_toplevel {
-                    None
+                    self.settings
+                        .config
+                        .shell
+                        .settings_window_translucent
+                        .then_some((0, 0, panel.width as i32, panel.height as i32, 12.0))
                 } else {
                     panel
                         .input_rect
@@ -4945,12 +4959,17 @@ impl ShellGuiState {
                         monitor_h,
                     );
                     let bar_size = self.bar_surface_dims(&bar_cfg, monitor_w, monitor_h);
+                    let bar_extent = if matches!(bar_cfg.position.as_str(), "left" | "right") {
+                        monitor_h as i32
+                    } else {
+                        monitor_w as i32
+                    };
                     Tooltip::bar_surface_origin(
                         &snap.edge,
                         (monitor_w, monitor_h),
                         bar_size,
-                        self.bar_margin_edge,
-                        self.bar_margin_ends,
+                        bar_cfg.margin_edge.max(0),
+                        bar_cfg.margin_ends.resolve(bar_extent).max(0),
                     )
                 };
                 let screen_anchor = Tooltip::screen_anchor_rect(origin, snap.anchor_rect);

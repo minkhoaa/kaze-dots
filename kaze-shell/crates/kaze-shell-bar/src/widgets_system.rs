@@ -40,6 +40,7 @@ struct SystemSettings {
     show_percentage: bool,
     show_ssid: bool,
     hide_when_off: bool,
+    privacy_hide_inactive: bool,
     show_caps_lock: bool,
     show_num_lock: bool,
     show_scroll_lock: bool,
@@ -523,8 +524,12 @@ impl BarWidget for SystemWidget {
                 } else {
                     let active_fmt = if self.vertical && !self.setting.vertical_format.is_empty() {
                         self.setting.vertical_format.as_str()
-                    } else {
+                    } else if !self.setting.format.is_empty() {
                         self.setting.format.as_str()
+                    } else if !s.clock_time_format.is_empty() {
+                        s.clock_time_format.as_str()
+                    } else {
+                        "%H:%M"
                     };
                     let formatted = if s.unix_seconds > 0 && !active_fmt.is_empty() {
                         format_unix_strftime_tz(
@@ -599,13 +604,13 @@ impl BarWidget for SystemWidget {
             }
             "sysmon" => {
                 let (value, icon, measured, tip_prefix) = match self.setting.stat.as_str() {
-                    "ram" | "mem" => (
+                    "ram" | "mem" | "ram_used" | "ram_pct" | "swap_pct" => (
                         format!("{:.0}%", s.ram_percent),
                         "memory",
                         Some(s.ram_percent),
                         "RAM",
                     ),
-                    "temp" => (
+                    "temp" | "cpu_temp" => (
                         s.temp_celsius
                             .map(|x| format!("{x:.0} C"))
                             .unwrap_or_default(),
@@ -613,13 +618,13 @@ impl BarWidget for SystemWidget {
                         s.temp_celsius,
                         "Temp",
                     ),
-                    "disk" => (
+                    "disk" | "disk_used" | "disk_used_pct" | "disk_free" | "disk_free_pct" => (
                         format!("{:.0}%", s.disk_percent),
                         "hard-drive",
                         Some(s.disk_percent),
                         "Disk",
                     ),
-                    "gpu" => (
+                    "gpu" | "gpu_usage" | "gpu_temp" | "gpu_vram" | "gpu_vram_used" => (
                         s.gpu_percent
                             .map(|x| format!("{x:.0}%"))
                             .unwrap_or_default(),
@@ -627,7 +632,7 @@ impl BarWidget for SystemWidget {
                         s.gpu_percent,
                         "GPU",
                     ),
-                    "net" => (
+                    "net" | "net_rx" | "net_tx" => (
                         format_net_rate_pair(s.net_rx_kbps, s.net_tx_kbps),
                         "wifi-high",
                         None,
@@ -874,12 +879,13 @@ impl BarWidget for SystemWidget {
                 let mic_active = s.privacy_mic || !s.privacy_mic_apps.is_empty();
                 let cam_active = s.privacy_camera || !s.privacy_camera_apps.is_empty();
                 let screen_active = s.privacy_screen || !s.privacy_screen_apps.is_empty();
-                v.visible = mic_active || cam_active || screen_active;
-                v.urgent = v.visible;
+                let any_active = mic_active || cam_active || screen_active;
+                v.visible = any_active || !self.setting.privacy_hide_inactive;
+                v.urgent = any_active;
                 if v.urgent {
                     v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
                 }
-                v.icon = Some("shield-alert".into());
+                v.icon = Some(if any_active { "shield-alert" } else { "shield" }.into());
                 let labels: Vec<&str> = [
                     ("Microphone", mic_active),
                     ("Camera", cam_active),
@@ -888,7 +894,7 @@ impl BarWidget for SystemWidget {
                 .into_iter()
                 .filter_map(|(label, active)| active.then_some(label))
                 .collect();
-                v.label = Some(labels.join(", "));
+                v.label = (!labels.is_empty()).then(|| labels.join(", "));
                 let mut rows = Vec::new();
                 for (name, active, apps) in [
                     ("Microphone", mic_active, &s.privacy_mic_apps),
@@ -1093,15 +1099,16 @@ pub fn create_system_widget(
         options,
         bindings,
         setting: SystemSettings {
-            format: string(
-                "format",
-                if boolean("show_seconds", false) {
-                    "%H:%M:%S"
+            format: {
+                let explicit = string("format", "");
+                if !explicit.is_empty() {
+                    explicit.into()
+                } else if boolean("show_seconds", false) {
+                    "%H:%M:%S".into()
                 } else {
-                    "%H:%M"
-                },
-            )
-            .into(),
+                    String::new()
+                }
+            },
             vertical_format: string("vertical_format", "").into(),
             tooltip_format: string("tooltip_format", "").into(),
             timezone: string("timezone", "").into(),
@@ -1112,18 +1119,33 @@ pub fn create_system_widget(
             battery_warning_threshold,
             battery_warning_color,
             battery_display_mode: string("display_mode", "icon").into(),
-            battery_label_content: string("label_content", "percentage").into(),
+            battery_label_content: string("label_content", "percent").into(),
             device: string("device", "output").into(),
             show_percentage: boolean("show_percentage", true),
             show_ssid: boolean("show_ssid", true),
             hide_when_off: boolean("hide_when_off", false),
+            privacy_hide_inactive: boolean("hide_inactive", true),
             show_caps_lock: boolean("show_caps_lock", true),
             show_num_lock: boolean("show_num_lock", true),
             show_scroll_lock: boolean("show_scroll_lock", true),
             lock_hide_when_off,
-            lock_display_mode: string("display_mode", "short").into(),
+            lock_display_mode: {
+                let d = string("display", "");
+                if d.is_empty() {
+                    string("display_mode", "short").into()
+                } else {
+                    d.into()
+                }
+            },
             hide_when_single_layout: boolean("hide_when_single_layout", false),
-            kb_display_mode: string("display_mode", "short").into(),
+            kb_display_mode: {
+                let d = string("display", "");
+                if d.is_empty() {
+                    string("display_mode", "short").into()
+                } else {
+                    d.into()
+                }
+            },
             kb_custom_labels,
         },
     }))

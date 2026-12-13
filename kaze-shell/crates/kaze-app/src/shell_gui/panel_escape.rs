@@ -11,6 +11,7 @@ impl ShellGuiState {
         }
         self.polkit_authenticating = false;
         self.polkit.set_password("");
+        self.polkit_return_panel = None;
         if let Some(prompt) = self.cc_network_prompt.take() {
             if !prompt.id.is_empty() {
                 self.pending_media_net
@@ -218,12 +219,8 @@ impl ShellGuiState {
             self.panel_manager.active(),
             Some(PanelId::Custom(name)) if name == "polkit"
         ) {
-            if let Some(cookie) = self.polkit_cookie.take() {
-                self.pending_media_net
-                    .push(LiveMediaNetCommand::CancelPolkit { cookie });
-            }
-            self.polkit_authenticating = false;
-            self.polkit.set_password("");
+            self.dismiss_polkit_and_restore();
+            return true;
         }
         if matches!(
             self.panel_manager.active(),

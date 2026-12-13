@@ -2,6 +2,9 @@ use super::*;
 
 impl ShellGuiState {
     pub(super) fn is_scrollbar_hit_id(id: &str) -> bool {
+        if matches!(id, "content-scroll" | "sidebar-scroll") {
+            return true;
+        }
         let base = id.strip_suffix(":track").unwrap_or(id);
         base == "scrollbar" || base == "sidebar-scrollbar" || base.ends_with("-scrollbar")
     }
@@ -11,7 +14,11 @@ impl ShellGuiState {
         hit_id: &str,
         hit_rect: Rect,
     ) -> Option<(Rect, f32, f32)> {
-        let base_id = hit_id.strip_suffix(":track").unwrap_or(hit_id);
+        let base_id = match hit_id {
+            "content-scroll" => "settings-scrollbar",
+            "sidebar-scroll" => "sidebar-scrollbar",
+            _ => hit_id.strip_suffix(":track").unwrap_or(hit_id),
+        };
         let track_id = format!("{base_id}:track");
         let track_rect = self
             .last_panel_hits
@@ -63,17 +70,18 @@ impl ShellGuiState {
             }
             PanelId::Custom(name) if name == "settings" => {
                 if base_id == "sidebar-scrollbar" {
+                    let (_, h) = self.settings_window_dims();
+                    let vp = parity_session::settings_sidebar_viewport(h);
                     Some((
-                        track_rect,
+                        vp,
                         parity_session::settings_sidebar_extent(),
                         self.settings_sidebar_scroll,
                     ))
                 } else {
-                    Some((
-                        track_rect,
-                        self.settings_content_extent(),
-                        self.settings_scroll,
-                    ))
+                    let mut vp =
+                        self.with_settings_layout(parity_session::settings_content_viewport);
+                    vp.height = (vp.height - 8.0).max(1.0);
+                    Some((vp, self.settings_content_extent(), self.settings_scroll))
                 }
             }
             PanelId::Clipboard => {
@@ -270,6 +278,11 @@ impl ShellGuiState {
         };
         let scale = if self.panel_manager.active() == Some(&PanelId::Clipboard) {
             self.clipboard_metrics.scale
+        } else if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "settings"
+        ) {
+            1.0
         } else {
             self.settings.config.accessibility.ui_scale.max(1.0)
         };
@@ -287,7 +300,12 @@ impl ShellGuiState {
             return false;
         };
         let max_offset = (extent - viewport.height).max(0.0);
-        if let Some(base_id) = hit.id.strip_suffix(":track") {
+        let track_base = match hit.id.as_str() {
+            "content-scroll" => Some("settings-scrollbar"),
+            "sidebar-scroll" => Some("sidebar-scrollbar"),
+            other => other.strip_suffix(":track"),
+        };
+        if let Some(base_id) = track_base {
             if let Some(next_offset) = OverlayScrollbar::offset_for_track_press(
                 position.y,
                 geom,
@@ -1338,10 +1356,7 @@ impl ShellGuiState {
                             );
                         }
                         "mirror" => {
-                            self.panel_manager.close();
-                            let _ = crate::live_features::spawn_detached_shell_command(
-                                "kaze-mirror --tui-window",
-                            );
+                            let _ = self.handle_action("settings-open optimizer");
                         }
                         "vm" => {
                             self.open_or_toggle_panel(false, "vm", Some("instances"), None);
@@ -2016,6 +2031,44 @@ impl ShellGuiState {
                     }
                     self.dirty = true;
                     self.mark_panel_dirty();
+                }
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if self.clipboard_editor.search_input.selection().is_none()
+                    && self.matches_configured_keybind(
+                        kaze_config::config_types::KeybindAction::Copy,
+                        key,
+                        modifiers,
+                    ) =>
+            {
+                let indices = self.clipboard_indices();
+                return indices
+                    .iter()
+                    .find(|&&i| i == self.clipboard.selected)
+                    .or(indices.first())
+                    .copied()
+                    .map(ClipboardAction::CopyOnly);
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if self.matches_configured_keybind(
+                    kaze_config::config_types::KeybindAction::Delete,
+                    key,
+                    modifiers,
+                ) && ((key != "Delete"
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.shift)
+                    || (self.clipboard_editor.search_input.cursor()
+                        >= self.clipboard_editor.search_input.value().len()
+                        && self.clipboard_editor.search_input.selection().is_none())) =>
+            {
+                let indices = self.clipboard_indices();
+                let position = indices
+                    .iter()
+                    .position(|&index| index == self.clipboard.selected)
+                    .unwrap_or(0);
+                if let Some(&target) = indices.get(position) {
+                    return self.request_clipboard_delete(target, false);
                 }
             }
             InputEvent::KeyPress { key, modifiers }
@@ -3075,9 +3128,41 @@ impl ShellGuiState {
             .map_or_else(|| settings_page(active_tab), |(_, index)| index)
     }
 
+    pub(super) fn matches_configured_keybind(
+        &self,
+        action: kaze_config::config_types::KeybindAction,
+        key: &str,
+        modifiers: &kaze_ui::input::Modifiers,
+    ) -> bool {
+        if modifiers.super_key {
+            return false;
+        }
+        let mut mask = 0_u32;
+        if modifiers.control {
+            mask |= kaze_config::config_types::KeyMod::CTRL;
+        }
+        if modifiers.alt {
+            mask |= kaze_config::config_types::KeyMod::ALT;
+        }
+        if modifiers.shift {
+            mask |= kaze_config::config_types::KeyMod::SHIFT;
+        }
+        let configured = self.settings.config.keybinds.configured(action);
+        if configured.is_empty() {
+            kaze_config::config_types::default_keybind_set(action)
+                .iter()
+                .any(|chord| kaze_config::config_types::key_chord_matches(chord, key, mask))
+        } else {
+            configured
+                .iter()
+                .any(|chord| kaze_config::config_types::key_chord_matches(chord, key, mask))
+        }
+    }
+
     fn select_settings_page(&mut self, index: usize) {
         self.pending_settings_reset = None;
         self.storage_confirm = None;
+        self.optimizer.disarm_confirmations();
         let clamped = index.min(parity_session::SETTINGS_TABS.len().saturating_sub(1));
         if let Some(tab) = SettingsTab::ALL
             .into_iter()
@@ -3085,6 +3170,10 @@ impl ShellGuiState {
         {
             self.settings.select_tab(tab);
         }
+        self.settings.set_query("");
+        self.settings_search_input = TextInput::new("");
+        self.settings_preedit.clear();
+        self.settings_focus = None;
         self.settings_page = Some((self.settings.active_tab(), clamped));
         self.settings_subtab = 0;
         self.settings_subview = 0;
@@ -3093,6 +3182,9 @@ impl ShellGuiState {
         self.settings_text_input = None;
         self.settings_menu_open = false;
         self.settings_scroll = 0.0;
+        if clamped == parity_session::SETTINGS_OPTIMIZER_TAB {
+            self.optimizer.ensure_loaded(&self.wallpaper_scan_wakeup);
+        }
     }
 
     fn request_settings_reset(&mut self, scope: PendingSettingsReset) {
@@ -3259,15 +3351,16 @@ impl ShellGuiState {
                     .settings_keyboard_focus(Some(modifiers.shift || key == "ISO_Left_Tab"));
             }
             InputEvent::KeyPress { key, modifiers }
-                if !modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.super_key
-                    && matches!(
-                        key.as_str(),
-                        "Return" | "Enter" | "KP_Enter" | "Space" | "space" | " "
-                    )
-                    && self.settings_text_input.is_none()
-                    && self.settings_focus.as_deref() != Some("search") =>
+                if self.settings_text_input.is_none()
+                    && self.settings_focus.as_deref() != Some("search")
+                    && (self.matches_configured_keybind(
+                        kaze_config::config_types::KeybindAction::Validate,
+                        key,
+                        modifiers,
+                    ) || (!modifiers.control
+                        && !modifiers.alt
+                        && !modifiers.super_key
+                        && matches!(key.as_str(), "Space" | "space" | " "))) =>
             {
                 return self.settings_keyboard_focus(None);
             }
@@ -3351,6 +3444,7 @@ impl ShellGuiState {
                     let focused_match = self.settings_focus.as_deref().is_some_and(|f| {
                         f.starts_with("setting:")
                             || f.starts_with("widget-setting:")
+                            || f.starts_with("hook:")
                             || f == "bar:rename"
                     });
                     if focused_match {
@@ -3412,6 +3506,15 @@ impl ShellGuiState {
                         }
                     }
                 }
+                if self.settings_text_input.is_none()
+                    && self
+                        .settings_focus
+                        .as_deref()
+                        .is_some_and(|f| f != "search")
+                    && matches!(event, InputEvent::TextInput(TextEvent::Commit(text)) if text == " ")
+                {
+                    return true;
+                }
                 if self.settings_focus.as_deref() != Some("search")
                     && matches!(event, InputEvent::TextInput(_))
                 {
@@ -3452,6 +3555,31 @@ impl ShellGuiState {
     }
 
     fn commit_settings_text_value(&mut self, path: &str, raw: String) {
+        if let Some(rest) = path.strip_prefix("__hook_cmd__:") {
+            if let Some((kind_str, pos_str)) = rest.rsplit_once(':') {
+                if let (Some(kind), Ok(pos)) = (
+                    kaze_config::config_types::HookKind::from_key(kind_str),
+                    pos_str.parse::<usize>(),
+                ) {
+                    if let Some(cmds) = self.settings.config.hooks.commands.get_mut(&kind) {
+                        if pos < cmds.len() {
+                            cmds[pos] = raw;
+                            let arr: Vec<serde_json::Value> = cmds
+                                .iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect();
+                            let key_path = format!("hooks.{}", kind.as_str());
+                            self.settings.set(key_path, serde_json::Value::Array(arr));
+                            self.persist_settings_patches();
+                            self.pending_config_reload = true;
+                            self.mark_panel_dirty();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if path == "__bar_rename__" {
             let next_name = raw.trim().to_owned();
             let valid = !next_name.is_empty()
@@ -3483,31 +3611,19 @@ impl ShellGuiState {
                 self.settings_error = Some(format!("Bar '{next_name}' already exists"));
                 return;
             }
-            if let Some(bar) = self
+            if self
                 .settings
                 .config
                 .bars
-                .iter_mut()
-                .find(|b| b.name == current_name)
+                .iter()
+                .any(|b| b.name == current_name)
             {
-                bar.name = next_name.clone();
-                if let Ok(bar_json) = serde_json::to_value(bar.clone()) {
-                    self.settings.set(format!("bar.{next_name}"), bar_json);
-                }
-                self.pending_settings_clears
-                    .push(format!("bar.{current_name}"));
-                let order: Vec<serde_json::Value> = self
-                    .settings
-                    .config
-                    .bars
-                    .iter()
-                    .map(|b| serde_json::Value::String(b.name.clone()))
-                    .collect();
-                self.settings
-                    .set("bar.order", serde_json::Value::Array(order));
-                self.persist_settings_patches();
-                self.settings_target_bar = Some(next_name);
+                self.pending_bar_ops.push(PendingBarOp::Rename {
+                    old: current_name,
+                    new: next_name,
+                });
                 self.settings_error = None;
+                self.mark_panel_dirty();
             }
             return;
         }
@@ -3519,6 +3635,8 @@ impl ShellGuiState {
                 .map(|item| serde_json::Value::String(item.to_owned()))
                 .collect();
             self.settings.set(path, serde_json::Value::Array(items));
+        } else if raw.trim().is_empty() && path.starts_with("shell.session.power.") {
+            self.pending_settings_clears.push(path.to_owned());
         } else {
             self.settings.set(path, serde_json::Value::String(raw));
         }
@@ -3582,6 +3700,9 @@ impl ShellGuiState {
             return true;
         }
         if id == "reset-page" {
+            if !self.settings.query().trim().is_empty() {
+                return true;
+            }
             self.request_settings_reset(PendingSettingsReset::Page(
                 self.active_settings_page_index(),
             ));
@@ -3624,7 +3745,7 @@ impl ShellGuiState {
             if !self.live_mode || cfg!(test) {
                 return true;
             }
-            let _ = self.export_config_with_home(std::env::var_os("HOME"));
+            self.pending_export_config = true;
             return true;
         }
         if id == "action:palette-inspector" {
@@ -3675,22 +3796,199 @@ impl ShellGuiState {
                 name: candidate.clone(),
                 ..kaze_config::config_types::BarConfig::default()
             };
-            if let Ok(bar_json) = serde_json::to_value(&new_bar) {
-                self.settings.set(format!("bar.{candidate}"), bar_json);
-            }
             self.settings.config.bars.push(new_bar);
-            let order: Vec<serde_json::Value> = self
+            self.settings_target_bar = Some(candidate.clone());
+            self.pending_bar_ops.push(PendingBarOp::Create(candidate));
+            self.settings_error = None;
+            self.mark_panel_dirty();
+            return true;
+        }
+        if id == "hook:add" {
+            let entry = self
                 .settings
                 .config
-                .bars
+                .hooks
+                .commands
+                .entry(kaze_config::config_types::HookKind::Started)
+                .or_default();
+            entry.push("true".to_owned());
+            let arr: Vec<serde_json::Value> = entry
                 .iter()
-                .map(|b| serde_json::Value::String(b.name.clone()))
+                .cloned()
+                .map(serde_json::Value::String)
                 .collect();
             self.settings
-                .set("bar.order", serde_json::Value::Array(order));
+                .set("hooks.started", serde_json::Value::Array(arr));
             self.persist_settings_patches();
-            self.settings_target_bar = Some(candidate);
-            self.settings_error = None;
+            self.pending_config_reload = true;
+            self.mark_panel_dirty();
+            return true;
+        }
+        if let Some(kind_idx) = id
+            .strip_prefix("hook:")
+            .and_then(|s| s.strip_suffix(":kind"))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let mut target: Option<(kaze_config::config_types::HookKind, usize)> = None;
+            let mut flat = 0usize;
+            for (kind, cmds) in &self.settings.config.hooks.commands {
+                for pos in 0..cmds.len() {
+                    if flat == kind_idx {
+                        target = Some((*kind, pos));
+                        break;
+                    }
+                    flat += 1;
+                }
+                if target.is_some() {
+                    break;
+                }
+            }
+            if let Some((old_kind, pos)) = target {
+                const ALL_KINDS: [kaze_config::config_types::HookKind; 20] = [
+                    kaze_config::config_types::HookKind::Started,
+                    kaze_config::config_types::HookKind::WallpaperChanged,
+                    kaze_config::config_types::HookKind::ColorsChanged,
+                    kaze_config::config_types::HookKind::ThemeModeChanged,
+                    kaze_config::config_types::HookKind::SessionLocked,
+                    kaze_config::config_types::HookKind::SessionUnlocked,
+                    kaze_config::config_types::HookKind::LoggingOut,
+                    kaze_config::config_types::HookKind::Rebooting,
+                    kaze_config::config_types::HookKind::ShuttingDown,
+                    kaze_config::config_types::HookKind::WifiEnabled,
+                    kaze_config::config_types::HookKind::WifiDisabled,
+                    kaze_config::config_types::HookKind::BluetoothEnabled,
+                    kaze_config::config_types::HookKind::BluetoothDisabled,
+                    kaze_config::config_types::HookKind::BatteryCharging,
+                    kaze_config::config_types::HookKind::BatteryDischarging,
+                    kaze_config::config_types::HookKind::BatteryPlugged,
+                    kaze_config::config_types::HookKind::BatteryPercentageChanged,
+                    kaze_config::config_types::HookKind::PowerProfileChanged,
+                    kaze_config::config_types::HookKind::OnDndChange,
+                    kaze_config::config_types::HookKind::OnLayoutChange,
+                ];
+                let next_idx = ALL_KINDS
+                    .iter()
+                    .position(|k| *k == old_kind)
+                    .map_or(0, |i| (i + 1) % ALL_KINDS.len());
+                let new_kind = ALL_KINDS[next_idx];
+                if let Some(old_cmds) = self.settings.config.hooks.commands.get_mut(&old_kind) {
+                    if pos < old_cmds.len() {
+                        let cmd = old_cmds.remove(pos);
+                        let old_arr: Vec<serde_json::Value> = old_cmds
+                            .iter()
+                            .cloned()
+                            .map(serde_json::Value::String)
+                            .collect();
+                        if old_cmds.is_empty() {
+                            self.settings.config.hooks.commands.remove(&old_kind);
+                        }
+                        self.settings.set(
+                            format!("hooks.{}", old_kind.as_str()),
+                            serde_json::Value::Array(old_arr),
+                        );
+                        let new_cmds = self
+                            .settings
+                            .config
+                            .hooks
+                            .commands
+                            .entry(new_kind)
+                            .or_default();
+                        new_cmds.push(cmd);
+                        let new_arr: Vec<serde_json::Value> = new_cmds
+                            .iter()
+                            .cloned()
+                            .map(serde_json::Value::String)
+                            .collect();
+                        self.settings.set(
+                            format!("hooks.{}", new_kind.as_str()),
+                            serde_json::Value::Array(new_arr),
+                        );
+                        self.persist_settings_patches();
+                        self.settings_text_input = None;
+                        self.pending_config_reload = true;
+                        self.mark_panel_dirty();
+                    }
+                }
+            }
+            return true;
+        }
+        if let Some(cmd_idx) = id
+            .strip_prefix("hook:")
+            .and_then(|s| s.strip_suffix(":cmd"))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let mut target: Option<(kaze_config::config_types::HookKind, usize, String)> = None;
+            let mut flat = 0usize;
+            for (kind, cmds) in &self.settings.config.hooks.commands {
+                for (pos, cmd) in cmds.iter().enumerate() {
+                    if flat == cmd_idx {
+                        target = Some((*kind, pos, cmd.clone()));
+                        break;
+                    }
+                    flat += 1;
+                }
+                if target.is_some() {
+                    break;
+                }
+            }
+            if let Some((kind, pos, cur)) = target {
+                let edit_key = format!("__hook_cmd__:{}:{pos}", kind.as_str());
+                if !self
+                    .settings_text_input
+                    .as_ref()
+                    .is_some_and(|(p, _)| p == &edit_key)
+                {
+                    let mut ti = TextInput::new(&cur);
+                    ti.focus(true, now_ms);
+                    let end = ti.value().len();
+                    ti.set_selection(end, end);
+                    self.settings_text_input = Some((edit_key, ti));
+                }
+                self.settings_focus = Some(id.to_owned());
+                self.mark_panel_dirty();
+            }
+            return true;
+        }
+        if let Some(rm_idx) = id
+            .strip_prefix("hook:")
+            .and_then(|s| s.strip_suffix(":remove"))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let mut target: Option<(kaze_config::config_types::HookKind, usize)> = None;
+            let mut flat = 0usize;
+            for (kind, cmds) in &self.settings.config.hooks.commands {
+                for pos in 0..cmds.len() {
+                    if flat == rm_idx {
+                        target = Some((*kind, pos));
+                        break;
+                    }
+                    flat += 1;
+                }
+                if target.is_some() {
+                    break;
+                }
+            }
+            if let Some((kind, pos)) = target {
+                if let Some(cmds) = self.settings.config.hooks.commands.get_mut(&kind) {
+                    if pos < cmds.len() {
+                        cmds.remove(pos);
+                        let key_path = format!("hooks.{}", kind.as_str());
+                        let arr: Vec<serde_json::Value> = cmds
+                            .iter()
+                            .cloned()
+                            .map(serde_json::Value::String)
+                            .collect();
+                        if cmds.is_empty() {
+                            self.settings.config.hooks.commands.remove(&kind);
+                        }
+                        self.settings.set(key_path, serde_json::Value::Array(arr));
+                        self.persist_settings_patches();
+                        self.settings_text_input = None;
+                        self.pending_config_reload = true;
+                        self.mark_panel_dirty();
+                    }
+                }
+            }
             return true;
         }
         if id == "bar:rename" {
@@ -3699,11 +3997,22 @@ impl ShellGuiState {
                 .clone()
                 .or_else(|| self.settings.config.bars.first().map(|b| b.name.clone()))
                 .unwrap_or_else(|| "default".to_owned());
-            let mut ti = TextInput::new(&cur);
-            ti.focus(true, now_ms);
-            let end = ti.value().len();
-            ti.set_selection(end, end);
-            self.settings_text_input = Some(("__bar_rename__".to_owned(), ti));
+            if !self.settings_renameable_bars.is_empty()
+                && !self.settings_renameable_bars.contains(&cur)
+            {
+                return true;
+            }
+            if !self
+                .settings_text_input
+                .as_ref()
+                .is_some_and(|(p, _)| p == "__bar_rename__")
+            {
+                let mut ti = TextInput::new(&cur);
+                ti.focus(true, now_ms);
+                let end = ti.value().len();
+                ti.set_selection(end, end);
+                self.settings_text_input = Some(("__bar_rename__".to_owned(), ti));
+            }
             self.settings_focus = Some("bar:rename".to_owned());
             return true;
         }
@@ -3751,50 +4060,6 @@ impl ShellGuiState {
             });
             self.pending_config_reload = true;
             return true;
-        }
-        if id == "settings-scrollbar" || id == "content-scroll" {
-            let reduced = !self.settings.config.shell.animation.enabled;
-            let extent = self.settings_content_extent();
-            let max_scroll = self.settings_content_max_scroll();
-            let vp = Rect {
-                x: hit.rect.x - 900.0,
-                y: hit.rect.y,
-                width: 920.0,
-                height: hit.rect.height.max(100.0),
-            };
-            if let Some(next) = self.settings_scrollbar_drag.press(
-                id,
-                position.y,
-                vp,
-                extent,
-                self.settings_scroll,
-                reduced,
-            ) {
-                self.settings_scroll = next.clamp(0.0, max_scroll);
-                return true;
-            }
-        }
-        if id == "settings-sidebar-scrollbar" || id == "sidebar-scroll" {
-            let reduced = !self.settings.config.shell.animation.enabled;
-            let extent = parity_session::settings_sidebar_extent();
-            let max_scroll = self.settings_sidebar_max_scroll();
-            let vp = Rect {
-                x: 0.0,
-                y: hit.rect.y,
-                width: parity_session::SETTINGS_RAIL_WIDTH,
-                height: hit.rect.height.max(100.0),
-            };
-            if let Some(next) = self.settings_sidebar_drag.press(
-                id,
-                position.y,
-                vp,
-                extent,
-                self.settings_sidebar_scroll,
-                reduced,
-            ) {
-                self.settings_sidebar_scroll = next.clamp(0.0, max_scroll);
-                return true;
-            }
         }
         if let Some(tok_name) = id.strip_prefix("palette-token:") {
             let pal = kaze_ui::Palette::from_theme_style(&self.style);
@@ -3881,8 +4146,9 @@ impl ShellGuiState {
                         }
                         serde_json::Value::Number(num) => {
                             if let Some(cur) = num.as_i64() {
-                                self.settings
-                                    .set(&path, serde_json::Value::from(cur.saturating_add(step)));
+                                let (min_v, max_v) = parity_session::widget_setting_int_bounds(key);
+                                let next = cur.saturating_add(step).clamp(min_v, max_v);
+                                self.settings.set(&path, serde_json::Value::from(next));
                                 self.persist_settings_patches();
                             } else if let Some(cur) = num.as_f64() {
                                 let delta = if key.contains("opacity") || key.contains("scale") {
@@ -3910,6 +4176,68 @@ impl ShellGuiState {
             return true;
         }
         self.settings_menu_open = false;
+        if let Some(opt_action) = id.strip_prefix("opt:") {
+            match opt_action {
+                "mirror:fast" => self
+                    .optimizer
+                    .start_mirror_scan("fast", &self.wallpaper_scan_wakeup),
+                "mirror:deep" => self
+                    .optimizer
+                    .start_mirror_scan("deep", &self.wallpaper_scan_wakeup),
+                "mirror:bench" => self
+                    .optimizer
+                    .start_mirror_scan("bench", &self.wallpaper_scan_wakeup),
+                "mirror:apply" => self
+                    .optimizer
+                    .apply_mirror_staged(&self.wallpaper_scan_wakeup),
+                "mirror:rollback" => self
+                    .optimizer
+                    .press_mirror_rollback(&self.wallpaper_scan_wakeup),
+                "mirror:cancel" => self.optimizer.cancel_mirror_scan(),
+                "mirror:refresh" => self
+                    .optimizer
+                    .refresh_mirror_status(&self.wallpaper_scan_wakeup),
+                "mirror:tui" => {
+                    let _ = crate::live_features::spawn_detached_shell_command(
+                        "kaze-mirror --tui-window",
+                    );
+                }
+                "tune:apply" => self.optimizer.apply_tune(&self.wallpaper_scan_wakeup),
+                "tune:rollback" => self
+                    .optimizer
+                    .press_tune_rollback(&self.wallpaper_scan_wakeup),
+                "tune:refresh" => self
+                    .optimizer
+                    .refresh_tune_status(&self.wallpaper_scan_wakeup),
+                "tune:bw-dec" => self
+                    .optimizer
+                    .step_tune_bandwidth(-1, &self.wallpaper_scan_wakeup),
+                "tune:bw-inc" => self
+                    .optimizer
+                    .step_tune_bandwidth(1, &self.wallpaper_scan_wakeup),
+                "tune:bw-auto" => self
+                    .optimizer
+                    .reset_tune_bandwidth(&self.wallpaper_scan_wakeup),
+                "tune:rtt-dec" => self
+                    .optimizer
+                    .step_tune_rtt(-1, &self.wallpaper_scan_wakeup),
+                "tune:rtt-inc" => self.optimizer.step_tune_rtt(1, &self.wallpaper_scan_wakeup),
+                "tune:rtt-auto" => self.optimizer.reset_tune_rtt(&self.wallpaper_scan_wakeup),
+                "tune:wifi:auto" => self
+                    .optimizer
+                    .set_tune_wifi_powersave("auto", &self.wallpaper_scan_wakeup),
+                "tune:wifi:off" => self
+                    .optimizer
+                    .set_tune_wifi_powersave("off", &self.wallpaper_scan_wakeup),
+                "tune:wifi:keep" => self
+                    .optimizer
+                    .set_tune_wifi_powersave("keep", &self.wallpaper_scan_wakeup),
+                _ => {}
+            }
+            self.settings_focus = Some(hit.id.clone());
+            self.mark_panel_dirty();
+            return true;
+        }
         if let Some(index) =
             hit_index(id, "tab:").filter(|&index| index < parity_session::SETTINGS_TABS.len())
         {
@@ -4023,17 +4351,15 @@ impl ShellGuiState {
         let Ok(config) = serde_json::to_value(&self.settings.config) else {
             return;
         };
-        let Some(current) = path.split('.').try_fold(&config, |value, key| {
+        let current_opt = path.split('.').try_fold(&config, |value, key| {
             value
                 .get(key)
                 .or_else(|| key.parse::<usize>().ok().and_then(|idx| value.get(idx)))
-        }) else {
-            return;
-        };
+        });
         let id = hit.id.as_str();
-        let next = match current {
-            Value::Bool(enabled) => Value::Bool(!enabled),
-            Value::Number(number) if id.ends_with("-dec") || id.ends_with("-inc") => {
+        let next = match current_opt {
+            Some(Value::Bool(enabled)) => Value::Bool(!enabled),
+            Some(Value::Number(number)) if id.ends_with("-dec") || id.ends_with("-inc") => {
                 let Some(value) = number.as_i64() else {
                     return;
                 };
@@ -4048,7 +4374,7 @@ impl ShellGuiState {
                     .map_or(raw, |(min, max)| raw.clamp(min, max));
                 Value::from(clamped)
             }
-            Value::Number(_) => {
+            Some(Value::Number(_)) => {
                 let Some(frac) = SliderMetrics::track_fraction_for_x(position.x, hit.rect, false)
                 else {
                     return;
@@ -4059,7 +4385,7 @@ impl ShellGuiState {
                 };
                 Value::from(((fraction * (max - min) / step).round() * step + min).clamp(min, max))
             }
-            Value::String(current) => {
+            Some(Value::String(current)) => {
                 let choices = parity_session::setting_choice_keys(path);
                 if choices.is_empty() {
                     return;
@@ -4072,6 +4398,27 @@ impl ShellGuiState {
                         choices
                             .iter()
                             .position(|choice| choice.eq_ignore_ascii_case(current))
+                            .map(|index| (index + 1) % choices.len())
+                    })
+                    .or(Some(0));
+                let Some(choice) = selected.and_then(|index| choices.get(index)) else {
+                    return;
+                };
+                Value::String(choice.clone())
+            }
+            None | Some(Value::Null) => {
+                let choices = parity_session::setting_choice_keys(path);
+                if choices.is_empty() {
+                    return;
+                }
+                let selected = id
+                    .split(':')
+                    .nth(2)
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .or_else(|| {
+                        choices
+                            .iter()
+                            .position(|choice| choice.is_empty())
                             .map(|index| (index + 1) % choices.len())
                     })
                     .or(Some(0));
@@ -4101,18 +4448,28 @@ impl ShellGuiState {
             self.persist_settings_patches();
         }
     }
+    pub(super) fn export_config_text_with_home(
+        &mut self,
+        home_os: Option<std::ffi::OsString>,
+        toml_text: &str,
+    ) -> bool {
+        if let Ok(target) = export_config_to_home(home_os, toml_text) {
+            self.push_transient_notification(
+                9903,
+                "Kaze Shell".to_owned(),
+                "Config Exported".to_owned(),
+                target.to_string_lossy().into_owned(),
+                Duration::from_secs(4),
+            );
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
     fn export_config_with_home(&mut self, home_os: Option<std::ffi::OsString>) -> bool {
         if let Ok(toml_text) = toml::to_string_pretty(&self.settings.config) {
-            if let Ok(target) = export_config_to_home(home_os, &toml_text) {
-                self.push_transient_notification(
-                    9903,
-                    "Kaze Shell".to_owned(),
-                    "Config Exported".to_owned(),
-                    target.to_string_lossy().into_owned(),
-                    Duration::from_secs(4),
-                );
-                return true;
-            }
+            return self.export_config_text_with_home(home_os, &toml_text);
         }
         false
     }

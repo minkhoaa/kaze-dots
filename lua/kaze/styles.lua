@@ -1470,6 +1470,13 @@ M.PRESETS = {
                     show_label = false,
                 },
             }
+            w["widget.bt"] = {
+                order = { "type", "show_label" },
+                values = {
+                    type = "bluetooth",
+                    show_label = false,
+                },
+            }
             w["widget.vol"] = {
                 order = { "type", "hide_label_when_muted", "hide_when_inactive" },
                 values = {
@@ -3116,64 +3123,74 @@ local DYNAMIC_STATE_WIDGETS = {
     ["widget.active_window"] = true,
 }
 
-local SHADOWED_LAYOUT_SECTIONS = {
-    ["shell.screen_corners"] = true,
-    ["shell.launcher"] = true,
-    ["shell.panel"] = true,
-    ["osd"] = true,
-    ["notification"] = true,
-}
+local SHADOWED_SECTION_KEYS = (function()
+    local map = {
+        ["bar"] = { order = true },
+        ["dock"] = { auto_hide_delay_ms = true },
+    }
+    local function record(sec, spec)
+        if not spec then
+            return
+        end
+        map[sec] = map[sec] or {}
+        if type(spec.values) == "table" then
+            for k in pairs(spec.values) do
+                if not (sec == "dock" and k == "pinned") then
+                    map[sec][k] = true
+                end
+            end
+        end
+        if type(spec.drop) == "table" then
+            for k in pairs(spec.drop) do
+                map[sec][k] = true
+            end
+        end
+    end
+    for _, name in ipairs(M.ORDER) do
+        local p = M.PRESETS[name]
+        if p then
+            record("shell", p.shell)
+            record("shell.launcher", p.shell_launcher or DEFAULT_LAUNCHER)
+            record("shell.panel", p.shell_panel)
+            record("shell.screen_corners", p.shell_screen_corners or DEFAULT_SCREEN_CORNERS)
+            record("bar.default", p.bar_default)
+            record("bar.rail", p.bar_rail)
+            record("dock", p.dock)
+            record("notification", p.notification)
+            record("osd", p.osd)
+        end
+    end
+    return map
+end)()
 
-local SHELL_LAYOUT_KEYS = {
-    corner_radius_scale = true,
-    button_borders = true,
-    card_borders = true,
-    input_borders = true,
-    popup_borders = true,
-    popup_shadows = true,
-}
-
-local function is_shadowed_layout_section(blk)
+local function is_shadowed_full_section(blk)
     local sec = blk.sec
     if not sec then
         return false
     end
-    if sec == "dock" or sec:sub(1, 5) == "dock." then
+    if blk.is_array and (sec == "bar.default.capsule_group" or sec == "bar.rail.capsule_group") then
         return true
     end
-    if sec == "bar" or sec:sub(1, 4) == "bar." then
-        return true
-    end
-    if not blk.is_array and (SHADOWED_LAYOUT_SECTIONS[sec] or DYNAMIC_STATE_WIDGETS[sec] or MANAGED_PRESET_WIDGETS[sec]) then
+    if not blk.is_array and (DYNAMIC_STATE_WIDGETS[sec] or MANAGED_PRESET_WIDGETS[sec]) then
         return true
     end
     return false
 end
 
 local function is_shadowed_root_line(line, clean_layout, theme_keys)
-    if theme_keys then
-        local tk = line:match("^%s*theme%.([A-Za-z0-9_%-]+)%s*=")
-        if tk and theme_keys[tk] then
-            return true
-        end
+    local prefix, key = line:match("^%s*([A-Za-z0-9_%-%.]+)%.([A-Za-z0-9_%-]+)%s*=")
+    if not prefix or not key then
+        return false
+    end
+    if theme_keys and prefix == "theme" and theme_keys[key] then
+        return true
     end
     if clean_layout then
-        if line:match("^%s*dock%.") ~= nil or line:match("^%s*bar%.") ~= nil then
+        if DYNAMIC_STATE_WIDGETS[prefix] or MANAGED_PRESET_WIDGETS[prefix] then
             return true
         end
-        if line:match("^%s*osd%.") ~= nil or line:match("^%s*notification%.") ~= nil then
-            return true
-        end
-        if line:match("^%s*shell%.screen_corners%.") ~= nil
-            or line:match("^%s*shell%.launcher%.") ~= nil
-            or line:match("^%s*shell%.panel%.") ~= nil then
-            return true
-        end
-        if line:match("^%s*widget%.ws%.") ~= nil or line:match("^%s*widget%.active_window%.") ~= nil then
-            return true
-        end
-        local sk = line:match("^%s*shell%.([A-Za-z0-9_%-]+)%s*=")
-        if sk and SHELL_LAYOUT_KEYS[sk] then
+        local drop_keys = SHADOWED_SECTION_KEYS[prefix]
+        if drop_keys and drop_keys[key] then
             return true
         end
     end
@@ -3216,10 +3233,10 @@ local function clean_shell_state_overrides(state_path, clean_layout, theme_keys)
     local kept = {}
     local changed = false
     for _, blk in ipairs(blocks) do
-        if clean_layout and is_shadowed_layout_section(blk) then
+        if clean_layout and is_shadowed_full_section(blk) then
             changed = true
-        elseif clean_layout and not blk.is_array and blk.sec == "shell" then
-            local pruned, blk_changed = prune_section_keys(blk, SHELL_LAYOUT_KEYS)
+        elseif clean_layout and not blk.is_array and blk.sec and SHADOWED_SECTION_KEYS[blk.sec] then
+            local pruned, blk_changed = prune_section_keys(blk, SHADOWED_SECTION_KEYS[blk.sec])
             if blk_changed then
                 changed = true
             end

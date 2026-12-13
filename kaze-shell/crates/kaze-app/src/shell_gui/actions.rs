@@ -313,6 +313,9 @@ impl ShellGuiState {
                     self.settings_subview = 0;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
+                    if page_idx == parity_session::SETTINGS_OPTIMIZER_TAB {
+                        self.optimizer.ensure_loaded(&self.wallpaper_scan_wakeup);
+                    }
                 } else {
                     self.settings_subview = 0;
                 }

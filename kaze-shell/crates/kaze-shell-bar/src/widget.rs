@@ -150,6 +150,7 @@ pub struct BarSnapshot {
     pub active_window_title: String,
     pub active_window_class: String,
     pub clock: String,
+    pub clock_time_format: String,
     pub date: String,
     pub unix_seconds: i64,
     pub clock_utc_offset_secs: i64,

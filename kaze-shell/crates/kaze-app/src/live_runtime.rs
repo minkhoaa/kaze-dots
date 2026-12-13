@@ -436,8 +436,15 @@ impl Drop for LiveRuntime {
 pub fn notify_wakeup_fd(fd: Option<&Arc<OwnedFd>>) {
     if let Some(fd) = fd {
         let byte = 1u8;
-        unsafe {
-            let _ = libc::write(fd.as_raw_fd(), (&byte as *const u8).cast(), 1);
+        for _ in 0..8 {
+            let written = unsafe { libc::write(fd.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+            if written >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
         }
     }
 }

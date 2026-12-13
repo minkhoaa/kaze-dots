@@ -213,12 +213,13 @@ impl ShellGuiState {
     }
 
     fn display_osd(&mut self, level: f32, label: &str) {
-        let content = (!label.is_empty()).then(|| OsdContent {
-            icon: "brightness-high".into(),
-            text: format!("{label} {:.0}%", level * 100.0),
-            progress: Some(level),
-            inactive: false,
-        });
+        let content = (!label.is_empty() && self.settings.config.osd.orientation != "vertical")
+            .then(|| OsdContent {
+                icon: "brightness-high".into(),
+                text: format!("{label} {:.0}%", level * 100.0),
+                progress: Some(level),
+                inactive: false,
+            });
         self.show_osd_content(OsdKind::Brightness, level, false, content);
     }
 }

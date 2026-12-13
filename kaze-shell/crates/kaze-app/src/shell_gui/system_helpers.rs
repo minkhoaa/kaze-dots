@@ -104,15 +104,19 @@ pub(super) fn resolve_settings_context(raw: &str) -> Option<(usize, usize)> {
         | "calendar" | "privacy" | "security" => Some((9, 0)),
         "hooks" | "hook" => Some((parity_session::SETTINGS_HOOKS_TAB, 0)),
         "plugins" | "plugin" => Some((parity_session::SETTINGS_PLUGINS_TAB, 0)),
+        "optimizer" | "optimize" | "mirror" | "mirrors" | "tune" | "tuner" => {
+            Some((parity_session::SETTINGS_OPTIMIZER_TAB, 0))
+        }
         _ => None,
     }
 }
 
 impl ShellGuiState {
     pub(super) fn settings_window_dims(&self) -> (u32, u32) {
-        self.settings_window_size.unwrap_or_else(|| {
+        let (w, h) = self.settings_window_size.unwrap_or_else(|| {
             parity_session::settings_window_size(self.monitor_w.max(640), self.monitor_h.max(480))
-        })
+        });
+        (w.max(640), h.max(480))
     }
 
     pub(super) fn settings_content_extent(&self) -> f32 {
@@ -172,6 +176,7 @@ impl ShellGuiState {
         };
         let extras = parity_session::SettingsParityExtras {
             subview,
+            optimizer: Some(&self.optimizer.view),
             menu_open: self.settings_menu_open,
             installed_plugins: &installed_refs,
             validation_error: self.settings_error.as_deref(),
@@ -181,21 +186,14 @@ impl ShellGuiState {
     }
 
     pub(super) fn settings_content_max_scroll(&self) -> f32 {
-        let (_, h) = self.settings_window_dims();
-        let active_tab = self.settings.active_tab();
-        let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
-        let tab = page.map_or_else(|| settings_page(active_tab), |(_, index)| index);
-        let subtabs =
-            tab == 0 && self.settings.query().trim().is_empty() && self.settings_subview == 0;
-        let vp_y = if subtabs { 166.0 } else { 122.0 };
-        let vp_h = ((h as f32) - vp_y - 12.0).max(160.0);
-        (self.settings_content_extent() - vp_h).max(0.0)
+        let vp = self.with_settings_layout(parity_session::settings_content_viewport);
+        (self.settings_content_extent() - vp.height).max(0.0)
     }
 
     pub(super) fn settings_sidebar_max_scroll(&self) -> f32 {
         let (_, h) = self.settings_window_dims();
-        let vp_h = ((h as f32) - 61.0 - 16.0).max(144.0);
-        (parity_session::settings_sidebar_extent() - vp_h).max(0.0)
+        let vp = parity_session::settings_sidebar_viewport(h);
+        (parity_session::settings_sidebar_extent() - vp.height).max(0.0)
     }
 }
 

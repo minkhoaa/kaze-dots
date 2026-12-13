@@ -9642,4 +9642,823 @@ mod wave3b {
         assert_eq!(bar_spec.height, 3);
         Ok(())
     }
+
+    #[test]
+    fn audit_every_settings_descriptor_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("kaze-settings-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("config");
+        let state_dir = dir.join("state");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let _ = std::fs::create_dir_all(&state_dir);
+        let paths = kaze_config::ConfigPaths::new(&cfg_dir, &state_dir);
+        let mut svc = kaze_config::ConfigService::with_watch(paths, false).expect("config service");
+        let cfg = svc.config().clone();
+        let json_cfg = serde_json::to_value(&cfg).expect("serialize config");
+
+        let mut issues: Vec<String> = Vec::new();
+        for idx in 0..512 {
+            let Some(path) = parity_session::setting_resolved_path(idx, &cfg) else {
+                if parity_session::setting_action_id(idx).is_none() {
+                    break;
+                }
+                continue;
+            };
+            let val = path.split('.').try_fold(&json_cfg, |root, key| {
+                root.get(key)
+                    .or_else(|| key.parse::<usize>().ok().and_then(|i| root.get(i)))
+            });
+            let segments: Vec<&str> = path.split('.').collect();
+            let check_roundtrip = |svc: &mut kaze_config::ConfigService,
+                                   tv: toml::Value,
+                                   label: &str,
+                                   issues: &mut Vec<String>| {
+                match svc.set_override(&segments, tv.clone()) {
+                    Err(err) => {
+                        issues.push(format!("[{idx}] SET_OVERRIDE FAIL {path} ({label}): {err}"));
+                    }
+                    Ok(_) => {
+                        let after = serde_json::to_value(svc.config()).expect("after json");
+                        let got = path.split('.').try_fold(&after, |root, key| {
+                            root.get(key)
+                                .or_else(|| key.parse::<usize>().ok().and_then(|i| root.get(i)))
+                        });
+                        match (&tv, got) {
+                            (toml::Value::Boolean(b), Some(serde_json::Value::Bool(gb)))
+                                if b == gb => {}
+                            (toml::Value::Integer(i), Some(serde_json::Value::Number(gn)))
+                                if gn.as_i64() == Some(*i) => {}
+                            (toml::Value::Float(f), Some(serde_json::Value::Number(gn)))
+                                if gn.as_f64().is_some_and(|gf| (gf - f).abs() < 0.02) => {}
+                            (toml::Value::String(s), Some(serde_json::Value::String(gs)))
+                                if s == gs => {}
+                            (toml::Value::String(s), None) if s.is_empty() => {}
+                            (toml::Value::Array(arr), Some(serde_json::Value::Array(ga)))
+                                if arr.len() == ga.len()
+                                    && arr
+                                        .iter()
+                                        .zip(ga.iter())
+                                        .all(|(a, g)| a.as_str() == g.as_str()) => {}
+                            _ => {
+                                issues.push(format!(
+                                    "[{idx}] ROUNDTRIP MISMATCH {path} ({label}): wrote={tv:?} got={got:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some((min, max, _step)) = parity_session::setting_slider_bounds(&path) {
+                if val.is_none_or(|v| !v.is_number()) {
+                    issues.push(format!("[{idx}] SLIDER TYPE MISMATCH: {path} json={val:?}"));
+                } else {
+                    check_roundtrip(&mut svc, toml::Value::Float(min), "min", &mut issues);
+                    check_roundtrip(&mut svc, toml::Value::Float(max), "max", &mut issues);
+                }
+            } else if let Some((min, max)) = parity_session::setting_stepper_bounds(&path) {
+                if val.is_none_or(|v| v.as_i64().is_none()) {
+                    issues.push(format!("[{idx}] STEPPER NOT I64: {path} json={val:?}"));
+                } else {
+                    check_roundtrip(&mut svc, toml::Value::Integer(min), "min", &mut issues);
+                    check_roundtrip(&mut svc, toml::Value::Integer(max), "max", &mut issues);
+                }
+            } else if !parity_session::setting_choice_keys(&path).is_empty() {
+                let choices = parity_session::setting_choice_keys(&path);
+                let cur_str = val.and_then(serde_json::Value::as_str).unwrap_or("");
+                if !choices.iter().any(|c| c == cur_str) {
+                    issues.push(format!(
+                        "[{idx}] CHOICE DEFAULT NOT IN OPTIONS: {path} default='{cur_str}' options={choices:?}"
+                    ));
+                }
+                let mut ui_probe = ShellGuiState::new();
+                ui_probe.pending_settings_patches.clear();
+                let hit = HitRegion {
+                    id: format!("setting:{idx}"),
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 200.0,
+                        height: 32.0,
+                    },
+                };
+                assert!(
+                    ui_probe.parity_settings_press(hit, Point { x: 100.0, y: 16.0 }),
+                    "choice setting:{idx} ({path}) failed to handle press"
+                );
+                if ui_probe.pending_settings_patches.is_empty() {
+                    issues.push(format!("[{idx}] CHOICE PRESS EMITTED NO PATCH: {path}"));
+                }
+                for choice in choices {
+                    check_roundtrip(
+                        &mut svc,
+                        toml::Value::String(choice.clone()),
+                        &choice,
+                        &mut issues,
+                    );
+                }
+            } else if parity_session::setting_is_string_list(&path) {
+                if val.is_none_or(|v| !v.is_array()) {
+                    issues.push(format!(
+                        "[{idx}] STRING_LIST TYPE MISMATCH: {path} json={val:?}"
+                    ));
+                } else {
+                    let sample = if path.ends_with(".start")
+                        || path.ends_with(".center")
+                        || path.ends_with(".end")
+                    {
+                        toml::Value::Array(vec![toml::Value::String("clock".to_owned())])
+                    } else if path.contains("templates") {
+                        toml::Value::Array(vec![toml::Value::String("foot".to_owned())])
+                    } else if path.starts_with("keybinds.") {
+                        toml::Value::Array(vec![toml::Value::String("Ctrl+k".to_owned())])
+                    } else {
+                        toml::Value::Array(vec![toml::Value::String("DP-1".to_owned())])
+                    };
+                    check_roundtrip(&mut svc, sample, "list", &mut issues);
+                }
+            } else if parity_session::setting_is_text(&path) {
+                if let Some(v) = val {
+                    if !v.is_string() && !v.is_null() {
+                        issues.push(format!("[{idx}] TEXT TYPE MISMATCH: {path} json={v}"));
+                        continue;
+                    }
+                }
+                let sample = if path.contains("archive_path") {
+                    "/tmp/kaze-test-archive.jsonl"
+                } else if path.contains("wallpaper") || path.contains("directory") {
+                    "/tmp"
+                } else if path.contains("custom_palette") {
+                    "nord"
+                } else if path.contains("community_palette") {
+                    "Oxocarbon"
+                } else if path.contains("time_format") {
+                    "{:%H:%M}"
+                } else {
+                    "test-val"
+                };
+                check_roundtrip(
+                    &mut svc,
+                    toml::Value::String(sample.to_owned()),
+                    sample,
+                    &mut issues,
+                );
+            } else if let Some(b) = val.and_then(serde_json::Value::as_bool) {
+                check_roundtrip(&mut svc, toml::Value::Boolean(!b), "toggle", &mut issues);
+            } else {
+                issues.push(format!(
+                    "[{idx}] UNKNOWN/UNHANDLED KIND: {path} json={val:?}"
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for issue in &issues {
+            eprintln!("AUDIT ISSUE: {issue}");
+        }
+        assert!(issues.is_empty(), "found {} settings issues", issues.len());
+    }
+
+    #[test]
+    fn settings_runtime_wiring_and_widget_inspector_are_real() {
+        assert_eq!(normalize_shell_time_format("{:%H:%M}"), "%H:%M");
+        assert_eq!(normalize_shell_time_format("{:%I:%M %p}"), "%I:%M %p");
+        assert_eq!(normalize_shell_time_format("12h"), "%I:%M %p");
+        assert_eq!(normalize_shell_time_format("24h"), "%H:%M");
+        assert_eq!(normalize_shell_time_format(""), "%H:%M");
+
+        let mut state = ShellGuiState::new();
+        let mut cfg = state.settings.config.clone();
+        cfg.shell.time_format = "{:%H:%M:%S}".to_owned();
+        cfg.shell.screen_time_enabled = false;
+        cfg.lockscreen.blurred_desktop = false;
+        cfg.shell.launcher.show_icons = false;
+        cfg.shell.launcher.show_navigation_labels = false;
+        cfg.control_center.calendar_tab.show_events_card = false;
+        state.apply_config(cfg.clone(), None);
+
+        assert_eq!(state.clock_text.matches(':').count(), 2);
+        assert_eq!(state.cc_screen_time_total, "Disabled");
+        assert!(state.cc_screen_time_apps.is_empty());
+
+        let tex =
+            kaze_render::core::Texture::new(1, 1, vec![60, 80, 100, 255]).expect("fixture texture");
+        let mut lock_state_no_blur = state.lock_parity_state(1280, 720);
+        lock_state_no_blur.wallpaper = Some(&tex);
+        assert!(!lock_state_no_blur.blurred_desktop);
+        let (no_blur_scene, _) = parity_session::render_lockscreen_parity_with_theme(
+            &lock_state_no_blur,
+            &kaze_ui::Palette::dark_default(),
+            parity_session::control_theme_from_config(&cfg),
+        );
+        let has_blur_off = no_blur_scene.paint_scene.as_ref().is_some_and(|ps| {
+            ps.ops
+                .iter()
+                .any(|op| matches!(op, kaze_render::PaintOp::BlurRegion { .. }))
+        });
+        assert!(
+            !has_blur_off,
+            "lockscreen.blurred_desktop=false must suppress BlurRegion"
+        );
+
+        let mut blur_cfg = cfg.clone();
+        blur_cfg.lockscreen.blurred_desktop = true;
+        state.apply_config(blur_cfg.clone(), None);
+        let mut lock_state_blur = state.lock_parity_state(1280, 720);
+        lock_state_blur.wallpaper = Some(&tex);
+        assert!(lock_state_blur.blurred_desktop);
+        let (blur_scene, _) = parity_session::render_lockscreen_parity_with_theme(
+            &lock_state_blur,
+            &kaze_ui::Palette::dark_default(),
+            parity_session::control_theme_from_config(&blur_cfg),
+        );
+        let has_blur_on = blur_scene.paint_scene.as_ref().is_some_and(|ps| {
+            ps.ops
+                .iter()
+                .any(|op| matches!(op, kaze_render::PaintOp::BlurRegion { .. }))
+        });
+        assert!(
+            has_blur_on,
+            "lockscreen.blurred_desktop=true must emit BlurRegion"
+        );
+
+        let ws_fields = parity_session::widget_inspector_fields(&cfg, "workspaces");
+        let ws_keys: Vec<&str> = ws_fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(ws_keys.contains(&"focused_output_only"));
+        assert!(ws_keys.contains(&"hide_when_empty"));
+        assert!(ws_keys.contains(&"show_icons"));
+        assert!(!ws_keys.contains(&"only_monitor"));
+        assert!(!ws_keys.contains(&"all_monitors"));
+        assert!(!ws_keys.contains(&"show_window_icons"));
+
+        let win_fields = parity_session::widget_inspector_fields(&cfg, "active_window");
+        let win_keys: Vec<&str> = win_fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(win_keys.contains(&"max_length"));
+        assert!(!win_keys.contains(&"max_width"));
+        assert!(!win_keys.contains(&"show_class"));
+    }
+
+    #[test]
+    fn optimizer_tab_context_parsers_calibration_and_two_click_rollback() {
+        for ctx in [
+            "optimizer",
+            "optimize",
+            "mirror",
+            "mirrors",
+            "tune",
+            "tuner",
+        ] {
+            assert_eq!(
+                resolve_settings_context(ctx),
+                Some((parity_session::SETTINGS_OPTIMIZER_TAB, 0))
+            );
+        }
+
+        let mirror_status = r#"{
+            "version": "2.0",
+            "parallel_downloads": 5,
+            "backup_count": 2,
+            "has_rollback": true,
+            "rollback_tx": {"tx_id": "20261213_070000"},
+            "staged_writes": 1,
+            "timers": ["reflector.timer"],
+            "groups": [
+                {
+                    "basename": "mirrorlist",
+                    "repos": ["core", "extra"],
+                    "primary_host": "mirror.old.example",
+                    "server_count": 4
+                }
+            ]
+        }"#;
+        let parsed_m =
+            optimizer::parse_mirror_status_json(mirror_status).expect("valid mirror status JSON");
+        assert_eq!(parsed_m.parallel_downloads, 5);
+        assert_eq!(parsed_m.backup_count, 2);
+        assert!(parsed_m.has_rollback);
+        assert_eq!(parsed_m.staged_writes, 1);
+        assert_eq!(parsed_m.groups.len(), 1);
+
+        let prog_line = r#"{"type":"progress","pct":48,"phase":"mirrorlist: Phase 2A","elapsed":3.4,"groups":[{"name":"mirrorlist","state":"active","detail":"2A 2/4"}],"leaders":[{"host":"mirror.fast.example","mbps":412.5,"ttfb_ms":19.0}]}"#;
+        match optimizer::parse_mirror_ndjson_line(prog_line) {
+            Some(optimizer::MirrorStreamLine::Progress(p)) => {
+                assert_eq!(p.pct, 48);
+                let leaders = p.leaders.expect("leaders field present");
+                assert_eq!(leaders.len(), 1);
+                assert_eq!(leaders[0].host, "mirror.fast.example");
+            }
+            other => panic!("expected Progress, got {other:?}"),
+        }
+
+        let rep_line = r#"{"type":"report","report":{"mode":"dry-run","fast":true,"bench":true,"current_pd":5,"parallel_downloads":{"ok":true,"recommended_pd":8,"results":[{"pd":8,"mbps":420.0},{"pd":5,"mbps":310.0}]},"bench_pre":{"net_mbps":260.0},"staged_writes":1,"applied":false,"active_timers":[],"groups":[{"basename":"mirrorlist","repos":["core","extra"],"current_primary":"https://mirror.old.example/$repo/os/$arch","gain_pct":38.2,"changed":true,"urgent":false,"ranked":[{"url":"https://mirror.fast.example/$repo/os/$arch","b_eff":380.0,"b4_mbps":740.0,"ttfb_ms":21.0,"score":372.0}]}]}}"#;
+        let parsed_rep = match optimizer::parse_mirror_ndjson_line(rep_line) {
+            Some(optimizer::MirrorStreamLine::Report(r)) => r,
+            other => panic!("expected Report, got {other:?}"),
+        };
+        assert_eq!(parsed_rep.recommended_pd, Some(8));
+        assert!(!parsed_rep.recommended_pd_heuristic);
+        assert!(parsed_rep.bench_summary.contains("Stage 3 A/B:"));
+        assert!(parsed_rep.bench_summary.contains("PD=8 (420 Mbps)"));
+        assert_eq!(parsed_rep.staged_writes, 1);
+        assert_eq!(parsed_rep.groups[0].ranked[0].host, "mirror.fast.example");
+
+        let tune_status = r#"{
+            "action": "status",
+            "applied": true,
+            "applied_at": "2026-12-13 07:00:00 UTC",
+            "snapshot": {
+                "cpu_threads": 16,
+                "has_zram": true,
+                "nics": [{"name": "enp5s0", "speed_mbps": 1000, "is_default_route": true}],
+                "disks": [{"name": "nvme0n1", "rotational": false, "transport": "nvme"}]
+            },
+            "plan": {
+                "summary": {
+                    "mem_gib": 31.2,
+                    "cpu_threads": 16,
+                    "has_zram": true,
+                    "swappiness": 150,
+                    "effective_mbps": 1000,
+                    "rtt_ms": 40,
+                    "congestion_control": "bbr",
+                    "default_qdisc": "fq",
+                    "rmem_max": 16777216
+                },
+                "files": [
+                    {"rel_path": "/etc/sysctl.d/90-kaze-tune.conf"},
+                    {"rel_path": "/etc/udev/rules.d/90-kaze-io.rules"}
+                ]
+            }
+        }"#;
+        let parsed_t =
+            optimizer::parse_tune_status_json(tune_status).expect("valid kaze-tune JSON");
+        assert!(parsed_t.applied);
+        assert_eq!(parsed_t.detected_bw_mbps, 1000);
+        assert_eq!(parsed_t.effective_rtt_ms, 40);
+        assert!(parsed_t.network_summary.contains("bbr+fq"));
+        assert!(parsed_t.storage_summary.contains("nvme0n1 (nvme)"));
+        assert_eq!(
+            parsed_t.planned_files,
+            vec!["90-kaze-tune.conf", "90-kaze-io.rules"]
+        );
+
+        let mut opt = optimizer::OptimizerState::new();
+        opt.apply_mirror_status(parsed_m);
+        opt.apply_mirror_report(parsed_rep);
+        opt.apply_tune_status(parsed_t);
+        assert_eq!(opt.view.mirror.staged_writes, 1);
+
+        opt.view.tune.bw_override_mbps = Some(2500);
+        opt.view.tune.rtt_override_ms = Some(80);
+        opt.view.tune.wifi_powersave = "off".to_owned();
+        assert_eq!(
+            opt.tune_calibration_args("--apply"),
+            vec![
+                "--apply",
+                "--json",
+                "--bandwidth-mbps",
+                "2500",
+                "--rtt-ms",
+                "80",
+                "--wifi-powersave",
+                "off"
+            ]
+        );
+
+        assert!(!opt.view.mirror.confirm_rollback);
+        opt.press_mirror_rollback(&None);
+        assert!(opt.view.mirror.confirm_rollback);
+
+        assert!(!opt.view.tune.confirm_rollback);
+        opt.press_tune_rollback(&None);
+        assert!(opt.view.tune.confirm_rollback);
+
+        let mut state = ShellGuiState::new();
+        assert!(state.parity_control_action("sys-tool:mirror").is_none());
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("settings".into()))
+        );
+        assert_eq!(
+            state.settings_page.map(|(_, p)| p),
+            Some(parity_session::SETTINGS_OPTIMIZER_TAB)
+        );
+    }
+
+    #[test]
+    fn optimizer_and_settings_audit_regressions_hold_end_to_end() {
+        assert!(
+            kaze_config::Config::default().shell.polkit_agent,
+            "polkit_agent must default true for upgraded configs"
+        );
+
+        let zero_healthy = r#"{"type":"report","report":{"scan_id":"s-zero","mode":"dry-run","fast":true,"bench":false,"zero_healthy_groups":1,"staged_writes":0,"applied":false,"active_timers":{},"groups":[{"basename":"mirrorlist","repos":["core"],"reason":"no mirrors passed saturation benchmark","ranked":{}}]}}"#;
+        let zrep = match optimizer::parse_mirror_ndjson_line(zero_healthy) {
+            Some(optimizer::MirrorStreamLine::Report(r)) => r,
+            other => panic!("expected Report, got {other:?}"),
+        };
+        assert_eq!(zrep.zero_healthy_groups, 1);
+        let mut opt = optimizer::OptimizerState::new();
+        opt.apply_mirror_report(zrep);
+        assert!(
+            opt.view.mirror.error_message.is_some(),
+            "zero healthy groups must set error_message, never optimal"
+        );
+        assert!(opt.view.mirror.status_message.is_none());
+
+        opt.view.mirror.running = true;
+        opt.view.mirror.cancellable = true;
+        opt.view.mirror.progress_pct = 12;
+        opt.apply_mirror_progress(optimizer::MirrorProgressPayload {
+            pct: 4,
+            phase: "monotonic check".to_owned(),
+            elapsed_secs: 1.5,
+            group_states: Vec::new(),
+            leaders: Some(Vec::new()),
+        });
+        assert_eq!(
+            opt.view.mirror.progress_pct, 12,
+            "mirror progress must be monotonic"
+        );
+
+        assert!(optimizer::parse_mirror_status_json("null").is_err());
+        assert!(optimizer::parse_mirror_status_json("{}").is_err());
+        assert!(optimizer::parse_tune_status_json("{}").is_err());
+
+        let drift_tune = r#"{
+            "action": "status",
+            "applied": true,
+            "effective_status": "overridden",
+            "has_managed_files": true,
+            "override_conflicts": [{"key":"net.core.rmem_max","expected":"60047360","actual":"16777216","files":["/etc/sysctl.d/99-network-performance.conf"]}],
+            "wifi_status": {"requested":"off","action":"unsupported_no_nm","nm_active":false},
+            "snapshot": {"cpu_threads": 8, "has_zram": true, "nics": {}, "disks": {}},
+            "plan": {
+                "summary": {
+                    "mem_gib": 16.0,
+                    "cpu_threads": 8,
+                    "has_zram": true,
+                    "primary_iface": "enp5s0",
+                    "detected_mbps": 1000,
+                    "effective_mbps": 1000,
+                    "rtt_ms": 80,
+                    "congestion_control": "bbr",
+                    "default_qdisc": "fq",
+                    "rmem_max": 16777216
+                },
+                "files": [{"rel_path": "/etc/sysctl.d/90-kaze-tune.conf"}],
+                "remove_files": ["/etc/NetworkManager/conf.d/90-kaze-wifi.conf"]
+            }
+        }"#;
+        let pt = optimizer::parse_tune_status_json(drift_tune).expect("drift tune JSON");
+        assert_eq!(pt.effective_status, "overridden");
+        assert!(pt.has_managed_files);
+        assert_eq!(pt.storage_summary, "No physical block disks detected");
+        assert!(pt
+            .override_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("99-network-performance.conf")));
+        assert!(pt
+            .wifi_note
+            .as_deref()
+            .is_some_and(|w| w.contains("NetworkManager is not active")));
+        assert_eq!(pt.remove_files, vec!["90-kaze-wifi.conf"]);
+
+        let mut state = ShellGuiState::new();
+        state.live_mode = true;
+        state.open_panel_and_sync(PanelId::Custom("settings".into()));
+        assert!(!state.has_pending_live_backends());
+        let _ = super::wayland_loop::apply_polkit_requested(
+            &mut state,
+            "cookie-1".to_owned(),
+            "Authenticate".to_owned(),
+            "dialog-password".to_owned(),
+            vec![1000],
+        );
+        assert!(
+            state.has_pending_live_backends(),
+            "PolkitRequested must queue BeginPolkit for immediate flush"
+        );
+        assert_eq!(
+            state.polkit_return_panel,
+            Some(PanelId::Custom("settings".into())),
+            "PolkitRequested must remember Settings for post-auth restoration"
+        );
+        assert!(state.try_handle_panel_escape());
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("settings".into())),
+            "Cancelling Polkit must restore Settings"
+        );
+
+        state.settings.set_query("clipboard");
+        state.pending_settings_reset = None;
+        assert!(state.parity_settings_press(
+            HitRegion {
+                id: "reset-page".to_owned(),
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 32.0,
+                },
+            },
+            Point::default()
+        ));
+        assert!(
+            state.pending_settings_reset.is_none(),
+            "reset-page must not arm during global search"
+        );
+
+        state.settings_focus = Some("opt:mirror:fast".to_owned());
+        assert!(state.parity_settings_input(
+            &InputEvent::TextInput(TextEvent::Commit(" ".to_owned())),
+            None
+        ));
+        assert_eq!(
+            state.settings_focus.as_deref(),
+            Some("opt:mirror:fast"),
+            "Space TextInput must not steal focus from non-text control into search"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut services = BackendServices::new_headless(dir.path()).expect("headless services");
+        state.parity_settings_press(
+            HitRegion {
+                id: "bar:create".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            services
+                .config
+                .config()
+                .bars
+                .iter()
+                .any(|b| b.name == "bar-2"),
+            "New Bar must persist cleanly via override_context"
+        );
+        assert!(state.settings_error.is_none());
+
+        state.settings_target_bar = Some("bar-2".to_owned());
+        state.parity_settings_press(
+            HitRegion {
+                id: "bar:rename".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        assert!(state.parity_settings_input(
+            &InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            None
+        ));
+        state.settings_target_bar = Some("bar-2".to_owned());
+        state.parity_settings_press(
+            HitRegion {
+                id: "bar:rename".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.parity_settings_input(
+            &InputEvent::TextInput(TextEvent::Commit("_extra".to_owned())),
+            None,
+        );
+        state.parity_settings_input(
+            &InputEvent::KeyPress {
+                key: "Return".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            None,
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            services
+                .config
+                .config()
+                .bars
+                .iter()
+                .any(|b| b.name == "bar-2_extra"),
+            "Rename Bar must persist cleanly without losing overrides"
+        );
+
+        state.parity_settings_press(
+            HitRegion {
+                id: "hook:add".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            !services.config.config().hooks.commands.is_empty(),
+            "hook:add must persist hook entry"
+        );
+        state.parity_settings_press(
+            HitRegion {
+                id: "hook:0:remove".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            services.config.config().hooks.commands.is_empty(),
+            "hook:0:remove must remove hook entry"
+        );
+
+        let bat_fields = parity_session::widget_inspector_fields(services.config.config(), "bat");
+        assert!(
+            bat_fields.iter().any(|(k, _)| k == "warning_threshold"),
+            "Widget Inspector must resolve bat alias to battery schema"
+        );
+        assert!(
+            bat_fields.iter().any(|(k, _)| k == "label_content"),
+            "Widget Inspector battery must use canonical label_content"
+        );
+    }
+
+    #[test]
+    fn round2_settings_config_runtime_parity_regressions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("config");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[bar]\norder = [\"default\"]\n\n[bar.default]\nradius = 0\nradius_top_left = 0\nradius_top_right = 0\nradius_bottom_left = 0\nradius_bottom_right = 0\n\n[hooks]\nstarted = [\"echo base\"]\n",
+        )
+        .expect("write base config");
+
+        let mut services = BackendServices::new_headless(&cfg_dir).expect("headless services");
+        let mut state = ShellGuiState::new();
+        state.live_mode = true;
+        state.settings.config = services.config.config().clone();
+        state.settings_overridden_paths = services.config.overridden_paths();
+        state.settings_renameable_bars = services.config.override_only_bars();
+        state.apply_config(services.config.config().clone(), None);
+
+        state
+            .settings
+            .set("bar.default.radius", serde_json::json!(16));
+        state.persist_settings_patches();
+        state.flush_backend_services(&mut services, None, None);
+        let bar0 = &services.config.config().bars[0];
+        assert_eq!(bar0.radius, 16);
+        assert_eq!(bar0.radius_top_left, 16);
+        assert_eq!(bar0.radius_top_right, 16);
+        assert_eq!(bar0.radius_bottom_left, 16);
+        assert_eq!(bar0.radius_bottom_right, 16);
+
+        state.pending_config_reload = false;
+        state.pending_monitor_refresh = false;
+        state.pending_hooks.clear();
+        state.settings.set("theme.mode", serde_json::json!("light"));
+        state
+            .settings
+            .set("calendar.enabled", serde_json::json!(true));
+        state
+            .settings
+            .set("brightness.enable_ddcutil", serde_json::json!(true));
+        state
+            .settings
+            .set("accessibility.font_scale", serde_json::json!(1.25));
+        state.persist_settings_patches();
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            state.pending_config_reload,
+            "before_config diff must trigger reload for settings mutations"
+        );
+        assert!(
+            state.pending_monitor_refresh,
+            "brightness change must trigger monitor refresh"
+        );
+        assert!(
+            state
+                .pending_hooks
+                .iter()
+                .any(|(kind, _)| *kind == kaze_hooks::HookKind::ThemeModeChanged),
+            "theme.mode toggle in Settings must fire ThemeModeChanged hook"
+        );
+        assert!(
+            (state.style.typography_scale - 1.25).abs() < 0.01,
+            "accessibility.font_scale must survive apply_config"
+        );
+
+        state.open_panel_and_sync(PanelId::Custom("settings".into()));
+        state.settings_subview = 2;
+        state.parity_settings_press(
+            HitRegion {
+                id: "hook:0:kind".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            !services
+                .config
+                .config()
+                .hooks
+                .commands
+                .contains_key(&kaze_config::config_types::HookKind::Started),
+            "cycling hook kind away from config.toml Started must not resurrect Started"
+        );
+        assert!(
+            services
+                .config
+                .config()
+                .hooks
+                .commands
+                .contains_key(&kaze_config::config_types::HookKind::WallpaperChanged),
+            "cycling hook kind must move command to WallpaperChanged"
+        );
+        state.parity_settings_press(
+            HitRegion {
+                id: "hook:0:cmd".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.parity_settings_input(
+            &InputEvent::TextInput(TextEvent::Commit(" --edited".to_owned())),
+            None,
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert_eq!(
+            services
+                .config
+                .config()
+                .hooks
+                .commands
+                .get(&kaze_config::config_types::HookKind::WallpaperChanged)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("echo base --edited")
+        );
+        state.parity_settings_press(
+            HitRegion {
+                id: "hook:0:remove".to_owned(),
+                rect: Rect::default(),
+            },
+            Point::default(),
+        );
+        state.flush_backend_services(&mut services, None, None);
+        assert!(
+            services.config.config().hooks.commands.is_empty(),
+            "removing last hook must persist empty array instead of resurrecting base hook"
+        );
+
+        assert!(
+            !state.settings_renameable_bars.contains("default"),
+            "config.toml default bar must not be marked renameable"
+        );
+        state.polkit_return_panel = Some(PanelId::Custom("settings".into()));
+        state.polkit_cookie = Some("cookie-cancel-restore".into());
+        state.polkit_authenticating = true;
+        state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+        state.dismiss_polkit_and_restore();
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("settings".into())),
+            "Polkit Cancel must restore return panel"
+        );
+        assert!(state.polkit_return_panel.is_none());
+        assert!(!state.polkit_authenticating);
+
+        let mut opt = super::super::optimizer::OptimizerState::new();
+        opt.view.mirror.running = true;
+        opt.view.mirror.error_message = Some("0 healthy mirrors".to_owned());
+        opt.refresh_mirror_status(&None);
+        assert_eq!(
+            opt.view.mirror.error_message.as_deref(),
+            Some("0 healthy mirrors"),
+            "refresh_mirror_status must be ignored while scan is running"
+        );
+
+        let mut clip_state = ShellGuiState::new();
+        clip_state.settings.config.keybinds.cancel =
+            vec![kaze_config::config_types::parse_key_chord_spec("Ctrl+q")
+                .expect("parse cancel chord")];
+        clip_state.open_panel_and_sync(PanelId::Custom("settings".into()));
+        assert!(clip_state.handle_input(
+            "kaze-panel",
+            InputEvent::KeyPress {
+                key: "q".to_owned(),
+                modifiers: kaze_ui::input::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+            }
+        ));
+        assert!(
+            clip_state.panel_manager.active().is_none(),
+            "custom keybinds.cancel chord must close top-level Settings"
+        );
+
+        assert!(ShellGuiState::is_scrollbar_hit_id("content-scroll"));
+        assert!(ShellGuiState::is_scrollbar_hit_id("sidebar-scroll"));
+    }
 }

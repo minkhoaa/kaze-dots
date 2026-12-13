@@ -65,6 +65,8 @@ using 3-stage sustained bandwidth saturation:
 Options:
   --dry-run                Scan & rank without modifying system files (CLI default; also skips TUI auto-apply)
   --apply                  Authenticate sudo upfront, scan, and commit updates atomically
+  --apply-last             Commit the cached staged plan from the latest scan without re-scanning
+  --status                 Inspect local pacman.conf mirrorlists, backups, timers, and cached scan report
   --fast                   Shorter shortlist, 4 MiB warm-up, 2 sustained rounds
   --bench                  Include real-package ParallelDownloads A/B benchmark
   --rollback               Atomically restore the last committed transaction
@@ -73,6 +75,7 @@ Options:
   --tui-window             Open/focus/toggle floating kaze-mirror-tui Foot window
   --auto-run MODE          Auto-start TUI action (fast-dry|deep-dry|bench|rollback)
   --json                   Emit structured JSON report to stdout
+  --progress-json          Stream NDJSON progress lines to stdout during scan
   --force                  Bypass 10% improvement hysteresis (or external-edit guard)
   --pacman-conf PATH       Override /etc/pacman.conf path (testing)
   -h, --help               Show this help message
@@ -81,6 +84,9 @@ end
 
 local opts = {
     apply = false,
+    apply_last = false,
+    scan_id = nil,
+    status = false,
     dry_run_explicit = false,
     fast = false,
     bench = false,
@@ -90,6 +96,7 @@ local opts = {
     tui_window = false,
     auto_run = nil,
     json_out = false,
+    progress_json = false,
     force = false,
     pacman_conf = "/etc/pacman.conf",
     commit_plan = nil,
@@ -113,6 +120,23 @@ do
             opts.dry_run_explicit = true
         elseif a == "--apply" then
             opts.apply = true
+        elseif a == "--apply-last" then
+            opts.apply_last = true
+        elseif a == "--scan-id" then
+            i = i + 1
+            opts.scan_id = arg[i]
+            if not opts.scan_id or opts.scan_id == "" then
+                io.stderr:write("kaze-mirror: --scan-id requires an identifier\n")
+                os.exit(2)
+            end
+        elseif a:sub(1, 10) == "--scan-id=" then
+            opts.scan_id = a:sub(11)
+            if opts.scan_id == "" then
+                io.stderr:write("kaze-mirror: --scan-id requires an identifier\n")
+                os.exit(2)
+            end
+        elseif a == "--status" then
+            opts.status = true
         elseif a == "--fast" then
             opts.fast = true
         elseif a == "--bench" then
@@ -140,6 +164,8 @@ do
             end
         elseif a == "--json" then
             opts.json_out = true
+        elseif a == "--progress-json" then
+            opts.progress_json = true
         elseif a == "--force" then
             opts.force = true
         elseif a == "--pacman-conf" then
@@ -173,14 +199,14 @@ do
         elseif a == "--test-root" then
             i = i + 1
             opts.test_root = arg[i]
-            if not opts.test_root or opts.test_root == "" then
-                io.stderr:write("kaze-mirror: --test-root requires a directory\n")
+            if not opts.test_root or opts.test_root == "" or opts.test_root:gsub("/+$", "") == "" then
+                io.stderr:write("kaze-mirror: --test-root requires a non-root directory\n")
                 os.exit(2)
             end
         elseif a:sub(1, 12) == "--test-root=" then
             opts.test_root = a:sub(13)
-            if opts.test_root == "" then
-                io.stderr:write("kaze-mirror: --test-root requires a directory\n")
+            if opts.test_root == "" or opts.test_root:gsub("/+$", "") == "" then
+                io.stderr:write("kaze-mirror: --test-root requires a non-root directory\n")
                 os.exit(2)
             end
         elseif a == "-h" or a == "--help" then
@@ -195,15 +221,17 @@ do
     end
 end
 
-if (opts.menu and (opts.apply or opts.tui or opts.tui_window or opts.rollback))
-    or (opts.tui and (opts.apply or opts.tui_window or opts.rollback))
-    or (opts.tui_window and (opts.apply or opts.rollback))
+if (opts.menu and (opts.apply or opts.apply_last or opts.status or opts.tui or opts.tui_window or opts.rollback))
+    or (opts.tui and (opts.apply or opts.apply_last or opts.status or opts.tui_window or opts.rollback))
+    or (opts.tui_window and (opts.apply or opts.apply_last or opts.status or opts.rollback))
+    or (opts.status and (opts.apply or opts.apply_last or opts.rollback))
+    or (opts.apply_last and (opts.apply or opts.rollback))
 then
     io.stderr:write("kaze-mirror: mutually exclusive mode flags\n")
     os.exit(2)
 end
 
-local log_stream = opts.json_out and io.stderr or io.stdout
+local log_stream = (opts.json_out or opts.progress_json) and io.stderr or io.stdout
 local function log(fmt, ...)
     if opts.tui then return end
     log_stream:write(string.format(fmt, ...) .. "\n")
@@ -212,10 +240,26 @@ end
 
 local function capture_any(cmd)
     local p = io.popen(cmd, "r")
-    if not p then return "", false end
+    if not p then return "", false, 1 end
     local out = p:read("*a") or ""
-    local ok = p:close()
-    return out, (ok == true or ok == 0)
+    local ok, why, code = p:close()
+    local rc = fs.exit_status(ok, why, code)
+    return out, (rc == 0), rc
+end
+
+local function is_auth_cancelled(rc, output)
+    local low = tostring(output or ""):lower()
+    if rc == 126 then
+        return true
+    end
+    if low:find("dismissed", 1, true)
+        or low:find("request cancelled", 1, true)
+        or low:find("authentication cancelled", 1, true)
+        or low:find("authorization cancelled", 1, true)
+    then
+        return true
+    end
+    return false
 end
 
 local function monotonic_now()
@@ -541,8 +585,8 @@ local function run_commit_plan_root(plan_path, test_root)
     if CURRENT_UID == 0 then
         local owner_s = fs.capture("LC_ALL=C stat -c '%u' -- " .. q(plan_path) .. " 2>/dev/null")
         local owner = tonumber(owner_s and owner_s:match("%d+"))
-        local sudo_uid = tonumber(os.getenv("SUDO_UID") or "")
-        if owner ~= 0 and (not sudo_uid or owner ~= sudo_uid) then
+        local invoker_uid = tonumber(os.getenv("SUDO_UID") or os.getenv("PKEXEC_UID") or "")
+        if owner ~= 0 and (not invoker_uid or owner ~= invoker_uid) then
             io.stderr:write("kaze-mirror: refused plan file not owned by invoking user or root\n")
             os.exit(1)
         end
@@ -568,7 +612,7 @@ local function run_commit_plan_root(plan_path, test_root)
         end
         local old_bytes = fs.read_file(safe_path)
         local old_sha = old_bytes and sha256_file(safe_path) or nil
-        if entry.before_sha256 and old_sha and entry.before_sha256 ~= old_sha then
+        if entry.before_sha256 and entry.before_sha256 ~= old_sha then
             io.stderr:write("kaze-mirror: target modified externally since scan (TOCTOU guard): " .. safe_path .. "\n")
             os.exit(1)
         end
@@ -659,7 +703,6 @@ local function run_commit_plan_root(plan_path, test_root)
 
     local tx_files = {}
     for _, st in ipairs(written) do
-        prune_old_backups(st.path)
         tx_files[#tx_files + 1] = {
             path = st.path,
             kind = st.kind,
@@ -667,7 +710,6 @@ local function run_commit_plan_root(plan_path, test_root)
             sha256_before = st.old_sha,
             sha256_after = st.new_sha,
         }
-        io.stdout:write("Committed: " .. st.path .. "\n")
     end
 
     local mpath = manifest_path(test_root)
@@ -680,7 +722,14 @@ local function run_commit_plan_root(plan_path, test_root)
         state = "active",
         files = tx_files,
     }
-    atomic_write_same_fs(mpath, json.encode(manifest_obj) .. "\n", "0644")
+    local mok, merr = atomic_write_same_fs(mpath, json.encode(manifest_obj) .. "\n", "0644")
+    if not mok then
+        revert_all("manifest write failed: " .. tostring(merr))
+    end
+    for _, st in ipairs(written) do
+        prune_old_backups(st.path)
+        io.stdout:write("Committed: " .. st.path .. "\n")
+    end
     os.exit(0)
 end
 
@@ -699,6 +748,13 @@ local function run_commit_rollback_root(test_root, force)
     if db_lock_exists(pconf_path, test_root) then
         io.stderr:write("kaze-mirror: refused rollback while pacman db.lck is active\n")
         os.exit(1)
+    end
+    if not test_root then
+        local svcs = active_mirror_services()
+        if #svcs > 0 then
+            io.stderr:write("kaze-mirror: refused rollback while system mirror service is running: " .. table.concat(svcs, ", ") .. "\n")
+            os.exit(1)
+        end
     end
 
     local mpath = manifest_path(test_root)
@@ -765,22 +821,35 @@ local function run_commit_rollback_root(test_root, force)
     end
 
     local done = {}
+    local function revert_restored(reason)
+        for i = #done, 1, -1 do
+            if done[i].old_live then atomic_write_same_fs(done[i].path, done[i].old_live, "0644") end
+        end
+        io.stderr:write("kaze-mirror: rollback failed (" .. tostring(reason) .. ")\n")
+        os.exit(1)
+    end
     for _, r in ipairs(restores) do
         local wok, werr = atomic_write_same_fs(r.path, r.bak_bytes, "0644")
         if not wok then
-            for i = #done, 1, -1 do
-                if done[i].old_live then atomic_write_same_fs(done[i].path, done[i].old_live, "0644") end
-            end
-            io.stderr:write("kaze-mirror: rollback write failed: " .. tostring(werr) .. "\n")
-            os.exit(1)
+            revert_restored(werr)
         end
         done[#done + 1] = r
         io.stdout:write("Restored: " .. r.path .. " <- " .. r.backup_path .. "\n")
     end
 
+    if fs.file_exists(pconf_path) then
+        local pok, perr = verify_pacman_conf_syntax(pconf_path)
+        if not pok then
+            revert_restored(perr)
+        end
+    end
+
     manifest.state = "rolled_back"
     manifest.rolled_back_at = os.date("!%Y-%m-%d %H:%M:%S UTC")
-    atomic_write_same_fs(mpath, json.encode(manifest) .. "\n", "0644")
+    local mok, merr = atomic_write_same_fs(mpath, json.encode(manifest) .. "\n", "0644")
+    if not mok then
+        io.stderr:write("kaze-mirror: warning: failed to update rollback manifest: " .. tostring(merr) .. "\n")
+    end
     os.exit(0)
 end
 
@@ -817,6 +886,310 @@ local function count_available_backups(parsed_conf)
         total = total + #matched
     end
     return total
+end
+
+local function kaze_state_dir()
+    local xdg = os.getenv("XDG_STATE_HOME")
+    if xdg and xdg ~= "" then
+        return xdg:gsub("/+$", "") .. "/kaze"
+    end
+    if opts.test_root then
+        return opts.test_root:gsub("/+$", "") .. "/state/kaze"
+    end
+    return fs.home() .. "/.local/state/kaze"
+end
+
+local function last_report_path()
+    return kaze_state_dir() .. "/mirror-last-report.json"
+end
+
+local function last_plan_path()
+    return kaze_state_dir() .. "/mirror-last-plan.json"
+end
+
+local function read_json_file(path)
+    local raw = fs.read_file(path)
+    if not raw or raw == "" then return nil end
+    local ok, val = pcall(json.decode, raw)
+    if ok and type(val) == "table" then
+        return val
+    end
+    return nil
+end
+
+local function sanitize_json_val(v)
+    local t = type(v)
+    if t == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then
+            return 0
+        end
+        return v
+    elseif t == "table" then
+        local out = {}
+        for k, val in pairs(v) do
+            out[k] = sanitize_json_val(val)
+        end
+        return out
+    end
+    return v
+end
+
+local function write_private_json_file(path, obj)
+    local dir = fs.dirname(path)
+    os.execute("install -d -m 700 -- " .. q(dir) .. " 2>/dev/null")
+    local ok, err = atomic_write_same_fs(path, json.encode(sanitize_json_val(obj)) .. "\n", "0600")
+    return ok, err
+end
+
+local function read_last_report()
+    return read_json_file(last_report_path())
+end
+
+local function read_staged_plan()
+    local plan = read_json_file(last_plan_path())
+    if plan and type(plan.files) == "table" and #plan.files > 0 then
+        return plan
+    end
+    return nil
+end
+
+local function clear_staged_plan()
+    os.remove(last_plan_path())
+end
+
+local function save_last_scan_state(report_obj, commit_plan)
+    local stage_err = nil
+    if type(commit_plan) == "table" and type(commit_plan.files) == "table" and #commit_plan.files > 0 then
+        local ok_p, err_p = write_private_json_file(last_plan_path(), commit_plan)
+        if not ok_p then
+            clear_staged_plan()
+            stage_err = "failed to save staged mirror plan: " .. tostring(err_p)
+            if type(report_obj) == "table" then
+                report_obj.staged_writes = 0
+                report_obj.stage_error = stage_err
+            end
+        end
+    else
+        clear_staged_plan()
+    end
+    if type(report_obj) == "table" then
+        local ok_r, err_r = write_private_json_file(last_report_path(), report_obj)
+        if not ok_r and not stage_err then
+            stage_err = "failed to save scan report: " .. tostring(err_r)
+        end
+    end
+    return stage_err == nil, stage_err
+end
+
+local function is_stdin_tty()
+    local ok = os.execute("test -t 0")
+    return ok == true or ok == 0
+end
+
+local function has_sudo_cached()
+    if opts.test_root then return true end
+    local ok = os.execute("sudo -n true >/dev/null 2>&1")
+    return ok == true or ok == 0
+end
+
+local function build_privileged_cmd(subargs, quiet)
+    if opts.test_root then
+        return string.format("lua %s %s --test-root %s", q(SELF_PATH), subargs, q(opts.test_root))
+    end
+    if has_sudo_cached() then
+        return string.format("sudo -n -- %s %s", q(SELF_PATH), subargs)
+    end
+    if not is_stdin_tty() and fs.command_exists("pkexec") then
+        return string.format("pkexec %s %s", q(SELF_PATH), subargs)
+    end
+    if fs.command_exists("sudo") then
+        return string.format("sudo %s-- %s %s", quiet and "-n " or "", q(SELF_PATH), subargs)
+    end
+    return nil, "sudo or pkexec not found in PATH"
+end
+
+local function authenticate_sudo_upfront()
+    if opts.test_root then return true end
+    if has_sudo_cached() then return true end
+    if not is_stdin_tty() and fs.command_exists("pkexec") then
+        return true
+    end
+    if not fs.command_exists("sudo") then
+        return false, "sudo not found in PATH"
+    end
+    local ok = os.execute("sudo -v")
+    if ok == true or ok == 0 then
+        return true
+    end
+    return false, "sudo authentication cancelled or failed"
+end
+
+local function commit_plan_privileged(plan, quiet)
+    local rdir = fs.private_runtime_dir()
+    local plan_dir = rdir and (rdir .. "/mirror") or fs.capture("mktemp -d /tmp/kaze-mirror-plan.XXXXXX 2>/dev/null"):gsub("[\r\n]+$", "")
+    fs.mkdir_p(plan_dir)
+    local plan_path = fs.capture(string.format("umask 077; mktemp -p %s kaze-mirror-plan.XXXXXX.json 2>/dev/null", q(plan_dir))):gsub("[\r\n]+$", "")
+    local f = assert(io.open(plan_path, "wb"))
+    f:write(json.encode(plan) .. "\n")
+    f:close()
+
+    local cmd, cmd_err = build_privileged_cmd("--commit-plan " .. q(plan_path), quiet)
+    if not cmd then
+        os.remove(plan_path)
+        return false, cmd_err, false
+    end
+    local ok, err_msg, cancelled
+    if quiet then
+        local out, cap_ok, rc = capture_any(cmd .. " 2>&1")
+        ok = cap_ok
+        if not ok then
+            err_msg = out:gsub("^%s+", ""):gsub("%s+$", "")
+            cancelled = is_auth_cancelled(rc, err_msg)
+        end
+    else
+        local ok_e, why_e, code_e = os.execute(cmd)
+        local rc = fs.exit_status(ok_e, why_e, code_e)
+        ok = (rc == 0)
+        cancelled = is_auth_cancelled(rc, "")
+    end
+    os.remove(plan_path)
+    return ok, err_msg, cancelled == true
+end
+
+local function commit_rollback_privileged(force, quiet)
+    local subargs = "--commit-rollback" .. (force and " --force" or "")
+    local cmd, cmd_err = build_privileged_cmd(subargs, quiet)
+    if not cmd then
+        return false, cmd_err, false
+    end
+    if quiet then
+        local out, cap_ok, rc = capture_any(cmd .. " 2>&1")
+        if cap_ok then
+            return true, nil, false
+        end
+        local err_msg = out:gsub("^%s+", ""):gsub("%s+$", "")
+        return false, err_msg, is_auth_cancelled(rc, err_msg)
+    end
+    local ok_e, why_e, code_e = os.execute(cmd)
+    local rc = fs.exit_status(ok_e, why_e, code_e)
+    return rc == 0, nil, is_auth_cancelled(rc, "")
+end
+
+local function build_status_snapshot()
+    local base_txt = fs.read_file(opts.pacman_conf) or ""
+    local host_arch = (fs.capture("uname -m 2>/dev/null") or "x86_64"):match("^%s*(%S+)") or "x86_64"
+    local parsed = mirror.parse_pacman_conf(base_txt, { arch = host_arch, read_file = fs.read_file })
+    local groups_view = {}
+    for _, grp in ipairs(parsed.groups) do
+        local active = mirror.parse_mirrorlist_servers(fs.read_file(grp.path) or "")
+        groups_view[#groups_view + 1] = {
+            basename = grp.basename,
+            path = grp.path,
+            repos = grp.repos,
+            primary_host = active[1] and mirror.canonical_host(active[1]) or "(none)",
+            server_count = #active,
+        }
+    end
+    local rollback_tx = read_rollback_manifest()
+    local staged = read_staged_plan()
+    local last_rep = read_last_report()
+    return {
+        version = mirror.VERSION,
+        force = opts.force,
+        pacman_conf = opts.pacman_conf,
+        groups = groups_view,
+        skipped_repos = parsed.skipped_repos,
+        parallel_downloads = parsed.parallel_downloads or 5,
+        timers = check_active_mirror_timers(),
+        backup_count = count_available_backups(parsed),
+        has_rollback = rollback_tx ~= nil,
+        rollback_tx = rollback_tx,
+        active_running = check_active_pid_and_clean_stale(),
+        has_staged_plan = staged ~= nil,
+        staged_writes = staged and #staged.files or 0,
+        staged_scan_id = staged and staged.scan_id or nil,
+        last_report = last_rep,
+    }
+end
+
+if opts.status then
+    local snap = build_status_snapshot()
+    if opts.json_out then
+        io.stdout:write(json.encode(snap) .. "\n")
+    else
+        io.stdout:write(string.format("kaze-mirror %s | ParallelDownloads=%d | Groups=%d | Backups=%d | Rollback=%s | Staged=%d\n",
+            tostring(snap.version), snap.parallel_downloads, #snap.groups, snap.backup_count,
+            snap.has_rollback and "ready" or "none", snap.staged_writes))
+        for _, g in ipairs(snap.groups) do
+            io.stdout:write(string.format("  - %s: #1 %s (%d active)\n", g.basename, g.primary_host, g.server_count))
+        end
+        if #snap.timers > 0 then
+            io.stdout:write("  Active timers: " .. table.concat(snap.timers, ", ") .. "\n")
+        end
+    end
+    os.exit(0)
+end
+
+if opts.apply_last then
+    if check_active_pid_and_clean_stale() then
+        local msg = "another mirror scan is currently running; wait for it to finish before applying"
+        if opts.json_out then
+            io.stdout:write(json.encode({ ok = false, action = "apply-last", error = msg }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
+        os.exit(1)
+    end
+    local plan = read_staged_plan()
+    if not plan then
+        local msg = "no staged mirror plan found; run a scan first"
+        if opts.json_out then
+            io.stdout:write(json.encode({ ok = false, action = "apply-last", error = msg }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
+        os.exit(1)
+    end
+    if opts.scan_id and plan.scan_id ~= opts.scan_id then
+        local msg = "staged mirror plan does not match the reviewed scan; run a fresh scan"
+        if opts.json_out then
+            io.stdout:write(json.encode({ ok = false, action = "apply-last", error = msg }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
+        os.exit(1)
+    end
+    local ok_c, cerr, cancelled = commit_plan_privileged(plan, opts.json_out)
+    if not ok_c then
+        local msg = (cerr and cerr ~= "" and cerr)
+            or (cancelled and "authentication cancelled or denied" or "privileged commit failed")
+        if opts.json_out then
+            io.stdout:write(json.encode({
+                ok = false,
+                action = "apply-last",
+                cancelled = cancelled,
+                error = msg,
+            }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
+        os.exit(1)
+    end
+    clear_staged_plan()
+    local prev_rep = read_last_report()
+    if type(prev_rep) == "table" then
+        prev_rep.applied = true
+        prev_rep.staged_writes = 0
+        pcall(write_private_json_file, last_report_path(), prev_rep)
+    end
+    if opts.json_out then
+        io.stdout:write(json.encode({
+            ok = true,
+            action = "apply-last",
+            applied = true,
+            scan_id = plan.scan_id,
+            written = #plan.files,
+        }) .. "\n")
+    else
+        io.stdout:write(string.format("Applied %d staged file(s) atomically.\n", #plan.files))
+    end
+    os.exit(0)
 end
 
 local function find_existing_mirror_window()
@@ -858,7 +1231,9 @@ if opts.menu then
     local id = by_label[picked]
     if not id then os.exit(0) end
     local self_q = q(SELF_PATH)
-    if id == "focus" or id == "tui" then
+    if id == "settings" then
+        popups.exec_detached(q(sibling_or_path("kaze-shell")) .. " msg settings-open optimizer")
+    elseif id == "focus" or id == "tui" then
         popups.exec_detached(self_q .. " --tui-window")
     else
         popups.exec_detached(self_q .. " --tui-window --auto-run " .. q(id))
@@ -887,6 +1262,9 @@ if opts.tui_window then
     if opts.auto_run then
         cmd_parts[#cmd_parts + 1] = "--auto-run"
         cmd_parts[#cmd_parts + 1] = q(opts.auto_run)
+    end
+    if opts.dry_run_explicit then
+        cmd_parts[#cmd_parts + 1] = "--dry-run"
     end
     if opts.pacman_conf ~= "/etc/pacman.conf" then
         cmd_parts[#cmd_parts + 1] = "--pacman-conf"
@@ -1063,7 +1441,7 @@ local function fetch_feed(url, ipv4_only)
     return out
 end
 
-local function screen_phase1a(work_dir, group, candidates, ipv4_only, on_line)
+local function screen_phase1a(work_dir, group, candidates, ipv4_only, on_line, fast_mode)
     local items, by_id = {}, {}
     local sample_dir = work_dir .. "/p1a"
     fs.mkdir_p(sample_dir)
@@ -1079,20 +1457,23 @@ local function screen_phase1a(work_dir, group, candidates, ipv4_only, on_line)
         by_id[idx] = items[#items]
     end
 
+    local ct = fast_mode and 2 or 2.5
+    local mt = fast_mode and 3 or 4
     local cfg_path = work_dir .. "/p1a.curlrc"
     fs.write_atomic(cfg_path, mirror.build_parallel_curl_config(items, {
         limit = mirror.SCREEN_BYTES,
         max_filesize = mirror.SCREEN_BYTES,
-        connect_timeout = 3,
-        max_time = 5,
-        speed_time = 3,
+        connect_timeout = ct,
+        max_time = mt,
+        speed_time = 2,
         speed_limit = 16384,
         ipv4_only = ipv4_only,
     }))
 
+    local par_max = math.min(48, math.max(8, #items))
     local cmd = string.format(
-        "LC_ALL=C curl -q --parallel --parallel-immediate --parallel-max 24 -K %s 2>/dev/null",
-        q(cfg_path)
+        "LC_ALL=C curl -q --parallel --parallel-immediate --parallel-max %d -K %s 2>/dev/null",
+        par_max, q(cfg_path)
     )
     local samples = {}
     local done_n, valid_n = 0, 0
@@ -1105,13 +1486,15 @@ local function screen_phase1a(work_dir, group, candidates, ipv4_only, on_line)
                 local item = by_id[parsed.id]
                 local head, sz = read_file_head_and_size(item.output, 512)
                 os.remove(item.output)
-                local validated = mirror.validate_probe_sample(parsed, sz, head, mirror.SCREEN_BYTES, 5)
+                local validated = mirror.validate_probe_sample(parsed, sz, head, mirror.SCREEN_BYTES, mt)
                 if validated then
                     valid_n = valid_n + 1
                     samples[item.template] = validated
                 end
             end
-            if on_line then on_line(done_n, #candidates, valid_n) end
+            if on_line and (done_n == #candidates or done_n == 1 or done_n % 4 == 0) then
+                on_line(done_n, #candidates, valid_n)
+            end
         end
         p:close()
     end
@@ -1156,26 +1539,73 @@ local function fetch_repo_db_and_packages(work_dir, group, shortlist, ipv4_only)
     return db_path, mirror.parse_bsdtar_desc(desc_out)
 end
 
-local function probe_warmup_pkg(work_dir, group, tmpl, pkg, limit, ipv4_only)
-    local sample_path = work_dir .. "/p1b.bin"
-    os.remove(sample_path)
-    local url = pkg
-        and mirror.expand_pkg_url(tmpl, group.representative_repo, group.base_arch, pkg.filename)
-        or mirror.expand_db_url(tmpl, group.representative_repo, group.base_arch)
-    if not mirror.is_safe_https_url(url) then
-        return nil
-    end
+local function warmup_phase1b_parallel(work_dir, group, wide_list, pkg, limit, ipv4_only, on_done)
+    local sample_dir = work_dir .. "/p1b"
+    fs.mkdir_p(sample_dir)
+    local items, by_id = {}, {}
     local actual_limit = pkg and math.min(limit, pkg.csize) or limit
-    local fmt = "1\\t" .. mirror.EXTENDED_WRITE_OUT_TEMPLATE
+    for idx, tmpl in ipairs(wide_list) do
+        local url = pkg
+            and mirror.expand_pkg_url(tmpl, group.representative_repo, group.base_arch, pkg.filename)
+            or mirror.expand_db_url(tmpl, group.representative_repo, group.base_arch)
+        if mirror.is_safe_https_url(url) then
+            local out_path = string.format("%s/%d.bin", sample_dir, idx)
+            items[#items + 1] = {
+                id = idx,
+                template = tmpl,
+                url = url,
+                output = out_path,
+                limit = actual_limit,
+                max_filesize = actual_limit,
+            }
+            by_id[idx] = items[#items]
+        end
+    end
+    if #items == 0 then
+        os.execute("rm -rf -- " .. q(sample_dir))
+        return {}
+    end
+    local cfg_path = work_dir .. "/p1b.curlrc"
+    fs.write_atomic(cfg_path, mirror.build_parallel_curl_config(items, {
+        limit = actual_limit,
+        max_filesize = actual_limit,
+        connect_timeout = 2.5,
+        max_time = 3.0,
+        speed_time = 2,
+        speed_limit = 32768,
+        ipv4_only = ipv4_only,
+    }))
+    local par_max = math.min(6, math.max(2, #items))
     local cmd = string.format(
-        "LC_ALL=C curl -q -sS %s --proto =https --connect-timeout 2.5 --max-time 2.5 --speed-time 2 --speed-limit 32768 --user-agent %s --range 0-%d --max-filesize %d -o %s -w %s -- %s 2>/dev/null",
-        ipv4_only and "-4" or "", q(mirror.USER_AGENT), actual_limit - 1, actual_limit, q(sample_path), q(fmt), q(url)
+        "LC_ALL=C curl -q --parallel --parallel-immediate --parallel-max %d -K %s 2>/dev/null",
+        par_max, q(cfg_path)
     )
-    local line = capture_any(cmd):gsub("[\r\n]+$", "")
-    local parsed = mirror.parse_probe_line(line)
-    local head, sz = read_file_head_and_size(sample_path, 512)
-    os.remove(sample_path)
-    return mirror.validate_probe_sample(parsed, sz, head, actual_limit, 2.5, { allow_timeout = true })
+    local warm_scores = {}
+    local done_n = 0
+    local p = io.popen(cmd, "r")
+    if p then
+        for line in p:lines() do
+            done_n = done_n + 1
+            local parsed = mirror.parse_probe_line(line)
+            if parsed and by_id[parsed.id] then
+                local item = by_id[parsed.id]
+                local head, sz = read_file_head_and_size(item.output, 512)
+                os.remove(item.output)
+                local ws = mirror.validate_probe_sample(parsed, sz, head, actual_limit, 3.0, { allow_timeout = true })
+                if ws then
+                    warm_scores[#warm_scores + 1] = {
+                        url = item.template,
+                        wire_mbps = ws.wire_mbps,
+                        ttfb_ms = ws.ttfb_ms,
+                    }
+                end
+            end
+            if on_done then on_done(done_n, #items) end
+        end
+        p:close()
+    end
+    os.execute("rm -rf -- " .. q(sample_dir) .. " " .. q(cfg_path))
+    return warm_scores
 end
 
 local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_time, ipv4_only, single_cap_bytes)
@@ -1218,7 +1648,7 @@ local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_ti
         local t_first = nil
         if p then
             while true do
-                local chunk = p:read(262144) -- 256 KiB chunks (~22.7 Gbps Lua pipe throughput, 0 /tmp writes)
+                local chunk = p:read(262144)
                 if not chunk or #chunk == 0 then break end
                 local now = monotonic_now()
                 if not t_first then t_first = now end
@@ -1427,6 +1857,9 @@ local function verify_secondary_repos_batch(work_dir, group, candidate_urls, ipv
 end
 
 local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_mbps, cpu_threads, fast_mode, on_progress)
+    if parsed_conf and parsed_conf.has_nested_repo_includes then
+        return { ok = false, reason = "pacman.conf uses nested repository Include files" }, nil
+    end
     if db_lock_exists(opts.pacman_conf, opts.test_root) then
         return { ok = false, reason = "pacman db.lck exists" }, nil
     end
@@ -1482,7 +1915,7 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
 
         local flag = print_only and "-Sp" or "-Sw"
         local cmd = string.format(
-            "LC_ALL=C timeout 90s fakeroot -- pacman %s --noconfirm --nodeps --nodeps --config %s --dbpath %s --cachedir %s --logfile /dev/null %s >/dev/null 2>&1",
+            "LC_ALL=C timeout --foreground 90s fakeroot -- pacman %s --noconfirm --nodeps --nodeps --config %s --dbpath %s --cachedir %s --logfile /dev/null %s >/dev/null 2>&1",
             flag, q(cpath), q(dbpath), q(cachedir), targets_str
         )
         local t0 = monotonic_now()
@@ -1502,6 +1935,9 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
 
     local sp_dts = {}
     for i = 1, 3 do
+        if on_progress then
+            on_progress(75 + i, string.format("Stage 3: Measuring pacman startup latency (%d/3)", i))
+        end
         local ok, dt = run_pacman_trial("sp_" .. i, 5, nil, true)
         if ok then sp_dts[#sp_dts + 1] = dt end
     end
@@ -1583,10 +2019,13 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
     local best = results[1]
     local recommend_pd = cur_pd
     local changed = false
+    local note = nil
     if best.pd ~= cur_pd then
-        if opts.force or not cur_mbps or best.mbps >= cur_mbps * (1.0 + mirror.IMPROVEMENT_MARGIN) then
+        if opts.force or (cur_mbps and best.mbps >= cur_mbps * (1.0 + mirror.IMPROVEMENT_MARGIN)) then
             recommend_pd = best.pd
             changed = true
+        elseif not cur_mbps then
+            note = "current ParallelDownloads baseline trial failed; keeping current setting"
         end
     end
     return {
@@ -1596,70 +2035,9 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
         recommended_pd = recommend_pd,
         best_mbps = best.mbps,
         changed = changed,
+        note = note,
         results = results,
     }, pre_res
-end
-
-local function has_sudo_cached()
-    if opts.test_root then return true end
-    local ok = os.execute("sudo -n true >/dev/null 2>&1")
-    return ok == true or ok == 0
-end
-
-local function authenticate_sudo_upfront()
-    if opts.test_root then return true end
-    if has_sudo_cached() then return true end
-    if not fs.command_exists("sudo") then
-        return false, "sudo not found in PATH"
-    end
-    local ok = os.execute("sudo -v")
-    if ok == true or ok == 0 then
-        return true
-    end
-    return false, "sudo authentication cancelled or failed"
-end
-
-local function commit_plan_privileged(plan, quiet)
-    local rdir = fs.private_runtime_dir()
-    local plan_dir = rdir and (rdir .. "/mirror") or fs.capture("mktemp -d /tmp/kaze-mirror-plan.XXXXXX 2>/dev/null"):gsub("[\r\n]+$", "")
-    fs.mkdir_p(plan_dir)
-    local plan_path = fs.capture(string.format("umask 077; mktemp -p %s kaze-mirror-plan.XXXXXX.json 2>/dev/null", q(plan_dir))):gsub("[\r\n]+$", "")
-    local f = assert(io.open(plan_path, "wb"))
-    f:write(json.encode(plan) .. "\n")
-    f:close()
-
-    local cmd
-    if opts.test_root then
-        cmd = string.format("lua %s --commit-plan %s --test-root %s", q(SELF_PATH), q(plan_path), q(opts.test_root))
-    else
-        cmd = string.format("sudo %s-- %s --commit-plan %s", quiet and "-n " or "", q(SELF_PATH), q(plan_path))
-    end
-    local ok, err_msg
-    if quiet then
-        local out, cap_ok = capture_any(cmd .. " 2>&1")
-        ok = cap_ok
-        if not ok then
-            err_msg = out:gsub("^%s+", ""):gsub("%s+$", "")
-        end
-    else
-        local rc = os.execute(cmd)
-        ok = (rc == true or rc == 0)
-    end
-    os.remove(plan_path)
-    return ok, err_msg
-end
-
-local function commit_rollback_privileged(force)
-    local cmd
-    if opts.test_root then
-        cmd = string.format("lua %s --commit-rollback --test-root %s%s",
-            q(SELF_PATH), q(opts.test_root), force and " --force" or "")
-    else
-        cmd = string.format("sudo -- %s --commit-rollback%s",
-            q(SELF_PATH), force and " --force" or "")
-    end
-    local ok = os.execute(cmd)
-    return ok == true or ok == 0
 end
 
 local function execute_scan(scan_opts, on_progress)
@@ -1704,7 +2082,7 @@ local function execute_scan(scan_opts, on_progress)
     local staged_overrides = {}
     local staged_dir = work_dir .. "/staged"
     fs.mkdir_p(staged_dir)
-    local best_eff_overall = 100
+    local best_eff_overall = 0
     local zero_healthy_groups = 0
     local host_link_mbps, host_cpu_threads = probe_host_link_and_cpu()
     local work_avail_kib = avail_kib(work_dir)
@@ -1720,10 +2098,13 @@ local function execute_scan(scan_opts, on_progress)
         group_status[i] = { name = grp.basename, state = "pending", detail = "" }
     end
 
+    local last_pct = 0
     local function emit_prog(pct, phase, leaders)
         if not on_progress then return end
+        local clamped = math.max(last_pct, math.min(99, math.floor(tonumber(pct) or 0)))
+        last_pct = clamped
         on_progress({
-            pct = pct,
+            pct = clamped,
             phase = phase,
             elapsed = monotonic_now() - t_start,
             group_status = group_status,
@@ -1732,16 +2113,18 @@ local function execute_scan(scan_opts, on_progress)
     end
 
     local ok_run, err_run = pcall(function()
-        local deep_rounds = fast_mode and 2 or 3
+        emit_prog(2, "Preparing mirror benchmark")
+        local deep_rounds = fast_mode and 1 or 3
         local multi_rounds = fast_mode and 1 or 2
         local max_time_2a = fast_mode and 2.5 or 4.0
-        local max_time_2b = fast_mode and 2.5 or 3.5
+        local max_time_2b = fast_mode and 2.0 or 3.5
         local warmup_bytes = fast_mode and mirror.WARMUP_BYTES_FAST or mirror.WARMUP_BYTES
         local n_groups = #parsed_conf.groups
 
         for gi, grp in ipairs(parsed_conf.groups) do
-            local base_pct = math.floor(((gi - 1) / n_groups) * (do_bench and 75 or 95))
-            local span_pct = math.floor((1 / n_groups) * (do_bench and 75 or 95))
+            local total_scan_pct = do_bench and 73 or 93
+            local base_pct = 2 + math.floor(((gi - 1) / n_groups) * total_scan_pct)
+            local span_pct = math.max(8, math.floor((1 / n_groups) * total_scan_pct))
             group_status[gi].state = "active"
             group_status[gi].detail = "Fetching feed"
             emit_prog(base_pct + 1, grp.basename .. ": Fetching official HTTPS mirror feed")
@@ -1755,7 +2138,7 @@ local function execute_scan(scan_opts, on_progress)
             if grp.kind == "arch" and grp.base_arch == "x86_64" then
                 if arch_feed_cache == nil then
                     local raw = fetch_feed(mirror.ARCH_FEED_URL, ipv4_only)
-                    arch_feed_cache = raw and mirror.parse_arch_feed(raw) or false
+                    arch_feed_cache = raw and mirror.parse_arch_feed(raw, fast_mode and { max_items = 96 } or nil) or false
                 end
                 if arch_feed_cache then
                     feed_urls = arch_feed_cache
@@ -1773,14 +2156,26 @@ local function execute_scan(scan_opts, on_progress)
                 end
             end
 
-            local candidates = mirror.merge_candidates(cur_active, feed_urls, pacnew_active, pacnew_commented, cur_commented)
-            emit_prog(base_pct + 2, grp.basename .. ": Phase 1A: 128 KiB screen")
+            local candidates
+            if fast_mode and #feed_urls > 0 then
+                candidates = mirror.merge_candidates(cur_active, feed_urls, pacnew_active)
+            else
+                candidates = mirror.merge_candidates(cur_active, feed_urls, pacnew_active, pacnew_commented, cur_commented)
+                if fast_mode and #candidates > 96 then
+                    local trimmed = {}
+                    for ci = 1, 96 do trimmed[ci] = candidates[ci] end
+                    candidates = trimmed
+                end
+            end
+            local p1a_start = base_pct + 2
+            local p1a_span = math.max(1, math.floor(span_pct * 0.25) - 2)
+            emit_prog(p1a_start, string.format("%s: Phase 1A: 128 KiB screen (%d mirrors)", grp.basename, #candidates))
 
             local screened = screen_phase1a(work_dir, grp, candidates, ipv4_only, function(done_n, tot_n, val_n)
                 group_status[gi].detail = string.format("1A %d/%d (%d ok)", done_n, tot_n, val_n)
-                emit_prog(base_pct + math.floor((done_n / math.max(tot_n, 1)) * (span_pct * 0.25)),
+                emit_prog(p1a_start + math.floor((done_n / math.max(tot_n, 1)) * p1a_span),
                     string.format("%s: Phase 1A (%d/%d)", grp.basename, done_n, tot_n))
-            end)
+            end, fast_mode)
 
             local wide_n = fast_mode and (grp.kind == "arch" and 12 or 8) or (grp.kind == "arch" and 24 or 12)
             local force_inc = {}
@@ -1804,16 +2199,11 @@ local function execute_scan(scan_opts, on_progress)
             })
             local p_single_1 = probe_pkgs.singles[1]
 
-            local warm_scores = {}
-            for wi, url in ipairs(wide_list) do
-                group_status[gi].detail = string.format("1B warmup %d/%d", wi, #wide_list)
-                emit_prog(base_pct + math.floor(span_pct * (0.25 + 0.20 * (wi / math.max(#wide_list, 1)))),
-                    string.format("%s: Phase 1B: warm-up (%d/%d)", grp.basename, wi, #wide_list))
-                local ws = probe_warmup_pkg(work_dir, grp, url, p_single_1, warmup_bytes, ipv4_only)
-                if ws then
-                    warm_scores[#warm_scores + 1] = { url = url, wire_mbps = ws.wire_mbps, ttfb_ms = ws.ttfb_ms }
-                end
-            end
+            local warm_scores = warmup_phase1b_parallel(work_dir, grp, wide_list, p_single_1, warmup_bytes, ipv4_only, function(done_n, tot_n)
+                group_status[gi].detail = string.format("1B warmup %d/%d", done_n, tot_n)
+                emit_prog(base_pct + math.floor(span_pct * (0.25 + 0.20 * (done_n / math.max(tot_n, 1)))),
+                    string.format("%s: Phase 1B: warm-up (%d/%d)", grp.basename, done_n, tot_n))
+            end)
             table.sort(warm_scores, function(a, b) return a.wire_mbps > b.wire_mbps end)
 
             local warm_peak_mbps = warm_scores[1] and warm_scores[1].wire_mbps or nil
@@ -1862,19 +2252,19 @@ local function execute_scan(scan_opts, on_progress)
                     local s = probe_sustained_stream(work_dir, grp, url, probe_pkgs.singles, max_time_2a, ipv4_only, group_profile.single_cap_bytes)
                     if s then
                         deep_by_url[url][#deep_by_url[url] + 1] = s
-                        local leaders = {}
-                        for _, u2 in ipairs(finalists) do
-                            local rs = deep_by_url[u2]
-                            if rs and #rs > 0 then
-                                leaders[#leaders + 1] = { host = mirror.canonical_host(u2), mbps = rs[#rs].steady_mbps or rs[#rs].mbps, ttfb_ms = rs[#rs].ttfb_ms }
-                            end
-                        end
-                        table.sort(leaders, function(a, b) return a.mbps > b.mbps end)
-                        while #leaders > 3 do leaders[#leaders] = nil end
-                        emit_prog(base_pct + math.floor(span_pct * (0.45 + 0.35 * (p2a_step / p2a_total))),
-                            string.format("%s: Phase 2A: sustained (%d/%d)", grp.basename, p2a_step, p2a_total),
-                            leaders)
                     end
+                    local leaders = {}
+                    for _, u2 in ipairs(finalists) do
+                        local rs = deep_by_url[u2]
+                        if rs and #rs > 0 then
+                            leaders[#leaders + 1] = { host = mirror.canonical_host(u2), mbps = rs[#rs].steady_mbps or rs[#rs].mbps, ttfb_ms = rs[#rs].ttfb_ms }
+                        end
+                    end
+                    table.sort(leaders, function(a, b) return a.mbps > b.mbps end)
+                    while #leaders > 3 do leaders[#leaders] = nil end
+                    emit_prog(base_pct + math.floor(span_pct * (0.45 + 0.35 * (p2a_step / p2a_total))),
+                        string.format("%s: Phase 2A: sustained (%d/%d)", grp.basename, p2a_step, p2a_total),
+                        leaders)
                 end
             end
 
@@ -1911,9 +2301,9 @@ local function execute_scan(scan_opts, on_progress)
                     local b4 = probe_multi_stream_nx(work_dir, grp, url, probe_pkgs.multis, max_time_2b, ipv4_only, group_profile)
                     if b4 then
                         multi_by_url[url][#multi_by_url[url] + 1] = b4
-                        emit_prog(base_pct + math.floor(span_pct * (0.80 + 0.15 * (p2b_step / p2b_total))),
-                            string.format("%s: Phase 2B: %dx saturation (%d/%d)", grp.basename, group_profile.multi_streams, p2b_step, p2b_total))
                     end
+                    emit_prog(base_pct + math.floor(span_pct * (0.80 + 0.15 * (p2b_step / p2b_total))),
+                        string.format("%s: Phase 2B: %dx saturation (%d/%d)", grp.basename, group_profile.multi_streams, p2b_step, p2b_total))
                 end
             end
 
@@ -1960,6 +2350,7 @@ local function execute_scan(scan_opts, on_progress)
                 multi_by_url = multi_by_url,
                 min_samples = fast_mode and 1 or 2,
                 canonical_workload_mbit = group_profile.canonical_workload_mbit,
+                multi_streams = group_profile.multi_streams,
                 rank_res = rank_res,
             }
         end
@@ -1972,7 +2363,7 @@ local function execute_scan(scan_opts, on_progress)
 
     local pd_res, pre_res = nil, nil
     if do_bench then
-        pd_res, pre_res = run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_overall, host_cpu_threads, fast_mode, emit_prog)
+        pd_res, pre_res = run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_overall > 0 and best_eff_overall or 100, host_cpu_threads, fast_mode, emit_prog)
     end
 
     if owned_wd then os.execute("rm -rf -- " .. q(work_dir)) end
@@ -1985,10 +2376,18 @@ local function execute_scan(scan_opts, on_progress)
         bench_pre = pre_res,
         timers = check_active_mirror_timers(),
         zero_healthy_groups = zero_healthy_groups,
+        best_eff_overall = best_eff_overall,
+        host_link_mbps = host_link_mbps,
+        host_cpu_threads = host_cpu_threads,
     }
 end
 
-local function build_commit_plan_from_items(items)
+local function make_scan_id()
+    local ms = math.floor((monotonic_now() * 1000) % 1000000)
+    return string.format("scan-%d-%06d", os.time(), ms)
+end
+
+local function build_commit_plan_from_items(items, scan_id)
     local files = {}
     for _, item in ipairs(items) do
         if item.kind == "mirrorlist" then
@@ -2010,34 +2409,12 @@ local function build_commit_plan_from_items(items)
             }
         end
     end
-    return { files = files }
+    return { scan_id = scan_id, files = files }
 end
 
 if opts.tui then
     local function load_snapshot()
-        local base_txt = fs.read_file(opts.pacman_conf) or ""
-        local host_arch = (fs.capture("uname -m 2>/dev/null") or "x86_64"):match("^%s*(%S+)") or "x86_64"
-        local parsed = mirror.parse_pacman_conf(base_txt, { arch = host_arch, read_file = fs.read_file })
-        local groups_view = {}
-        for _, grp in ipairs(parsed.groups) do
-            local active = mirror.parse_mirrorlist_servers(fs.read_file(grp.path) or "")
-            groups_view[#groups_view + 1] = {
-                basename = grp.basename,
-                path = grp.path,
-                repos = grp.repos,
-                primary_host = active[1] and mirror.canonical_host(active[1]) or "(none)",
-                server_count = #active,
-            }
-        end
-        return {
-            force = opts.force,
-            groups = groups_view,
-            skipped_repos = parsed.skipped_repos,
-            parallel_downloads = parsed.parallel_downloads or 5,
-            timers = check_active_mirror_timers(),
-            backup_count = count_available_backups(parsed),
-            rollback_tx = read_rollback_manifest(),
-        }
+        return build_status_snapshot()
     end
 
     local function build_auto_commit_items(scan_res, force_flag)
@@ -2192,19 +2569,58 @@ if opts.tui then
 end
 
 if opts.rollback then
+    if check_active_pid_and_clean_stale() then
+        local msg = "another mirror scan is currently running; wait for it to finish before rolling back"
+        if opts.json_out then
+            io.stdout:write(json.encode({ ok = false, action = "rollback", error = msg }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
+        os.exit(1)
+    end
     local tx = read_rollback_manifest()
     if not tx then
-        io.stderr:write("kaze-mirror: no active committed transaction found to roll back\n")
+        local msg = "no active committed transaction found to roll back"
+        if opts.json_out then
+            io.stdout:write(json.encode({ ok = false, action = "rollback", error = msg }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
         os.exit(1)
     end
     for _, f in ipairs(tx.files) do
         log("Rollback target: %s <- %s", f.path, tostring(f.backup_path))
     end
-    if not commit_rollback_privileged(opts.force) then
-        io.stderr:write("kaze-mirror: rollback failed\n")
+    local ok_rb, rb_err, cancelled = commit_rollback_privileged(opts.force, opts.json_out)
+    if not ok_rb then
+        local msg = (rb_err and rb_err ~= "" and rb_err)
+            or (cancelled and "authentication cancelled or denied" or "rollback failed")
+        if opts.json_out then
+            io.stdout:write(json.encode({
+                ok = false,
+                action = "rollback",
+                cancelled = cancelled,
+                error = msg,
+            }) .. "\n")
+        end
+        io.stderr:write("kaze-mirror: " .. msg .. "\n")
         os.exit(1)
     end
-    log("Rollback completed cleanly.")
+    clear_staged_plan()
+    local prev_rep = read_last_report()
+    if type(prev_rep) == "table" then
+        prev_rep.applied = false
+        prev_rep.staged_writes = 0
+        pcall(write_private_json_file, last_report_path(), prev_rep)
+    end
+    if opts.json_out then
+        io.stdout:write(json.encode({
+            ok = true,
+            action = "rollback",
+            tx_id = tx.tx_id,
+            restored = #tx.files,
+        }) .. "\n")
+    else
+        log("Rollback completed cleanly.")
+    end
     os.exit(0)
 end
 
@@ -2216,11 +2632,27 @@ if opts.apply then
     end
 end
 
+local progress_cb = nil
+if opts.progress_json then
+    progress_cb = function(p)
+        local evt = {
+            type = "progress",
+            pct = math.max(0, math.min(100, math.floor(tonumber(p.pct) or 0))),
+            phase = tostring(p.phase or ""),
+            elapsed = math.floor((tonumber(p.elapsed) or 0) * 10 + 0.5) / 10,
+            groups = p.group_status or {},
+            leaders = p.leaders or {},
+        }
+        io.stdout:write(json.encode(sanitize_json_val(evt), { indent = false }) .. "\n")
+        io.stdout:flush()
+    end
+end
+
 local ok_exec, scan_or_err = pcall(execute_scan, {
     fast = opts.fast,
     bench = opts.bench,
     force = opts.force,
-})
+}, progress_cb)
 if not ok_exec then
     io.stderr:write("kaze-mirror: " .. tostring(scan_or_err) .. "\n")
     os.exit(1)
@@ -2254,6 +2686,8 @@ for _, g in ipairs(scan.raw_groups) do
         changed = rr.changed,
         urgent = rr.urgent,
         kept_current = rr.kept_current,
+        reason = rr.reason,
+        multi_streams = g.multi_streams or 4,
         ranked = rr.ranked,
     }
 end
@@ -2277,19 +2711,51 @@ if #(scan.timers or {}) > 0 then
         table.concat(scan.timers, ", "))
 end
 
+local current_pd = (scan.parsed_conf and scan.parsed_conf.parallel_downloads) or 5
+local pd_est = mirror.recommended_parallel_downloads_heuristic(
+    scan.best_eff_overall or 0,
+    scan.host_cpu_threads or 4,
+    current_pd
+)
+
+local scan_id = make_scan_id()
 local report = {
     version = mirror.VERSION,
+    scan_id = scan_id,
+    timestamp = os.time(),
     mode = opts.apply and "apply" or "dry-run",
     fast = opts.fast,
     bench = opts.bench,
     pacman_conf = opts.pacman_conf,
+    current_pd = current_pd,
+    host_link_mbps = scan.host_link_mbps,
+    host_cpu_threads = scan.host_cpu_threads,
     groups = json_groups,
+    total_groups = #json_groups,
+    healthy_groups = #json_groups - (scan.zero_healthy_groups or 0),
+    zero_healthy_groups = scan.zero_healthy_groups or 0,
     skipped_repos = scan.parsed_conf.skipped_repos,
     parallel_downloads = scan.pd_result,
+    recommended_pd_est = pd_est,
     bench_pre = scan.bench_pre,
     active_timers = scan.timers,
     planned_writes = #commit_items,
+    staged_writes = 0,
+    stage_error = nil,
+    applied = false,
 }
+
+local staged_plan = nil
+local build_stage_err = nil
+if #commit_items > 0 and scan.zero_healthy_groups == 0 then
+    local ok_sp, plan_or_err = pcall(build_commit_plan_from_items, commit_items, scan_id)
+    if ok_sp and type(plan_or_err) == "table" and #(plan_or_err.files or {}) > 0 then
+        staged_plan = plan_or_err
+    else
+        build_stage_err = "failed to stage mirror plan: " .. tostring(plan_or_err)
+        report.stage_error = build_stage_err
+    end
+end
 
 if opts.apply then
     if scan.zero_healthy_groups > 0 then
@@ -2298,25 +2764,40 @@ if opts.apply then
     end
     if #commit_items == 0 then
         log("No changes needed; existing configuration is already optimal.")
+        save_last_scan_state(report, nil)
     else
-        local plan = build_commit_plan_from_items(commit_items)
-        log("Committing %d updated file(s) atomically via sudo...", #plan.files)
-        if not commit_plan_privileged(plan) then
-            io.stderr:write("kaze-mirror: privileged commit failed\n")
+        local plan = staged_plan or build_commit_plan_from_items(commit_items, scan_id)
+        log("Committing %d updated file(s) atomically...", #plan.files)
+        local ok_c, cerr, cancelled = commit_plan_privileged(plan, opts.json_out or opts.progress_json)
+        if not ok_c then
+            local msg = (cerr and cerr ~= "" and cerr)
+                or (cancelled and "authentication cancelled or denied" or "privileged commit failed")
+            io.stderr:write("kaze-mirror: " .. msg .. "\n")
             os.exit(1)
         end
         report.applied = true
+        save_last_scan_state(report, nil)
         log("Applied cleanly. Run 'kaze-mirror --rollback' anytime to restore the previous transaction.")
     end
 else
-    if #commit_items > 0 then
-        log("Dry-run only (no files modified). Run 'kaze-mirror --apply%s' to write %d update(s).",
+    report.staged_writes = staged_plan and #staged_plan.files or 0
+    save_last_scan_state(report, staged_plan)
+    if scan.zero_healthy_groups > 0 then
+        log("Dry-run finished with %d group(s) returning 0 healthy mirrors (staging skipped).", scan.zero_healthy_groups)
+    elseif report.stage_error then
+        log("Dry-run warning: %s", report.stage_error)
+    elseif #commit_items > 0 then
+        log("Dry-run only (no files modified). Run 'kaze-mirror --apply-last' or 'kaze-mirror --apply%s' to write %d update(s).",
             opts.bench and " --bench" or "", #commit_items)
     else
         log("Dry-run complete: no mirror updates recommended.")
     end
 end
 
-if opts.json_out then
-    io.stdout:write(json.encode(report) .. "\n")
+if opts.json_out and opts.progress_json then
+    io.stdout:write(json.encode(sanitize_json_val({ type = "report", report = report }), { indent = false }) .. "\n")
+    io.stdout:flush()
+elseif opts.json_out then
+    io.stdout:write(json.encode(sanitize_json_val(report)) .. "\n")
+    io.stdout:flush()
 end

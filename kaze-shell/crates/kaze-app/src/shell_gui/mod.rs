@@ -82,7 +82,6 @@ use kaze_shell_wayland::{
 use kaze_system::brightness_service::{
     BrightnessConfig as SysBrightnessConfig, BrightnessDisplay, BrightnessOutput,
 };
-use kaze_system::day_night_schedule::LocationConfig;
 use kaze_system::desktop_entry::{DesktopEntry, DesktopSources};
 use kaze_system::easyeffects_service::{AudioEffectsProfileKind, EasyEffectsService};
 use kaze_system::system_monitor_service::{MonitorConfig, SystemMonitorService};
@@ -146,6 +145,7 @@ mod capture;
 mod capture_overlays;
 mod hubs;
 mod input;
+mod optimizer;
 mod panel_actions;
 mod panel_escape;
 mod render;
@@ -205,6 +205,12 @@ impl Drop for ScrubbedSecret {
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+#[derive(Clone, Debug)]
+enum PendingBarOp {
+    Create(String),
+    Rename { old: String, new: String },
 }
 
 #[derive(Clone, Debug)]
@@ -711,11 +717,42 @@ pub fn default_theme_style() -> ThemeStyle {
     }
 }
 
-fn format_local_clock() -> (String, String) {
-    (
-        kaze_core::time::time_format::format_local_time("%H:%M"),
-        kaze_core::time::time_format::format_local_time("%a %b %d"),
-    )
+fn normalize_shell_time_format(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "%H:%M";
+    }
+    if let Some(inner) = trimmed.strip_prefix("{:").and_then(|s| s.strip_suffix('}')) {
+        let inner = inner.trim();
+        return if inner.is_empty() { "%H:%M" } else { inner };
+    }
+    match trimmed {
+        "12h" => "%I:%M %p",
+        "24h" => "%H:%M",
+        other => other,
+    }
+}
+
+fn format_local_clock_with_format(raw_time: &str, raw_date: &str) -> (String, String) {
+    let fmt = normalize_shell_time_format(raw_time);
+    let formatted = kaze_core::time::time_format::format_local_time(fmt);
+    let clock = if formatted.is_empty() {
+        kaze_core::time::time_format::format_local_time("%H:%M")
+    } else {
+        formatted
+    };
+    let date_fmt = raw_date.trim();
+    let date_out = if date_fmt.is_empty() {
+        String::new()
+    } else {
+        kaze_core::time::time_format::format_local_time(date_fmt)
+    };
+    let date = if date_out.is_empty() {
+        kaze_core::time::time_format::format_local_time("%a %b %d")
+    } else {
+        date_out
+    };
+    (clock, date)
 }
 
 #[derive(Clone)]
@@ -1036,6 +1073,9 @@ pub struct ShellGuiState {
     polkit_challenge: String,
     polkit_authenticating: bool,
     polkit_agent_enabled: bool,
+    polkit_return_panel: Option<PanelId>,
+    pending_bar_ops: Vec<PendingBarOp>,
+    pending_export_config: bool,
     pending_lock_password: Option<ScrubbedSecret>,
     lock_started_boottime_secs: Option<u64>,
     lock_grace_revoked: bool,
@@ -1046,6 +1086,7 @@ pub struct ShellGuiState {
     session_selected_idx: usize,
     session_countdown: Option<(usize, Instant, f64)>,
     settings_overridden_paths: Vec<String>,
+    settings_renameable_bars: HashSet<String>,
     settings_expanded_groups: Option<Vec<usize>>,
     pending_settings_clears: Vec<String>,
     pending_toplevel_move: bool,
@@ -1082,6 +1123,7 @@ pub struct ShellGuiState {
     current_modifiers: kaze_ui::input::Modifiers,
     capture_job_tx: std::sync::mpsc::Sender<CaptureJobResult>,
     capture_job_rx: std::sync::mpsc::Receiver<CaptureJobResult>,
+    optimizer: optimizer::OptimizerState,
     keybinds_load_gen: u64,
     vm_hub_load_gen: u64,
     drawn_wallpaper_outputs: HashSet<String>,
@@ -1327,7 +1369,6 @@ impl Default for ShellGuiState {
 
 impl ShellGuiState {
     pub fn new() -> Self {
-        let (clock_text, date_text) = format_local_clock();
         let clock_unix_seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -1338,13 +1379,15 @@ impl ShellGuiState {
             .as_ref()
             .map(|service| service.config().clone())
             .unwrap_or_default();
+        let (clock_text, date_text) =
+            format_local_clock_with_format(&config.shell.time_format, &config.shell.date_format);
         static I18N_INIT: std::sync::Once = std::sync::Once::new();
         I18N_INIT.call_once(|| {
             crate::shell_identity::shell_application_identity();
-            if let Ok(mut i18n) = kaze_core::i18n::i18n_service::Service::instance().write() {
-                i18n.init(&config.shell.lang);
-            }
         });
+        if let Ok(mut i18n) = kaze_core::i18n::i18n_service::Service::instance().write() {
+            i18n.init(&config.shell.lang);
+        }
         let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap_or_default()
             .trim()
@@ -1355,7 +1398,12 @@ impl ShellGuiState {
             .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
         let sources = DesktopSources::from_environment();
         let desktop_entries_mtime = desktop_dirs_latest_mtime(&sources);
-        let desktop_entries = sources.scan(&std::env::var("LANG").unwrap_or_default());
+        let effective_lang = if config.shell.lang.trim().is_empty() {
+            std::env::var("LANG").unwrap_or_default()
+        } else {
+            config.shell.lang.clone()
+        };
+        let desktop_entries = sources.scan(&effective_lang);
         let icon_paths = HashMap::new();
         let mut launcher = launcher_panel_for(&desktop_entries, &icon_paths);
         launcher.columns = launcher_grid_columns(&config);
@@ -1374,7 +1422,7 @@ impl ShellGuiState {
             kaze_config::schema::ranges::bar_thickness(bar.thickness) as u32
         });
         let bar_margin_edge = bar_cfg.map_or(0, |bar| bar.margin_edge.max(0));
-        let bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.clamp(0, 64));
+        let bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.max(0));
         let bar_bg_opacity = bar_cfg.map_or(0.92, |bar| bar.background_opacity);
         let bar_floating_islands = bar_cfg.is_some_and(|bar| {
             bar.background_opacity < 0.05 || !bar.widget_capsule_groups.is_empty()
@@ -1387,6 +1435,10 @@ impl ShellGuiState {
         let initial_overridden_paths = config_service
             .as_ref()
             .map(|service| service.overridden_paths())
+            .unwrap_or_default();
+        let initial_renameable_bars = config_service
+            .as_ref()
+            .map(|service| service.override_only_bars())
             .unwrap_or_default();
         let initial_polkit_enabled = config.shell.polkit_agent;
         let setup_palette = config.theme.builtin_palette.clone();
@@ -1696,6 +1748,9 @@ impl ShellGuiState {
             polkit_challenge: String::new(),
             polkit_authenticating: false,
             polkit_agent_enabled: initial_polkit_enabled,
+            polkit_return_panel: None,
+            pending_bar_ops: Vec::new(),
+            pending_export_config: false,
             pending_lock_password: None,
             lock_started_boottime_secs: None,
             lock_grace_revoked: false,
@@ -1706,6 +1761,7 @@ impl ShellGuiState {
             session_selected_idx: 0,
             session_countdown: None,
             settings_overridden_paths: initial_overridden_paths,
+            settings_renameable_bars: initial_renameable_bars,
             settings_expanded_groups: None,
             pending_settings_clears: Vec::new(),
             pending_toplevel_move: false,
@@ -1742,6 +1798,7 @@ impl ShellGuiState {
             current_modifiers: kaze_ui::input::Modifiers::default(),
             capture_job_tx: capture_tx,
             capture_job_rx: capture_rx,
+            optimizer: optimizer::OptimizerState::new(),
             keybinds_load_gen: 0,
             vm_hub_load_gen: 0,
             drawn_wallpaper_outputs: HashSet::new(),
@@ -2481,11 +2538,56 @@ impl ShellGuiState {
             self.commit_wallpaper_selection(&mut services.config, selection);
         }
         self.flush_launcher_usage();
+        let bar_ops = std::mem::take(&mut self.pending_bar_ops);
         let patches = std::mem::take(&mut self.pending_settings_patches);
         let clears = std::mem::take(&mut self.pending_settings_clears);
-        if !patches.is_empty() || !clears.is_empty() {
+        if !bar_ops.is_empty() || !patches.is_empty() || !clears.is_empty() {
+            let before_config = services.config.config().clone();
+            let clearing_wallpaper = clears
+                .iter()
+                .any(|p| p == "wallpaper" || p.starts_with("wallpaper."));
             let mut applied = false;
             let mut mutation_error: Option<String> = None;
+            for op in bar_ops {
+                match op {
+                    PendingBarOp::Create(name) => {
+                        let cand = services
+                            .config
+                            .override_context()
+                            .create_bar_override(&name);
+                        match services.config.commit_override_candidate(cand) {
+                            Ok(changed) => {
+                                if changed {
+                                    applied = true;
+                                }
+                                self.settings_target_bar = Some(name);
+                            }
+                            Err(err) => {
+                                mutation_error = Some(format!("New bar failed: {err}"));
+                                self.settings_target_bar = None;
+                            }
+                        }
+                    }
+                    PendingBarOp::Rename { old, new } => {
+                        let cand = services
+                            .config
+                            .override_context()
+                            .rename_bar_override(&old, &new);
+                        match services.config.commit_override_candidate(cand) {
+                            Ok(changed) => {
+                                if changed {
+                                    applied = true;
+                                }
+                                self.settings_target_bar = Some(new);
+                            }
+                            Err(err) => {
+                                mutation_error = Some(format!("Rename bar failed: {err}"));
+                                self.settings_target_bar = Some(old);
+                            }
+                        }
+                    }
+                }
+            }
             if !clears.is_empty() {
                 let paths: Vec<Vec<_>> = clears
                     .iter()
@@ -2493,7 +2595,7 @@ impl ShellGuiState {
                     .collect();
                 let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
                 match services.config.clear_overrides(&paths) {
-                    Ok(changed) => applied = changed,
+                    Ok(changed) => applied |= changed,
                     Err(err) => {
                         eprintln!("[kaze-shell] failed to clear settings: {err}");
                         mutation_error = Some(format!("Reset failed: {err}"));
@@ -2541,6 +2643,7 @@ impl ShellGuiState {
                 }
             }
             self.settings_overridden_paths = services.config.overridden_paths();
+            self.settings_renameable_bars = services.config.override_only_bars();
             if let Some(err_msg) = mutation_error {
                 self.settings_error = Some(err_msg);
                 self.settings.config = services.config.config().clone();
@@ -2549,18 +2652,40 @@ impl ShellGuiState {
                 self.settings_error = None;
             }
             if applied {
-                let current = services.config.config();
-                let previous = &self.settings.config;
-                if current.notification.enable_daemon != previous.notification.enable_daemon {
+                let current = services.config.config().clone();
+                if current.notification.enable_daemon != before_config.notification.enable_daemon {
                     if let Some(live) = live_backends {
                         live.set_notification_daemon(current.notification.enable_daemon);
                     }
                 }
-                if current.storage != previous.storage
-                    || current.shell.clipboard_enabled != previous.shell.clipboard_enabled
-                    || current.shell.clipboard_text_archive != previous.shell.clipboard_text_archive
+                if current.brightness != before_config.brightness
+                    || current.location != before_config.location
+                {
+                    self.pending_monitor_refresh = true;
+                }
+                if current.storage != before_config.storage
+                    || current.shell.clipboard_enabled != before_config.shell.clipboard_enabled
+                    || current.shell.clipboard_keep_from_closed_apps
+                        != before_config.shell.clipboard_keep_from_closed_apps
+                    || current.shell.clipboard_history_max_entries
+                        != before_config.shell.clipboard_history_max_entries
+                    || current.shell.clipboard_text_archive
+                        != before_config.shell.clipboard_text_archive
                     || current.shell.clipboard_text_archive_path
-                        != previous.shell.clipboard_text_archive_path
+                        != before_config.shell.clipboard_text_archive_path
+                    || current.calendar != before_config.calendar
+                    || current.weather != before_config.weather
+                    || current.location != before_config.location
+                    || current.plugins != before_config.plugins
+                    || current.idle != before_config.idle
+                    || current.hooks != before_config.hooks
+                    || current.system.monitor != before_config.system.monitor
+                    || current.shell.launcher != before_config.shell.launcher
+                    || current.notification.keep_dismissed_in_history
+                        != before_config.notification.keep_dismissed_in_history
+                    || current.notification.filters != before_config.notification.filters
+                    || current.notification.history_retention_hours
+                        != before_config.notification.history_retention_hours
                 {
                     self.pending_config_reload = true;
                 }
@@ -2572,8 +2697,35 @@ impl ShellGuiState {
                         .to_owned(),
                 )
                 .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+                if clearing_wallpaper
+                    && wallpaper.is_none()
+                    && !services.config.wallpaper().has_configured_wallpaper()
+                {
+                    self.wallpaper_path = None;
+                    self.wallpaper_pending = true;
+                }
                 self.sync_wallpaper_favorites(services.config.wallpaper());
-                self.apply_config(services.config.config().clone(), wallpaper);
+                self.settings.config = before_config;
+                self.apply_config(current, wallpaper);
+            }
+        }
+        if self.pending_export_config {
+            self.pending_export_config = false;
+            let manifests = kaze_config::config_credentials::CredentialManifests::default();
+            match services.config.build_effective_config(
+                kaze_config::config_credentials::CredentialExportMode::Omit,
+                &manifests,
+            ) {
+                Ok(toml_text) => {
+                    if !self.export_config_text_with_home(std::env::var_os("HOME"), &toml_text) {
+                        self.settings_error = Some("Failed to write exported config file".into());
+                        self.mark_panel_dirty();
+                    }
+                }
+                Err(err) => {
+                    self.settings_error = Some(format!("Config export failed: {err}"));
+                    self.mark_panel_dirty();
+                }
             }
         }
         if self.pending_mark_setup_complete {
@@ -4332,57 +4484,73 @@ impl ShellGuiState {
             features.reload_weather(&self.settings.config, true);
             features.request_weather_refresh();
         }
-        if self.cc_screen_time_synced_app != self.cc_last_focused_app {
-            self.cc_screen_time_synced_app = self.cc_last_focused_app.clone();
-            features.ensure_screen_time_loaded(self.desktop_entries.clone());
-            let app_id = self.cc_last_focused_app.as_ref().map(|(a, _)| a.as_str());
-            let title = self.cc_last_focused_app.as_ref().map(|(_, t)| t.as_str());
-            features
-                .screen_time
-                .on_focus_change(app_id, title, Instant::now(), SystemTime::now());
-        }
-        if self.cc_screen_time_refresh
-            || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
-                && self.control_center.active_tab == ControlCenterTab::ScreenTime)
-        {
+        if !self.settings.config.shell.screen_time_enabled {
+            self.cc_screen_time_synced_app = None;
             self.cc_screen_time_refresh = false;
-            features.ensure_screen_time_loaded(self.desktop_entries.clone());
-            features.screen_time.tick(Instant::now(), SystemTime::now());
-            let range_days = match self.cc_screen_time_range {
-                1 => 7,
-                2 => 30,
-                _ => 1,
-            };
-            let snap = features.screen_time.snapshot(range_days);
-            self.cc_screen_time_total = format_duration_short(snap.total);
-            let max_app = snap.apps.first().map_or(1, |a| a.total.as_secs().max(1));
-            self.cc_screen_time_apps = snap
-                .apps
-                .iter()
-                .take(12)
-                .map(|app| {
-                    let frac = (app.total.as_secs() as f32 / max_app as f32).clamp(0.02, 1.0);
-                    (
-                        app.app_key.clone(),
-                        app.display_name.clone(),
-                        format_duration_short(app.total),
-                        frac,
-                    )
-                })
-                .collect();
-            let max_bucket = snap
-                .buckets
-                .iter()
-                .map(|d| d.as_secs())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            self.cc_screen_time_bars = snap
-                .bucket_labels
-                .iter()
-                .zip(snap.buckets.iter())
-                .map(|(lbl, dur)| (lbl.clone(), dur.as_secs() as f32 / max_bucket as f32))
-                .collect();
+            if self.cc_screen_time_total != "Disabled"
+                || !self.cc_screen_time_apps.is_empty()
+                || !self.cc_screen_time_bars.is_empty()
+            {
+                self.cc_screen_time_total = "Disabled".to_owned();
+                self.cc_screen_time_apps.clear();
+                self.cc_screen_time_bars.clear();
+            }
+        } else {
+            if self.cc_screen_time_synced_app != self.cc_last_focused_app {
+                self.cc_screen_time_synced_app = self.cc_last_focused_app.clone();
+                features.ensure_screen_time_loaded(self.desktop_entries.clone());
+                let app_id = self.cc_last_focused_app.as_ref().map(|(a, _)| a.as_str());
+                let title = self.cc_last_focused_app.as_ref().map(|(_, t)| t.as_str());
+                features.screen_time.on_focus_change(
+                    app_id,
+                    title,
+                    Instant::now(),
+                    SystemTime::now(),
+                );
+            }
+            if self.cc_screen_time_refresh
+                || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
+                    && self.control_center.active_tab == ControlCenterTab::ScreenTime)
+            {
+                self.cc_screen_time_refresh = false;
+                features.ensure_screen_time_loaded(self.desktop_entries.clone());
+                features.screen_time.tick(Instant::now(), SystemTime::now());
+                let range_days = match self.cc_screen_time_range {
+                    1 => 7,
+                    2 => 30,
+                    _ => 1,
+                };
+                let snap = features.screen_time.snapshot(range_days);
+                self.cc_screen_time_total = format_duration_short(snap.total);
+                let max_app = snap.apps.first().map_or(1, |a| a.total.as_secs().max(1));
+                self.cc_screen_time_apps = snap
+                    .apps
+                    .iter()
+                    .take(12)
+                    .map(|app| {
+                        let frac = (app.total.as_secs() as f32 / max_app as f32).clamp(0.02, 1.0);
+                        (
+                            app.app_key.clone(),
+                            app.display_name.clone(),
+                            format_duration_short(app.total),
+                            frac,
+                        )
+                    })
+                    .collect();
+                let max_bucket = snap
+                    .buckets
+                    .iter()
+                    .map(|d| d.as_secs())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                self.cc_screen_time_bars = snap
+                    .bucket_labels
+                    .iter()
+                    .zip(snap.buckets.iter())
+                    .map(|(lbl, dur)| (lbl.clone(), dur.as_secs() as f32 / max_bucket as f32))
+                    .collect();
+            }
         }
         self.resolve_needed_icons(backends);
         if let Some(mode) = self.pending_screenshot.take() {
@@ -4569,6 +4737,7 @@ impl ShellGuiState {
             media_playing: self.media_playing,
             keyboard_layout: (!self.keyboard_layout.is_empty())
                 .then_some(self.keyboard_layout.as_str()),
+            blurred_desktop: self.settings.config.lockscreen.blurred_desktop,
             theme: parity_session::control_theme_from_config(&self.settings.config),
             ..LockscreenParity::default()
         }
@@ -5363,6 +5532,7 @@ impl ShellGuiState {
             }
             self.polkit_authenticating = false;
             self.polkit.set_password("");
+            self.polkit_return_panel = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "settings")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "settings")
@@ -5371,6 +5541,7 @@ impl ShellGuiState {
             self.storage_confirm = None;
             self.settings_menu_open = false;
             self.avatar_file_dialog = None;
+            self.optimizer.disarm_confirmations();
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "color-picker") {
             self.color_picker_state.focused_field = None;
@@ -5552,6 +5723,13 @@ impl ShellGuiState {
         let bar_cfg = config.bars.first();
         if config.wallpaper != self.settings.config.wallpaper {
             self.wallpaper_pending = true;
+            if self.theme_initialized
+                && (config.wallpaper.directory != self.settings.config.wallpaper.directory
+                    || config.wallpaper.automation.recursive
+                        != self.settings.config.wallpaper.automation.recursive)
+            {
+                self.wallpaper_panel.items.clear();
+            }
         }
         let prev_wallpaper = self.wallpaper_path.clone();
         if wallpaper_path.is_some() {
@@ -5595,7 +5773,8 @@ impl ShellGuiState {
         self.nightlight_forced = config.nightlight.force;
         self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
         self.pending_gamma_sync = true;
-        self.wallpaper_next_slide_at = if config.wallpaper.automation.enabled
+        self.wallpaper_next_slide_at = if config.wallpaper.enabled
+            && config.wallpaper.automation.enabled
             && config.wallpaper.automation.interval_seconds > 0
         {
             Some(
@@ -5613,7 +5792,7 @@ impl ShellGuiState {
             kaze_config::schema::ranges::bar_thickness(bar.thickness) as u32
         });
         self.bar_margin_edge = bar_cfg.map_or(0, |bar| bar.margin_edge.max(0));
-        self.bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.clamp(0, 64));
+        self.bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.max(0));
         self.bar_bg_opacity = bar_cfg.map_or(0.92, |bar| bar.background_opacity);
         self.bar_floating_islands = bar_cfg.is_some_and(|bar| {
             bar.background_opacity < 0.05 || !bar.widget_capsule_groups.is_empty()
@@ -5651,7 +5830,37 @@ impl ShellGuiState {
             .push(LivePowerCommand::SetLockBeforeSuspend(
                 config.lockscreen.enabled && config.lockscreen.lock_before_suspend,
             ));
+        let screen_time_changed =
+            config.shell.screen_time_enabled != self.settings.config.shell.screen_time_enabled;
+        let time_format_changed = config.shell.time_format
+            != self.settings.config.shell.time_format
+            || config.shell.date_format != self.settings.config.shell.date_format;
+        let lang_changed = config.shell.lang != self.settings.config.shell.lang;
         self.settings.config = config;
+        if lang_changed {
+            if let Ok(mut i18n) = kaze_core::i18n::i18n_service::Service::instance().write() {
+                i18n.init(&self.settings.config.shell.lang);
+            }
+            let sources = DesktopSources::from_environment();
+            let effective_lang = if self.settings.config.shell.lang.trim().is_empty() {
+                std::env::var("LANG").unwrap_or_default()
+            } else {
+                self.settings.config.shell.lang.clone()
+            };
+            self.desktop_entries = sources.scan(&effective_lang);
+            self.desktop_entries_mtime = desktop_dirs_latest_mtime(&sources);
+        }
+        if !self.settings.config.shell.screen_time_enabled {
+            self.cc_screen_time_synced_app = None;
+            self.cc_screen_time_total = "Disabled".to_owned();
+            self.cc_screen_time_apps.clear();
+            self.cc_screen_time_bars.clear();
+        } else if screen_time_changed {
+            self.cc_screen_time_refresh = true;
+        }
+        if time_format_changed {
+            self.refresh_clock();
+        }
         self.color_picker_state.theme =
             parity_session::control_theme_from_config(&self.settings.config);
         if theme_changed && !self.theme_hub_palettes.is_empty() {
@@ -6667,6 +6876,22 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn dismiss_polkit_and_restore(&mut self) {
+        if let Some(cookie) = self.polkit_cookie.take() {
+            self.pending_media_net
+                .push(LiveMediaNetCommand::CancelPolkit { cookie });
+        }
+        self.polkit_authenticating = false;
+        self.polkit.set_password("");
+        if let Some(prev_panel) = self.polkit_return_panel.take().filter(|_| !self.locked) {
+            self.open_panel_and_sync(prev_panel);
+        } else {
+            self.close_panel_and_sync();
+        }
+        self.dirty = true;
+        self.mark_panel_dirty();
+    }
+
     fn cancel_polkit_if_inactive(&mut self) {
         let polkit_active = matches!(
             self.panel_manager.active(),
@@ -6677,6 +6902,8 @@ impl ShellGuiState {
                 self.pending_media_net
                     .push(LiveMediaNetCommand::CancelPolkit { cookie });
             }
+            self.polkit_authenticating = false;
+            self.polkit_return_panel = None;
             if !self.polkit.password_mask().is_empty() {
                 let _ = self.polkit.cancel();
             }
@@ -6807,11 +7034,7 @@ impl ShellGuiState {
 
     pub fn sync_plugin_widgets(&mut self, features: &LiveFeatures) {
         self.configurable_plugins = features.configurable_plugins().map(str::to_owned).collect();
-        for id in features.installed_plugin_ids(&self.settings.config) {
-            if !self.installed_plugins.contains(&id) {
-                self.installed_plugins.push(id);
-            }
-        }
+        self.installed_plugins = features.installed_plugin_ids(&self.settings.config);
         self.installed_plugins.sort();
         self.installed_plugins.dedup();
         let specs = features.plugin_widget_specs(&self.settings.config);
@@ -6992,6 +7215,27 @@ impl ShellGuiState {
             .resize(self.tray_submenu_path.len(), 0.);
     }
 
+    pub(super) fn has_pending_live_backends(&self) -> bool {
+        self.pending_screenshot.is_some()
+            || self.pending_theme_templates.is_some()
+            || !self.pending_media_net.is_empty()
+            || !self.pending_power_commands.is_empty()
+            || !self.pending_audio_ops.is_empty()
+    }
+
+    pub(super) fn drain_optimizer_events(&mut self) -> bool {
+        let changed = self.optimizer.drain(&self.wallpaper_scan_wakeup);
+        if changed
+            && matches!(
+                self.panel_manager.active(),
+                Some(PanelId::Custom(name)) if name == "settings"
+            )
+        {
+            self.mark_panel_dirty();
+        }
+        changed
+    }
+
     pub fn refresh_clock(&mut self) -> bool {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7001,7 +7245,10 @@ impl ShellGuiState {
             now_unix != self.clock_unix_seconds || utc_offset != self.clock_utc_offset_secs;
         self.clock_unix_seconds = now_unix;
         self.clock_utc_offset_secs = utc_offset;
-        let (clock, date) = format_local_clock();
+        let (clock, date) = format_local_clock_with_format(
+            &self.settings.config.shell.time_format,
+            &self.settings.config.shell.date_format,
+        );
         let date_key = format_local_time("%Y-%m-%d");
         let mut changed = false;
         if date_key != self.last_date_key {

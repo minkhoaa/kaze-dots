@@ -71,6 +71,7 @@ impl ShellGuiState {
             Some(PanelId::Custom(name)) if name == "settings" => {
                 let text_focused = self.settings_focus.as_deref().is_some_and(|f| {
                     f == "search"
+                        || (f == "bar:rename" && self.settings_text_input.is_some())
                         || (f.starts_with("widget-setting:") && self.settings_text_input.is_some())
                         || f.strip_prefix("setting:")
                             .and_then(|s| s.parse::<usize>().ok())
@@ -937,12 +938,30 @@ impl ShellGuiState {
                 false
             }
             "kaze-panel" => {
-                let is_escape = matches!(
+                let is_literal_escape = matches!(
                     &event,
                     InputEvent::KeyPress { key, .. } if key == "Escape"
                 );
-                if is_escape && self.try_handle_panel_escape() {
-                    return true;
+                let is_configured_cancel = matches!(
+                    &event,
+                    InputEvent::KeyPress { key, modifiers }
+                        if self.matches_configured_keybind(
+                            kaze_config::config_types::KeybindAction::Cancel,
+                            key,
+                            modifiers,
+                        )
+                );
+                if is_literal_escape || is_configured_cancel {
+                    if self.try_handle_panel_escape() {
+                        return true;
+                    }
+                    if is_configured_cancel
+                        && !is_literal_escape
+                        && self.panel_manager.active().is_some()
+                    {
+                        self.close_active_panel_with_cleanup();
+                        return true;
+                    }
                 }
                 let was_active = self.panel_manager.active().is_some();
                 if self.panel_manager.dispatch(&event) {
@@ -2486,15 +2505,7 @@ impl ShellGuiState {
                             let is_cancel = (parity_press && hit_id == "cancel")
                                 || matches!(&event, InputEvent::KeyPress { key, .. } if key == "Escape");
                             if is_cancel {
-                                if let Some(cookie) = self.polkit_cookie.take() {
-                                    self.pending_media_net
-                                        .push(LiveMediaNetCommand::CancelPolkit { cookie });
-                                }
-                                self.polkit_authenticating = false;
-                                self.polkit.set_password("");
-                                self.panel_manager.close();
-                                self.dirty = true;
-                                self.mark_panel_dirty();
+                                self.dismiss_polkit_and_restore();
                                 return true;
                             }
                             return false;
@@ -2615,20 +2626,22 @@ impl ShellGuiState {
                                         if !self.live_mode {
                                             self.polkit_cookie = None;
                                             self.polkit_authenticating = false;
-                                            self.panel_manager.close();
+                                            if let Some(prev_panel) = self
+                                                .polkit_return_panel
+                                                .take()
+                                                .filter(|_| !self.locked)
+                                            {
+                                                self.open_panel_and_sync(prev_panel);
+                                            } else {
+                                                self.close_panel_and_sync();
+                                            }
                                         }
                                     } else {
-                                        self.panel_manager.close();
+                                        self.dismiss_polkit_and_restore();
                                     }
                                 }
                                 PolkitAction::Cancel => {
-                                    if let Some(cookie) = self.polkit_cookie.take() {
-                                        self.pending_media_net
-                                            .push(LiveMediaNetCommand::CancelPolkit { cookie });
-                                    }
-                                    self.polkit_authenticating = false;
-                                    self.polkit.set_password("");
-                                    self.panel_manager.close();
+                                    self.dismiss_polkit_and_restore();
                                 }
                             }
                             self.dirty = true;

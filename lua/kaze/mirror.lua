@@ -432,6 +432,7 @@ function M.parse_pacman_conf(text, opts)
     end
 
     local visited = {}
+    local has_nested_repo_includes = false
     local function parse_stream(src_text, current_section, depth)
         if depth > 8 then return current_section end
         local sec = current_section
@@ -442,6 +443,9 @@ function M.parse_pacman_conf(text, opts)
                 if new_sec then
                     sec = trim(new_sec)
                     if sec ~= "options" then
+                        if depth > 0 then
+                            has_nested_repo_includes = true
+                        end
                         ensure_repo(sec)
                     end
                 elseif sec == nil or sec == "options" then
@@ -500,27 +504,35 @@ function M.parse_pacman_conf(text, opts)
     local group_order = {}
     local skipped_repos = {}
 
+    local function mark_shared_excluded(includes_list)
+        for _, inc in ipairs(includes_list or {}) do
+            if groups_by_path[inc] then
+                groups_by_path[inc].mixed_unmanaged = true
+            else
+                groups_by_path[inc] = { path = inc, repos = {}, kinds = {}, mixed_unmanaged = true }
+            end
+        end
+    end
+
     for _, rname in ipairs(repo_order) do
         local r = repos_by_name[rname]
         if r.kind == "unmanaged" then
             skipped_repos[#skipped_repos + 1] = { repo = rname, reason = "unmanaged third-party or custom repo" }
-            for _, inc in ipairs(r.includes) do
-                if groups_by_path[inc] then
-                    groups_by_path[inc].mixed_unmanaged = true
-                else
-                    groups_by_path[inc] = { path = inc, repos = {}, kinds = {}, mixed_unmanaged = true }
-                end
-            end
+            mark_shared_excluded(r.includes)
         elseif #r.glob_includes > 0 then
             skipped_repos[#skipped_repos + 1] = { repo = rname, reason = "ambiguous glob Include (" .. r.glob_includes[1] .. ")" }
+            mark_shared_excluded(r.includes)
         elseif #r.inline_servers > 0 then
             skipped_repos[#skipped_repos + 1] = { repo = rname, reason = "inline Server= directive present" }
+            mark_shared_excluded(r.includes)
         elseif #r.cache_servers > 0 then
             skipped_repos[#skipped_repos + 1] = { repo = rname, reason = "CacheServer= directive present" }
+            mark_shared_excluded(r.includes)
         elseif #r.includes == 0 then
             skipped_repos[#skipped_repos + 1] = { repo = rname, reason = "no Include mirrorlist" }
         elseif #r.includes > 1 then
             skipped_repos[#skipped_repos + 1] = { repo = rname, reason = "multiple Include mirrorlists" }
+            mark_shared_excluded(r.includes)
         else
             local path = r.includes[1]
             local grp = groups_by_path[path]
@@ -582,6 +594,7 @@ function M.parse_pacman_conf(text, opts)
         repos = repo_order,
         groups = groups,
         skipped_repos = skipped_repos,
+        has_nested_repo_includes = has_nested_repo_includes,
     }
 end
 
@@ -615,12 +628,12 @@ function M.parse_mirrorlist_servers(text)
     return active, commented
 end
 
-function M.parse_arch_feed(json_text)
+function M.parse_arch_feed(json_text, opts)
     local ok, data = pcall(json.decode, json_text)
     if not ok or type(data) ~= "table" or type(data.urls) ~= "table" then
         return nil, "invalid Arch mirror status JSON"
     end
-    local out = {}
+    local items = {}
     local seen = {}
     for _, entry in ipairs(data.urls) do
         if type(entry) == "table"
@@ -635,10 +648,26 @@ function M.parse_arch_feed(json_text)
                 local tmpl = base .. "/$repo/os/$arch"
                 if M.is_safe_https_url(tmpl) and not seen[tmpl] then
                     seen[tmpl] = true
-                    out[#out + 1] = tmpl
+                    local sc = tonumber(entry.score)
+                    if not sc or sc ~= sc then
+                        sc = 1e9
+                    end
+                    items[#items + 1] = { url = tmpl, score = sc }
                 end
             end
         end
+    end
+    table.sort(items, function(a, b)
+        if a.score ~= b.score then
+            return a.score < b.score
+        end
+        return a.url < b.url
+    end)
+    local max_n = type(opts) == "table" and tonumber(opts.max_items) or nil
+    local limit = (max_n and max_n >= 1) and math.min(#items, math.floor(max_n)) or #items
+    local out = {}
+    for i = 1, limit do
+        out[i] = items[i].url
     end
     return out
 end
@@ -860,6 +889,35 @@ function M.select_pd_candidates(best_eff_mbps, cpu_threads, current_pd)
     return out
 end
 
+function M.recommended_parallel_downloads_heuristic(best_eff_mbps, cpu_threads, current_pd)
+    local mbps = tonumber(best_eff_mbps) or 0
+    local cpus = math.max(1, math.floor(tonumber(cpu_threads) or 4))
+    local cur = math.max(1, math.floor(tonumber(current_pd) or 5))
+    local cpu_cap = math.min(16, math.max(5, cpus * 2))
+    local target
+    if mbps <= 0 then
+        target = cur
+    elseif mbps < 30 then
+        target = 3
+    elseif mbps < 100 then
+        target = 5
+    elseif mbps < 300 then
+        target = 8
+    elseif mbps < 700 then
+        target = 10
+    else
+        target = 12
+    end
+    local rec = math.max(2, math.min(cpu_cap, target))
+    return {
+        recommended_pd = rec,
+        current_pd = cur,
+        changed = (rec ~= cur),
+        heuristic = true,
+        best_mbps = mbps,
+    }
+end
+
 function M.select_probe_packages(pkgs, now_ts, opts)
     opts = type(opts) == "table" and opts or {}
     now_ts = now_ts or os.time()
@@ -1045,13 +1103,15 @@ function M.build_parallel_curl_config(items, opts)
         lines[#lines + 1] = "connect-timeout = " .. tostring(connect_timeout)
         lines[#lines + 1] = "max-time = " .. tostring(max_time)
         if not head_only then
+            local item_limit = item.limit or limit
+            local item_max_fs = item.max_filesize or max_filesize
             lines[#lines + 1] = "speed-time = " .. tostring(speed_time)
             lines[#lines + 1] = "speed-limit = " .. tostring(speed_limit)
-            if use_range then
-                lines[#lines + 1] = "range = " .. curl_quote("0-" .. tostring(limit - 1))
+            if use_range and item_limit and item_limit > 0 then
+                lines[#lines + 1] = "range = " .. curl_quote("0-" .. tostring(item_limit - 1))
             end
-            if max_filesize and max_filesize > 0 then
-                lines[#lines + 1] = "max-filesize = " .. tostring(max_filesize)
+            if item_max_fs and item_max_fs > 0 then
+                lines[#lines + 1] = "max-filesize = " .. tostring(item_max_fs)
             end
         end
         lines[#lines + 1] = "user-agent = " .. curl_quote(ua)
@@ -1971,6 +2031,7 @@ function M.menu_entries(opts)
     if opts.active_running then
         entries[#entries + 1] = { id = "focus", label = "Focus Active Mirror Optimizer" }
     end
+    entries[#entries + 1] = { id = "settings", label = "Open Optimizer in Settings" }
     entries[#entries + 1] = { id = "tui",      label = "Open Mirror Optimizer (TUI)" }
     entries[#entries + 1] = { id = "fast-dry", label = "Quick Mirror Scan & Auto-Apply (Fast)" }
     entries[#entries + 1] = { id = "deep-dry", label = "Deep Saturation Scan & Auto-Apply" }

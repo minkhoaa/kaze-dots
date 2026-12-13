@@ -3365,7 +3365,16 @@ impl LiveFeatures {
                 });
             }
         }
+        let typography_scale = if config.accessibility.font_scale.is_finite()
+            && config.accessibility.font_scale > 0.0
+        {
+            config.accessibility.font_scale.clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
         let Some(mut gen) = generated else {
+            let mut fallback = fallback;
+            fallback.typography_scale = typography_scale;
             return (fallback, None, dark);
         };
         if config.theme.pure_black_dark {
@@ -3379,6 +3388,7 @@ impl LiveFeatures {
         let style = ThemeStyle {
             surface_variant: ui_palette.surface_container,
             resolved_palette: Some(ui_palette),
+            typography_scale,
             ..ThemeStyle::from_palette(&ui_palette)
         };
         (style, Some(gen), dark)

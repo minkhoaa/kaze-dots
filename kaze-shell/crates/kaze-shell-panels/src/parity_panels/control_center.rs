@@ -76,6 +76,7 @@ pub struct ControlCenterRenderConfig {
     pub show_avatar_border: bool,
     pub shortcuts: Vec<HomeShortcutConfig>,
     pub calendar_show_week_numbers: bool,
+    pub calendar_show_events_card: bool,
     pub calendar_first_weekday: usize,
     pub media_show_visualizer: bool,
     pub wallpaper_path: Option<PathBuf>,
@@ -105,6 +106,7 @@ impl Default for ControlCenterRenderConfig {
             show_avatar_border: false,
             shortcuts: Vec::new(),
             calendar_show_week_numbers: false,
+            calendar_show_events_card: true,
             calendar_first_weekday: 0,
             media_show_visualizer: true,
             wallpaper_path: None,
@@ -6278,79 +6280,83 @@ fn extra_tab(
                     }
                     canvas.hit(&id, cell, dstate);
                 }
-                let ev_y = bottom(grid_card) + pad;
-                let avail_h = (bottom(body) - ev_y).max(2.0 * side + pad);
-                let mut rest = section(
-                    canvas,
-                    painter,
-                    "Events",
-                    rect(body.x, ev_y, body.width, avail_h),
-                    avail_h,
-                );
-                if state.calendar_hidden_past_count > 0 {
-                    let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
-                    let toggle_gap = painter.px(Style::SPACE_XS);
-                    let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
-                    painter.nested_row(canvas, toggle_row);
-                    let toggle_label = if state.calendar_show_hidden_past {
-                        format!("Hide {} past events", state.calendar_hidden_past_count)
+                if config.calendar_show_events_card {
+                    let ev_y = bottom(grid_card) + pad;
+                    let avail_h = (bottom(body) - ev_y).max(2.0 * side + pad);
+                    let mut rest = section(
+                        canvas,
+                        painter,
+                        "Events",
+                        rect(body.x, ev_y, body.width, avail_h),
+                        avail_h,
+                    );
+                    if state.calendar_hidden_past_count > 0 {
+                        let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let toggle_gap = painter.px(Style::SPACE_XS);
+                        let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
+                        painter.nested_row(canvas, toggle_row);
+                        let toggle_label = if state.calendar_show_hidden_past {
+                            format!("Hide {} past events", state.calendar_hidden_past_count)
+                        } else {
+                            format!("Show {} past events", state.calendar_hidden_past_count)
+                        };
+                        line_label(
+                            canvas,
+                            painter,
+                            &toggle_label,
+                            inset(toggle_row, pad * 0.75, 0.0),
+                            ColorRole::Primary,
+                        );
+                        canvas.hit(
+                            "cc-cal-toggle-past",
+                            toggle_row,
+                            painter.interaction.state("cc-cal-toggle-past"),
+                        );
+                        let used = toggle_h + toggle_gap;
+                        rest = rect(
+                            rest.x,
+                            rest.y + used,
+                            rest.width,
+                            (rest.height - used).max(0.0),
+                        );
+                    }
+                    if state.calendar_events.is_empty() {
+                        line_label(
+                            canvas,
+                            painter,
+                            "No upcoming events",
+                            rest,
+                            ColorRole::OnSurfaceVariant,
+                        );
                     } else {
-                        format!("Show {} past events", state.calendar_hidden_past_count)
-                    };
-                    line_label(
-                        canvas,
-                        painter,
-                        &toggle_label,
-                        inset(toggle_row, pad * 0.75, 0.0),
-                        ColorRole::Primary,
-                    );
-                    canvas.hit(
-                        "cc-cal-toggle-past",
-                        toggle_row,
-                        painter.interaction.state("cc-cal-toggle-past"),
-                    );
-                    let used = toggle_h + toggle_gap;
-                    rest = rect(
-                        rest.x,
-                        rest.y + used,
-                        rest.width,
-                        (rest.height - used).max(0.0),
-                    );
-                }
-                if state.calendar_events.is_empty() {
-                    line_label(
-                        canvas,
-                        painter,
-                        "No upcoming events",
-                        rest,
-                        ColorRole::OnSurfaceVariant,
-                    );
-                } else {
-                    let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
-                    let gap = painter.px(Style::SPACE_XS);
-                    painter.scroll(
-                        canvas,
-                        "calendar-events-scrollbar",
-                        rest,
-                        rows_extent(row_h, gap, state.calendar_events.len()),
-                        state.scroll_offset,
-                        |canvas, offset| {
-                            for (index, event_line) in state.calendar_events.iter().enumerate() {
-                                let Some(row) = visible_row(rest, row_h, gap, index, offset) else {
-                                    continue;
-                                };
-                                painter.nested_row(canvas, row);
-                                let inner = inset(row, pad * 0.75, 0.0);
-                                line_label(
-                                    canvas,
-                                    painter,
-                                    event_line,
-                                    inner,
-                                    ColorRole::OnSurface,
-                                );
-                            }
-                        },
-                    );
+                        let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let gap = painter.px(Style::SPACE_XS);
+                        painter.scroll(
+                            canvas,
+                            "calendar-events-scrollbar",
+                            rest,
+                            rows_extent(row_h, gap, state.calendar_events.len()),
+                            state.scroll_offset,
+                            |canvas, offset| {
+                                for (index, event_line) in state.calendar_events.iter().enumerate()
+                                {
+                                    let Some(row) = visible_row(rest, row_h, gap, index, offset)
+                                    else {
+                                        continue;
+                                    };
+                                    painter.nested_row(canvas, row);
+                                    let inner = inset(row, pad * 0.75, 0.0);
+                                    line_label(
+                                        canvas,
+                                        painter,
+                                        event_line,
+                                        inner,
+                                        ColorRole::OnSurface,
+                                    );
+                                }
+                            },
+                        );
+                    }
                 }
             } else {
                 let rest = section(canvas, painter, "Today", body, 2.0 * side + pad);
@@ -6361,79 +6367,83 @@ fn extra_tab(
                     rest,
                     ColorRole::OnSurface,
                 );
-                let y = body.y + 2.0 * side + 2.0 * pad;
-                let avail_h = (bottom(body) - y).max(2.0 * side + pad);
-                let mut rest = section(
-                    canvas,
-                    painter,
-                    "Events",
-                    rect(body.x, y, body.width, avail_h),
-                    avail_h,
-                );
-                if state.calendar_hidden_past_count > 0 {
-                    let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
-                    let toggle_gap = painter.px(Style::SPACE_XS);
-                    let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
-                    painter.nested_row(canvas, toggle_row);
-                    let toggle_label = if state.calendar_show_hidden_past {
-                        format!("Hide {} past events", state.calendar_hidden_past_count)
+                if config.calendar_show_events_card {
+                    let y = body.y + 2.0 * side + 2.0 * pad;
+                    let avail_h = (bottom(body) - y).max(2.0 * side + pad);
+                    let mut rest = section(
+                        canvas,
+                        painter,
+                        "Events",
+                        rect(body.x, y, body.width, avail_h),
+                        avail_h,
+                    );
+                    if state.calendar_hidden_past_count > 0 {
+                        let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let toggle_gap = painter.px(Style::SPACE_XS);
+                        let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
+                        painter.nested_row(canvas, toggle_row);
+                        let toggle_label = if state.calendar_show_hidden_past {
+                            format!("Hide {} past events", state.calendar_hidden_past_count)
+                        } else {
+                            format!("Show {} past events", state.calendar_hidden_past_count)
+                        };
+                        line_label(
+                            canvas,
+                            painter,
+                            &toggle_label,
+                            inset(toggle_row, pad * 0.75, 0.0),
+                            ColorRole::Primary,
+                        );
+                        canvas.hit(
+                            "cc-cal-toggle-past",
+                            toggle_row,
+                            painter.interaction.state("cc-cal-toggle-past"),
+                        );
+                        let used = toggle_h + toggle_gap;
+                        rest = rect(
+                            rest.x,
+                            rest.y + used,
+                            rest.width,
+                            (rest.height - used).max(0.0),
+                        );
+                    }
+                    if state.calendar_events.is_empty() {
+                        line_label(
+                            canvas,
+                            painter,
+                            "No upcoming events",
+                            rest,
+                            ColorRole::OnSurfaceVariant,
+                        );
                     } else {
-                        format!("Show {} past events", state.calendar_hidden_past_count)
-                    };
-                    line_label(
-                        canvas,
-                        painter,
-                        &toggle_label,
-                        inset(toggle_row, pad * 0.75, 0.0),
-                        ColorRole::Primary,
-                    );
-                    canvas.hit(
-                        "cc-cal-toggle-past",
-                        toggle_row,
-                        painter.interaction.state("cc-cal-toggle-past"),
-                    );
-                    let used = toggle_h + toggle_gap;
-                    rest = rect(
-                        rest.x,
-                        rest.y + used,
-                        rest.width,
-                        (rest.height - used).max(0.0),
-                    );
-                }
-                if state.calendar_events.is_empty() {
-                    line_label(
-                        canvas,
-                        painter,
-                        "No upcoming events",
-                        rest,
-                        ColorRole::OnSurfaceVariant,
-                    );
-                } else {
-                    let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
-                    let gap = painter.px(Style::SPACE_XS);
-                    painter.scroll(
-                        canvas,
-                        "calendar-events-scrollbar",
-                        rest,
-                        rows_extent(row_h, gap, state.calendar_events.len()),
-                        state.scroll_offset,
-                        |canvas, offset| {
-                            for (index, event_line) in state.calendar_events.iter().enumerate() {
-                                let Some(row) = visible_row(rest, row_h, gap, index, offset) else {
-                                    continue;
-                                };
-                                painter.nested_row(canvas, row);
-                                let inner = inset(row, pad * 0.75, 0.0);
-                                line_label(
-                                    canvas,
-                                    painter,
-                                    event_line,
-                                    inner,
-                                    ColorRole::OnSurface,
-                                );
-                            }
-                        },
-                    );
+                        let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let gap = painter.px(Style::SPACE_XS);
+                        painter.scroll(
+                            canvas,
+                            "calendar-events-scrollbar",
+                            rest,
+                            rows_extent(row_h, gap, state.calendar_events.len()),
+                            state.scroll_offset,
+                            |canvas, offset| {
+                                for (index, event_line) in state.calendar_events.iter().enumerate()
+                                {
+                                    let Some(row) = visible_row(rest, row_h, gap, index, offset)
+                                    else {
+                                        continue;
+                                    };
+                                    painter.nested_row(canvas, row);
+                                    let inner = inset(row, pad * 0.75, 0.0);
+                                    line_label(
+                                        canvas,
+                                        painter,
+                                        event_line,
+                                        inner,
+                                        ColorRole::OnSurface,
+                                    );
+                                }
+                            },
+                        );
+                    }
                 }
             }
         }

@@ -279,6 +279,47 @@ pub fn compute_bar_surface_chrome(
     }
 }
 
+fn emit_bar_contact_shadow(ops: &mut Vec<PaintOp>, config: &BarConfig, body: Rect) {
+    if !config.contact_shadow || config.background_opacity <= 0.0 {
+        return;
+    }
+    let alpha = 0.18 * config.background_opacity.clamp(0.0, 1.0);
+    let line = match config.position.as_str() {
+        "bottom" => Rect {
+            x: body.x,
+            y: body.y,
+            width: body.width,
+            height: 1.0,
+        },
+        "left" => Rect {
+            x: body.x + (body.width - 1.0).max(0.0),
+            y: body.y,
+            width: 1.0,
+            height: body.height,
+        },
+        "right" => Rect {
+            x: body.x,
+            y: body.y,
+            width: 1.0,
+            height: body.height,
+        },
+        _ => Rect {
+            x: body.x,
+            y: body.y + (body.height - 1.0).max(0.0),
+            width: body.width,
+            height: 1.0,
+        },
+    };
+    rect_op(
+        ops,
+        line,
+        RectStyle {
+            fill: FillStyle::Solid(ColorF::black().with_alpha(alpha)),
+            ..RectStyle::default()
+        },
+    );
+}
+
 fn emit_bar_shadow(
     ops: &mut Vec<PaintOp>,
     outer: Rect,
@@ -663,6 +704,7 @@ fn build_cached_bar_layout(
         {
             rect_op(&mut bg_ops, outer, chrome);
         }
+        emit_bar_contact_shadow(&mut bg_ops, config, body);
     }
     let mut has_accordion = false;
     let mut has_hover_title_scroll = false;
@@ -1030,6 +1072,7 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
     if config.background_opacity > 0.0 || chrome.border_width > 0.0 && chrome.border_color.a > 0.0 {
         rect_op(&mut scene.ops, outer, chrome);
     }
+    emit_bar_contact_shadow(&mut scene.ops, config, body);
     let (body_main, body_cross) = axes.position(body);
     let body_len = axes.main((body.width, body.height));
     let cross = axes.cross((body.width, body.height));

@@ -1867,13 +1867,100 @@ elif [ "$1" = "-j" ] && [ "$2" = "activewindow" ]; then printf '{}\n'; fi
             fs.mkdir_p(tmp .. "/rt")
             local _, m_ok = read_all(senv .. " " .. bin .. " --menu --pacman-conf " .. q(pc_path) .. " 2>&1")
             assert_true(m_ok, "--menu Esc cancel exits 0")
-            assert_contains(assert(fs.read_file(tmp .. "/mirror-menu.txt")), "Open Mirror Optimizer (TUI)")
+            local menu_txt = assert(fs.read_file(tmp .. "/mirror-menu.txt"))
+            assert_contains(menu_txt, "Open Optimizer in Settings")
+            assert_contains(menu_txt, "Open Mirror Optimizer (TUI)")
 
-            local _, tw_ok = read_all(senv .. " " .. bin .. " --tui-window --auto-run fast-dry --pacman-conf " .. q(pc_path) .. " 2>&1")
+            local h_slow = mirror.recommended_parallel_downloads_heuristic(20, 8, 5)
+            assert_eq(h_slow.recommended_pd, 3)
+            assert_true(h_slow.heuristic and h_slow.changed)
+            local h_fast = mirror.recommended_parallel_downloads_heuristic(900, 16, 5)
+            assert_eq(h_fast.recommended_pd, 12)
+            assert_true(h_fast.changed)
+
+            local state_dir = tmp .. "/xdg-state"
+            fs.mkdir_p(state_dir .. "/kaze")
+            local st_out, st_ok = read_all(
+                "XDG_STATE_HOME=" .. q(state_dir) .. " " .. bin
+                    .. " --status --json --pacman-conf " .. q(pc_path)
+                    .. " --test-root " .. q(root) .. " 2>/dev/null"
+            )
+            assert_true(st_ok, "--status --json failed: " .. st_out)
+            local st_obj = assert(json.decode(st_out))
+            assert_eq(st_obj.parallel_downloads, 5)
+            assert_eq(#st_obj.groups, 1)
+            assert_eq(st_obj.groups[1].primary_host, "cur.example")
+            assert_eq(st_obj.staged_writes, 0)
+
+            fs.write_atomic(state_dir .. "/kaze/mirror-last-plan.json", json.encode({
+                scan_id = "scan-unit-1",
+                files = {
+                    { path = ml_path, kind = "mirrorlist", content = rendered },
+                    { path = pc_path, kind = "pacman_conf", parallel_downloads = 8 },
+                },
+            }))
+            local st2_out, st2_ok = read_all(
+                "XDG_STATE_HOME=" .. q(state_dir) .. " " .. bin
+                    .. " --status --json --pacman-conf " .. q(pc_path)
+                    .. " --test-root " .. q(root) .. " 2>/dev/null"
+            )
+            assert_true(st2_ok, "--status --json with staged plan failed: " .. st2_out)
+            local st2_obj = assert(json.decode(st2_out))
+            assert_true(st2_obj.has_staged_plan)
+            assert_eq(st2_obj.staged_writes, 2)
+            assert_eq(st2_obj.staged_scan_id, "scan-unit-1")
+
+            local bad_id_out, bad_id_ok = read_all(
+                "XDG_STATE_HOME=" .. q(state_dir) .. " " .. bin
+                    .. " --apply-last --scan-id wrong-scan --json --pacman-conf " .. q(pc_path)
+                    .. " --test-root " .. q(root) .. " 2>/dev/null"
+            )
+            assert_true(not bad_id_ok, "--apply-last must reject mismatched --scan-id")
+            local bad_id_obj = assert(json.decode(bad_id_out))
+            assert_eq(bad_id_obj.ok, false)
+
+            local al_out, al_ok = read_all(
+                "XDG_STATE_HOME=" .. q(state_dir) .. " " .. bin
+                    .. " --apply-last --scan-id scan-unit-1 --json --pacman-conf " .. q(pc_path)
+                    .. " --test-root " .. q(root) .. " 2>/dev/null"
+            )
+            assert_true(al_ok, "--apply-last --json failed: " .. al_out)
+            local al_obj = assert(json.decode(al_out))
+            assert_true(al_obj.ok and al_obj.applied)
+            assert_eq(al_obj.written, 2)
+            assert_contains(assert(fs.read_file(pc_path)), "ParallelDownloads = 8\n")
+            assert_true(not fs.file_exists(state_dir .. "/kaze/mirror-last-plan.json"), "apply-last clears staged plan")
+
+            local rbj_out, rbj_ok = read_all(
+                "XDG_STATE_HOME=" .. q(state_dir) .. " " .. bin
+                    .. " --rollback --json --pacman-conf " .. q(pc_path)
+                    .. " --test-root " .. q(root) .. " 2>/dev/null"
+            )
+            assert_true(rbj_ok, "--rollback --json failed: " .. rbj_out)
+            local rbj_obj = assert(json.decode(rbj_out))
+            assert_true(rbj_obj.ok and rbj_obj.action == "rollback")
+            assert_eq(rbj_obj.restored, 2)
+            assert_contains(assert(fs.read_file(pc_path)), "ParallelDownloads = 5\n")
+
+            local mirror_src = assert(fs.read_file(repo_dir .. "/bin/kaze-mirror"))
+            assert_true(not mirror_src:find("pkexec -- ", 1, true), "kaze-mirror must not pass invalid -- to pkexec")
+            assert_contains(mirror_src, "timeout --foreground 90s")
+            local shared_conf = mirror.parse_pacman_conf([[
+[options]
+Architecture = auto
+[core]
+Include = /etc/pacman.d/mirrorlist
+[extra]
+CacheServer = https://cache.example/$repo/os/$arch
+Include = /etc/pacman.d/mirrorlist
+]])
+            assert_eq(#shared_conf.groups, 0, "shared mirrorlist with skipped CacheServer repo must be excluded")
+
+            local _, tw_ok = read_all(senv .. " " .. bin .. " --tui-window --dry-run --auto-run fast-dry --pacman-conf " .. q(pc_path) .. " 2>&1")
             assert_true(tw_ok, "--tui-window launch exits 0")
             local tw_args = assert(fs.read_file(tmp .. "/mirror-tui-args"))
             assert_contains(tw_args, "-a\nkaze-mirror-tui\n")
-            assert_contains(tw_args, "--tui\n--auto-run\nfast-dry\n")
+            assert_contains(tw_args, "--tui\n--auto-run\nfast-dry\n--dry-run\n")
         end)
         rm_rf(tmp)
         if not ok_cli then error(err_cli, 0) end
@@ -2325,6 +2412,78 @@ exit 0
         end)
         rm_rf(tmp)
         if not ok_snap then error(err_snap, 0) end
+    end)
+
+    test("kaze-style: cleanup preserves unrelated settings.toml overrides and caelestia defines widget.bt", function()
+        local styles = require("kaze.styles")
+        local tmp = make_tmp_dir()
+        local ok_s, err_s = pcall(function()
+            local cfg_dir = tmp .. "/cfg/kaze-shell"
+            local state_dir = tmp .. "/state/kaze-shell"
+            local kaze_state = tmp .. "/state/kaze"
+            local hypr_dir = tmp .. "/cfg/hypr"
+            local gtk3 = tmp .. "/cfg/gtk-3.0"
+            local gtk4 = tmp .. "/cfg/gtk-4.0"
+            for _, d in ipairs({ cfg_dir, state_dir, kaze_state, hypr_dir, gtk3, gtk4 }) do
+                fs.mkdir_p(d)
+            end
+            local base_cfg = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
+            local cfg_path = cfg_dir .. "/config.toml"
+            fs.write_atomic(cfg_path, base_cfg)
+            local state_path = state_dir .. "/settings.toml"
+            fs.write_atomic(state_path, table.concat({
+                "config_version = 21",
+                "",
+                "[notification]",
+                'position = "bottom_left"',
+                "max_visible = 12",
+                "enable_daemon = false",
+                "",
+                "[notification.filter.mute-orca]",
+                'match = "orca"',
+                "show_toast = false",
+                "",
+                "[shell.launcher]",
+                'search_position = "bottom"',
+                "width = 640",
+                "",
+                "[dock]",
+                "enabled = true",
+                'pinned = [ "foot", "firefox" ]',
+                "",
+                "[bar.custom]",
+                'position = "bottom"',
+                "thickness = 30",
+                "",
+            }, "\n"))
+
+            local res, aerr = styles.apply("caelestia", {
+                config_path = cfg_path,
+                shell_state_path = state_path,
+                state_file = kaze_state .. "/style",
+                theme_backup_path = kaze_state .. "/theme-backup.json",
+                hypr_style_path = hypr_dir .. "/kaze-style.lua",
+                gtk_style_path = gtk3 .. "/kaze-style.css",
+                validate = false,
+                reload = false,
+            })
+            assert_true(res ~= nil, "styles.apply caelestia failed: " .. tostring(aerr))
+            local rendered = assert(fs.read_file(cfg_path))
+            assert_contains(rendered, "[widget.bt]\n")
+            assert_contains(rendered, 'type = "bluetooth"\n')
+
+            local cleaned = assert(fs.read_file(state_path))
+            assert_contains(cleaned, "max_visible = 12")
+            assert_contains(cleaned, "enable_daemon = false")
+            assert_contains(cleaned, "[notification.filter.mute-orca]")
+            assert_contains(cleaned, "width = 640")
+            assert_contains(cleaned, 'pinned = [ "foot", "firefox" ]')
+            assert_contains(cleaned, "[bar.custom]")
+            assert_true(not cleaned:find('position = "bottom_left"', 1, true), "preset-owned notification.position must be pruned")
+            assert_true(not cleaned:find('search_position = "bottom"', 1, true), "preset-owned shell.launcher.search_position must be pruned")
+        end)
+        rm_rf(tmp)
+        if not ok_s then error(err_s, 0) end
     end)
 end
 

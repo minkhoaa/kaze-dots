@@ -608,6 +608,7 @@ pub struct LockscreenParity<'a> {
     pub fingerprint_error: bool,
     pub compact: bool,
     pub show_session_buttons: bool,
+    pub blurred_desktop: bool,
     pub blackout: bool,
     pub now_ms: u64,
     pub theme: ControlTheme,
@@ -640,6 +641,7 @@ impl Default for LockscreenParity<'_> {
             fingerprint_error: false,
             compact: false,
             show_session_buttons: true,
+            blurred_desktop: true,
             blackout: false,
             now_ms: 0,
             theme: ControlTheme::default(),
@@ -865,10 +867,12 @@ pub fn render_lockscreen_parity_with_theme(
         );
         if let Some(wallpaper) = state.wallpaper {
             image(canvas, screen, wallpaper, 0.0, ImageFitMode::Cover);
-            canvas.ops.push(PaintOp::BlurRegion {
-                rect: render_rect(screen),
-                radius: if m3 { 18.0 } else { 12.0 },
-            });
+            if state.blurred_desktop {
+                canvas.ops.push(PaintOp::BlurRegion {
+                    rect: render_rect(screen),
+                    radius: if m3 { 18.0 } else { 12.0 },
+                });
+            }
             canvas.rect(
                 screen,
                 0.0,

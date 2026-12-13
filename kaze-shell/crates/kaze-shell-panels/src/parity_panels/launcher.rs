@@ -77,6 +77,8 @@ pub struct LauncherRenderConfig {
     pub show_session_button: bool,
     pub show_settings_button: bool,
     pub show_sort_button: bool,
+    pub show_icons: bool,
+    pub show_navigation_labels: bool,
     pub categories: Vec<String>,
     pub avatar_path: Option<PathBuf>,
     pub app_icon_colorization: Option<AppIconColorization>,
@@ -96,6 +98,8 @@ impl Default for LauncherRenderConfig {
             show_session_button: false,
             show_settings_button: false,
             show_sort_button: true,
+            show_icons: true,
+            show_navigation_labels: true,
             categories: Vec::new(),
             avatar_path: None,
             app_icon_colorization: None,
@@ -478,6 +482,11 @@ fn navigation(
         }
     }
     if browser {
+        let seg_labels: &[&str] = if config.show_navigation_labels {
+            &["All", "Categories", "Providers"]
+        } else {
+            &["*", "#", "/"]
+        };
         painter.segments(
             canvas,
             "seg",
@@ -487,7 +496,7 @@ fn navigation(
                 x - area.x - painter.px(Style::SPACE_XS),
                 size,
             ),
-            &["All", "Categories", "Providers"],
+            seg_labels,
             state.section,
             true,
         );
@@ -1003,13 +1012,18 @@ fn results(
                                 } else {
                                     painter.px(Style::SPACE_MD)
                                 };
-                                let x = if canvas.rtl {
-                                    right(inner) - icon
+                                let icon_reserved = if config.show_icons {
+                                    let x = if canvas.rtl {
+                                        right(inner) - icon
+                                    } else {
+                                        inner.x
+                                    };
+                                    let art = rect(x, centered(inner, icon, icon).y, icon, icon);
+                                    draw_icon(canvas, painter, item, art, role, selected, config);
+                                    icon + icon_gap
                                 } else {
-                                    inner.x
+                                    0.0
                                 };
-                                let art = rect(x, centered(inner, icon, icon).y, icon, icon);
-                                draw_icon(canvas, painter, item, art, role, selected, config);
                                 let has_subtitle = !config.compact && !item.subtitle.is_empty();
                                 let stack = centered(
                                     inner,
@@ -1060,11 +1074,11 @@ fn results(
                                     + if pin_s > 0.0 { space } else { 0.0 }
                                     + badge_w
                                     + if badge_w > 0.0 { space } else { 0.0 };
-                                let width = (inner.width - icon - icon_gap - trailing).max(0.0);
+                                let width = (inner.width - icon_reserved - trailing).max(0.0);
                                 let x = if canvas.rtl {
                                     inner.x + trailing
                                 } else {
-                                    right(art) + icon_gap
+                                    inner.x + icon_reserved
                                 };
                                 let mut title = painter.label(
                                     canvas,
