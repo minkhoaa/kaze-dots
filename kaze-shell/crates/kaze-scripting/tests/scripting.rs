@@ -648,8 +648,9 @@ fn binary_async_read_and_argv_keep_upstream_callback_shapes() {
 
 #[test]
 fn event_driven_service_reloads_and_preserves_new_settings() {
-    use kaze_core::core::file_watcher::FileWatcher;
+    use kaze_core::core::{file_watcher::FileWatcher, poll_source::readable};
     use kaze_scripting::{plugin_registry::PluginRegistry, plugin_service_host::PluginServiceHost};
+    use std::os::fd::AsRawFd;
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("plugins");
     let plugin = root.join("demo");
@@ -675,12 +676,24 @@ fn event_driven_service_reloads_and_preserves_new_settings() {
     .expect("host");
     assert!(host.refresh(&registry, &BTreeMap::new()).is_empty());
     let wait = |host: &mut PluginServiceHost, expected: &str| {
-        let mut fd = libc::pollfd {
-            fd: host.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&raw mut fd, 1, 2000) }, 1);
+        let deadline = Instant::now() + CALLBACK;
+        let mut fds = [
+            readable(host.wake_fd()),
+            readable(watcher.borrow().as_raw_fd()),
+        ];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = remaining.as_micros().div_ceil(1000) as i32;
+            assert!(
+                timeout > 0 && unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } > 0,
+                "waiting for service log: {expected}"
+            );
+            if fds[0].revents & libc::POLLIN != 0 {
+                break;
+            }
+            assert_ne!(fds[1].revents & libc::POLLIN, 0);
+            watcher.borrow_mut().dispatch().expect("inotify event");
+        }
         let (results, errors) = host.dispatch(Instant::now());
         assert!(errors.is_empty());
         assert!(
@@ -699,7 +712,6 @@ fn event_driven_service_reloads_and_preserves_new_settings() {
     assert!(host.refresh(&registry, &settings).is_empty());
     wait(&mut host, "new");
     fs::write(&script, "kaze.log('reloaded:' .. kaze.getConfig('name'))").expect("update");
-    watcher.borrow_mut().dispatch().expect("inotify event");
     wait(&mut host, "reloaded:new");
 }
 
