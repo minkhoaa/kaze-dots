@@ -71,6 +71,7 @@ jobs:
             pkg-config \
             libwayland-dev \
             libxkbcommon-dev \
+            lua5.4 \
             libpam0g-dev
 
       - name: Read Rust toolchain channel
