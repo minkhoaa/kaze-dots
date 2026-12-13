@@ -78,13 +78,14 @@ pub struct LiveModem {
     pub connected: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveMediaNetSnapshot {
     pub media_title: String,
     pub media_artist: String,
     pub media_playing: bool,
     pub media_player: String,
     pub media_players: Vec<String>,
+    pub media_volumes: Vec<(String, String, f64)>,
     pub media_art_path: Option<String>,
     pub media_art_url: Option<String>,
     pub media_track_id: Option<String>,
@@ -111,7 +112,7 @@ pub struct LiveMediaNetSnapshot {
     pub adapter_path: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LiveMediaNetEvent {
     Snapshot(LiveMediaNetSnapshot),
     BluetoothChanged(LiveMediaNetSnapshot),
@@ -147,6 +148,7 @@ pub enum LiveMediaNetEvent {
     PolkitPrompt {
         cookie: String,
         prompt: String,
+        echo: bool,
     },
     PolkitAttemptFailed {
         cookie: String,
@@ -215,6 +217,10 @@ pub enum LiveMediaNetCommand {
         response: String,
     },
     RefreshBluetoothAfterResume,
+    BeginPolkit {
+        cookie: String,
+        uid: u32,
+    },
     RespondPolkit {
         cookie: String,
         uid: u32,
@@ -398,10 +404,13 @@ fn bt_device_glyph(icon: &str) -> String {
     }
 }
 
-async fn fetch_mpris(
-    session: &SessionBus,
-    preferred: Option<&str>,
-) -> (Vec<String>, Option<PlayerState>) {
+struct MprisUpdate {
+    players: Vec<String>,
+    active: Option<PlayerState>,
+    volumes: Vec<(String, String, f64)>,
+}
+
+async fn fetch_mpris(session: &SessionBus, preferred: Option<&str>) -> MprisUpdate {
     let mpris = MprisService::new(session.clone());
     let mut names = tokio::time::timeout(MPRIS_RPC_TIMEOUT, mpris.players())
         .await
@@ -432,7 +441,15 @@ async fn fetch_mpris(
     let states: Vec<PlayerState> = indexed.into_iter().map(|(_, state)| state).collect();
     let pref_slice: Vec<String> = preferred.into_iter().map(str::to_owned).collect();
     let active = select_player(&states, &pref_slice).cloned();
-    (names, active)
+    let volumes = states
+        .into_iter()
+        .filter_map(|p| Some((p.name, p.identity, p.volume?)))
+        .collect();
+    MprisUpdate {
+        players: names,
+        active,
+        volumes,
+    }
 }
 
 fn apply_mpris_snapshot(
@@ -481,13 +498,13 @@ fn spawn_mpris_refresh_task(
     generation: u64,
     preferred: Arc<Mutex<Option<String>>>,
     notify: Arc<tokio::sync::Notify>,
-    result_tx: tokio_mpsc::UnboundedSender<(u64, Vec<String>, Option<PlayerState>)>,
+    result_tx: tokio_mpsc::UnboundedSender<(u64, MprisUpdate)>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let pref = preferred.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (players, active) = fetch_mpris(&session, pref.as_deref()).await;
-            if result_tx.send((generation, players, active)).is_err() {
+            let update = fetch_mpris(&session, pref.as_deref()).await;
+            if result_tx.send((generation, update)).is_err() {
                 break;
             }
             notify.notified().await;
@@ -795,6 +812,7 @@ fn clear_media_snapshot(snapshot: &mut LiveMediaNetSnapshot) {
     snapshot.media_playing = false;
     snapshot.media_player.clear();
     snapshot.media_players.clear();
+    snapshot.media_volumes.clear();
     snapshot.media_art_path = None;
     snapshot.media_art_url = None;
     snapshot.media_track_id = None;
@@ -926,13 +944,61 @@ async fn cancel_pending_network_secrets(
     }
 }
 
+struct PolkitConversation {
+    response: tokio_mpsc::Sender<UserResponse>,
+    answers: Option<(u32, tokio_mpsc::Sender<SecureBuffer>)>,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PolkitConversation {
+    fn new(response: tokio_mpsc::Sender<UserResponse>) -> Self {
+        Self {
+            response,
+            answers: None,
+            forwarder: None,
+        }
+    }
+
+    fn begin(&mut self, uid: u32) -> Option<tokio_mpsc::Receiver<ConversationEvent>> {
+        if let Some(task) = self.forwarder.take() {
+            task.abort();
+        }
+        self.answers = None;
+        let (events, event_rx) = tokio_mpsc::channel(16);
+        let (answers, answer_rx) = tokio_mpsc::channel(1);
+        self.response
+            .try_send(UserResponse::Authenticate {
+                uid,
+                events,
+                answers: answer_rx,
+            })
+            .ok()?;
+        self.answers = Some((uid, answers));
+        Some(event_rx)
+    }
+
+    fn answer(&self, uid: u32, password: SecureBuffer) -> bool {
+        self.answers
+            .as_ref()
+            .is_some_and(|(active, tx)| *active == uid && tx.try_send(password).is_ok())
+    }
+}
+
+impl Drop for PolkitConversation {
+    fn drop(&mut self) {
+        if let Some(task) = self.forwarder.take() {
+            task.abort();
+        }
+    }
+}
+
 async fn cancel_pending_polkit(
-    pending: &mut HashMap<String, tokio_mpsc::Sender<UserResponse>>,
+    pending: &mut HashMap<String, PolkitConversation>,
     sender: &Sender<LiveMediaNetEvent>,
     fd: Option<&Arc<OwnedFd>>,
 ) {
-    for (cookie, response) in pending.drain() {
-        let _ = response.try_send(UserResponse::Cancel);
+    for (cookie, conversation) in pending.drain() {
+        let _ = conversation.response.try_send(UserResponse::Cancel);
         emit(
             sender,
             fd,
@@ -982,7 +1048,7 @@ async fn run_async(
     let mut mpris_watchers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mpris_refresh_notify = Arc::new(tokio::sync::Notify::new());
     let (mpris_result_tx, mut mpris_result_rx) =
-        tokio_mpsc::unbounded_channel::<(u64, Vec<String>, Option<PlayerState>)>();
+        tokio_mpsc::unbounded_channel::<(u64, MprisUpdate)>();
     let mut player_change_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut mpris_refresh_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut mpris_cmd_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1006,7 +1072,7 @@ async fn run_async(
     let mut polkit_enabled = true;
     let mut authentication: Option<(PolkitAgent, tokio_mpsc::Receiver<AuthenticationRequest>)> =
         None;
-    let mut pending = HashMap::<String, tokio_mpsc::Sender<UserResponse>>::new();
+    let mut pending = HashMap::<String, PolkitConversation>::new();
     let (closed_tx, mut closed_rx) = tokio_mpsc::unbounded_channel::<(String, bool)>();
     let (owner_tx, mut owner_rx) = tokio_mpsc::unbounded_channel::<(String, bool, bool)>();
 
@@ -1581,30 +1647,31 @@ async fn run_async(
                         });
                     }
                     LiveMediaNetCommand::RespondPolkit { cookie, uid, password } => {
-                        if let Some(response) = pending.get(&cookie).cloned() {
-                            let (events, mut event_rx) = tokio_mpsc::channel(16);
-                            let (answers, answer_rx) = tokio_mpsc::channel(2);
-                            let _ = answers.try_send(password);
-                            let _ = response.try_send(UserResponse::Authenticate {
-                                uid,
-                                events,
-                                answers: answer_rx,
-                            });
+                        if !pending.get(&cookie).is_some_and(|c| c.answer(uid, password)) {
+                            emit(&sender, fd, LiveMediaNetEvent::PolkitAttemptFailed { cookie, error: "Authentication prompt is no longer active".into() });
+                        }
+                    }
+                    LiveMediaNetCommand::BeginPolkit { cookie, uid } => {
+                        if let Some(conversation) = pending.get_mut(&cookie) {
+                            let Some(mut event_rx) = conversation.begin(uid) else {
+                                emit(&sender, fd, LiveMediaNetEvent::PolkitAttemptFailed { cookie, error: "Authentication unavailable".into() });
+                                continue;
+                            };
                             let sender_clone = sender.clone();
                             let cookie_clone = cookie.clone();
                             let wake_clone = wake.clone();
-                            tokio::spawn(async move {
-                                let _keep_answers = answers;
+                            conversation.forwarder = Some(tokio::spawn(async move {
                                 let mut last_error = String::new();
                                 while let Some(ev) = event_rx.recv().await {
                                     match ev {
-                                        ConversationEvent::Prompt { text, .. } => {
+                                        ConversationEvent::Prompt { text, echo } => {
                                             emit(
                                                 &sender_clone,
                                                 wake_clone.as_ref(),
                                                 LiveMediaNetEvent::PolkitPrompt {
                                                     cookie: cookie_clone.clone(),
                                                     prompt: text,
+                                                    echo,
                                                 },
                                             );
                                         }
@@ -1633,12 +1700,12 @@ async fn run_async(
                                         }
                                     }
                                 }
-                            });
+                            }));
                         }
                     }
                     LiveMediaNetCommand::CancelPolkit { cookie } => {
-                        if let Some(response) = pending.remove(&cookie) {
-                            let _ = response.try_send(UserResponse::Cancel);
+                        if let Some(conversation) = pending.remove(&cookie) {
+                            let _ = conversation.response.try_send(UserResponse::Cancel);
                         }
                     }
                     LiveMediaNetCommand::SetPolkitEnabled(enabled) => {
@@ -1662,9 +1729,10 @@ async fn run_async(
                 }
             }
             mpris_res = mpris_result_rx.recv() => {
-                if let Some((gen, players, active)) = mpris_res {
+                if let Some((gen, update)) = mpris_res {
                     if gen == session_gen {
-                        active_player_name = apply_mpris_snapshot(&mut snapshot, players, active.as_ref());
+                        snapshot.media_volumes = update.volumes;
+                        active_player_name = apply_mpris_snapshot(&mut snapshot, update.players, update.active.as_ref());
                         sync_mpris_watchers(
                             session.as_ref(),
                             &snapshot.media_players,
@@ -1921,7 +1989,7 @@ async fn run_async(
             request = async { match authentication.as_mut() { Some((_, receiver)) => receiver.recv().await, None => std::future::pending().await } } => {
                 match request {
                     Some(request) => {
-                        pending.retain(|_, tx| !tx.is_closed());
+                        pending.retain(|_, c| !c.response.is_closed());
                         if pending.len() >= MAX_PENDING_PROMPTS {
                             let _ = request.response.try_send(UserResponse::Cancel);
                             continue;
@@ -1929,7 +1997,7 @@ async fn run_async(
                         cookie_id = cookie_id.wrapping_add(1);
                         let cookie = cookie_id.to_string();
                         let identities = request.users.clone();
-                        pending.insert(cookie.clone(), request.response);
+                        pending.insert(cookie.clone(), PolkitConversation::new(request.response));
                         let closed_tx_clone = closed_tx.clone();
                         let closed_cookie = cookie.clone();
                         let closed_rx_req = request.closed;
@@ -2112,6 +2180,37 @@ async fn polkit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polkit_successive_prompts_share_an_attempt() {
+        let (tx, mut rx) = tokio_mpsc::channel(2);
+        let mut conversation = PolkitConversation::new(tx);
+        let mut prompts = conversation.begin(42).expect("start");
+        let UserResponse::Authenticate {
+            events,
+            mut answers,
+            ..
+        } = rx.try_recv().expect("attempt")
+        else {
+            panic!("cancelled")
+        };
+        for echo in [false, true] {
+            assert!(events
+                .try_send(ConversationEvent::Prompt {
+                    text: "Challenge".into(),
+                    echo
+                })
+                .is_ok());
+            assert!(
+                matches!(prompts.try_recv(), Ok(ConversationEvent::Prompt { echo: value, .. }) if value == echo)
+            );
+            assert!(conversation.answer(42, SecureBuffer::from_bytes(b"answer")));
+            assert_eq!(answers.try_recv().expect("response").bytes(), b"answer");
+        }
+        assert!(rx.try_recv().is_err());
+        drop(conversation);
+        assert!(answers.is_closed());
+    }
 
     #[test]
     fn headless_media_net_accepts_commands_and_wakeup_pipe_signals() {

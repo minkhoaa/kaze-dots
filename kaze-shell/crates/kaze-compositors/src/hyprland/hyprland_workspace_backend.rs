@@ -675,3 +675,14 @@ impl Workspaces {
             .collect();
     }
 }
+
+pub fn workspace_selector(value: &Value) -> Option<String> {
+    let schema = match value["type"].as_str() {
+        Some("normal") => Schema::Normal,
+        Some(_) => Schema::Typed,
+        None => Schema::Legacy,
+    };
+    Identity::parse(value, schema)
+        .map(|id| id.selector)
+        .filter(|s| !s.is_empty())
+}

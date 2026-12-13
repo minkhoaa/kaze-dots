@@ -1,12 +1,16 @@
-use std::fs::OpenOptions;
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use kaze_core::core::log::Logger;
 use serde::{Deserialize, Serialize};
 
-use crate::secret_store::{SecretId, SecretStore, SecretStoreOperation, SecretStoreStatus};
+use crate::secret_store::{
+    secret_store_attributes, SecretId, SecretStore, SecretStoreBackend, SecretStoreCancellation,
+    SecretStoreOperation, SecretStoreStatus,
+};
 use crate::secure_buffer::{security_primitives_ready, SecureBuffer, SecureKey};
 
 const LOG: Logger<'static> = Logger::new("storage-key");
@@ -75,6 +79,7 @@ struct ProviderInner {
     key_file: String,
     encrypted_data_exists: bool,
     configured: bool,
+    pending_retry: bool,
     state: StorageKeyState,
     change_callback: Option<ChangeCallback>,
     reset_callback: Option<ResetCallback>,
@@ -86,6 +91,7 @@ impl ProviderInner {
         let previous_reset = std::mem::replace(&mut self.reset_callback, reset);
         let previous_operation = std::mem::take(&mut self.operation);
         self.master_key = None;
+        self.pending_retry = false;
         self.revision += 1;
         let change = if self.state == StorageKeyState::Opening {
             None
@@ -127,16 +133,29 @@ enum Request {
     Create,
 }
 
-fn read_key_file(path: &str) -> Result<SecureKey, StorageKeyState> {
-    if path.is_empty() {
+pub fn resolve_key_file_path(path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn read_key_file(path: &str) -> Result<SecureKey, StorageKeyState> {
+    if path.trim().is_empty() {
         LOG.warn(format_args!("file key source has no configured key file"));
         return Err(StorageKeyState::BackendError);
     }
 
+    let resolved = resolve_key_file_path(path);
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+        .open(&resolved)
         .map_err(|err| {
             LOG.warn(format_args!(
                 "failed to open configured storage key file: {err}"
@@ -190,6 +209,48 @@ fn read_key_file(path: &str) -> Result<SecureKey, StorageKeyState> {
     SecureKey::from_buffer(key).ok_or(StorageKeyState::BackendError)
 }
 
+pub fn validate_key_file(path: &str) -> Result<(), StorageKeyState> {
+    read_key_file(path).map(|_| ())
+}
+
+pub fn write_key_file(path: &Path, key: &SecureKey) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+        }
+    }
+    let hex_len = SecureKey::SIZE * 2;
+    let mut encoded = SecureBuffer::new(hex_len + 1);
+    hex::encode_to_slice(key.bytes(), &mut encoded.bytes_mut()[..hex_len])
+        .map_err(|_| io::Error::other("failed to hex-encode storage key"))?;
+    encoded.bytes_mut()[hex_len] = b'\n';
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(encoded.bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn lookup_master_key_sync(
+    backend: &dyn SecretStoreBackend,
+) -> Result<SecureKey, StorageKeyState> {
+    let attrs = secret_store_attributes(&storage_master_key_id());
+    let cancel = SecretStoreCancellation::new();
+    let result = backend.lookup(&attrs, &cancel);
+    match result.status {
+        SecretStoreStatus::Success => {
+            SecureKey::from_buffer(result.value).ok_or(StorageKeyState::BackendError)
+        }
+        status => Err(ProviderInner::state_for_secret_store_status(status)),
+    }
+}
+
 pub struct StorageKeyProvider {
     inner: Arc<Mutex<ProviderInner>>,
 }
@@ -205,6 +266,7 @@ impl StorageKeyProvider {
                 key_file: String::new(),
                 encrypted_data_exists: false,
                 configured: false,
+                pending_retry: false,
                 state: StorageKeyState::Opening,
                 change_callback: None,
                 reset_callback: None,
@@ -223,7 +285,13 @@ impl StorageKeyProvider {
             let mut inner = self.inner.lock().expect("provider lock");
             if inner.configured && inner.source == source && inner.key_file == key_file {
                 inner.encrypted_data_exists |= encrypted_data_exists;
-                return;
+                if source == StorageKeySource::SecretService
+                    || inner.master_key.as_ref().is_some_and(|key| {
+                        read_key_file(&key_file).is_ok_and(|current| current.constant_time_eq(key))
+                    })
+                {
+                    return;
+                }
             }
             inner.source = source;
             inner.key_file = key_file;
@@ -231,12 +299,23 @@ impl StorageKeyProvider {
             inner.configured = true;
             inner.restart(None)
         };
-        self.start(opening, Request::Lookup);
+        Self::start(&self.inner, opening, Request::Lookup);
     }
 
     pub fn retry(&self) {
-        let opening = self.inner.lock().expect("provider lock").restart(None);
-        self.start(opening, Request::Probe);
+        let opening = {
+            let mut inner = self.inner.lock().expect("provider lock");
+            if inner.state == StorageKeyState::Opening {
+                inner.pending_retry = true;
+                return;
+            }
+            inner.restart(None)
+        };
+        Self::start(&self.inner, opening, Request::Probe);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().expect("provider lock").revision
     }
 
     pub fn reset_after_encrypted_data_cleared<F>(&self, callback: F)
@@ -248,7 +327,7 @@ impl StorageKeyProvider {
             inner.encrypted_data_exists = false;
             inner.restart(Some(Box::new(callback)))
         };
-        self.start(opening, Request::Erase);
+        Self::start(&self.inner, opening, Request::Erase);
     }
 
     pub fn note_encrypted_data_exists(&self) {
@@ -278,7 +357,7 @@ impl StorageKeyProvider {
         derive_subkey(master, purpose)
     }
 
-    fn start(&self, opening: Opening, request: Request) {
+    fn start(shared: &Arc<Mutex<ProviderInner>>, opening: Opening, request: Request) {
         let Opening {
             revision,
             previous_reset,
@@ -293,29 +372,29 @@ impl StorageKeyProvider {
             change();
         }
         if !security_primitives_ready() {
-            Self::finish(&self.inner, revision, Err(StorageKeyState::BackendError));
+            Self::finish(shared, revision, Err(StorageKeyState::BackendError));
             return;
         }
         let path = {
-            let inner = self.inner.lock().expect("provider lock");
+            let inner = shared.lock().expect("provider lock");
             if inner.revision != revision {
                 return;
             }
             (inner.source == StorageKeySource::File).then(|| inner.key_file.clone())
         };
         if let Some(path) = path {
-            Self::finish(&self.inner, revision, read_key_file(&path));
+            Self::finish(shared, revision, read_key_file(&path));
         } else {
-            Self::submit(&self.inner, revision, request);
+            Self::submit(shared, revision, request);
         }
     }
 
     fn finish(
-        shared: &Mutex<ProviderInner>,
+        shared: &Arc<Mutex<ProviderInner>>,
         revision: u64,
         result: Result<SecureKey, StorageKeyState>,
     ) {
-        let (change, reset, ready) = {
+        let (change, reset, ready, retry) = {
             let mut inner = shared.lock().expect("provider lock");
             if inner.revision != revision {
                 return;
@@ -332,13 +411,19 @@ impl StorageKeyProvider {
                 .then(|| inner.change_callback.clone())
                 .flatten();
             inner.state = state;
-            (change, inner.reset_callback.take(), ready)
+            let reset = inner.reset_callback.take();
+            let retry =
+                (std::mem::take(&mut inner.pending_retry) && !ready).then(|| inner.restart(None));
+            (change, reset, ready, retry)
         };
         if let Some(change) = change {
             change();
         }
         if let Some(reset) = reset {
             reset(ready);
+        }
+        if let Some(opening) = retry {
+            Self::start(shared, opening, Request::Probe);
         }
     }
 
@@ -549,7 +634,15 @@ mod tests {
 
         let provider = StorageKeyProvider::new(Arc::clone(&store));
         provider.configure(StorageKeySource::SecretService, String::new(), true);
+        let generation = provider.generation();
+        provider.retry();
+        provider.retry();
+        assert_eq!(provider.generation(), generation);
         pump(&store);
+        assert_eq!(provider.state(), StorageKeyState::Opening);
+        pump(&store);
+        pump(&store);
+        assert_eq!(provider.generation(), generation + 1);
         assert_eq!(provider.state(), StorageKeyState::MissingKey);
 
         let reset_ok = Arc::new(Mutex::new(None));
@@ -564,5 +657,31 @@ mod tests {
         assert!(provider
             .derive_key(StorageKeyPurpose::CalendarEvents)
             .is_some());
+    }
+
+    #[test]
+    fn write_key_file_creates_0600_roundtrips_and_refuses_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(initialize_security_primitives());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("keys").join("storage.key");
+        let generated = SecureKey::generate().expect("generate key");
+
+        write_key_file(&key_path, &generated).expect("write key file");
+        let mode = fs::metadata(&key_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let dup = write_key_file(&key_path, &generated);
+        assert!(dup.is_err());
+
+        let path_str = key_path.to_string_lossy().into_owned();
+        assert_eq!(validate_key_file(&path_str), Ok(()));
+        let loaded = read_key_file(&path_str).expect("read key file");
+        assert_eq!(loaded.bytes(), generated.bytes());
     }
 }

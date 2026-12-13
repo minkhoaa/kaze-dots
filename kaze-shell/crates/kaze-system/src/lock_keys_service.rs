@@ -49,6 +49,7 @@ pub struct LockKeysService {
     next_refresh_at: Option<Instant>,
     change_callback: Option<LockKeysChangeCallback>,
     fallback_provider: Option<FallbackStateProvider>,
+    wayland_state: Option<LockKeysState>,
     caps_lock_fds: Vec<OwnedFd>,
     num_lock_fds: Vec<OwnedFd>,
     scroll_lock_fds: Vec<OwnedFd>,
@@ -71,6 +72,7 @@ impl LockKeysService {
             next_refresh_at: None,
             change_callback: None,
             fallback_provider: None,
+            wayland_state: None,
             caps_lock_fds: Vec::new(),
             num_lock_fds: Vec::new(),
             scroll_lock_fds: Vec::new(),
@@ -93,6 +95,15 @@ impl LockKeysService {
         provider: impl FnMut() -> LockKeysState + Send + 'static,
     ) {
         self.fallback_provider = Some(Box::new(provider));
+    }
+
+    pub fn update_wayland(&mut self, state: LockKeysState) -> bool {
+        if self.wayland_state == Some(state) {
+            return false;
+        }
+        self.wayland_state = Some(state);
+        self.refresh_now();
+        true
     }
 
     pub fn poll_timeout_ms(&self) -> i32 {
@@ -137,6 +148,11 @@ impl LockKeysService {
         }
     }
 
+    pub fn rescan_and_refresh(&mut self) {
+        self.sysfs_discovered = false;
+        self.refresh_now();
+    }
+
     fn read_current_state(&mut self) -> LockKeysState {
         if !self.sysfs_discovered {
             self.discover_sysfs_leds();
@@ -147,6 +163,7 @@ impl LockKeysService {
         self.fallback_provider
             .as_mut()
             .map(|provider| provider())
+            .or(self.wayland_state)
             .unwrap_or_default()
     }
 
@@ -239,7 +256,7 @@ impl LockKeysService {
         }
     }
 
-    fn has_cached_sysfs_leds(&self) -> bool {
+    pub fn has_cached_sysfs_leds(&self) -> bool {
         !self.caps_lock_fds.is_empty()
             || !self.num_lock_fds.is_empty()
             || !self.scroll_lock_fds.is_empty()
@@ -250,6 +267,29 @@ impl LockKeysService {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn wayland_tracks_three_locks_only_without_sysfs() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut service = LockKeysService::new(dir.path());
+        let keys = LockKeysState {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: true,
+        };
+        assert!(service.update_wayland(keys));
+        assert!(!service.update_wayland(keys));
+        assert_eq!(service.state(), keys);
+        let led = dir.path().join("input1::capslock");
+        fs::create_dir(&led)?;
+        fs::write(led.join("brightness"), "0")?;
+        service.rescan_and_refresh();
+        assert_eq!(service.state(), LockKeysState::default());
+        fs::remove_dir_all(led)?;
+        service.rescan_and_refresh();
+        assert_eq!(service.state(), keys);
+        Ok(())
+    }
 
     #[test]
     fn reads_sysfs_led_brightness_and_emits_transitions() {

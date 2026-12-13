@@ -33,6 +33,7 @@ fn bar_clicks_and_scene_render() {
             id: 1,
             name: "1".into(),
             active: true,
+            ..Workspace::default()
         }],
         ..BarState::default()
     };
@@ -750,7 +751,7 @@ fn taskbar_active_window_wallpaper_span_and_backdrop() {
         transition_duration_ms: 800.0,
         ..WallpaperConfig::default()
     };
-    assert_eq!(wallpaper_transition_duration_ms(&wp_cfg, 2.0), 400.0);
+    assert_eq!(wallpaper_transition_duration_ms(&wp_cfg), 800.0);
 
     let bd_cfg = BackdropConfig {
         enabled: true,

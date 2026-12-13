@@ -7,7 +7,44 @@ use std::sync::Arc;
 pub type FramePixmap = Arc<tiny_skia::Pixmap>;
 
 #[derive(Clone, Debug)]
+pub struct RevealMask {
+    pub thresholds: Texture,
+    pub progress: f32,
+    pub softness: f32,
+}
+
+impl RevealMask {
+    pub fn edges(&self) -> (f32, f32) {
+        let soft = self.softness.clamp(0.002, 1.0);
+        let hi = self.progress.clamp(0.0, 1.0) * (1.0 + soft);
+        (hi - soft, hi)
+    }
+
+    pub(crate) fn rasterize(&self, width: u32, height: u32) -> Option<tiny_skia::Mask> {
+        let mut mask = tiny_skia::Mask::new(width, height)?;
+        let (lo, hi) = self.edges();
+        let tex = &self.thresholds;
+        let mut alpha = [0u8; 256];
+        for (value, a) in alpha.iter_mut().enumerate() {
+            let t = ((hi - value as f32 / 255.0) / (hi - lo)).clamp(0.0, 1.0);
+            *a = (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8;
+        }
+        let columns: Vec<_> = (0..width)
+            .map(|x| (x * tex.width / width) as usize * 4)
+            .collect();
+        for (y, row) in mask.data_mut().chunks_exact_mut(width as usize).enumerate() {
+            let offset = (y * tex.height as usize / height as usize) * tex.width as usize * 4;
+            for (pixel, x) in row.iter_mut().zip(&columns) {
+                *pixel = alpha[tex.pixels[offset + x] as usize];
+            }
+        }
+        Some(mask)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SurfaceTransition {
+    pub reveal: Option<RevealMask>,
     pub translate_x: f32,
     pub translate_y: f32,
     pub scale_x: f32,
@@ -28,6 +65,7 @@ pub struct SurfaceTransition {
 impl Default for SurfaceTransition {
     fn default() -> Self {
         Self {
+            reveal: None,
             translate_x: 0.0,
             translate_y: 0.0,
             scale_x: 1.0,
@@ -49,7 +87,8 @@ impl Default for SurfaceTransition {
 
 impl SurfaceTransition {
     pub fn is_identity(&self) -> bool {
-        self.cached_frame.is_none()
+        self.reveal.is_none()
+            && self.cached_frame.is_none()
             && self.crossfade_from.is_none()
             && self.crossfade_from_scene.is_none()
             && self.clip_rect.is_none()
@@ -160,4 +199,25 @@ pub enum RenderCommand {
     },
     OpacityPush(f32),
     OpacityPop,
+}
+
+#[test]
+fn wave2b_wallpaper_mask_respects_endpoints_and_soft_edges() {
+    let mut mask = RevealMask {
+        thresholds: Texture::new(
+            3,
+            1,
+            vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255],
+        )
+        .expect("mask"),
+        progress: 0.,
+        softness: 0.25,
+    };
+    let pixels = |m: &RevealMask| m.rasterize(3, 1).expect("raster").data().to_vec();
+    assert_eq!(pixels(&mask), [0, 0, 0]);
+    mask.progress = 0.5;
+    let frame = pixels(&mask);
+    assert!(frame[0] == 255 && (110..145).contains(&frame[1]) && frame[2] == 0);
+    mask.progress = 1.;
+    assert_eq!(pixels(&mask), [255, 255, 255]);
 }

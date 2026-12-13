@@ -37,6 +37,11 @@ pub enum DrawCommand {
         rect: Rect,
         source: String,
     },
+    TintedImage {
+        rect: Rect,
+        source: String,
+        tint: RgbaColor,
+    },
     ClipPush(Rect),
     ClipPop,
     OpacityPush(f32),

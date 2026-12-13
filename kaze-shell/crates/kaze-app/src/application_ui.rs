@@ -50,6 +50,13 @@ pub struct UiStatusSnapshot {
     pub clipboard_paused: bool,
 }
 
+#[derive(Clone, Debug)]
+pub enum ClipboardRequest {
+    Copy(String),
+    Text,
+    Clear,
+}
+
 pub trait UiSurfaceHost: Send + Sync {
     fn dispatch_action(&self, action: &str) -> Result<(), String>;
     fn status_snapshot(&self) -> Result<UiStatusSnapshot, String>;
@@ -62,14 +69,32 @@ pub trait UiSurfaceHost: Send + Sync {
     fn show_panel(&self, _name: &str) -> Result<(), String> {
         Ok(())
     }
+    fn request_lock(&self) -> Result<(), String> {
+        self.dispatch_action("session lock")
+    }
     fn set_lockscreen(&self, _active: bool) -> Result<(), String> {
         Ok(())
     }
     fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
         Err("region geometry selection unavailable".to_owned())
     }
+    fn clipboard_request(&self, request: ClipboardRequest) -> Result<String, String> {
+        match request {
+            ClipboardRequest::Text => Ok(self
+                .owned_clipboard_selection()
+                .flatten()
+                .unwrap_or_default()),
+            ClipboardRequest::Clear => self
+                .dispatch_action("clipboard-clear")
+                .map(|_| String::new()),
+            ClipboardRequest::Copy(_) => Err("clipboard publication unavailable".into()),
+        }
+    }
     fn owned_clipboard_selection(&self) -> Option<Option<String>> {
         None
+    }
+    fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
+        Vec::new()
     }
 }
 

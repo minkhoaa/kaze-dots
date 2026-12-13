@@ -1,6 +1,8 @@
-use super::config_fields::{chord, lockscreen_chord};
+use toml::Value;
+
+use super::config_fields::{absolute_path, chord, lockscreen_chord, string_at};
 use super::ranges::*;
-use super::{Field, Range};
+use super::{Diagnostics, Field, Range};
 
 const CLIPBOARD_AUTO_PASTE: &[&str] = &["off", "auto", "ctrl_v", "ctrl_shift_v", "shift_insert"];
 const PANEL_PLACEMENTS: &[&str] = &["attached", "floating"];
@@ -217,6 +219,8 @@ pub(super) const SHELL: Field = Field::table(
         Field::bool("clipboard_keep_from_closed_apps"),
         Field::int("clipboard_history_max_entries").ranged(CLIPBOARD_HISTORY_MAX_ENTRIES),
         Field::bool("clipboard_confirm_clear_history"),
+        Field::bool("clipboard_text_archive"),
+        Field::string("clipboard_text_archive_path"),
         Field::bool("screen_time_enabled"),
         Field::bool("screen_time_colorize_icons"),
         Field::bool("shared_gl_context"),
@@ -258,7 +262,18 @@ pub(super) const SHELL: Field = Field::table(
             &[Field::bool("auto_sync"), Field::string("privilege_command")],
         ),
     ],
-);
+)
+.checked(check_shell);
+
+fn check_shell(value: &Value, path: &str, diag: &mut Diagnostics) {
+    let Some(table) = value.as_table() else {
+        return;
+    };
+    let archive_path = string_at(table, "clipboard_text_archive_path").trim();
+    if !archive_path.is_empty() {
+        absolute_path(archive_path, path, "clipboard_text_archive_path", diag);
+    }
+}
 
 pub(super) const ACCESSIBILITY: Field = Field::table(
     "accessibility",

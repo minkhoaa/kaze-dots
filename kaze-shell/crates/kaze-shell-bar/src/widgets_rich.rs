@@ -5,8 +5,9 @@ use crate::widget::{
     resolve_common_options, BarEvent, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetSubItem,
     WidgetSubItemKind, WidgetView,
 };
-use crate::widget_action::WidgetActionBindings;
-use crate::widget_gesture::Gesture;
+use crate::widget_action::{find_action_table, WidgetActionBindings, WidgetActionInputs};
+use crate::widget_factory::PluginWidgetSpec;
+use crate::widget_gesture::{widget_type_reserved_gestures, Gesture};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrayWidgetConfig {
@@ -149,6 +150,8 @@ pub fn compute_tray_drawer_layout(
 struct RichWidget {
     name: String,
     kind: String,
+    vertical: bool,
+    plugin_hover_highlight: Option<bool>,
     options: CommonWidgetOptions,
     bindings: WidgetActionBindings,
     config: Option<WidgetConfig>,
@@ -175,10 +178,9 @@ impl BarWidget for RichWidget {
     fn view(&self, snapshot: &BarSnapshot) -> WidgetView {
         match self.kind.as_str() {
             "media" => media_view(self, snapshot),
-            "audio-visualizer" | "audio_visualizer" => audio_visualizer_view(snapshot),
+            "audio-visualizer" | "audio_visualizer" => audio_visualizer_view(self, snapshot),
             "tray" => tray_view(self, snapshot),
-            "plugin" | "plugin_widget" => plugin_view(self, snapshot),
-            _ => WidgetView::default(),
+            _ => plugin_view(self, snapshot),
         }
     }
 
@@ -215,42 +217,131 @@ fn media_view(widget: &RichWidget, snapshot: &BarSnapshot) -> WidgetView {
             display
         }
     });
-    let text = match (
-        snapshot.media_artist.is_empty(),
-        snapshot.media_title.is_empty(),
-    ) {
-        (false, false) => format!("{} - {}", snapshot.media_artist, snapshot.media_title),
-        (false, true) => snapshot.media_artist.clone(),
-        (true, _) => snapshot.media_title.clone(),
+    let hide_when_idle = config.is_some_and(|c| c.get_bool("hide_when_idle", false));
+    let hide_when_no_media = config.is_none_or(|c| c.get_bool("hide_when_no_media", true));
+    let hide_artist = config.is_some_and(|c| c.get_bool("hide_artist", false));
+    let artist_first = config.is_none_or(|c| c.get_bool("artist_first", true));
+    let show_progress = config.is_some_and(|c| c.get_bool("show_progress", false));
+    let album_art_only = config.is_some_and(|c| c.get_bool("album_art_only", false));
+    let show_art = config.is_none_or(|c| {
+        if let Some(hide) = c.find_setting("hide_album_art").and_then(|v| v.as_bool()) {
+            !hide
+        } else {
+            c.get_bool("show_art", true)
+        }
+    });
+    let visible = if snapshot.media_has_player {
+        !hide_when_idle || snapshot.media_playing
+    } else {
+        !hide_when_no_media
+    };
+    let text = if !snapshot.media_has_player {
+        "Nothing playing".to_owned()
+    } else {
+        let artist = if hide_artist {
+            ""
+        } else {
+            snapshot.media_artist.as_str()
+        };
+        let title = snapshot.media_title.as_str();
+        if !title.is_empty() && !artist.is_empty() {
+            if artist_first {
+                format!("{artist} - {title}")
+            } else {
+                format!("{title} - {artist}")
+            }
+        } else if !title.is_empty() {
+            title.to_owned()
+        } else if !artist.is_empty() {
+            artist.to_owned()
+        } else if !snapshot.media_player.is_empty() {
+            snapshot.media_player.clone()
+        } else if !snapshot.media_bus_name.is_empty() {
+            snapshot.media_bus_name.clone()
+        } else if snapshot.media_playing {
+            "Playing".to_owned()
+        } else {
+            "Nothing playing".to_owned()
+        }
     };
     let label = if title_scroll == "none" {
         text.chars().take(48).collect()
     } else {
         text.clone()
     };
-    WidgetView {
-        visible: snapshot.media_has_player,
-        icon: (display_mode != "text_only").then(|| {
+    let icon = if display_mode == "text_only" && !album_art_only {
+        None
+    } else if (show_art || album_art_only) && !snapshot.media_art_path.is_empty() {
+        Some(snapshot.media_art_path.clone())
+    } else {
+        Some(
             if snapshot.media_playing {
                 "media-play"
             } else {
                 "media-pause"
             }
-            .into()
-        }),
-        label: (display_mode != "icon_only").then_some(label),
+            .into(),
+        )
+    };
+    let mut sub_items = Vec::new();
+    if show_progress
+        && !widget.vertical
+        && !album_art_only
+        && snapshot.media_has_player
+        && snapshot.media_length_us > 0
+    {
+        let frac = (snapshot.media_position_us.max(0) as f32 / snapshot.media_length_us as f32)
+            .clamp(0.0, 1.0);
+        sub_items.push(WidgetSubItem {
+            id: "media-progress".to_owned(),
+            icon: None,
+            label: String::new(),
+            tooltip: String::new(),
+            kind: WidgetSubItemKind::ProgressBar {
+                fraction: frac,
+                muted: !snapshot.media_playing,
+            },
+        });
+    }
+    WidgetView {
+        visible,
+        icon,
+        label: (!album_art_only && display_mode != "icon_only").then_some(label),
         tooltip: text,
         active: snapshot.media_playing,
+        sub_items,
         ..WidgetView::default()
     }
 }
 
-fn audio_visualizer_view(snapshot: &BarSnapshot) -> WidgetView {
-    WidgetView {
-        visible: !snapshot.audio_spectrum.is_empty(),
-        sub_items: snapshot
-            .audio_spectrum
-            .iter()
+fn audio_visualizer_view(widget: &RichWidget, snapshot: &BarSnapshot) -> WidgetView {
+    let show_when_idle = widget
+        .config
+        .as_ref()
+        .is_some_and(|c| c.get_bool("show_when_idle", false));
+    let bands = widget
+        .config
+        .as_ref()
+        .and_then(|c| c.find_setting("bands"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(12)
+        .clamp(4, 64) as usize;
+    let idle = !snapshot
+        .audio_spectrum
+        .iter()
+        .any(|v| v.is_finite() && *v > 0.001);
+    let visible = !idle || show_when_idle;
+    let sub_items = if !idle {
+        let samples = &snapshot.audio_spectrum;
+        let count = bands.min(samples.len());
+        (0..count)
+            .map(|i| {
+                samples[i * samples.len() / count..(i + 1) * samples.len() / count]
+                    .iter()
+                    .copied()
+                    .filter(|level| level.is_finite())
+                    .fold(0.0_f32, f32::max)
+            })
             .enumerate()
             .map(|(index, level)| WidgetSubItem {
                 id: index.to_string(),
@@ -265,7 +356,23 @@ fn audio_visualizer_view(snapshot: &BarSnapshot) -> WidgetView {
                     },
                 },
             })
-            .collect(),
+            .collect()
+    } else if show_when_idle {
+        (0..bands)
+            .map(|index| WidgetSubItem {
+                id: index.to_string(),
+                icon: None,
+                label: String::new(),
+                tooltip: String::new(),
+                kind: WidgetSubItemKind::SpectrumBar { level: 0.0 },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    WidgetView {
+        visible,
+        sub_items,
         ..WidgetView::default()
     }
 }
@@ -333,17 +440,78 @@ fn tray_view(widget: &RichWidget, snapshot: &BarSnapshot) -> WidgetView {
 }
 
 fn plugin_view(widget: &RichWidget, snapshot: &BarSnapshot) -> WidgetView {
-    let Some(output) = snapshot.plugin_outputs.get(&widget.name) else {
+    let Some(output) = snapshot
+        .plugin_outputs
+        .get(&widget.name)
+        .or_else(|| snapshot.plugin_outputs.get(&widget.kind))
+    else {
         return WidgetView::default();
     };
+    let value = |name: &str, alias: &str, fallback: &str| {
+        if snapshot.plugin_outputs.contains_key(&widget.name) && !fallback.is_empty() {
+            return fallback.to_owned();
+        }
+        widget
+            .config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .find_setting(name)
+                    .or_else(|| config.find_setting(alias))
+            })
+            .and_then(|value| value.as_str())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let icon = value("icon", "glyph", &output.icon);
+    let label = value("label", "text", &output.label);
     WidgetView {
         visible: output.visible,
-        icon: (!output.icon.is_empty()).then(|| output.icon.clone()),
-        label: (!output.label.is_empty()).then(|| output.label.clone()),
-        tooltip: output.tooltip.clone(),
+        icon: (!icon.is_empty()).then_some(icon),
+        label: (!label.is_empty()).then_some(label),
+        tooltip: value("tooltip", "tooltip", &output.tooltip),
         active: output.active,
+        wants_hover_highlight: widget.plugin_hover_highlight.unwrap_or(true),
         ..WidgetView::default()
     }
+}
+
+pub fn create_plugin_widget(
+    name: &str,
+    spec: &PluginWidgetSpec,
+    bar: &BarConfig,
+    config: Option<&WidgetConfig>,
+) -> Box<dyn BarWidget> {
+    let mut merged = config.cloned().unwrap_or_default();
+    if merged.r#type.is_empty() {
+        merged.r#type.clone_from(&spec.full_id);
+    }
+    for (k, v) in &spec.seeded_settings {
+        merged
+            .settings
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    let options = resolve_common_options(bar, Some(&merged));
+    let bindings = WidgetActionBindings::resolve(WidgetActionInputs {
+        widget_type: &spec.full_id,
+        widget_config: Some(&merged),
+        manifest_defaults: &spec.default_actions,
+        bar_actions: Some(&bar.actions),
+        widget_actions: find_action_table(Some(&merged)),
+        reserved: widget_type_reserved_gestures(&spec.full_id),
+        ..WidgetActionInputs::default()
+    });
+    Box::new(RichWidget {
+        name: name.to_owned(),
+        kind: spec.full_id.clone(),
+        vertical: matches!(bar.position.as_str(), "left" | "right"),
+        plugin_hover_highlight: Some(spec.hover_highlight),
+        options,
+        bindings,
+        config: Some(merged),
+        tray: TrayWidgetConfig::default(),
+    })
 }
 
 pub fn create_rich_widget(
@@ -368,6 +536,8 @@ pub fn create_rich_widget(
     Some(Box::new(RichWidget {
         name: name.to_owned(),
         kind: widget_type.to_owned(),
+        vertical: matches!(bar.position.as_str(), "left" | "right"),
+        plugin_hover_highlight: None,
         options,
         bindings,
         config: config.cloned(),

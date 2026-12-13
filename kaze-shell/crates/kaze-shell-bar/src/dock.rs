@@ -93,6 +93,8 @@ pub struct DockLayoutConfig {
     pub show_instance_count: bool,
     pub launcher_position: DockLauncherPosition,
     pub launcher_icon: String,
+    pub launcher_custom_image: String,
+    pub launcher_custom_image_colorize: bool,
 }
 
 impl Default for DockLayoutConfig {
@@ -117,6 +119,8 @@ impl Default for DockLayoutConfig {
             show_instance_count: true,
             launcher_position: DockLauncherPosition::None,
             launcher_icon: "grid-dots".to_owned(),
+            launcher_custom_image: String::new(),
+            launcher_custom_image_colorize: false,
         }
     }
 }
@@ -189,6 +193,8 @@ impl DockLayoutConfig {
             } else {
                 self.launcher_icon
             },
+            launcher_custom_image: self.launcher_custom_image.trim().to_owned(),
+            launcher_custom_image_colorize: self.launcher_custom_image_colorize,
         }
     }
 }
@@ -235,6 +241,8 @@ impl From<&DockConfig> for DockLayoutConfig {
             } else {
                 cfg.launcher_icon.clone()
             },
+            launcher_custom_image: cfg.launcher_custom_image.trim().to_owned(),
+            launcher_custom_image_colorize: cfg.launcher_custom_image_colorize,
         }
     }
 }
@@ -1190,11 +1198,29 @@ impl Dock {
             };
 
             if slot.is_launcher {
-                list.push(DrawCommand::Icon {
-                    rect: icon_rect,
-                    name: self.layout.launcher_icon.clone(),
-                    color: palette.primary,
-                });
+                let custom_path = (!self.layout.launcher_custom_image.is_empty())
+                    .then(|| kaze_config::expand_config_path(&self.layout.launcher_custom_image));
+                if let Some(path) = custom_path.filter(|path| path.is_file()) {
+                    let source = path.to_string_lossy().into_owned();
+                    if self.layout.launcher_custom_image_colorize {
+                        list.push(DrawCommand::TintedImage {
+                            rect: icon_rect,
+                            source,
+                            tint: palette.on_surface,
+                        });
+                    } else {
+                        list.push(DrawCommand::Image {
+                            rect: icon_rect,
+                            source,
+                        });
+                    }
+                } else {
+                    list.push(DrawCommand::Icon {
+                        rect: icon_rect,
+                        name: self.layout.launcher_icon.clone(),
+                        color: palette.primary,
+                    });
+                }
             } else {
                 let opacity = if slot.running {
                     self.layout.active_opacity

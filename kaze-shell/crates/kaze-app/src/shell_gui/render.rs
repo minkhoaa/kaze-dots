@@ -104,18 +104,64 @@ impl ShellGuiState {
             .position(|tab| *tab == active)
     }
 
+    fn popup_origin_bar(
+        &self,
+        origin: Option<&(String, usize)>,
+        width: u32,
+        height: u32,
+    ) -> Option<(usize, kaze_config::config_types::BarConfig)> {
+        let output = self.primary_bar_output.as_deref();
+        let bars = self.matching_bars_for_output(output, width, height);
+        bars.iter()
+            .find(|(idx, cfg)| {
+                origin.map_or_else(
+                    || {
+                        !self.settings.config.shell.panel_anchor_bar.is_empty()
+                            && cfg.name == self.settings.config.shell.panel_anchor_bar
+                    },
+                    |(out, i)| out == output.unwrap_or("__primary__") && i == idx,
+                )
+            })
+            .or_else(|| bars.first())
+            .cloned()
+    }
+
+    fn popup_bar_geometry(&self, width: u32, height: u32) -> (String, BarGeometry) {
+        let (position, bar_height, bar_margin_edge) =
+            match self.popup_origin_bar(self.panel_bar.as_ref(), width, height) {
+                Some((_, cfg)) => {
+                    let thickness = kaze_config::schema::ranges::bar_thickness(cfg.thickness);
+                    let attached = self
+                        .panel_manager
+                        .active()
+                        .is_some_and(|id| self.panel_attaches_to_bar(id));
+                    let offset = if attached {
+                        cfg.panel_overlap + self.settings.config.shell.panel.floating_offset
+                    } else {
+                        0
+                    };
+                    let margin =
+                        kaze_shell_bar::auto_hide::edge_distance(&cfg) - thickness - offset;
+                    (cfg.position, thickness as u32, margin)
+                }
+                None => (
+                    String::new(),
+                    0,
+                    -self.settings.config.shell.panel.floating_offset,
+                ),
+            };
+        (
+            position,
+            BarGeometry {
+                bar_height,
+                bar_margin_edge,
+            },
+        )
+    }
+
     pub(super) fn panel_max_body_size(&self, monitor_w: u32, monitor_h: u32) -> (f32, f32) {
-        let bar = BarGeometry {
-            bar_height: self.bar_height,
-            bar_margin_edge: self.bar_margin_edge,
-        };
-        let bar_pos = self
-            .settings
-            .config
-            .bars
-            .first()
-            .map(|b| b.position.as_str())
-            .unwrap_or("top");
+        let (position, bar) = self.popup_bar_geometry(monitor_w, monitor_h);
+        let bar_pos = position.as_str();
         let direction = match self.settings.config.shell.shadow.direction {
             kaze_config::config_types::ShadowDirection::Center => {
                 kaze_render::core::styles::ShadowDirection::Center
@@ -155,10 +201,9 @@ impl ShellGuiState {
         );
         let bleed_v = bleed.top + bleed.bottom;
         let bleed_h = bleed.left + bleed.right;
-        let strip = self.bar_height as i32 + self.bar_margin_edge + 6;
+        let strip = bar.body_top_y(&self.settings.config).max(0);
         let reserved_v = if matches!(bar_pos, "top" | "bottom") {
-            let top_y = bar.body_top_y(&self.settings.config).max(strip);
-            (top_y - bleed.top).max(0) + bleed_v + 12
+            (strip - bleed.top).max(0) + bleed_v + 12
         } else {
             24 + bleed_v
         };
@@ -274,6 +319,19 @@ impl ShellGuiState {
                         let w = rgba.width();
                         let h = rgba.height();
                         kaze_render::core::Texture::new(w, h, rgba.into_raw())
+                    })
+                    .or_else(|| {
+                        let p = item.data.icon.as_deref()?;
+                        let resolved = if Path::new(p).is_file() {
+                            p
+                        } else {
+                            self.icon_paths.get(p).map(String::as_str)?
+                        };
+                        if self.live_mode {
+                            kaze_render::load_icon_texture_async(resolved, 48, 48)
+                        } else {
+                            kaze_render::load_icon_texture(resolved, 48, 48)
+                        }
                     })
             })
             .collect();
@@ -510,6 +568,10 @@ impl ShellGuiState {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
+        let today_ymd = cc_local_ymd_of(now_unix);
+        let selected_ymd = self
+            .cc_cal_selected_day
+            .map(|day| (self.cc_cal_year, self.cc_cal_month, day));
         let hide_past = config.control_center.calendar_tab.hide_past_events;
         let past_grace = i64::from(
             config
@@ -518,46 +580,99 @@ impl ShellGuiState {
                 .past_events_threshold_minutes,
         )
         .saturating_mul(60);
-        let calendar_event_lines: Vec<String> = self
-            .calendar
-            .events
-            .iter()
-            .filter(|ev| !ev.declined)
-            .filter(|ev| {
-                if let Some(day) = self.cc_cal_selected_day {
-                    cc_local_ymd_of(ev.start).is_some_and(|(y, m, d)| {
-                        y == self.cc_cal_year && m == self.cc_cal_month && d == day
-                    })
-                } else {
-                    !hide_past || ev.all_day || ev.end + past_grace >= now_unix
+        let apply_past_filter = hide_past && (selected_ymd.is_none() || selected_ymd == today_ymd);
+        let is_hidden_past = |ev: &kaze_calendar::CalendarEvent| -> bool {
+            apply_past_filter && !ev.all_day && ev.end.saturating_add(past_grace) < now_unix
+        };
+        let event_time_fmt = if config.calendar.event_time_format.trim().is_empty() {
+            "%H:%M"
+        } else {
+            config.calendar.event_time_format.as_str()
+        };
+        let event_date_fmt = if config.calendar.event_date_format.trim().is_empty() {
+            "%A %e %B"
+        } else {
+            config.calendar.event_date_format.as_str()
+        };
+        let mut calendar_hidden_past_count = 0_usize;
+        let mut calendar_event_lines: Vec<String> = Vec::new();
+        for ev in self.calendar.events.iter().filter(|ev| !ev.declined) {
+            let Some((start_ymd, end_ymd)) = cc_event_day_range(ev.start, ev.end, ev.all_day)
+            else {
+                continue;
+            };
+            if let Some(sel) = selected_ymd {
+                if sel < start_ymd || sel > end_ymd {
+                    continue;
                 }
-            })
-            .take(12)
-            .map(|ev| {
-                let time = if ev.all_day {
-                    "All day".to_owned()
-                } else {
-                    format_local_unix_time(ev.start, "%H:%M")
-                };
-                if config.control_center.calendar_tab.show_events_location
-                    && !ev.location.trim().is_empty()
-                {
-                    format!("{time}  {} ({})", ev.title, ev.location.trim())
-                } else {
-                    format!("{time}  {}", ev.title)
+            }
+            if is_hidden_past(ev) {
+                calendar_hidden_past_count += 1;
+                if !self.cc_cal_show_hidden_past {
+                    continue;
                 }
-            })
-            .collect();
+            }
+            let time = if ev.all_day {
+                "All day".to_owned()
+            } else {
+                format_local_unix_time(ev.start, event_time_fmt)
+            };
+            let prefix = if selected_ymd.is_none() && today_ymd != Some(start_ymd) {
+                format!(
+                    "{} {time}",
+                    format_local_unix_time(ev.start, event_date_fmt)
+                )
+            } else {
+                time
+            };
+            let line = if config.control_center.calendar_tab.show_events_location
+                && !ev.location.trim().is_empty()
+            {
+                format!("{prefix}  {} ({})", ev.title, ev.location.trim())
+            } else {
+                format!("{prefix}  {}", ev.title)
+            };
+            calendar_event_lines.push(line);
+        }
         let calendar_events: Vec<&str> = calendar_event_lines.iter().map(String::as_str).collect();
-        let mut calendar_event_days: Vec<u8> = self
-            .calendar
-            .events
-            .iter()
-            .filter(|ev| !ev.declined)
-            .filter_map(|ev| cc_local_ymd_of(ev.start))
-            .filter(|&(y, m, _)| y == self.cc_cal_year && m == self.cc_cal_month)
-            .map(|(_, _, d)| d)
-            .collect();
+        let days_in_cal_month: u8 = match self.cc_cal_month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                let y = self.cc_cal_year;
+                if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 31,
+        };
+        let mut calendar_event_days: Vec<u8> = Vec::new();
+        for ev in self.calendar.events.iter().filter(|ev| !ev.declined) {
+            let Some((start_ymd, end_ymd)) = cc_event_day_range(ev.start, ev.end, ev.all_day)
+            else {
+                continue;
+            };
+            let month_start = (self.cc_cal_year, self.cc_cal_month, 1_u8);
+            let month_end = (self.cc_cal_year, self.cc_cal_month, days_in_cal_month);
+            if end_ymd < month_start || start_ymd > month_end {
+                continue;
+            }
+            let first_day = if start_ymd <= month_start {
+                1
+            } else {
+                start_ymd.2
+            };
+            let last_day = if end_ymd >= month_end {
+                days_in_cal_month
+            } else {
+                end_ymd.2
+            };
+            for day in first_day..=last_day {
+                calendar_event_days.push(day);
+            }
+        }
         calendar_event_days.sort_unstable();
         calendar_event_days.dedup();
         let unavailable_tabs = self.control_center_unavailable_tabs();
@@ -772,6 +887,8 @@ impl ShellGuiState {
             calendar_today: self.cc_cal_today,
             calendar_selected_day: self.cc_cal_selected_day,
             calendar_event_days: &calendar_event_days,
+            calendar_hidden_past_count,
+            calendar_show_hidden_past: self.cc_cal_show_hidden_past,
             network_available: self.wifi_enabled || self.network_connected,
             network_details: &self.network_status,
             network_scanning: self.network_scanning,
@@ -927,6 +1044,119 @@ impl ShellGuiState {
                         forced: false,
                         subtitle: String::new(),
                     },
+                    "dark_mode" => {
+                        let (label, glyph, active) = match config.theme.mode {
+                            kaze_config::config_types::ThemeMode::Dark => ("Dark", "moon", true),
+                            kaze_config::config_types::ThemeMode::Light => ("Light", "sun", false),
+                            kaze_config::config_types::ThemeMode::Auto => {
+                                ("Auto", "contrast", true)
+                            }
+                        };
+                        HomeShortcutConfig {
+                            id: "shortcut:dark_mode".to_owned(),
+                            label: label.to_owned(),
+                            glyph: glyph.to_owned(),
+                            active,
+                            forced: false,
+                            subtitle: String::new(),
+                        }
+                    }
+                    "audio" => HomeShortcutConfig {
+                        id: "shortcut:audio".to_owned(),
+                        label: "Audio".to_owned(),
+                        glyph: if self.control_center.audio_muted {
+                            "volume-off".to_owned()
+                        } else {
+                            "volume-2".to_owned()
+                        },
+                        active: self.control_center.audio_muted,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "mic_mute" => HomeShortcutConfig {
+                        id: "shortcut:mic_mute".to_owned(),
+                        label: "Mic".to_owned(),
+                        glyph: if self.control_center.mic_muted {
+                            "microphone-off".to_owned()
+                        } else {
+                            "microphone".to_owned()
+                        },
+                        active: self.control_center.mic_muted,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "weather" => HomeShortcutConfig {
+                        id: "shortcut:weather".to_owned(),
+                        label: "Weather".to_owned(),
+                        glyph: "cloud".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: self.control_center.weather_temp.clone(),
+                    },
+                    "calendar" => HomeShortcutConfig {
+                        id: "shortcut:calendar".to_owned(),
+                        label: "Calendar".to_owned(),
+                        glyph: "calendar".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "wallpaper" => HomeShortcutConfig {
+                        id: "shortcut:wallpaper".to_owned(),
+                        label: "Wallpaper".to_owned(),
+                        glyph: "photo".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "color_picker" => HomeShortcutConfig {
+                        id: "shortcut:color_picker".to_owned(),
+                        label: "Color Picker".to_owned(),
+                        glyph: "palette".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "settings" => HomeShortcutConfig {
+                        id: "shortcut:settings".to_owned(),
+                        label: "Settings".to_owned(),
+                        glyph: "settings".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "screenshot" => HomeShortcutConfig {
+                        id: "shortcut:screenshot".to_owned(),
+                        label: "Screenshot".to_owned(),
+                        glyph: "camera".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "clipboard" => HomeShortcutConfig {
+                        id: "shortcut:clipboard".to_owned(),
+                        label: "Clipboard".to_owned(),
+                        glyph: "clipboard".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "session" | "power" => HomeShortcutConfig {
+                        id: "shortcut:session".to_owned(),
+                        label: "Session".to_owned(),
+                        glyph: "power".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "lock" => HomeShortcutConfig {
+                        id: "shortcut:lock".to_owned(),
+                        label: "Lock".to_owned(),
+                        glyph: "lock".to_owned(),
+                        active: false,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
                     other => {
                         let id = if other.starts_with("plugin:") {
                             other.to_owned()
@@ -953,6 +1183,7 @@ impl ShellGuiState {
             || !config.control_center.show_session_button
             || !config.control_center.show_avatar_border
             || config.control_center.calendar_tab.show_week_numbers
+            || !config.control_center.calendar_tab.show_events_card
             || !config.control_center.media_tab.show_visualizer;
         if !needs_direct {
             return parity_bridge::render_control_center_panel_parity_sized(
@@ -1021,11 +1252,8 @@ impl ShellGuiState {
             kaze_config::config_types::detached_panel_background_opacity_for_transparency_mode(
                 tmode,
             );
-        let card_opacity = if bg_opacity < 0.99 {
-            (bg_opacity + 0.12).min(1.0)
-        } else {
-            1.0
-        };
+        let card_opacity =
+            kaze_config::config_types::panel_card_opacity_for_transparency_mode(tmode, bg_opacity);
         let shadow_style = kaze_render::core::styles::ShadowStyle {
             direction,
             alpha: shell.shadow.alpha,
@@ -1034,6 +1262,7 @@ impl ShellGuiState {
             runtime,
             font_family: shell.font_family.clone(),
             content_scale: config.accessibility.ui_scale,
+            font_scale: config.accessibility.font_scale,
             background_opacity: bg_opacity,
             card_opacity,
             shadow: shadow_style,
@@ -1070,6 +1299,7 @@ impl ShellGuiState {
             show_avatar_border: cc_cfg.show_avatar_border,
             shortcuts: custom_shortcuts,
             calendar_show_week_numbers: cc_cfg.calendar_tab.show_week_numbers,
+            calendar_show_events_card: cc_cfg.calendar_tab.show_events_card,
             calendar_first_weekday: 0,
             media_show_visualizer: cc_cfg.media_tab.show_visualizer,
             wallpaper_path: metadata.wallpaper_path.map(Path::to_path_buf),
@@ -1153,10 +1383,7 @@ impl ShellGuiState {
             .as_ref()
             .filter(|t| t.surface_id == "kaze-panel")
             .map(|t| t.hit_id.clone());
-        let bar = BarGeometry {
-            bar_height: self.bar_height,
-            bar_margin_edge: self.bar_margin_edge,
-        };
+        let (_, bar) = self.popup_bar_geometry(monitor_w, monitor_h);
         let panel = match active {
             PanelId::Launcher => {
                 let categories = self.launcher_categories();
@@ -1187,110 +1414,18 @@ impl ShellGuiState {
                 };
                 let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
                 let display_query = self.launcher.display_query();
-                let mut search_input = TextInput::new(&display_query);
-                let cursor_chars = (self.launcher.cursor + self.launcher.preedit.chars().count())
-                    .min(display_query.chars().count());
-                let byte_pos = display_query
-                    .char_indices()
-                    .nth(cursor_chars)
-                    .map_or(display_query.len(), |(b, _)| b);
-                search_input.set_selection(byte_pos, byte_pos);
+                let mut search_input = self.launcher.text_input.clone();
                 search_input.focus(true, now_ms);
-                let mut overview_providers: Vec<(String, String, String, String, String)> = vec![
-                    (
-                        "window".to_owned(),
-                        "Windows".to_owned(),
-                        "/win".to_owned(),
-                        "Switch open windows".to_owned(),
-                        "layout-grid".to_owned(),
-                    ),
-                    (
-                        "calc".to_owned(),
-                        "Calculator".to_owned(),
-                        "/calc".to_owned(),
-                        "Evaluate math expressions".to_owned(),
-                        "calculator".to_owned(),
-                    ),
-                    (
-                        "wallpaper".to_owned(),
-                        "Wallpapers".to_owned(),
-                        "/wall".to_owned(),
-                        "Browse and apply wallpapers".to_owned(),
-                        "photo".to_owned(),
-                    ),
-                    (
-                        "panel".to_owned(),
-                        "Panels".to_owned(),
-                        "/pan".to_owned(),
-                        "Open shell panels".to_owned(),
-                        "layout-dashboard".to_owned(),
-                    ),
-                    (
-                        "session".to_owned(),
-                        "Session".to_owned(),
-                        "/session".to_owned(),
-                        "Lock, suspend, reboot, or shut down".to_owned(),
-                        "power".to_owned(),
-                    ),
-                    (
-                        "vm".to_owned(),
-                        "Virtual Machines".to_owned(),
-                        "/vm".to_owned(),
-                        "Launch, SSH, and manage KVM virtual machines".to_owned(),
-                        "cpu".to_owned(),
-                    ),
-                    (
-                        "projects".to_owned(),
-                        "Projects".to_owned(),
-                        "/p".to_owned(),
-                        "Jump to recent projects and workspaces".to_owned(),
-                        "folder".to_owned(),
-                    ),
-                    (
-                        "clipboard".to_owned(),
-                        "Clipboard".to_owned(),
-                        "/clip".to_owned(),
-                        "Search and copy clipboard history".to_owned(),
-                        "clipboard".to_owned(),
-                    ),
-                    (
-                        "keybinds".to_owned(),
-                        "Keybinds".to_owned(),
-                        "/k".to_owned(),
-                        "Search compositor keybindings".to_owned(),
-                        "key".to_owned(),
-                    ),
-                    (
-                        "theme".to_owned(),
-                        "Themes".to_owned(),
-                        "/theme".to_owned(),
-                        "Switch color scheme or light/dark mode".to_owned(),
-                        "palette".to_owned(),
-                    ),
-                    (
-                        "ssh".to_owned(),
-                        "SSH Hosts".to_owned(),
-                        "/ssh".to_owned(),
-                        "Open SSH host from ~/.ssh/config".to_owned(),
-                        "terminal".to_owned(),
-                    ),
-                    (
-                        "kill".to_owned(),
-                        "Kill Process".to_owned(),
-                        "/kill".to_owned(),
-                        "Send SIGTERM to a user process".to_owned(),
-                        "x".to_owned(),
-                    ),
-                    (
-                        "services".to_owned(),
-                        "User Services".to_owned(),
-                        "/svc".to_owned(),
-                        "Restart systemd user services".to_owned(),
-                        "server".to_owned(),
-                    ),
-                ];
+                let mut overview_providers =
+                    crate::live_features::builtin_launcher_provider_overview(
+                        &self.settings.config.shell.launcher,
+                    );
                 overview_providers.extend(self.launcher_dmenu_overview.iter().cloned());
-                let show_providers = self.launcher_section == 2 || display_query.trim() == "/";
+                let common_prefix = crate::live_features::launcher_common_prefix(
+                    &self.settings.config.shell.launcher,
+                );
+                let show_providers =
+                    self.launcher_section == 2 || display_query.trim() == common_prefix;
                 let providers_overview: Vec<LauncherProviderOverviewItem<'_>> = if show_providers {
                     overview_providers
                         .iter()
@@ -1568,7 +1703,7 @@ impl ShellGuiState {
                     } else {
                         (None, false, false, false)
                     };
-                parity_bridge::render_clipboard_panel_parity(
+                let (panel, metrics) = parity_bridge::render_clipboard_panel_parity(
                     &self.settings.config,
                     &self.style,
                     monitor_h,
@@ -1582,19 +1717,33 @@ impl ShellGuiState {
                         selected: sel_filtered,
                         list_offset,
                         preview_offset: self.clipboard_preview_scroll,
-                        confirming_delete: self
-                            .clipboard_confirm_delete
-                            .and_then(|idx| indices.iter().position(|&i| i == idx)),
-                        confirming_clear: self.clipboard_confirm_clear,
+                        confirming_delete: indices
+                            .iter()
+                            .position(|&i| self.pending_delete_matches(i)),
+                        confirming_clear: self.clipboard_confirm_clear
+                            == Some(self.clipboard_generation),
                         paused: self.clipboard_paused,
                         selected_color_rgba,
                         selected_url,
                         selected_path,
                         selected_multiline,
+                        has_image_action: !self
+                            .settings
+                            .config
+                            .shell
+                            .clipboard_image_action_command
+                            .trim()
+                            .is_empty(),
                         interaction: extra_input,
                         ..extras::ClipboardState::default()
                     },
-                )
+                );
+                self.clipboard_metrics = metrics;
+                self.clipboard_scroll = self
+                    .clipboard_scroll
+                    .clamp(0.0, metrics.history.max_offset());
+                self.clipboard_preview_scroll = metrics.preview.offset;
+                panel
             }
             PanelId::Calendar => {
                 let year = self.calendar.year;
@@ -1746,11 +1895,7 @@ impl ShellGuiState {
                         grid_first_row: self.switcher_grid_row,
                         show_count: sw_cfg.show_count,
                         show_caption: sw_cfg.show_caption,
-                        scope_label: Some(if self.switcher_scope == "workspace" {
-                            "Workspace"
-                        } else {
-                            "All"
-                        }),
+                        scope_label: Some(self.switcher_scope_label()),
                         interaction: extra_input,
                     },
                 )
@@ -1767,6 +1912,7 @@ impl ShellGuiState {
                     pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
+                let active_wallpaper = self.wallpaper_target_path();
                 let tiles: Vec<_> = self
                     .wallpaper_panel
                     .items
@@ -1774,7 +1920,7 @@ impl ShellGuiState {
                     .map(|item| extras::WallpaperTile {
                         path: &item.path,
                         name: &item.name,
-                        active: item.active,
+                        active: active_wallpaper == Some(item.path.as_str()),
                         favorite: self.wallpaper_favorites.contains(&item.path),
                         directory: self.wallpaper_dirs.contains(&item.path),
                         ..extras::WallpaperTile::default()
@@ -1800,18 +1946,15 @@ impl ShellGuiState {
                     kaze_config::config_types::PaletteSource::Builtin
                     | kaze_config::config_types::PaletteSource::Community => 0,
                 };
-                let current_fav = self
-                    .wallpaper_path
-                    .as_ref()
-                    .is_some_and(|p| self.wallpaper_favorites.contains(p));
+                let current_fav =
+                    active_wallpaper.is_some_and(|p| self.wallpaper_favorites.contains(p));
                 let wp_display_query = self.wallpaper_panel.display_query();
-                let wp_input = TextInput::new(&wp_display_query);
+                let mut wp_input = TextInput::new(&self.wallpaper_panel.query);
+                let (begin, end) = self.wallpaper_panel.preedit_range.unwrap_or((-1, -1));
+                wp_input.set_preedit_with_range(&self.wallpaper_panel.preedit, begin, end);
+                let connectors = self.wallpaper_connectors();
                 let mut monitor_opts: Vec<&str> = vec!["ALL"];
-                for (name, _) in &self.all_output_rects {
-                    if !name.is_empty() && !monitor_opts.contains(&name.as_str()) {
-                        monitor_opts.push(name.as_str());
-                    }
-                }
+                monitor_opts.extend(connectors.iter().map(String::as_str));
                 let palette_opts: Vec<&str> = kaze_theme::builtin_palettes::builtin_palettes()
                     .iter()
                     .map(|p| p.name)
@@ -1873,32 +2016,11 @@ impl ShellGuiState {
                 let now = Instant::now();
                 let confirming = self
                     .session_countdown
+                    .filter(|_| self.session_countdown_matches(&session))
                     .map(|(entry, deadline, duration_seconds)| Countdown {
                         entry,
                         remaining_seconds: deadline.saturating_duration_since(now).as_secs_f64(),
                         duration_seconds,
-                    })
-                    .or_else(|| {
-                        self.session_menu
-                            .pending_confirm
-                            .and_then(|action| {
-                                self.session_pending_entry
-                                    .filter(|&index| {
-                                        session.entries.get(index).is_some_and(|entry| {
-                                            session_action(&entry.action) == Some(action)
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        session.entries.iter().position(|entry| {
-                                            session_action(&entry.action) == Some(action)
-                                        })
-                                    })
-                            })
-                            .map(|entry| Countdown {
-                                entry,
-                                remaining_seconds: 1.0,
-                                duration_seconds: 1.0,
-                            })
                     });
                 parity_bridge::render_session_panel_parity(
                     config,
@@ -1943,8 +2065,10 @@ impl ShellGuiState {
                     .map(String::as_str)
                     .collect();
                 let state = SettingsParity {
+                    pending_reset: self.pending_settings_reset,
                     tab: tab_idx,
                     active_subtab: subtab_idx,
+                    active_bar: self.settings_target_bar.as_deref(),
                     expanded_groups: self.settings_expanded_groups.as_deref(),
                     query: self.settings.query(),
                     advanced: self.settings_advanced,
@@ -1972,25 +2096,47 @@ impl ShellGuiState {
                     .then(|| self.settings_search_input.cursor());
                 let focused_text_caret =
                     self.settings_text_input.as_ref().map(|(_, ti)| ti.cursor());
+                let installed_plugin_refs: Vec<&str> =
+                    self.installed_plugins.iter().map(String::as_str).collect();
                 let extras = parity_session::SettingsParityExtras {
+                    clipboard_storage: &self.clipboard_storage,
+                    notification_storage: &self.notification_storage,
+                    confirm_storage: self.storage_confirm,
+                    installed_plugins: &installed_plugin_refs,
+                    validation_error: self.settings_error.as_deref(),
                     search_caret,
                     focused_text_caret,
+                    focused_input: if state.search_focused {
+                        Some(&self.settings_search_input)
+                    } else {
+                        self.settings_text_input.as_ref().map(|(_, ti)| ti)
+                    },
                     now_ms: self.motion_elapsed_ms(),
                     menu_open: self.settings_menu_open,
                     menu_progress,
                     subview,
+                    optimizer: Some(&self.optimizer.view),
                     scrollbar_hovered: matches!(
                         self.panel_hover.as_deref(),
                         Some("settings-scrollbar" | "content-scroll")
                     ),
                     sidebar_scrollbar_hovered: matches!(
                         self.panel_hover.as_deref(),
-                        Some("settings-sidebar-scrollbar" | "sidebar-scroll")
+                        Some("sidebar-scrollbar" | "sidebar-scroll")
                     ),
                     sidebar_indicator_y,
                     content_offset_x,
                     content_offset_y,
                     content_fade,
+                    can_rename_bar: {
+                        let active_bar_name = self
+                            .settings_target_bar
+                            .as_deref()
+                            .or_else(|| self.settings.config.bars.first().map(|b| b.name.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default");
+                        self.settings_renameable_bars.contains(active_bar_name)
+                    },
                 };
                 let (w, h) = self
                     .settings_window_size
@@ -2239,12 +2385,29 @@ impl ShellGuiState {
                     } else {
                         ("", Vec::new())
                     };
+                let thumbs: Vec<Option<kaze_render::core::Texture>> = entries_owned
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (name, is_dir))| {
+                        if *is_dir || idx >= 48 {
+                            return None;
+                        }
+                        let full = Path::new(dir).join(name);
+                        let p = full.to_string_lossy();
+                        if self.live_mode {
+                            kaze_render::load_scaled_image_texture(&p, 96, 96)
+                        } else {
+                            kaze_render::load_scaled_image_texture_sync(&p, 96, 96)
+                        }
+                    })
+                    .collect();
                 let entries: Vec<FileEntry<'_>> = entries_owned
                     .iter()
-                    .map(|(name, is_dir)| FileEntry {
+                    .zip(thumbs.iter())
+                    .map(|((name, is_dir), thumb)| FileEntry {
                         name: name.as_str(),
                         directory: *is_dir,
-                        thumbnail: None,
+                        thumbnail: thumb.as_ref(),
                     })
                     .collect();
                 parity_bridge::render_dialog_panel_parity(
@@ -2256,7 +2419,7 @@ impl ShellGuiState {
                         mode: FilePickerMode::Open,
                         query: &self.avatar_dialog_query,
                         selected: self.avatar_dialog_selected,
-                        grid: false,
+                        grid: self.avatar_dialog_grid,
                         show_hidden: false,
                         name: "",
                         scroll: self.avatar_dialog_scroll,
@@ -2269,13 +2432,35 @@ impl ShellGuiState {
                     kaze_config::config_types::ThemeMode::Auto => "auto",
                     kaze_config::config_types::ThemeMode::Dark => "dark",
                 };
+                let setup_thumbs: Vec<Option<kaze_render::core::Texture>> =
+                    if self.setup_file_dialog_open {
+                        self.setup_file_dialog_entries
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, e)| {
+                                if e.ends_with('/') || idx >= 48 {
+                                    return None;
+                                }
+                                let full = Path::new(&self.setup_file_dialog_dir).join(e);
+                                let p = full.to_string_lossy();
+                                if self.live_mode {
+                                    kaze_render::load_scaled_image_texture(&p, 96, 96)
+                                } else {
+                                    kaze_render::load_scaled_image_texture_sync(&p, 96, 96)
+                                }
+                            })
+                            .collect()
+                    } else {
+                        vec![None; self.setup_file_dialog_entries.len()]
+                    };
                 let entries: Vec<FileEntry<'_>> = self
                     .setup_file_dialog_entries
                     .iter()
-                    .map(|e| FileEntry {
+                    .zip(setup_thumbs.iter())
+                    .map(|(e, thumb)| FileEntry {
                         name: e.trim_end_matches('/'),
                         directory: e.ends_with('/'),
-                        thumbnail: None,
+                        thumbnail: thumb.as_ref(),
                     })
                     .collect();
                 let surface = parity_session::render_setup_wizard_parity(
@@ -2283,8 +2468,10 @@ impl ShellGuiState {
                         wallpaper: self.wallpaper_path.as_deref().unwrap_or(""),
                         theme: theme_str,
                         use_wallpaper_colors: self.wizard_wallpaper_colors,
+                        wallpaper_scheme: &self.settings.config.theme.wallpaper_scheme,
                         selected_palette: &self.setup_palette,
                         file_dialog_open: self.setup_file_dialog_open,
+                        file_grid: self.setup_file_dialog_grid,
                         directory: &self.setup_file_dialog_dir,
                         entries: &entries,
                         selected_file: self.setup_file_dialog_selected,
@@ -2468,7 +2655,11 @@ impl ShellGuiState {
                     font_family: shell.font_family.clone(),
                     ui_scale: self.settings.config.accessibility.ui_scale,
                     panel_opacity: bg_opacity,
-                    card_opacity: (bg_opacity + 0.12).min(1.0),
+                    card_opacity:
+                        kaze_config::config_types::panel_card_opacity_for_transparency_mode(
+                            shell.panel.transparency_mode,
+                            bg_opacity,
+                        ),
                     ..extras::ExtraStyle::default()
                 };
                 let (scene, hits) = extras::render_overview_parity(
@@ -2561,29 +2752,101 @@ impl ShellGuiState {
             },
             OsdKind::Brightness => extras::OsdKind::Brightness(level),
             OsdKind::KeyboardBacklight => extras::OsdKind::KeyboardBacklight(level),
-            OsdKind::CapsLock | OsdKind::LockKeys => extras::OsdKind::LockKeys {
+            OsdKind::CapsLock => extras::OsdKind::LockKeys {
                 key: extras::LockKey::Caps,
                 enabled: level > 0.0,
             },
-            OsdKind::KeyboardLayout => {
-                extras::OsdKind::KeyboardLayout(if self.keyboard_layout.is_empty() {
-                    "Keyboard layout"
-                } else {
-                    &self.keyboard_layout
-                })
-            }
+            OsdKind::LockKeys => extras::OsdKind::LockKeys {
+                key: self.osd_lock_key,
+                enabled: level > 0.0,
+            },
+            OsdKind::KeyboardLayout => extras::OsdKind::KeyboardLayout(&self.osd_layout_label),
+            OsdKind::MediaVolume => extras::OsdKind::Media {
+                label: &self.osd_media_player,
+                level: Some(self.osd.value),
+            },
             OsdKind::Media => extras::OsdKind::Media {
-                label: &self.media_title,
+                label: if self.media_title.is_empty() {
+                    "Media"
+                } else {
+                    &self.media_title
+                },
                 level: None,
             },
             OsdKind::Privacy => extras::OsdKind::Privacy {
-                device: extras::PrivacyDevice::Microphone,
+                device: self.osd_privacy_device,
                 active: level > 0.0,
             },
-            OsdKind::PowerProfile => extras::OsdKind::PowerProfile {
-                label: &self.power_profile,
-                glyph: "gauge",
-            },
+            OsdKind::PowerProfile => {
+                let (label, glyph) = match self.power_profile.as_str() {
+                    "power-saver" => ("Power Saver", "leaf"),
+                    "performance" => ("Performance", "flame"),
+                    "balanced" => ("Balanced", "scale"),
+                    other if !other.is_empty() => (other, "scale"),
+                    _ => ("Balanced", "scale"),
+                };
+                extras::OsdKind::PowerProfile { label, glyph }
+            }
+            OsdKind::Wifi => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "wifi" } else { "wifi-off" },
+                    label: if enabled { "Wi-Fi On" } else { "Wi-Fi Off" },
+                    enabled,
+                }
+            }
+            OsdKind::Bluetooth => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled {
+                        "bluetooth"
+                    } else {
+                        "bluetooth-off"
+                    },
+                    label: if enabled {
+                        "Bluetooth On"
+                    } else {
+                        "Bluetooth Off"
+                    },
+                    enabled,
+                }
+            }
+            OsdKind::Caffeine => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "coffee" } else { "coffee-off" },
+                    label: if enabled {
+                        "Caffeine On"
+                    } else {
+                        "Caffeine Off"
+                    },
+                    enabled,
+                }
+            }
+            OsdKind::NightLight => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "moon" } else { "sun" },
+                    label: if enabled {
+                        "Night Light On"
+                    } else {
+                        "Night Light Off"
+                    },
+                    enabled,
+                }
+            }
+            OsdKind::Dnd => {
+                let enabled = level > 0.0;
+                extras::OsdKind::Toggle {
+                    glyph: if enabled { "bell-off" } else { "bell" },
+                    label: if enabled {
+                        "Do Not Disturb On"
+                    } else {
+                        "Do Not Disturb Off"
+                    },
+                    enabled,
+                }
+            }
         };
         extras::OsdState {
             kind,
@@ -2599,27 +2862,50 @@ impl ShellGuiState {
         let Some(name) = output_name.filter(|n| !n.is_empty()) else {
             return true;
         };
-        let identity = Self::output_identity(name);
-        monitors.iter().any(|sel| {
-            sel.eq_ignore_ascii_case(name)
-                || kaze_config::config_types::output_matches_selector(sel, &identity)
-        })
+        let output = self
+            .brightness_outputs
+            .iter()
+            .find(|out| out.connector == name);
+        monitors
+            .iter()
+            .any(|sel| sel.eq_ignore_ascii_case(name) || output.is_some_and(|out| out.matches(sel)))
     }
 
-    fn osd_enabled_for_output(&self, output_name: Option<&str>, is_primary: bool) -> bool {
-        let osd_cfg = &self.settings.config.osd;
-        if !osd_cfg.monitors.is_empty() {
-            return self.output_matches_monitor_list(&osd_cfg.monitors, output_name);
-        }
-        is_primary || (!osd_cfg.follow_focused_output && !self.output_sizes.is_empty())
+    fn matches_connected_monitors(&self, monitors: &[String], output_name: Option<&str>) -> bool {
+        self.output_matches_monitor_list(monitors, output_name)
+            || !self
+                .output_sizes
+                .keys()
+                .any(|name| self.output_matches_monitor_list(monitors, Some(name)))
     }
 
-    fn toasts_enabled_for_output(&self, output_name: Option<&str>, is_primary: bool) -> bool {
-        let notif_cfg = &self.settings.config.notification;
-        if !notif_cfg.monitors.is_empty() {
-            return self.output_matches_monitor_list(&notif_cfg.monitors, output_name);
+    pub(super) fn osd_enabled_for_output(
+        &self,
+        output_name: Option<&str>,
+        is_primary: bool,
+    ) -> bool {
+        let cfg = &self.settings.config.osd;
+        if cfg.follow_focused_output {
+            return self
+                .osd_output
+                .as_deref()
+                .filter(|name| self.output_sizes.contains_key(*name))
+                .or_else(|| self.connected_focus())
+                .map_or(is_primary, |name| output_name == Some(name));
         }
-        is_primary
+        self.matches_connected_monitors(&cfg.monitors, output_name)
+    }
+
+    fn toasts_enabled_for_output(&self, output_name: Option<&str>) -> bool {
+        let cfg = &self.settings.config.notification;
+        if cfg.follow_focused_output {
+            return self.output_sizes.len() <= 1
+                || self
+                    .toast_outputs
+                    .values()
+                    .any(|name| output_name == Some(name));
+        }
+        self.matches_connected_monitors(&cfg.monitors, output_name)
     }
 
     fn render_toasts(
@@ -2638,7 +2924,7 @@ impl ShellGuiState {
         let bar_h = if toast_out.is_none() {
             self.bar_height
         } else {
-            bar_cfg.thickness.clamp(28, 72) as u32
+            kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32
         };
         let bar_margin = if toast_out.is_none() {
             self.bar_margin_edge
@@ -2661,7 +2947,11 @@ impl ShellGuiState {
         let now = Instant::now();
         let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
         let notif_cfg = self.settings.config.notification.clone();
-        let max_visible = (notif_cfg.max_visible.max(1) as usize).min(10);
+        let max_visible = if notif_cfg.max_visible <= 0 {
+            5
+        } else {
+            (notif_cfg.max_visible as usize).min(20)
+        };
         let pos = notif_cfg.position.as_str();
         let bottom_edge = pos.starts_with("bottom");
         let anchor = match pos {
@@ -2670,6 +2960,7 @@ impl ShellGuiState {
             "bottom_left" => Anchor::BOTTOM | Anchor::LEFT,
             "bottom_center" => Anchor::BOTTOM,
             "bottom_right" => Anchor::BOTTOM | Anchor::RIGHT,
+            "center" => Anchor::empty(),
             _ => Anchor::TOP | Anchor::RIGHT,
         };
         let layer_role = if notif_cfg.layer == "overlay" {
@@ -2696,33 +2987,53 @@ impl ShellGuiState {
         let border_color =
             parity_bridge::resolve_color_spec_f(&notif_cfg.border_color, &self.style);
         let dnd = self.notifications.dnd;
-        let mut live_ids = HashSet::new();
+        let targets_output = |id: u32| {
+            !notif_cfg.follow_focused_output
+                || self.output_sizes.len() <= 1
+                || self.toast_outputs.get(&id).map(String::as_str) == output_name
+        };
         let mut has_active_countdown = false;
         let filtered: Vec<_> = self
             .notifications
             .items
             .iter()
             .filter(|item| {
-                (Some(item.id) == self.hovered_toast_id
-                    || self.toast_paused_remaining.contains_key(&item.id)
-                    || item.expiry_time.is_none_or(|deadline| deadline > now))
-                    && (!dnd
-                        || item.data.urgency == Urgency::Critical
-                        || item.data.dnd_policy
-                            == kaze_notification::notification::DndPolicy::Bypass)
+                targets_output(item.id)
+                    && (self.is_toast_interaction_paused(item.id)
+                        || self.toast_paused_remaining.contains_key(&item.id)
+                        || item.expiry_time.is_none_or(|deadline| deadline > now))
+                    && Self::toast_visible(item, dnd)
             })
             .cloned()
             .collect();
-        let grouped: Vec<(Notification, u32)> = if notif_cfg.group_by_app {
+        let grouped: Vec<(Notification, u32, bool)> = if notif_cfg.group_by_app {
             let mut order: Vec<Notification> = Vec::new();
             let mut counts: Vec<u32> = Vec::new();
+            let mut expanded_flags: Vec<bool> = Vec::new();
             let ordered_src: Vec<_> = if notif_cfg.newest_on_edge {
                 filtered.into_iter().rev().collect()
             } else {
                 filtered
             };
+            let mut app_totals: HashMap<String, u32> = HashMap::new();
+            for item in &ordered_src {
+                let app_key = item.data.app_name.trim().to_ascii_lowercase();
+                if !app_key.is_empty() {
+                    *app_totals.entry(app_key).or_insert(0) += 1;
+                }
+            }
+            let mut expanded_emitted: HashSet<String> = HashSet::new();
             for item in ordered_src {
                 let app_key = item.data.app_name.trim();
+                let app_lower = app_key.to_ascii_lowercase();
+                if !app_lower.is_empty() && self.toast_expanded_groups.contains(&app_lower) {
+                    let total = app_totals.get(&app_lower).copied().unwrap_or(1);
+                    let is_head = expanded_emitted.insert(app_lower);
+                    order.push(item);
+                    counts.push(if is_head && total > 1 { total } else { 1 });
+                    expanded_flags.push(is_head && total > 1);
+                    continue;
+                }
                 if !app_key.is_empty() {
                     if let Some(pos) = order
                         .iter()
@@ -2734,18 +3045,36 @@ impl ShellGuiState {
                 }
                 order.push(item);
                 counts.push(1);
+                expanded_flags.push(false);
             }
-            order.into_iter().zip(counts).collect()
+            order
+                .into_iter()
+                .zip(counts)
+                .zip(expanded_flags)
+                .map(|((item, count), exp)| (item, count, exp))
+                .collect()
         } else if notif_cfg.newest_on_edge {
-            filtered.into_iter().rev().map(|item| (item, 1)).collect()
+            filtered
+                .into_iter()
+                .rev()
+                .map(|item| (item, 1, false))
+                .collect()
         } else {
-            filtered.into_iter().map(|item| (item, 1)).collect()
+            filtered.into_iter().map(|item| (item, 1, false)).collect()
         };
         let active_items: Vec<_> = grouped.iter().take(max_visible).cloned().collect();
-        let active_id_set: HashSet<u32> = active_items.iter().map(|(item, _)| item.id).collect();
+        let active_id_set: HashSet<u32> = active_items.iter().map(|(item, _, _)| item.id).collect();
+        let paused_ids: HashSet<u32> = active_id_set
+            .iter()
+            .copied()
+            .filter(|&id| self.is_toast_interaction_paused(id))
+            .collect();
         for item in &mut self.notifications.items {
+            if !targets_output(item.id) {
+                continue;
+            }
             if active_id_set.contains(&item.id) {
-                if self.hovered_toast_id != Some(item.id) {
+                if !paused_ids.contains(&item.id) {
                     if let Some(rem) = self.toast_paused_remaining.remove(&item.id) {
                         if let Some(old_deadline) = item.expiry_time {
                             let new_deadline = now + rem;
@@ -2757,11 +3086,7 @@ impl ShellGuiState {
                         }
                     }
                 }
-            } else if item.expiry_time.is_some()
-                && (!dnd
-                    || item.data.urgency == Urgency::Critical
-                    || item.data.dnd_policy == kaze_notification::notification::DndPolicy::Bypass)
-            {
+            } else if item.expiry_time.is_some() && Self::toast_visible(item, dnd) {
                 if let Some(deadline) = item.expiry_time {
                     let rem = *self
                         .toast_paused_remaining
@@ -2771,8 +3096,7 @@ impl ShellGuiState {
                 }
             }
         }
-        for (index, (item, group_count)) in active_items.iter().enumerate() {
-            live_ids.insert(item.id);
+        for (index, (item, group_count, group_expanded)) in active_items.iter().enumerate() {
             let otp_action =
                 kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
                     .map(|code| (format!("kaze-copy-otp:{code}"), format!("Copy {code}")));
@@ -2834,6 +3158,21 @@ impl ShellGuiState {
                     }
                 });
             let is_hovered = self.hovered_toast_id == Some(item.id);
+            let hovered_hit = self
+                .toast_hover_hit
+                .as_ref()
+                .filter(|(nid, _)| *nid == item.id)
+                .map(|(_, hit)| hit.as_str())
+                .or_else(|| is_hovered.then_some("toast"));
+            let pressed_hit = self
+                .toast_drag
+                .as_ref()
+                .filter(|drag| drag.notif_id == item.id && !drag.dragging)
+                .and_then(|drag| drag.initial_hit.as_deref());
+            let app_trimmed = item.data.app_name.trim();
+            let can_mute_app = !app_trimmed.is_empty()
+                && !app_trimmed.eq_ignore_ascii_case("kaze-shell")
+                && !app_trimmed.eq_ignore_ascii_case("kaze shell config");
             let reply_for_item = self
                 .toast_reply_state
                 .as_ref()
@@ -2873,8 +3212,12 @@ impl ShellGuiState {
                         reply_placeholder: "Reply...",
                         now_ms,
                         group_count: (*group_count > 1).then_some(*group_count),
+                        expanded: self.toast_expanded_ids.contains(&item.id),
+                        can_mute_app,
+                        group_expanded: *group_expanded,
                         interaction: extras::Interaction {
-                            hovered: is_hovered.then_some("toast"),
+                            hovered: hovered_hit,
+                            pressed: pressed_hit,
                             ..extras::Interaction::default()
                         },
                     },
@@ -2942,42 +3285,22 @@ impl ShellGuiState {
             surfaces.push((spec, scene));
             edge_offset += height as i32 + 6;
         }
-        self.motion.sync_toast_countdown(has_active_countdown);
-        self.motion.collect_exiting_toasts(&live_ids, surfaces);
+        if has_active_countdown {
+            self.motion.sync_toast_countdown(true);
+        }
     }
 
     pub fn render_surface_specs(&mut self, width: u32, height: u32) -> Vec<(SurfaceSpec, Scene)> {
         self.render_surfaces(width, height, true, None)
     }
 
-    fn shield_input_rect(&self, monitor_w: u32, monitor_h: u32) -> Option<(i32, i32, i32, i32)> {
-        if !self.bar_visible {
-            return None;
-        }
-        let strip = (self.bar_margin_edge + self.bar_height as i32).max(0);
-        let pos = self
-            .settings
-            .config
-            .bars
-            .first()
-            .map(|bar| bar.position.as_str())
-            .unwrap_or("top");
-        let w = monitor_w as i32;
-        let h = monitor_h as i32;
-        Some(match pos {
-            "bottom" => (0, 0, w, (h - strip).max(0)),
-            "left" => (strip, 0, (w - strip).max(0), h),
-            "right" => (0, 0, (w - strip).max(0), h),
-            _ => (0, strip, w, (h - strip).max(0)),
-        })
-    }
-
     pub(super) fn output_smart_auto_hide_keep(&self, output_name: Option<&str>) -> bool {
         let snapshot = self.build_bar_snapshot_for_output(output_name);
-        let overview_open = matches!(
-            self.panel_manager.active(),
-            Some(PanelId::Overview | PanelId::Switcher)
-        );
+        let overview_open = self.native_overview
+            || matches!(
+                self.panel_manager.active(),
+                Some(PanelId::Overview | PanelId::Switcher)
+            );
         kaze_shell_bar::auto_hide::wants_pinned_visible(&snapshot, overview_open, output_name)
     }
 
@@ -3021,28 +3344,22 @@ impl ShellGuiState {
             Some(out) if !is_primary => format!("kaze-wallpaper:{out}"),
             _ => "kaze-wallpaper".to_owned(),
         };
-        if is_primary && self.motion.is_wallpaper_animating() {
-            if let Some(wallpaper) = self.motion.wallpaper_transition_scene(monitor_w, monitor_h) {
-                surfaces.push((
-                    SurfaceSpec {
-                        id: wp_id,
-                        namespace: "kaze-wallpaper".to_owned(),
-                        role: LayerRole::Background,
-                        anchor: Anchor::TOP | Anchor::LEFT,
-                        width: monitor_w,
-                        height: monitor_h,
-                        exclusive_zone: -1,
-                        margins: (0, 0, 0, 0),
-                        keyboard_mode: KeyboardMode::None,
-                        input_rect: None,
-                    },
-                    wallpaper,
-                ));
-            }
-        } else if include_wallpaper || (!is_primary && self.motion.is_wallpaper_animating()) {
-            let resolved_wp = self.wallpaper_for_output(output_name).map(str::to_owned);
+        let output = output_name.unwrap_or_default();
+        let resolved_wp = self
+            .wallpaper_for_output(output_name)
+            .filter(|_| wp_cfg.enabled)
+            .map(str::to_owned);
+        if include_wallpaper {
+            let animated = self.motion.wallpaper_transition_scene(
+                output,
+                resolved_wp.as_deref(),
+                monitor_w,
+                monitor_h,
+            );
             let mut pending = false;
-            let wallpaper = if wp_cfg.enabled {
+            let wallpaper = if let Some(scene) = animated {
+                scene
+            } else if wp_cfg.enabled {
                 let (scene, wp_pending) = wallpaper_scene_status(
                     monitor_w,
                     monitor_h,
@@ -3056,28 +3373,33 @@ impl ShellGuiState {
             } else {
                 Scene::new(monitor_w, monitor_h)
             };
-            let has_existing = (is_primary && self.last_wallpaper_scene.is_some())
-                || self.drawn_wallpaper_outputs.contains(&wp_id);
+            let has_existing = self.drawn_wallpaper_outputs.contains(output);
             if pending {
                 self.wallpaper_pending = true;
             } else {
-                self.drawn_wallpaper_outputs.insert(wp_id.clone());
+                self.drawn_wallpaper_outputs.insert(output.to_owned());
             }
             if !(pending && has_existing) {
-                let final_wallpaper = if is_primary {
-                    if !pending {
-                        self.motion.begin_wallpaper_transition(
-                            resolved_wp.as_deref(),
-                            self.last_wallpaper_scene.as_ref(),
-                            &wallpaper,
-                        );
-                        self.last_wallpaper_scene = Some(wallpaper.clone());
-                    }
-                    self.motion
-                        .wallpaper_transition_scene(monitor_w, monitor_h)
-                        .unwrap_or(wallpaper)
-                } else {
+                let final_wallpaper = if pending || wallpaper.transition.is_some() {
                     wallpaper
+                } else {
+                    self.motion.begin_wallpaper_transition(
+                        output,
+                        resolved_wp.as_deref(),
+                        self.last_wallpaper_scenes.get(output),
+                        &wallpaper,
+                        &wp_cfg,
+                    );
+                    self.last_wallpaper_scenes
+                        .insert(output.to_owned(), wallpaper.clone());
+                    self.motion
+                        .wallpaper_transition_scene(
+                            output,
+                            resolved_wp.as_deref(),
+                            monitor_w,
+                            monitor_h,
+                        )
+                        .unwrap_or(wallpaper)
                 };
                 surfaces.push((
                     SurfaceSpec {
@@ -3137,48 +3459,41 @@ impl ShellGuiState {
         }
     }
 
-    fn append_bars_for_output(
+    pub(super) fn append_bars_for_output(
         &mut self,
         output_name: Option<&str>,
         monitor_w: u32,
         monitor_h: u32,
         is_primary: bool,
+        only_bar: Option<usize>,
         surfaces: &mut Vec<(SurfaceSpec, Scene)>,
     ) -> LayerRole {
-        let primary_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
-        let attached_panel_open = self
-            .panel_manager
-            .active()
-            .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
-        let host_layer = if resolve_bar_layer(&primary_cfg.layer, attached_panel_open) == "overlay"
+        let bars = self.matching_bars_for_output(output_name, monitor_w, monitor_h);
+        let host_layer = if bars
+            .iter()
+            .any(|(_, bar_cfg)| resolve_bar_layer(&bar_cfg.layer, false) == "overlay")
         {
             LayerRole::Overlay
         } else {
             LayerRole::Top
         };
-        if !self.bar_visible
-            || self.locked
-            || output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
-        {
+        if self.locked {
+            self.bar_caches.clear();
             return host_layer;
         }
         let out_key = output_name
             .filter(|n| !n.is_empty())
             .unwrap_or("__primary__")
             .to_owned();
-        let bars = self.matching_bars_for_output(output_name, monitor_w, monitor_h);
         let smart_keep = self.output_smart_auto_hide_keep(output_name);
-        let panel_or_menu_open =
-            self.panel_manager.active().is_some() || self.active_tray_menu.is_some();
-        for (bar_idx, mut bar_cfg) in bars {
-            if !bar_cfg.enabled && bar_idx > 0 {
+        for (bar_idx, bar_cfg) in bars {
+            if only_bar.is_some_and(|index| index != bar_idx) {
                 continue;
             }
-            if is_primary && bar_idx == 0 {
-                bar_cfg.background_opacity = self.bar_bg_opacity;
-            }
+            let cache_key = bar_cache_key(&out_key, bar_idx);
+            let attached_panel_open = self.bar_held(&cache_key);
             let bar_position = bar_cfg.position.clone();
-            let reserve = bar_cfg.reserve_space;
+
             let bar_layer = if resolve_bar_layer(&bar_cfg.layer, attached_panel_open) == "overlay" {
                 LayerRole::Overlay
             } else {
@@ -3186,9 +3501,14 @@ impl ShellGuiState {
             };
             let auto_hide = bar_cfg.auto_hide || bar_cfg.smart_auto_hide;
             let bar_smart_keep = bar_cfg.smart_auto_hide && smart_keep;
-            let bar_panel_open = panel_or_menu_open || self.bar_peek_forced;
+            let bar_panel_open = attached_panel_open;
             let now_ms = self.motion_elapsed_ms();
-            let ctrl = self.bar_auto_hide_by_output.get(&out_key);
+            if auto_hide {
+                self.bar_auto_hide_by_output
+                    .entry(cache_key.clone())
+                    .or_insert_with(|| AutoHideController::new(bar_smart_keep || bar_panel_open));
+            }
+            let ctrl = self.bar_auto_hide_by_output.get(&cache_key);
             let target_visible = ctrl.map_or(!auto_hide || bar_smart_keep || bar_panel_open, |c| {
                 c.is_visible_at(now_ms, auto_hide, bar_smart_keep, bar_panel_open)
             });
@@ -3201,106 +3521,97 @@ impl ShellGuiState {
                 auto_hide && ctrl.is_some_and(|c| c.is_slide_animating(target_visible));
             let bar_hidden =
                 auto_hide && !target_visible && slide_progress <= 0.001 && !slide_animating;
-            let (thickness, margin_edge, margin_ends) = if is_primary && bar_idx == 0 {
-                (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
-            } else {
-                let extent = if matches!(bar_position.as_str(), "left" | "right") {
-                    monitor_h as i32
-                } else {
-                    monitor_w as i32
-                };
-                (
-                    bar_cfg.thickness.clamp(28, 72) as u32,
-                    bar_cfg.margin_edge.max(0),
-                    bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
-                )
-            };
-            let full_w = if is_primary && bar_idx == 0 {
-                self.bar_surface_width(monitor_w)
-            } else {
-                monitor_w
-                    .saturating_sub((margin_ends.max(0) as u32).saturating_mul(2))
-                    .max(320)
-            };
-            let full_h = monitor_h
-                .saturating_sub((margin_ends.max(0) as u32).saturating_mul(2))
-                .max(320);
+            let vertical = matches!(bar_position.as_str(), "left" | "right");
+            let thickness = kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32;
+            let margin_edge = bar_cfg.margin_edge.max(0);
+            let extent = if vertical { monitor_h } else { monitor_w };
+            let margin_ends = bar_cfg
+                .margin_ends
+                .resolve(extent as i32)
+                .clamp(0, (extent.saturating_sub(1) / 2) as i32);
+            let full_w = monitor_w.saturating_sub(2 * margin_ends as u32).max(1);
+            let full_h = monitor_h.saturating_sub(2 * margin_ends as u32).max(1);
             let slide_offset = if auto_hide && !bar_hidden {
                 ((1.0 - slide_progress) * (thickness as f32 + margin_edge as f32)).round() as i32
             } else {
                 0
             };
-            let active_edge_margin = margin_edge - slide_offset;
-            let (anchor, bar_w, bar_h, margins, base_zone) = match bar_position.as_str() {
-                "bottom" => (
-                    Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                    full_w,
-                    if bar_hidden { 2 } else { thickness },
-                    if bar_hidden {
-                        (0, 0, 0, 0)
-                    } else {
-                        (0, margin_ends, active_edge_margin, margin_ends)
-                    },
-                    thickness as i32 + margin_edge,
-                ),
-                "left" => (
-                    Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
-                    if bar_hidden { 2 } else { thickness },
-                    full_h,
-                    if bar_hidden {
-                        (0, 0, 0, 0)
-                    } else {
-                        (margin_ends, 0, margin_ends, active_edge_margin)
-                    },
-                    thickness as i32 + margin_edge,
-                ),
-                "right" => (
-                    Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
-                    if bar_hidden { 2 } else { thickness },
-                    full_h,
-                    if bar_hidden {
-                        (0, 0, 0, 0)
-                    } else {
-                        (margin_ends, active_edge_margin, margin_ends, 0)
-                    },
-                    thickness as i32 + margin_edge,
-                ),
-                _ => (
-                    Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
-                    full_w,
-                    if bar_hidden { 2 } else { thickness },
-                    if bar_hidden {
-                        (0, 0, 0, 0)
-                    } else {
-                        (active_edge_margin, margin_ends, 0, margin_ends)
-                    },
-                    thickness as i32 + margin_edge,
-                ),
+            let shadow_direction = match self.settings.config.shell.shadow.direction {
+                kaze_config::config_types::ShadowDirection::Center => {
+                    kaze_render::core::styles::ShadowDirection::Center
+                }
+                kaze_config::config_types::ShadowDirection::Down => {
+                    kaze_render::core::styles::ShadowDirection::Down
+                }
+                kaze_config::config_types::ShadowDirection::Up => {
+                    kaze_render::core::styles::ShadowDirection::Up
+                }
+                kaze_config::config_types::ShadowDirection::Left => {
+                    kaze_render::core::styles::ShadowDirection::Left
+                }
+                kaze_config::config_types::ShadowDirection::Right => {
+                    kaze_render::core::styles::ShadowDirection::Right
+                }
+                kaze_config::config_types::ShadowDirection::DownLeft => {
+                    kaze_render::core::styles::ShadowDirection::DownLeft
+                }
+                kaze_config::config_types::ShadowDirection::DownRight => {
+                    kaze_render::core::styles::ShadowDirection::DownRight
+                }
+                kaze_config::config_types::ShadowDirection::UpLeft => {
+                    kaze_render::core::styles::ShadowDirection::UpLeft
+                }
+                kaze_config::config_types::ShadowDirection::UpRight => {
+                    kaze_render::core::styles::ShadowDirection::UpRight
+                }
             };
-            let exclusive_zone =
-                if (reserve && !auto_hide) || (bar_cfg.auto_hide_reserve_space && auto_hide) {
-                    base_zone
-                } else {
-                    0
-                };
-            let cache_key = if bar_idx == 0 {
-                out_key.clone()
-            } else {
-                format!("{out_key}:{bar_idx}")
+            let bar_shadow = kaze_render::core::styles::ShadowStyle {
+                direction: shadow_direction,
+                alpha: self.settings.config.shell.shadow.alpha,
             };
-            let hover_pos = self.bar_hover_by_output.get(&out_key).copied();
-            let scene = if bar_hidden {
-                Scene::new(bar_w, bar_h)
+            let anchor = match bar_position.as_str() {
+                "bottom" => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                "left" => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+                "right" => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+                _ => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            };
+            let (bar_w, bar_h, margins, exclusive_zone, input_rect, scene) = if bar_hidden {
+                let (hw, hh) = if vertical { (3, full_h) } else { (full_w, 3) };
+                self.bar_caches.remove(&cache_key);
+                let ez = kaze_shell_bar::auto_hide::exclusive_zone(&bar_cfg, false, 0);
+                (hw, hh, (0, 0, 0, 0), ez, None, Scene::new(hw, hh))
             } else {
-                let (scene, _hits) = self.bar_cache_hit_and_render(
+                let chrome = kaze_shell_bar::parity_bar::compute_bar_surface_chrome(
+                    &bar_cfg,
+                    bar_shadow,
+                    monitor_w,
+                    monitor_h,
+                    slide_offset,
+                );
+                let ez = kaze_shell_bar::auto_hide::exclusive_zone(
+                    &bar_cfg,
+                    true,
+                    chrome.layer_edge_margin,
+                );
+                let hover_pos = self.bar_hover_by_output.get(&cache_key).copied();
+                let scene = self.bar_cache_hit_and_render(
                     &cache_key,
                     output_name,
                     &bar_cfg,
-                    bar_w,
-                    bar_h,
+                    chrome.surface_width,
+                    chrome.surface_height,
                     hover_pos,
+                    Some(chrome.outer_rect),
+                    Some(bar_shadow),
                 );
-                scene
+                (
+                    chrome.surface_width,
+                    chrome.surface_height,
+                    chrome.margins,
+                    ez,
+                    chrome.input_rect,
+                    scene,
+                )
             };
             let surface_id = match (is_primary, output_name, bar_idx) {
                 (true, _, 0) => "kaze-bar".to_owned(),
@@ -3321,7 +3632,7 @@ impl ShellGuiState {
                     exclusive_zone,
                     margins,
                     keyboard_mode: KeyboardMode::None,
-                    input_rect: None,
+                    input_rect,
                 },
                 scene,
             ));
@@ -3334,7 +3645,7 @@ impl ShellGuiState {
         output_name: Option<&str>,
         monitor_w: u32,
         monitor_h: u32,
-        is_primary: bool,
+        _is_primary: bool,
     ) -> ((u32, u32, u32, u32), Option<f32>) {
         let mut bar_top = 0_u32;
         let mut bar_right = 0_u32;
@@ -3342,25 +3653,18 @@ impl ShellGuiState {
         let mut bar_left = 0_u32;
         let mut bar_opacity = None;
         let sc = &self.settings.config.shell.screen_corners;
-        if sc.follow_bar_edge
-            && self.bar_visible
-            && !output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
-        {
+        if sc.follow_bar_edge {
             let bar_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
             let extent = if matches!(bar_cfg.position.as_str(), "left" | "right") {
                 monitor_h as i32
             } else {
                 monitor_w as i32
             };
-            let (thickness, margin_edge, margin_ends) = if is_primary {
-                (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
-            } else {
-                (
-                    bar_cfg.thickness.clamp(28, 72) as u32,
-                    bar_cfg.margin_edge.max(0),
-                    bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
-                )
-            };
+            let (thickness, margin_edge, margin_ends) = (
+                kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32,
+                bar_cfg.margin_edge.max(0),
+                bar_cfg.margin_ends.resolve(extent).max(0),
+            );
             if bar_cfg.enabled
                 && !bar_cfg.auto_hide
                 && !bar_cfg.smart_auto_hide
@@ -3414,7 +3718,14 @@ impl ShellGuiState {
             return;
         }
         let corner_size = if sc.size > 0 {
-            sc.size.clamp(4, 128) as u32
+            sc.size.clamp(
+                kaze_config::schema::ranges::SCREEN_CORNERS_SIZE
+                    .min
+                    .unwrap_or(1.0) as i32,
+                kaze_config::schema::ranges::SCREEN_CORNERS_SIZE
+                    .max
+                    .unwrap_or(100.0) as i32,
+            ) as u32
         } else {
             0
         };
@@ -3687,20 +3998,33 @@ impl ShellGuiState {
         is_primary: bool,
         surfaces: &mut Vec<(SurfaceSpec, Scene)>,
     ) {
-        if !self.dock_visible || self.locked {
+        if self.locked {
             if is_primary {
                 self.dock_blur_rect = None;
             }
             return;
         }
+        let mut base_dock = self.settings.config.dock.clone();
+        if !self.live_mode && base_dock.monitor_overrides.is_empty() {
+            base_dock.enabled = self.dock_visible;
+        }
         let dock_cfg = match output_name.filter(|n| !n.is_empty()) {
-            Some(out) => ConfigService::resolve_dock_for_output(
-                &self.settings.config.dock,
-                &Self::output_identity(out),
-            ),
-            None => self.settings.config.dock.clone(),
+            Some(out) => {
+                ConfigService::resolve_dock_for_output(&base_dock, &Self::output_identity(out))
+            }
+            None => base_dock,
         };
-        if !is_primary && !dock_cfg.enabled {
+        if !dock_cfg.enabled
+            || (dock_cfg.active_monitor_only
+                && output_name.is_some_and(|out| {
+                    self.focused_output
+                        .as_deref()
+                        .is_some_and(|focused| focused != out)
+                }))
+        {
+            if is_primary {
+                self.dock_blur_rect = None;
+            }
             return;
         }
         let out_key = output_name
@@ -3709,11 +4033,13 @@ impl ShellGuiState {
         let dock_auto = dock_cfg.auto_hide || dock_cfg.smart_auto_hide;
         let dock_smart_keep =
             dock_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(output_name);
+        let popup_open = self.dock_has_open_popup(out_key);
         let now_ms = self.motion_elapsed_ms();
         let dock_ctrl = self.dock_auto_hide_by_output.get(out_key);
-        let dock_target_visible = dock_ctrl.map_or(!dock_auto || dock_smart_keep, |c| {
-            c.is_visible_at(now_ms, dock_auto, dock_smart_keep, false)
-        });
+        let dock_target_visible = dock_ctrl
+            .map_or(!dock_auto || dock_smart_keep || popup_open, |c| {
+                c.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open)
+            });
         let dock_progress = if !dock_auto {
             1.0
         } else {
@@ -3877,22 +4203,17 @@ impl ShellGuiState {
             };
             let ox = osd_cfg.offset_x.max(0);
             let oy = osd_cfg.offset_y.max(0);
-            let bar_clear = self.bar_height as i32 + self.bar_margin_edge + oy.max(10);
             let (osd_anchor, osd_margins) = match pos {
-                "top_left" => (Anchor::TOP | Anchor::LEFT, (bar_clear, 0, 0, ox.max(12))),
-                "top_right" => (Anchor::TOP | Anchor::RIGHT, (bar_clear, ox.max(12), 0, 0)),
-                "top_center" => (Anchor::TOP, (bar_clear, 0, 0, 0)),
-                "bottom_left" => (
-                    Anchor::BOTTOM | Anchor::LEFT,
-                    (0, 0, oy.max(48), ox.max(12)),
-                ),
-                "bottom_right" => (
-                    Anchor::BOTTOM | Anchor::RIGHT,
-                    (0, ox.max(12), oy.max(48), 0),
-                ),
-                "center_left" => (Anchor::LEFT, (0, 0, 0, ox.max(16))),
-                "center_right" => (Anchor::RIGHT, (0, ox.max(16), 0, 0)),
-                _ => (Anchor::BOTTOM, (0, 0, oy.max(64), 0)),
+                "top_left" => (Anchor::TOP | Anchor::LEFT, (oy, 0, 0, ox)),
+                "top_right" => (Anchor::TOP | Anchor::RIGHT, (oy, ox, 0, 0)),
+                "top_center" => (Anchor::TOP, (oy, 0, 0, 0)),
+                "bottom_left" => (Anchor::BOTTOM | Anchor::LEFT, (0, 0, oy, ox)),
+                "bottom_right" => (Anchor::BOTTOM | Anchor::RIGHT, (0, ox, oy, 0)),
+                "bottom_center" => (Anchor::BOTTOM, (0, 0, oy, 0)),
+                "center_left" => (Anchor::LEFT, (0, 0, 0, ox)),
+                "center_right" => (Anchor::RIGHT, (0, ox, 0, 0)),
+                "center" => (Anchor::empty(), (0, 0, 0, 0)),
+                _ => (Anchor::TOP, (oy, 0, 0, 0)),
             };
             let mut osd_spec = SurfaceSpec {
                 id: osd_id,
@@ -3940,12 +4261,27 @@ impl ShellGuiState {
         }
         self.toast_dismiss.clear();
         self.toast_hits.clear();
+        self.motion.sync_toast_countdown(false);
         self.motion.notify_locked(self.locked);
         let primary_out = target_output
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
             .or_else(|| self.focused_output.clone())
             .or_else(|| self.output_sizes.keys().next().cloned());
+        if !self.settings.config.osd.follow_focused_output {
+            self.osd_output = None;
+        } else if self.osd.visible(Instant::now())
+            && self
+                .osd_output
+                .as_ref()
+                .is_none_or(|name| !self.output_sizes.contains_key(name))
+        {
+            self.osd_output = self
+                .connected_focus()
+                .or(primary_out.as_deref())
+                .map(str::to_owned);
+        }
+        self.sync_toast_outputs(primary_out.as_deref());
         self.append_wallpaper_and_backdrop(
             primary_out.as_deref(),
             monitor_w,
@@ -3954,11 +4290,50 @@ impl ShellGuiState {
             true,
             &mut surfaces,
         );
+        if self.overview_capture_enabled() {
+            surfaces.push((
+                SurfaceSpec {
+                    id: "kaze-overview-capture".into(),
+                    namespace: "kaze-overview-capture".into(),
+                    role: LayerRole::OverlayPassthrough,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: 1,
+                    height: 1,
+                    margins: (0, 0, 0, 0),
+                    exclusive_zone: -1,
+                    keyboard_mode: KeyboardMode::Exclusive,
+                    input_rect: None,
+                },
+                Scene::new(1, 1),
+            ));
+        }
+        self.primary_bar_output.clone_from(&primary_out);
+        let origin = self.popup_origin_bar(self.panel_bar.as_ref(), monitor_w, monitor_h);
+        if self
+            .panel_manager
+            .active()
+            .is_some_and(|id| self.panel_attaches_to_bar(id))
+        {
+            self.panel_bar = origin.as_ref().map(|(idx, _)| {
+                (
+                    primary_out.as_deref().unwrap_or("__primary__").to_owned(),
+                    *idx,
+                )
+            });
+        }
+        let primary_bar =
+            origin
+                .map(|(_, cfg)| cfg)
+                .unwrap_or_else(|| kaze_config::config_types::BarConfig {
+                    enabled: false,
+                    ..Default::default()
+                });
         let host_bar_layer = self.append_bars_for_output(
             primary_out.as_deref(),
             monitor_w,
             monitor_h,
             true,
+            None,
             &mut surfaces,
         );
 
@@ -4014,8 +4389,6 @@ impl ShellGuiState {
 
         let panel_anchor_x = self.panel_manager.context().anchor_x;
         let panel_anchor_y = self.panel_manager.context().anchor_y;
-        let primary_bar =
-            self.primary_bar_config_for_output(primary_out.as_deref(), monitor_w, monitor_h);
         let bar_edge = primary_bar.position.as_str();
         let panel_palette = Palette::from_theme_style(&self.style);
         let outline = panel_palette.color(kaze_ui::ColorRole::OutlineVariant);
@@ -4099,7 +4472,7 @@ impl ShellGuiState {
                             exclusive_zone: -1,
                             margins: (0, 0, 0, 0),
                             keyboard_mode: fallback_shield_kb,
-                            input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                            input_rect: None,
                         },
                         Scene::new(monitor_w, monitor_h),
                     ));
@@ -4116,20 +4489,12 @@ impl ShellGuiState {
                         self.render_fallback_panel(&active, monitor_w)
                     };
                 self.last_panel_hits = panel.hits;
+                let panel_cfg = &self.settings.config.shell.panel;
+                let attached = primary_bar.enabled && self.panel_attaches_to_bar(&active);
                 let (panel_anchor, panel_margins) = if !is_settings_toplevel {
                     let has_bar_anchor = self.panel_manager.context().anchor_x.is_some()
                         || self.panel_manager.context().anchor_y.is_some();
-                    let is_dropdown = matches!(
-                        active,
-                        PanelId::ControlCenter | PanelId::Calendar | PanelId::Notifications
-                    ) || matches!(
-                        &active,
-                        PanelId::Custom(name)
-                            if matches!(name.as_str(), "wallpaper" | "session" | "color-picker")
-                                || (has_bar_anchor
-                                    && matches!(name.as_str(), "vm" | "theme-hub" | "keybinds"))
-                    );
-                    let panel_cfg = &self.settings.config.shell.panel;
+                    let is_dropdown = attached;
                     let (screen_pos, open_near_click) = match &active {
                         PanelId::Launcher => (
                             panel_cfg.launcher_position.as_str(),
@@ -4155,13 +4520,23 @@ impl ShellGuiState {
                         PanelId::Custom(name) if name == "polkit" => {
                             (panel_cfg.polkit_position.as_str(), false)
                         }
-                        _ => ("auto", false),
+                        _ => ("auto", has_bar_anchor),
                     };
                     let bar_pos = primary_bar.position.as_str();
-                    let strip = if primary_out.is_none() {
-                        self.bar_height as i32 + self.bar_margin_edge + 6
+                    let strip = if !primary_bar.enabled {
+                        0
                     } else {
-                        primary_bar.thickness.clamp(28, 72) + primary_bar.margin_edge.max(0) + 6
+                        kaze_shell_bar::auto_hide::edge_distance(&primary_bar)
+                            + if attached {
+                                -primary_bar.panel_overlap
+                            } else {
+                                panel_cfg.floating_offset
+                            }
+                    };
+                    let screen_pos = if self.dmenu_active && has_bar_anchor {
+                        "auto"
+                    } else {
+                        screen_pos
                     };
                     let anchor_x = self.panel_manager.context().anchor_x;
                     let anchor_y = self.panel_manager.context().anchor_y;
@@ -4216,6 +4591,25 @@ impl ShellGuiState {
                     },
                     role: if is_settings_toplevel {
                         LayerRole::Toplevel
+                    } else if is_instant_overlay
+                        || matches!(active, PanelId::Overview | PanelId::Switcher)
+                    {
+                        LayerRole::Overlay
+                    } else if attached {
+                        configured_layer(if primary_bar.layer == "auto" {
+                            "overlay"
+                        } else {
+                            &primary_bar.layer
+                        })
+                    } else if matches!(
+                        active,
+                        PanelId::Launcher
+                            | PanelId::Clipboard
+                            | PanelId::ControlCenter
+                            | PanelId::Notifications
+                    ) || matches!(&active,PanelId::Custom(name) if matches!(name.as_str(),"wallpaper"|"session"|"polkit"))
+                    {
+                        configured_layer(&panel_cfg.floating_layer)
                     } else {
                         LayerRole::Overlay
                     },
@@ -4232,7 +4626,11 @@ impl ShellGuiState {
                     input_rect: panel.input_rect,
                 };
                 self.panel_blur_rect = if is_settings_toplevel {
-                    None
+                    self.settings
+                        .config
+                        .shell
+                        .settings_window_translucent
+                        .then_some((0, 0, panel.width as i32, panel.height as i32, 12.0))
                 } else {
                     panel
                         .input_rect
@@ -4264,7 +4662,7 @@ impl ShellGuiState {
                                 exclusive_zone: -1,
                                 margins: (0, 0, 0, 0),
                                 keyboard_mode: fallback_shield_kb,
-                                input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                                input_rect: None,
                             },
                             Scene::new(monitor_w, monitor_h),
                         ));
@@ -4291,6 +4689,7 @@ impl ShellGuiState {
             }
         }
 
+        let tray_origin = self.popup_origin_bar(self.tray_bar.as_ref(), monitor_w, monitor_h);
         let tray_sync_edge = if self.active_tray_menu.as_ref().is_some_and(|m| m.from_dock) {
             match self.settings.config.dock.position {
                 kaze_config::config_types::DockEdge::Top => "top",
@@ -4299,12 +4698,9 @@ impl ShellGuiState {
                 kaze_config::config_types::DockEdge::Bottom => "bottom",
             }
         } else {
-            match self
-                .settings
-                .config
-                .bars
-                .first()
-                .map(|bar| bar.position.as_str())
+            match tray_origin
+                .as_ref()
+                .map(|(_, bar)| bar.position.as_str())
                 .unwrap_or("top")
             {
                 "bottom" => "bottom",
@@ -4348,14 +4744,11 @@ impl ShellGuiState {
                     root_scroll,
                 );
                 let mut scene = menu.scene(&self.style);
-                let bar_pos = self
-                    .settings
-                    .config
-                    .bars
-                    .first()
-                    .map(|bar| bar.position.as_str())
-                    .unwrap_or("top");
-                let strip = self.bar_margin_edge + self.bar_height as i32 + 6;
+                let bar_pos = tray_sync_edge;
+                let strip = tray_origin.as_ref().map_or(0, |(_, bar)| {
+                    kaze_shell_bar::auto_hide::edge_distance(bar)
+                        + self.settings.config.shell.panel.floating_offset
+                });
                 let max_x = (monitor_w as i32 - menu.size.0 as i32 - 8).max(8);
                 let max_y = (monitor_h as i32 - menu.size.1 as i32 - 8).max(8);
                 let (left, top) = if active_menu.from_dock {
@@ -4409,7 +4802,7 @@ impl ShellGuiState {
                             exclusive_zone: -1,
                             margins: (0, 0, 0, 0),
                             keyboard_mode: fallback_shield_kb,
-                            input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                            input_rect: None,
                         },
                         Scene::new(monitor_w, monitor_h),
                     ));
@@ -4494,14 +4887,14 @@ impl ShellGuiState {
         let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
             || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
                 && self.control_center.active_tab == ControlCenterTab::Notifications);
-        let has_critical =
-            self.notifications.items.iter().any(|item| {
-                item.data.urgency == kaze_notification::notification::Urgency::Critical
-            });
         if !self.locked
             && !notif_center_open
-            && (!self.notifications.dnd || has_critical)
-            && self.toasts_enabled_for_output(primary_out.as_deref(), true)
+            && self
+                .notifications
+                .items
+                .iter()
+                .any(|item| Self::toast_visible(item, self.notifications.dnd))
+            && self.toasts_enabled_for_output(primary_out.as_deref())
         {
             self.render_toasts(primary_out.as_deref(), monitor_w, monitor_h, &mut surfaces);
         }
@@ -4566,12 +4959,17 @@ impl ShellGuiState {
                         monitor_h,
                     );
                     let bar_size = self.bar_surface_dims(&bar_cfg, monitor_w, monitor_h);
+                    let bar_extent = if matches!(bar_cfg.position.as_str(), "left" | "right") {
+                        monitor_h as i32
+                    } else {
+                        monitor_w as i32
+                    };
                     Tooltip::bar_surface_origin(
                         &snap.edge,
                         (monitor_w, monitor_h),
                         bar_size,
-                        self.bar_margin_edge,
-                        self.bar_margin_ends,
+                        bar_cfg.margin_edge.max(0),
+                        bar_cfg.margin_ends.resolve(bar_extent).max(0),
                     )
                 };
                 let screen_anchor = Tooltip::screen_anchor_rect(origin, snap.anchor_rect);
@@ -4681,11 +5079,10 @@ impl ShellGuiState {
             monitor_w,
             monitor_h,
             false,
+            None,
             &mut surfaces,
         );
-        if !self.settings.config.dock.active_monitor_only {
-            self.append_dock_for_output(Some(output_name), false, &mut surfaces);
-        }
+        self.append_dock_for_output(Some(output_name), false, &mut surfaces);
         self.append_hot_corners_for_output(Some(output_name), host_bar_layer, &mut surfaces);
         self.append_screen_corners_and_frame_for_output(
             Some(output_name),
@@ -4698,18 +5095,18 @@ impl ShellGuiState {
         let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
             || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
                 && self.control_center.active_tab == ControlCenterTab::Notifications);
-        let has_critical =
-            self.notifications.items.iter().any(|item| {
-                item.data.urgency == kaze_notification::notification::Urgency::Critical
-            });
         if !self.locked
             && !notif_center_open
-            && (!self.notifications.dnd || has_critical)
-            && self.toasts_enabled_for_output(Some(output_name), false)
+            && self
+                .notifications
+                .items
+                .iter()
+                .any(|item| Self::toast_visible(item, self.notifications.dnd))
+            && self.toasts_enabled_for_output(Some(output_name))
         {
             let bar_cfg =
                 self.primary_bar_config_for_output(Some(output_name), monitor_w, monitor_h);
-            let bar_h = bar_cfg.thickness.clamp(28, 72) as u32;
+            let bar_h = kaze_config::schema::ranges::bar_thickness(bar_cfg.thickness) as u32;
             let bar_margin = bar_cfg.margin_edge.max(0);
             self.render_toasts_for(
                 Some(output_name),
@@ -4784,7 +5181,7 @@ impl ShellGuiState {
                     exclusive_zone: -1,
                     margins: (0, 0, 0, 0),
                     keyboard_mode: fallback_shield_kb,
-                    input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                    input_rect: None,
                 },
                 Scene::new(monitor_w, monitor_h),
             ));
@@ -4801,11 +5198,84 @@ impl ShellGuiState {
                     exclusive_zone: -1,
                     margins: (0, 0, 0, 0),
                     keyboard_mode: fallback_shield_kb,
-                    input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                    input_rect: None,
                 },
                 Scene::new(monitor_w, monitor_h),
             ));
         }
         surfaces
+    }
+}
+
+fn configured_layer(token: &str) -> LayerRole {
+    match token {
+        "top" => LayerRole::Top,
+        "bottom" => LayerRole::Bottom,
+        "background" => LayerRole::Background,
+        _ => LayerRole::Overlay,
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn osd_focus_precedes_selectors_and_disconnected_filters_fall_back() {
+        let mut state = ShellGuiState::new();
+        state.output_sizes =
+            HashMap::from([("DP-1".into(), (1280, 720)), ("DP-2".into(), (1280, 720))]);
+        state.focused_output = Some("DP-2".into());
+        state.settings.config.osd = Default::default();
+        state.settings.config.osd.monitors = vec!["DP-1".into()];
+        state.settings.config.osd.follow_focused_output = true;
+        state.show_osd(OsdKind::Volume, 0.4, false);
+        state.focused_output = Some("DP-1".into());
+        state.show_osd(OsdKind::Volume, 0.5, false);
+        assert!(!state.osd_enabled_for_output(Some("DP-1"), true));
+        assert!(state.osd_enabled_for_output(Some("DP-2"), false));
+        state.hide_osd();
+        state.show_osd(OsdKind::Volume, 0.6, false);
+        assert!(state.osd_enabled_for_output(Some("DP-1"), false));
+        state.settings.config.osd.follow_focused_output = false;
+        assert!(!state.osd_enabled_for_output(Some("DP-2"), false));
+        state.brightness_outputs.push(BrightnessOutput {
+            connector: "DP-1".into(),
+            description: "Dell U2723QE".into(),
+            ..Default::default()
+        });
+        state.settings.config.osd.monitors = vec!["U2723QE".into()];
+        assert!(state.osd_enabled_for_output(Some("DP-1"), true));
+        assert!(!state.osd_enabled_for_output(Some("DP-2"), false));
+        state.output_sizes.remove("DP-1");
+        assert!(state.osd_enabled_for_output(Some("DP-2"), true));
+    }
+
+    #[test]
+    fn toast_targets_survive_focus_changes_and_rebind_on_disconnect() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.notification = Default::default();
+        state.output_sizes =
+            HashMap::from([("DP-1".into(), (1280, 720)), ("DP-2".into(), (1280, 720))]);
+        assert!(state.toasts_enabled_for_output(Some("DP-2")));
+        state.settings.config.notification.monitors = vec!["DP-1".into()];
+        assert!(!state.toasts_enabled_for_output(Some("DP-2")));
+        state.settings.config.notification.follow_focused_output = true;
+        state.focused_output = Some("DP-1".into());
+        state.push_notification(1, "App".into(), "First".into(), String::new());
+        state.focused_output = Some("DP-2".into());
+        state.push_notification(2, "App".into(), "Next".into(), String::new());
+        let mut surfaces = vec![];
+        for name in ["DP-1", "DP-2"] {
+            state.render_toasts_for(Some(name), "top", 32, 0, &mut surfaces);
+        }
+        assert_eq!(state.toast_hits["kaze-toast:DP-1"].0, 1);
+        assert_eq!(state.toast_hits["kaze-toast:DP-2"].0, 2);
+        assert!(state.toast_paused_remaining.is_empty());
+        state.output_sizes.remove("DP-1");
+        state.sync_toast_outputs(Some("DP-2"));
+        assert_eq!(state.toast_outputs[&1], "DP-2");
+        state.settings.config.notification.follow_focused_output = false;
+        assert!(state.toasts_enabled_for_output(Some("DP-2")));
     }
 }

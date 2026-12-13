@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use crate::keyboard_layout_label::{resolve_input_method_label, resolve_keyboard_layout_label};
 use crate::widget::{
     resolve_common_options, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetSubItem,
     WidgetSubItemKind, WidgetView,
@@ -22,16 +27,28 @@ struct SystemSettings {
     format: String,
     vertical_format: String,
     tooltip_format: String,
-    show_seconds: bool,
+    timezone: String,
     show_date: bool,
     stat: String,
     warning: f64,
     critical: f64,
+    battery_warning_threshold: i32,
+    battery_warning_color: Option<ColorSpec>,
+    battery_display_mode: String,
+    battery_label_content: String,
     device: String,
     show_percentage: bool,
     show_ssid: bool,
     hide_when_off: bool,
-    always_show: bool,
+    privacy_hide_inactive: bool,
+    show_caps_lock: bool,
+    show_num_lock: bool,
+    show_scroll_lock: bool,
+    lock_hide_when_off: bool,
+    lock_display_mode: String,
+    hide_when_single_layout: bool,
+    kb_display_mode: String,
+    kb_custom_labels: HashMap<String, String>,
 }
 
 fn format_strftime_inner(format: &str, unix_seconds: i64) -> String {
@@ -204,6 +221,146 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
     out
 }
 
+fn parse_fixed_utc_offset(spec: &str) -> Option<i64> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("utc")
+        || trimmed.eq_ignore_ascii_case("gmt")
+        || trimmed.eq_ignore_ascii_case("z")
+        || trimmed.eq_ignore_ascii_case("etc/utc")
+        || trimmed.eq_ignore_ascii_case("etc/gmt")
+    {
+        return Some(0);
+    }
+    let tail = trimmed
+        .strip_prefix("UTC")
+        .or_else(|| trimmed.strip_prefix("utc"))
+        .or_else(|| trimmed.strip_prefix("GMT"))
+        .or_else(|| trimmed.strip_prefix("gmt"))
+        .unwrap_or(trimmed);
+    let (sign, rest) = if let Some(r) = tail.strip_prefix('+') {
+        (1_i64, r)
+    } else {
+        (-1_i64, tail.strip_prefix('-')?)
+    };
+    let (hours, mins) = if let Some((h, m)) = rest.split_once(':') {
+        (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (
+            rest[..2].parse::<i64>().ok()?,
+            rest[2..].parse::<i64>().ok()?,
+        )
+    } else {
+        (rest.parse::<i64>().ok()?, 0)
+    };
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    Some(i64::from_be_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn parse_tzif_offset(bytes: &[u8], unix_seconds: i64) -> Option<i64> {
+    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
+        return None;
+    }
+    let version = bytes[4];
+    let parse_block = |base: usize, wide: bool| -> Option<(i64, usize)> {
+        let isutcnt = read_be_u32(bytes, base + 20)? as usize;
+        let isstdcnt = read_be_u32(bytes, base + 24)? as usize;
+        let leapcnt = read_be_u32(bytes, base + 28)? as usize;
+        let timecnt = read_be_u32(bytes, base + 32)? as usize;
+        let typecnt = read_be_u32(bytes, base + 36)? as usize;
+        let charcnt = read_be_u32(bytes, base + 40)? as usize;
+        if typecnt == 0 {
+            return None;
+        }
+        let time_bytes = if wide { 8 } else { 4 };
+        let leap_bytes = if wide { 12 } else { 8 };
+        let times_start = base + 44;
+        let indices_start = times_start.checked_add(timecnt.checked_mul(time_bytes)?)?;
+        let types_start = indices_start.checked_add(timecnt)?;
+        let end = types_start
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(leap_bytes)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let mut chosen_type = 0_usize;
+        if timecnt > 0 {
+            let mut idx = 0_usize;
+            while idx < timecnt {
+                let t = if wide {
+                    read_be_i64(bytes, times_start + idx * 8)?
+                } else {
+                    i64::from(read_be_i32(bytes, times_start + idx * 4)?)
+                };
+                if t > unix_seconds {
+                    break;
+                }
+                chosen_type = *bytes.get(indices_start + idx)? as usize;
+                idx += 1;
+            }
+        }
+        if chosen_type >= typecnt {
+            return None;
+        }
+        let utoff = read_be_i32(bytes, types_start + chosen_type * 6)?;
+        Some((i64::from(utoff), end))
+    };
+    let (v1_off, v1_end) = parse_block(0, false)?;
+    if matches!(version, b'2' | b'3') && bytes.get(v1_end..v1_end + 4) == Some(b"TZif") {
+        if let Some((v2_off, _)) = parse_block(v1_end, true) {
+            return Some(v2_off);
+        }
+    }
+    Some(v1_off)
+}
+
+pub fn timezone_offset_seconds(timezone: &str, unix_seconds: i64) -> Option<i64> {
+    let tz = timezone.trim();
+    if tz.is_empty() {
+        return None;
+    }
+    if let Some(fixed) = parse_fixed_utc_offset(tz) {
+        return Some(fixed);
+    }
+    if tz.starts_with('/') || tz.contains("..") || tz.contains('\0') {
+        return None;
+    }
+    let path = Path::new("/usr/share/zoneinfo").join(tz);
+    let bytes = fs::read(path).ok()?;
+    parse_tzif_offset(&bytes, unix_seconds)
+}
+
+pub fn format_unix_strftime_tz(
+    format: &str,
+    unix_seconds: i64,
+    timezone: &str,
+    local_offset_secs: i64,
+) -> String {
+    let offset = timezone_offset_seconds(timezone, unix_seconds).unwrap_or(local_offset_secs);
+    format_unix_strftime(format, unix_seconds.saturating_add(offset))
+}
+
 fn strftime_needs_seconds(format: &str) -> bool {
     let mut chars = format.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -253,6 +410,19 @@ fn clock_format_needs_seconds(format: &str) -> bool {
         }
     }
     false
+}
+
+fn format_decimal_bps(bps: f64) -> String {
+    let rate = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
+    if rate < 1_000.0 {
+        format!("{rate:.0} B/s")
+    } else if rate < 1_000_000.0 {
+        format!("{:.1} KB/s", rate / 1_000.0)
+    } else if rate < 1_000_000_000.0 {
+        format!("{:.1} MB/s", rate / 1_000_000.0)
+    } else {
+        format!("{:.1} GB/s", rate / 1_000_000_000.0)
+    }
 }
 
 fn format_net_rate_pair(rx_kbps: f32, tx_kbps: f32) -> String {
@@ -352,8 +522,22 @@ impl BarWidget for SystemWidget {
                     v.tooltip = osd.label.clone();
                     v.wants_second_ticks = false;
                 } else {
-                    let formatted = if s.unix_seconds > 0 && !self.setting.format.is_empty() {
-                        format_unix_strftime(&self.setting.format, s.unix_seconds)
+                    let active_fmt = if self.vertical && !self.setting.vertical_format.is_empty() {
+                        self.setting.vertical_format.as_str()
+                    } else if !self.setting.format.is_empty() {
+                        self.setting.format.as_str()
+                    } else if !s.clock_time_format.is_empty() {
+                        s.clock_time_format.as_str()
+                    } else {
+                        "%H:%M"
+                    };
+                    let formatted = if s.unix_seconds > 0 && !active_fmt.is_empty() {
+                        format_unix_strftime_tz(
+                            active_fmt,
+                            s.unix_seconds,
+                            &self.setting.timezone,
+                            s.clock_utc_offset_secs,
+                        )
                     } else {
                         s.clock.clone()
                     };
@@ -398,7 +582,12 @@ impl BarWidget for SystemWidget {
                     v.label = Some(base);
                     let base_tip = if !self.setting.tooltip_format.is_empty() && s.unix_seconds > 0
                     {
-                        format_unix_strftime(&self.setting.tooltip_format, s.unix_seconds)
+                        format_unix_strftime_tz(
+                            &self.setting.tooltip_format,
+                            s.unix_seconds,
+                            &self.setting.timezone,
+                            s.clock_utc_offset_secs,
+                        )
                     } else {
                         s.date.clone()
                     };
@@ -407,21 +596,21 @@ impl BarWidget for SystemWidget {
                         (true, Some(tag)) => tag,
                         (_, None) => base_tip,
                     };
-                    v.wants_second_ticks = self.setting.show_seconds
-                        || (s.timer_active && !s.timer_paused)
-                        || clock_format_needs_seconds(&self.setting.format)
-                        || clock_format_needs_seconds(&self.setting.vertical_format);
+                    v.wants_second_ticks = (s.timer_active && !s.timer_paused && !self.vertical)
+                        || clock_format_needs_seconds(active_fmt);
+                    v.tooltip_second_ticks = self.options.show_tooltip
+                        && clock_format_needs_seconds(&self.setting.tooltip_format);
                 }
             }
             "sysmon" => {
                 let (value, icon, measured, tip_prefix) = match self.setting.stat.as_str() {
-                    "ram" | "mem" => (
+                    "ram" | "mem" | "ram_used" | "ram_pct" | "swap_pct" => (
                         format!("{:.0}%", s.ram_percent),
                         "memory",
                         Some(s.ram_percent),
                         "RAM",
                     ),
-                    "temp" => (
+                    "temp" | "cpu_temp" => (
                         s.temp_celsius
                             .map(|x| format!("{x:.0} C"))
                             .unwrap_or_default(),
@@ -429,13 +618,13 @@ impl BarWidget for SystemWidget {
                         s.temp_celsius,
                         "Temp",
                     ),
-                    "disk" => (
+                    "disk" | "disk_used" | "disk_used_pct" | "disk_free" | "disk_free_pct" => (
                         format!("{:.0}%", s.disk_percent),
                         "hard-drive",
                         Some(s.disk_percent),
                         "Disk",
                     ),
-                    "gpu" => (
+                    "gpu" | "gpu_usage" | "gpu_temp" | "gpu_vram" | "gpu_vram_used" => (
                         s.gpu_percent
                             .map(|x| format!("{x:.0}%"))
                             .unwrap_or_default(),
@@ -443,7 +632,7 @@ impl BarWidget for SystemWidget {
                         s.gpu_percent,
                         "GPU",
                     ),
-                    "net" => (
+                    "net" | "net_rx" | "net_tx" => (
                         format_net_rate_pair(s.net_rx_kbps, s.net_tx_kbps),
                         "wifi-high",
                         None,
@@ -532,26 +721,55 @@ impl BarWidget for SystemWidget {
             "battery" => {
                 if let Some(pct) = s.battery_percent {
                     let charging = s.battery_charging || s.battery_plugged;
-                    v.icon = Some(
-                        if charging {
-                            "battery-charging"
-                        } else if pct <= 15 {
-                            "battery-critical"
-                        } else if pct < 35 {
-                            "battery-low"
-                        } else if pct < 60 {
-                            "battery-medium"
-                        } else if pct < 85 {
-                            "battery-high"
-                        } else {
-                            "battery-full"
-                        }
-                        .into(),
-                    );
-                    v.label = Some(format!("{pct}%"));
-                    v.urgent = !charging && pct <= 15;
-                    if v.urgent {
-                        v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
+                    let threshold = self.setting.battery_warning_threshold;
+                    let is_warning = threshold > 0 && i32::from(pct) <= threshold && !charging;
+                    let mode = self.setting.battery_display_mode.as_str();
+                    if mode == "graphic" {
+                        v.icon = None;
+                        v.sub_items.push(WidgetSubItem {
+                            id: "battery-graphic".to_owned(),
+                            icon: None,
+                            label: String::new(),
+                            tooltip: String::new(),
+                            kind: WidgetSubItemKind::ProgressBar {
+                                fraction: f32::from(pct.min(100)) / 100.0,
+                                muted: false,
+                            },
+                        });
+                    } else if mode != "none" {
+                        v.icon = Some(
+                            if charging {
+                                "battery-charging"
+                            } else if is_warning {
+                                "battery-critical"
+                            } else if pct < 35 {
+                                "battery-low"
+                            } else if pct < 60 {
+                                "battery-medium"
+                            } else if pct < 85 {
+                                "battery-high"
+                            } else {
+                                "battery-full"
+                            }
+                            .into(),
+                        );
+                    }
+                    let label_text = if !self.vertical
+                        && self.setting.battery_label_content == "time"
+                        && !s.battery_time_remaining.is_empty()
+                    {
+                        s.battery_time_remaining.clone()
+                    } else {
+                        format!("{pct}%")
+                    };
+                    v.label = Some(label_text);
+                    v.urgent = is_warning;
+                    if is_warning {
+                        v.accent_override = Some(
+                            self.setting
+                                .battery_warning_color
+                                .unwrap_or(ColorSpec::Role(ColorRole::Error)),
+                        );
                     }
                     v.tooltip = if s.battery_time_remaining.is_empty() {
                         if charging {
@@ -608,11 +826,22 @@ impl BarWidget for SystemWidget {
                 if s.network_vpn {
                     v.badge = Some("VPN".into());
                 }
-                v.tooltip = if s.network_vpn {
+                let mut tooltip = if s.network_vpn {
                     format!("{} VPN", s.network_status)
                 } else {
                     s.network_status.clone()
                 };
+                if s.network_connected {
+                    if let (Some(rx), Some(tx)) = (s.net_rx_bps, s.net_tx_bps) {
+                        let dl = format_decimal_bps(rx);
+                        let ul = format_decimal_bps(tx);
+                        if !tooltip.is_empty() {
+                            tooltip.push('\n');
+                        }
+                        tooltip.push_str(&format!("Download: {dl}\nUpload: {ul}"));
+                    }
+                }
+                v.tooltip = tooltip;
             }
             "bluetooth" => {
                 let adapter_present =
@@ -647,24 +876,40 @@ impl BarWidget for SystemWidget {
                 };
             }
             "privacy" => {
-                v.visible = s.privacy_mic || s.privacy_camera || s.privacy_screen;
-                v.urgent = v.visible;
+                let mic_active = s.privacy_mic || !s.privacy_mic_apps.is_empty();
+                let cam_active = s.privacy_camera || !s.privacy_camera_apps.is_empty();
+                let screen_active = s.privacy_screen || !s.privacy_screen_apps.is_empty();
+                let any_active = mic_active || cam_active || screen_active;
+                v.visible = any_active || !self.setting.privacy_hide_inactive;
+                v.urgent = any_active;
                 if v.urgent {
                     v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
                 }
-                v.icon = Some("shield-alert".into());
-                v.label = Some(
-                    [
-                        ("Microphone", s.privacy_mic),
-                        ("Camera", s.privacy_camera),
-                        ("Screen", s.privacy_screen),
-                    ]
-                    .into_iter()
-                    .filter_map(|(label, active)| active.then_some(label))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                );
-                v.tooltip = v.label.clone().unwrap_or_default();
+                v.icon = Some(if any_active { "shield-alert" } else { "shield" }.into());
+                let labels: Vec<&str> = [
+                    ("Microphone", mic_active),
+                    ("Camera", cam_active),
+                    ("Screen", screen_active),
+                ]
+                .into_iter()
+                .filter_map(|(label, active)| active.then_some(label))
+                .collect();
+                v.label = (!labels.is_empty()).then(|| labels.join(", "));
+                let mut rows = Vec::new();
+                for (name, active, apps) in [
+                    ("Microphone", mic_active, &s.privacy_mic_apps),
+                    ("Camera", cam_active, &s.privacy_camera_apps),
+                    ("Screen Sharing", screen_active, &s.privacy_screen_apps),
+                ] {
+                    if active {
+                        if apps.is_empty() {
+                            rows.push(name.to_owned());
+                        } else {
+                            rows.push(format!("{name}: {}", apps.join(", ")));
+                        }
+                    }
+                }
+                v.tooltip = rows.join("\n");
             }
             "weather" => {
                 if let Some(temp) = &s.weather_temp {
@@ -680,30 +925,81 @@ impl BarWidget for SystemWidget {
                 }
             }
             "keyboard_layout" => {
-                v.visible = !s.keyboard_layout.is_empty();
+                let im = s
+                    .keyboard_input_method
+                    .as_deref()
+                    .filter(|name| !name.is_empty());
+                let should_hide = self.setting.hide_when_single_layout
+                    && im.is_none()
+                    && s.keyboard_layout_count > 0
+                    && s.keyboard_layout_count <= 1;
+                let source = im.unwrap_or(s.keyboard_layout.as_str());
+                v.visible = !should_hide && !source.is_empty();
                 v.icon = Some("keyboard".into());
-                v.label = Some(
-                    s.keyboard_layout
-                        .chars()
-                        .take(3)
-                        .collect::<String>()
-                        .to_uppercase(),
-                );
-                v.tooltip = s.keyboard_layout.clone();
+                let full = self.setting.kb_display_mode == "full";
+                let mut resolved = if im.is_some() {
+                    resolve_input_method_label(source, full, &self.setting.kb_custom_labels)
+                } else {
+                    resolve_keyboard_layout_label(source, full, &self.setting.kb_custom_labels)
+                };
+                if self.vertical {
+                    resolved = resolved.chars().take(3).collect();
+                }
+                v.label = Some(resolved);
+                v.tooltip = source.to_owned();
             }
             "lock_keys" => {
-                let active = [
-                    ("CAPS", s.caps_lock),
-                    ("NUM", s.num_lock),
-                    ("SCRL", s.scroll_lock),
-                ]
-                .into_iter()
-                .filter_map(|(label, on)| on.then_some(label))
-                .collect::<Vec<_>>();
-                v.visible = self.setting.always_show || !active.is_empty();
+                let full = self.setting.lock_display_mode == "full";
+                let hide_when_off = self.setting.lock_hide_when_off;
+                let items = [
+                    (
+                        "caps",
+                        if full { "Caps Lock" } else { "CAPS" },
+                        self.setting.show_caps_lock,
+                        s.caps_lock,
+                    ),
+                    (
+                        "num",
+                        if full { "Num Lock" } else { "NUM" },
+                        self.setting.show_num_lock,
+                        s.num_lock,
+                    ),
+                    (
+                        "scroll",
+                        if full { "Scroll Lock" } else { "SCRL" },
+                        self.setting.show_scroll_lock,
+                        s.scroll_lock,
+                    ),
+                ];
+                let mut active_labels = Vec::new();
+                let mut tip_rows = Vec::new();
+                for (id, label, show_key, is_on) in items {
+                    if !show_key {
+                        continue;
+                    }
+                    if is_on {
+                        active_labels.push(label);
+                    }
+                    if !hide_when_off || is_on {
+                        v.sub_items.push(WidgetSubItem {
+                            id: id.to_owned(),
+                            icon: None,
+                            label: label.to_owned(),
+                            tooltip: format!("{label}: {}", if is_on { "On" } else { "Off" }),
+                            kind: WidgetSubItemKind::LockKey { active: is_on },
+                        });
+                        tip_rows.push(format!("{label}: {}", if is_on { "On" } else { "Off" }));
+                    }
+                }
+                v.visible = !v.sub_items.is_empty();
+                v.active = !active_labels.is_empty();
                 v.icon = Some("lock".into());
-                v.label = Some(active.join(" "));
-                v.tooltip = v.label.clone().unwrap_or_default();
+                v.label = Some(active_labels.join(" "));
+                v.tooltip = if tip_rows.is_empty() {
+                    active_labels.join(" ")
+                } else {
+                    tip_rows.join(", ")
+                };
             }
             "debug_indicator" => {
                 v.icon = Some("bug".into());
@@ -771,10 +1067,31 @@ pub fn create_system_widget(
         widget_config: config,
         builtin_defaults: builtin_gesture_defaults(),
         widget_defaults: widget_type_gesture_defaults(widget_type, config),
+        manifest_defaults: &[],
         bar_actions: Some(&bar.actions),
         widget_actions: find_action_table(config),
         reserved: widget_type_reserved_gestures(widget_type),
     });
+    let battery_warning_threshold = config
+        .and_then(|c| c.find_setting("warning_threshold"))
+        .and_then(|v| v.as_f64())
+        .map_or(20, |n| n.round().clamp(0.0, 100.0) as i32);
+    let battery_warning_color =
+        config.and_then(|c| c.get_optional_color_spec("warning_color").ok().flatten());
+    let always_show = boolean("always_show", false);
+    let lock_hide_when_off = config
+        .and_then(|c| c.find_setting("hide_when_off"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!always_show);
+    let kb_custom_labels = config
+        .and_then(|c| c.tables.get("custom_labels"))
+        .map(|table| {
+            table
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
     Some(Box::new(SystemWidget {
         name: name.into(),
         kind: widget_type.into(),
@@ -782,19 +1099,54 @@ pub fn create_system_widget(
         options,
         bindings,
         setting: SystemSettings {
-            format: string("format", "%H:%M").into(),
+            format: {
+                let explicit = string("format", "");
+                if !explicit.is_empty() {
+                    explicit.into()
+                } else if boolean("show_seconds", false) {
+                    "%H:%M:%S".into()
+                } else {
+                    String::new()
+                }
+            },
             vertical_format: string("vertical_format", "").into(),
             tooltip_format: string("tooltip_format", "").into(),
-            show_seconds: boolean("show_seconds", false),
+            timezone: string("timezone", "").into(),
             show_date: boolean("show_date", false),
             stat: string("stat", "cpu").into(),
             warning: number("warning_threshold", 80.0),
             critical: number("critical_threshold", 90.0),
+            battery_warning_threshold,
+            battery_warning_color,
+            battery_display_mode: string("display_mode", "icon").into(),
+            battery_label_content: string("label_content", "percent").into(),
             device: string("device", "output").into(),
             show_percentage: boolean("show_percentage", true),
             show_ssid: boolean("show_ssid", true),
             hide_when_off: boolean("hide_when_off", false),
-            always_show: boolean("always_show", false),
+            privacy_hide_inactive: boolean("hide_inactive", true),
+            show_caps_lock: boolean("show_caps_lock", true),
+            show_num_lock: boolean("show_num_lock", true),
+            show_scroll_lock: boolean("show_scroll_lock", true),
+            lock_hide_when_off,
+            lock_display_mode: {
+                let d = string("display", "");
+                if d.is_empty() {
+                    string("display_mode", "short").into()
+                } else {
+                    d.into()
+                }
+            },
+            hide_when_single_layout: boolean("hide_when_single_layout", false),
+            kb_display_mode: {
+                let d = string("display", "");
+                if d.is_empty() {
+                    string("display_mode", "short").into()
+                } else {
+                    d.into()
+                }
+            },
+            kb_custom_labels,
         },
     }))
 }
@@ -1171,5 +1523,26 @@ mod tests {
             osd_view.sub_items.first().map(|item| &item.kind),
             Some(WidgetSubItemKind::ProgressBar { fraction, .. }) if *fraction == 0.0
         ));
+    }
+
+    #[test]
+    fn network_tooltip_includes_live_transfer_rates_only_when_sampled() {
+        let net = widget("network", None);
+        let without_rates = net.view(&BarSnapshot {
+            network_connected: true,
+            network_status: "Wi-Fi".into(),
+            ..BarSnapshot::default()
+        });
+        assert_eq!(without_rates.tooltip, "Wi-Fi");
+
+        let with_rates = net.view(&BarSnapshot {
+            network_connected: true,
+            network_status: "Wi-Fi".into(),
+            net_rx_bps: Some(1_500_000.0),
+            net_tx_bps: Some(250_000.0),
+            ..BarSnapshot::default()
+        });
+        assert!(with_rates.tooltip.contains("Download: 1.5 MB/s"));
+        assert!(with_rates.tooltip.contains("Upload: 250.0 KB/s"));
     }
 }

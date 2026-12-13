@@ -1081,3 +1081,96 @@ fn spinner_and_rotated_glyph_guard_non_finite_angles() {
         assert!(m.iter().all(|v| v.is_finite()));
     }
 }
+
+#[test]
+fn incremental_paint_repaints_only_dirty_widgets_tracks_damage_and_invalidates_on_style_change() {
+    let mut root = UiRoot::new();
+    let label = root.insert(controls::label("Status"));
+    let button = root.insert(controls::button("Apply"));
+    let toggle = root.insert(controls::switch(false));
+    let label_rect = rect(0.0, 80.0);
+    let button_rect = rect(100.0, 80.0);
+    let toggle_rect = rect(200.0, 40.0);
+    root.set_rect(label, label_rect);
+    root.set_rect(button, button_rect);
+    root.set_rect(toggle, toggle_rect);
+
+    let dark = ThemeStyle::dark_default();
+    let initial = root.paint(&dark);
+    assert_eq!(root.last_repainted_widgets(), 3);
+    assert_eq!(
+        root.last_dirty_rects(),
+        &[label_rect, button_rect, toggle_rect]
+    );
+    assert!(!initial.commands.is_empty());
+
+    let clean = root.paint(&dark);
+    assert!(clean.commands.is_empty());
+    assert_eq!(root.last_repainted_widgets(), 0);
+    assert!(root.last_dirty_rects().is_empty());
+
+    root.dispatch_input(InputEvent::Move(Point { x: 110.0, y: 10.0 }));
+    let hovered = root.paint(&dark);
+    assert_eq!(root.last_repainted_widgets(), 1);
+    assert_eq!(root.last_dirty_rects(), &[button_rect]);
+    assert!(hovered.commands.iter().any(
+        |c| matches!(c, DrawCommand::FillRect { rect: r, color, .. } if *r == button_rect && *color == dark.surface_variant)
+    ));
+    root.mark_all_dirty();
+    let full = root.paint(&dark);
+    assert_eq!(root.last_repainted_widgets(), 3);
+    assert_eq!(hovered, full);
+
+    root.dispatch_input(InputEvent::Leave);
+    let after_leave = root.paint(&dark);
+    assert_eq!(root.last_repainted_widgets(), 1);
+    assert_eq!(root.last_dirty_rects(), &[button_rect]);
+    assert!(after_leave.commands.iter().any(
+        |c| matches!(c, DrawCommand::FillRect { rect: r, color, .. } if *r == button_rect && *color == dark.primary)
+    ));
+    root.dispatch_input(InputEvent::Leave);
+    assert!(!root.is_dirty());
+
+    let moved_label = rect(10.0, 90.0);
+    root.set_rect(label, moved_label);
+    let moved = root.paint(&dark);
+    assert_eq!(root.last_repainted_widgets(), 1);
+    assert_eq!(root.last_dirty_rects(), &[label_rect, moved_label]);
+    assert_eq!(moved.commands.len(), initial.commands.len());
+
+    let light = ThemeStyle::light_default();
+    assert!(!root.is_dirty());
+    let restyled = root.paint(&light);
+    assert_eq!(root.last_repainted_widgets(), 3);
+    assert_eq!(
+        root.last_dirty_rects(),
+        &[moved_label, button_rect, toggle_rect]
+    );
+    assert!(restyled.commands.iter().any(
+        |c| matches!(c, DrawCommand::FillRect { rect: r, color, .. } if *r == button_rect && *color == light.primary)
+    ));
+    assert!(root.paint(&light).commands.is_empty());
+}
+
+#[test]
+fn incremental_paint_never_caches_secret_widget_plaintext() {
+    let mut root = UiRoot::new();
+    let secret = root.insert(controls::text_input(""));
+    let label = root.insert(controls::label("Hint"));
+    root.set_rect(secret, rect(0.0, 120.0));
+    root.set_rect(label, rect(140.0, 60.0));
+    root.set_password(secret, true);
+    press(&mut root, 10.0);
+    root.dispatch_input(InputEvent::TextInput(TextEvent::Commit(
+        "SuperSecret123".to_owned(),
+    )));
+    root.set_password(secret, false);
+    let style = ThemeStyle::dark_default();
+    let drawn = root.paint(&style);
+    assert!(drawn
+        .commands
+        .iter()
+        .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "SuperSecret123")));
+    let debug = format!("{root:?}");
+    assert!(!debug.contains("SuperSecret123"));
+}

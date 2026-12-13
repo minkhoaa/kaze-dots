@@ -74,6 +74,7 @@ pub struct WidgetActionInputs<'a> {
     pub widget_config: Option<&'a WidgetConfig>,
     pub builtin_defaults: &'a [GestureBinding],
     pub widget_defaults: &'a [GestureBinding],
+    pub manifest_defaults: &'a [(String, String)],
     pub bar_actions: Option<&'a WidgetSettingStringMap>,
     pub widget_actions: Option<&'a WidgetSettingStringMap>,
     pub reserved: GestureMask,
@@ -108,6 +109,14 @@ impl WidgetActionBindings {
         for binding in builtin.iter().chain(defaults) {
             if let Ok(action) = parse_widget_action(binding.action) {
                 result.actions[binding.gesture.index()] = Some(action);
+            }
+        }
+        for (key, value) in inputs.manifest_defaults {
+            if let Some(gesture) = parse_gesture_key(key).filter(|g| !inputs.reserved.contains(*g))
+            {
+                if let Ok(action) = parse_widget_action(value) {
+                    result.actions[gesture.index()] = Some(action);
+                }
             }
         }
         for table in [inputs.bar_actions, inputs.widget_actions]

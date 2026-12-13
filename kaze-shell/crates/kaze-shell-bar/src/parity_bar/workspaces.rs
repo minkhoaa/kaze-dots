@@ -176,6 +176,9 @@ impl<'a> Layout<'a> {
                 .iter()
                 .find(|w| w.id == id)
                 .map_or("", |w| w.monitor.as_str());
+            if boolean("only_monitor", false) && monitor != snapshot.monitor_name {
+                continue;
+            }
             if !monitor.is_empty() {
                 let selected = monitors.filter(|list| !list.is_empty()).map_or_else(
                     || snapshot.monitor_name.is_empty() || monitor == snapshot.monitor_name,

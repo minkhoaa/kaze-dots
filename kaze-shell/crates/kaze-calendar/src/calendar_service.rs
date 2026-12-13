@@ -238,6 +238,32 @@ impl CalendarService {
         self.refresh();
     }
 
+    pub fn update_credential(&mut self, id: &str, secret: SecureBuffer) {
+        let Some(account) = self.accounts.get_mut(id) else {
+            return;
+        };
+        match &mut account.backend {
+            CalendarBackend::CalDav { credentials, .. } => {
+                credentials.password = Some(Arc::new(secret))
+            }
+            CalendarBackend::Google {
+                refresh_token,
+                access,
+            } => {
+                *refresh_token = secret;
+                *access = None;
+            }
+            CalendarBackend::Vdir(_) => return,
+        }
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
+            self.cancel_active();
+        }
+        if !self.offline && !self.work.iter().any(|pending| pending == id) {
+            self.work.push_back(id.to_owned());
+            self.next_sync = None;
+        }
+    }
+
     pub fn set_offline(&mut self, value: bool) {
         if self.offline != value {
             self.cancel_active();

@@ -56,7 +56,8 @@ pub(super) fn session_action(id: &str) -> Option<SessionAction> {
         "logout" => Some(SessionAction::Logout),
         "suspend" | "lock_and_suspend" => Some(SessionAction::Suspend),
         "hibernate" => Some(SessionAction::Hibernate),
-        "reboot" | "reboot_uefi" => Some(SessionAction::Reboot),
+        "reboot" => Some(SessionAction::Reboot),
+        "reboot_uefi" => Some(SessionAction::RebootUefi),
         "shutdown" => Some(SessionAction::Shutdown),
         "command" => Some(SessionAction::Command),
         _ => None,
@@ -103,18 +104,35 @@ pub(super) fn resolve_settings_context(raw: &str) -> Option<(usize, usize)> {
         | "calendar" | "privacy" | "security" => Some((9, 0)),
         "hooks" | "hook" => Some((parity_session::SETTINGS_HOOKS_TAB, 0)),
         "plugins" | "plugin" => Some((parity_session::SETTINGS_PLUGINS_TAB, 0)),
+        "optimizer" | "optimize" | "mirror" | "mirrors" | "tune" | "tuner" => {
+            Some((parity_session::SETTINGS_OPTIMIZER_TAB, 0))
+        }
         _ => None,
     }
 }
 
 impl ShellGuiState {
     pub(super) fn settings_window_dims(&self) -> (u32, u32) {
-        self.settings_window_size.unwrap_or_else(|| {
+        let (w, h) = self.settings_window_size.unwrap_or_else(|| {
             parity_session::settings_window_size(self.monitor_w.max(640), self.monitor_h.max(480))
-        })
+        });
+        (w.max(640), h.max(480))
     }
 
     pub(super) fn settings_content_extent(&self) -> f32 {
+        self.with_settings_layout(parity_session::settings_content_extent)
+    }
+
+    pub(super) fn with_settings_layout<T>(
+        &self,
+        action: impl FnOnce(
+            &kaze_config::Config,
+            &SettingsParity<'_>,
+            &parity_session::SettingsParityExtras<'_>,
+            u32,
+            u32,
+        ) -> T,
+    ) -> T {
         let (w, h) = self.settings_window_dims();
         let active_tab = self.settings.active_tab();
         let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
@@ -123,13 +141,16 @@ impl ShellGuiState {
             .iter()
             .map(String::as_str)
             .collect();
+        let installed_refs: Vec<&str> = self.installed_plugins.iter().map(String::as_str).collect();
         let state = SettingsParity {
+            pending_reset: self.pending_settings_reset,
             tab: page.map_or_else(|| settings_page(active_tab), |(_, index)| index),
             active_subtab: if page.is_some() {
                 self.settings_subtab
             } else {
                 0
             },
+            active_bar: self.settings_target_bar.as_deref(),
             expanded_groups: self.settings_expanded_groups.as_deref(),
             query: self.settings.query(),
             advanced: self.settings_advanced,
@@ -155,27 +176,24 @@ impl ShellGuiState {
         };
         let extras = parity_session::SettingsParityExtras {
             subview,
+            optimizer: Some(&self.optimizer.view),
+            menu_open: self.settings_menu_open,
+            installed_plugins: &installed_refs,
+            validation_error: self.settings_error.as_deref(),
             ..parity_session::SettingsParityExtras::default()
         };
-        parity_session::settings_content_extent(&self.settings.config, &state, &extras, w, h)
+        action(&self.settings.config, &state, &extras, w, h)
     }
 
     pub(super) fn settings_content_max_scroll(&self) -> f32 {
-        let (_, h) = self.settings_window_dims();
-        let active_tab = self.settings.active_tab();
-        let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
-        let tab = page.map_or_else(|| settings_page(active_tab), |(_, index)| index);
-        let subtabs =
-            tab == 0 && self.settings.query().trim().is_empty() && self.settings_subview == 0;
-        let vp_y = if subtabs { 166.0 } else { 122.0 };
-        let vp_h = ((h as f32) - vp_y - 12.0).max(160.0);
-        (self.settings_content_extent() - vp_h).max(0.0)
+        let vp = self.with_settings_layout(parity_session::settings_content_viewport);
+        (self.settings_content_extent() - vp.height).max(0.0)
     }
 
     pub(super) fn settings_sidebar_max_scroll(&self) -> f32 {
         let (_, h) = self.settings_window_dims();
-        let vp_h = ((h as f32) - 61.0 - 16.0).max(144.0);
-        (parity_session::settings_sidebar_extent() - vp_h).max(0.0)
+        let vp = parity_session::settings_sidebar_viewport(h);
+        (parity_session::settings_sidebar_extent() - vp.height).max(0.0)
     }
 }
 
@@ -239,19 +257,6 @@ pub(super) fn resolve_uid_username(uid: u32) -> String {
         }
     }
     format!("uid:{uid}")
-}
-
-pub(super) fn parse_percent_strict(arg: &str) -> Option<u8> {
-    let cleaned = arg.trim().trim_end_matches('%');
-    let value = cleaned.parse::<f32>().ok()?;
-    if !value.is_finite() {
-        return None;
-    }
-    if value <= 1.0 && cleaned.contains('.') {
-        Some((value.clamp(0.0, 1.0) * 100.0).round() as u8)
-    } else {
-        Some(value.clamp(0.0, 100.0).round() as u8)
-    }
 }
 
 pub(super) fn parse_percent_arg_capped(arg: &str, default: u8, max_percent: u8) -> u8 {
@@ -338,30 +343,6 @@ pub(super) fn copy_to_clipboard(text: &str) -> bool {
     }
 }
 
-pub(super) fn clear_clipboard() -> bool {
-    let Ok(mut child) = std::process::Command::new("wl-copy")
-        .arg("--clear")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
 pub fn read_battery_percentage(root: &Path) -> Option<u8> {
     let entries = fs::read_dir(root).ok()?;
     entries
@@ -395,6 +376,10 @@ pub fn parse_hyprland_snapshot(
                 .as_i64()
                 .and_then(|id| i32::try_from(id).ok())?;
             Some(Workspace {
+                selector: String::new(),
+                coordinate: None,
+                occupied: false,
+                urgent: false,
                 id,
                 name: value
                     .get("name")
@@ -514,6 +499,7 @@ pub(super) fn read_proc_total_cpu_ticks() -> u64 {
     first
         .split_whitespace()
         .skip(1)
+        .take(8)
         .filter_map(|part| part.parse::<u64>().ok())
         .sum()
 }
@@ -537,6 +523,11 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
     let stats = monitor.latest();
     let cpu = stats.cpu_usage_percent.round() as f32;
     let ram = stats.ram_usage_percent.round() as f32;
+    let history_advanced =
+        stats.sampled_at.is_none() || stats.sampled_at != state.last_sysmon_history_at;
+    if stats.sampled_at.is_some() {
+        state.last_sysmon_history_at = stats.sampled_at;
+    }
     state.cpu_percent = cpu;
     state.ram_percent = ram;
     state.cpu_cores = stats
@@ -544,19 +535,25 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
         .iter()
         .map(|v| *v as f32)
         .collect();
-    state.cpu_history.push_back(cpu);
-    while state.cpu_history.len() > 32 {
-        state.cpu_history.pop_front();
+    if monitor.has_cpu_usage() && (history_advanced || state.cpu_history.is_empty()) {
+        state.cpu_history.push_back(cpu);
+        while state.cpu_history.len() > 32 {
+            state.cpu_history.pop_front();
+        }
     }
-    state.ram_history.push_back(ram);
-    while state.ram_history.len() > 32 {
-        state.ram_history.pop_front();
+    if stats.ram_total_mb > 0 && (history_advanced || state.ram_history.is_empty()) {
+        state.ram_history.push_back(ram);
+        while state.ram_history.len() > 32 {
+            state.ram_history.pop_front();
+        }
     }
     state.gpu_percent = stats.gpu_usage_percent.map(|v| v as f32);
     if let Some(gpu) = state.gpu_percent {
-        state.gpu_history.push_back(gpu);
-        while state.gpu_history.len() > 32 {
-            state.gpu_history.pop_front();
+        if history_advanced || state.gpu_history.is_empty() {
+            state.gpu_history.push_back(gpu);
+            while state.gpu_history.len() > 32 {
+                state.gpu_history.pop_front();
+            }
         }
     }
     state.gpu_temp_c = stats.gpu_temp_c.map(|v| v as f32);
@@ -568,7 +565,10 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
         ),
         _ => String::new(),
     };
-    state.cpu_temp_c = stats.cpu_temp_c.map(|v| v as f32);
+    state.cpu_temp_c = stats
+        .cpu_temp_available
+        .then(|| stats.cpu_temp_c.map(|v| v as f32))
+        .flatten();
     state.cpu_freq_ghz = (stats.cpu_freq_mhz > 0.0).then(|| (stats.cpu_freq_mhz / 1000.0) as f32);
     state.ram_detail = if stats.ram_total_mb > 0 {
         format!(
@@ -587,6 +587,8 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
     );
     state.net_rx_rate = format_rate_bps(stats.net_rx_bytes_per_sec);
     state.net_tx_rate = format_rate_bps(stats.net_tx_bytes_per_sec);
+    state.net_rx_bps = Some(stats.net_rx_bytes_per_sec);
+    state.net_tx_bps = Some(stats.net_tx_bytes_per_sec);
     let mut disks = Vec::new();
     for mount in distinct_disk_mounts() {
         let p = Path::new(mount);
@@ -667,13 +669,38 @@ pub(super) fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
     }
 }
 
+pub(super) fn relaxed_keyboard_mode(panel: &PanelId) -> Option<KeyboardMode> {
+    match panel {
+        PanelId::Launcher | PanelId::Switcher | PanelId::Overview => None,
+        PanelId::Custom(name)
+            if matches!(
+                name.as_str(),
+                "settings"
+                    | "polkit"
+                    | "confirm"
+                    | "annotate"
+                    | "region-capture"
+                    | "eyedropper"
+                    | "lock"
+            ) =>
+        {
+            None
+        }
+        _ => Some(KeyboardMode::OnDemand),
+    }
+}
+
 pub(super) fn resolve_panel_keyboard_mode(
     panel: &PanelId,
     use_focus_grab: bool,
     relaxed: bool,
 ) -> KeyboardMode {
-    if use_focus_grab && !relaxed && !matches!(panel, PanelId::Custom(name) if name == "settings") {
-        KeyboardMode::Exclusive
+    if use_focus_grab && !matches!(panel, PanelId::Custom(name) if name == "settings") {
+        if relaxed {
+            relaxed_keyboard_mode(panel).unwrap_or(KeyboardMode::Exclusive)
+        } else {
+            KeyboardMode::Exclusive
+        }
     } else {
         panel_keyboard_mode(panel)
     }
@@ -703,6 +730,62 @@ pub(super) fn parse_panel_id(name: &str) -> PanelId {
         "overview" => PanelId::Overview,
         other => PanelId::Custom(other.to_owned()),
     }
+}
+
+pub(super) fn local_utc_offset_secs(unix_seconds: i64) -> i64 {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = unix_seconds as libc::time_t;
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff
+    }
+}
+
+pub(super) fn posix_regex_matches(pattern: &str, text: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(c_pat) = std::ffi::CString::new(trimmed) else {
+        return false;
+    };
+    let Ok(c_text) = std::ffi::CString::new(text) else {
+        return false;
+    };
+    let mut compiled: libc::regex_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::regcomp(
+            &mut compiled,
+            c_pat.as_ptr(),
+            libc::REG_EXTENDED | libc::REG_NOSUB | libc::REG_ICASE,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let matched =
+        unsafe { libc::regexec(&compiled, c_text.as_ptr(), 0, std::ptr::null_mut(), 0) } == 0;
+    unsafe {
+        libc::regfree(&mut compiled);
+    }
+    matched
+}
+
+pub(super) fn filter_privacy_apps(apps: &[String], filter_regex: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for app in apps {
+        let name = app.trim();
+        if name.is_empty() || posix_regex_matches(filter_regex, name) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out.sort();
+    out
 }
 
 pub(super) fn setup_complete_path() -> Option<PathBuf> {

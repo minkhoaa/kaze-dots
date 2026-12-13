@@ -1290,6 +1290,31 @@ mod tests {
     }
 
     #[test]
+    fn wave2b_monochrome_icon_tint_reaches_raster() {
+        let tex = Texture::new(1, 1, vec![255; 4]).expect("texture");
+        let mut pixels = canvas(1, 1);
+        let style = ImageStyle {
+            monochrome_tint: true,
+            tint: ColorF::rgba(0.0, 1.0, 0.0, 1.0),
+            saturation: 0.0,
+            opacity: 1.0,
+            ..ImageStyle::default()
+        };
+        draw_image_exact(
+            &mut pixels,
+            1,
+            1,
+            1.0,
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            &tex,
+            style,
+            Mat3::default(),
+            None,
+        );
+        assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
     fn image_cover_crops_wide_source() {
         let tex = Texture::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
         assert!(tex.is_some());

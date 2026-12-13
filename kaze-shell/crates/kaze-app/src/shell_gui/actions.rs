@@ -1,5 +1,24 @@
 use super::*;
 
+fn bar_contains_widget(bar: &kaze_config::config_types::BarConfig, name: &str) -> bool {
+    use kaze_shell_bar::widget_factory::expand_lane_tokens;
+    let contains = |bar: &kaze_config::config_types::BarConfig| {
+        [&bar.start_widgets, &bar.center_widgets, &bar.end_widgets]
+            .into_iter()
+            .any(|lane| {
+                expand_lane_tokens(lane, bar)
+                    .iter()
+                    .any(|widget| widget == name)
+            })
+    };
+    contains(bar)
+        || bar.monitor_overrides.iter().any(|over| {
+            contains(&kaze_config::config_types::resolve_bar_monitor_override(
+                bar, over,
+            ))
+        })
+}
+
 impl ShellGuiState {
     pub fn handle_action(&mut self, action: &str) -> Result<(), String> {
         let prev_panel = self.panel_manager.active().cloned();
@@ -62,111 +81,54 @@ impl ShellGuiState {
             }
         }
         match verb {
-            "bar-show" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                match parts.as_slice() {
-                    [] => {
-                        self.bar_visible = true;
-                        self.hidden_bar_outputs.clear();
+            "bar-show" | "bar-hide" | "bar-toggle" => {
+                let parts = rest.split_whitespace().collect::<Vec<_>>();
+                let next = |visible: bool| match verb {
+                    "bar-show" => true,
+                    "bar-hide" => false,
+                    _ => !visible,
+                };
+                if parts.is_empty() {
+                    self.bar_visible = next(self.bar_visible);
+                    self.bar_visibility.clear();
+                } else {
+                    if parts.len() > 2 {
+                        return Err(format!("usage: {verb} [bar-name] [monitor-selector]"));
                     }
-                    [first] => {
-                        if matches!(*first, "default" | "main" | "bar")
-                            || self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            self.bar_visible = true;
-                            self.hidden_bar_outputs.clear();
-                        } else {
-                            self.hidden_bar_outputs.remove(*first);
-                        }
+                    let mut names = self
+                        .settings
+                        .config
+                        .bars
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, bar)| Self::bar_name(idx, bar))
+                        .collect::<Vec<_>>();
+                    if names.is_empty() {
+                        names.push("default".to_owned());
                     }
-                    [first, monitor] => {
-                        if !matches!(*first, "default" | "main" | "bar")
-                            && !self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            return Err(format!("bar-show: unknown bar '{first}'"));
-                        }
-                        self.hidden_bar_outputs.remove(*monitor);
+                    let mut monitor = parts.get(1).copied();
+                    if names.iter().any(|n| n == parts[0]) {
+                        names.retain(|n| n == parts[0]);
+                    } else if matches!(parts[0], "default" | "main" | "bar") {
+                        names.truncate(1);
+                    } else if monitor.is_none()
+                        && (self.output_sizes.contains_key(parts[0])
+                            || self.all_output_rects.iter().any(|(n, _)| n == parts[0]))
+                    {
+                        monitor = Some(parts[0]);
+                    } else {
+                        return Err(format!("{verb}: unknown bar '{}'", parts[0]));
                     }
-                    _ => return Err("usage: bar-show [bar-name] [monitor-selector]".to_owned()),
-                }
-                self.mark_bar_dirty();
-            }
-            "bar-hide" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                match parts.as_slice() {
-                    [] => {
-                        self.bar_visible = false;
-                    }
-                    [first] => {
-                        if matches!(*first, "default" | "main" | "bar")
-                            || self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            self.bar_visible = false;
-                        } else if self.output_sizes.contains_key(*first)
-                            || self.all_output_rects.iter().any(|(n, _)| n == *first)
-                        {
-                            self.hidden_bar_outputs.insert((*first).to_owned());
-                        } else {
-                            return Err(format!("bar-hide: unknown bar '{first}'"));
+                    for name in names {
+                        let current = self.bar_ipc_visible(&name, monitor);
+                        if monitor.is_none() {
+                            self.bar_visibility.retain(|(n, _), _| *n != name);
                         }
-                    }
-                    [first, monitor] => {
-                        if !matches!(*first, "default" | "main" | "bar")
-                            && !self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            return Err(format!("bar-hide: unknown bar '{first}'"));
-                        }
-                        self.hidden_bar_outputs.insert((*monitor).to_owned());
-                    }
-                    _ => return Err("usage: bar-hide [bar-name] [monitor-selector]".to_owned()),
-                }
-                self.mark_bar_dirty();
-            }
-            "bar-toggle" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                match parts.as_slice() {
-                    [first, monitor] => {
-                        if !matches!(*first, "default" | "main" | "bar")
-                            && !self
-                                .settings
-                                .config
-                                .bars
-                                .iter()
-                                .any(|bar| bar.name == *first)
-                        {
-                            return Err(format!("bar-toggle: unknown bar '{first}'"));
-                        }
-                        if !self.hidden_bar_outputs.remove(*monitor) {
-                            self.hidden_bar_outputs.insert((*monitor).to_owned());
-                        }
-                    }
-                    _ => {
-                        self.bar_visible = !self.bar_visible;
-                        if self.bar_visible {
-                            self.hidden_bar_outputs.clear();
-                        }
+                        self.bar_visibility
+                            .insert((name, monitor.map(str::to_owned)), next(current));
                     }
                 }
+                self.prune_bar_instances();
                 self.mark_bar_dirty();
             }
             "bar-auto-hide-set" => {
@@ -204,6 +166,7 @@ impl ShellGuiState {
             "dock-show" => {
                 self.dock_visible = true;
                 self.settings.config.dock.enabled = true;
+                self.settings.config.dock.enabled = true;
                 self.pending_settings_patches.push(SettingsPatch {
                     path: "dock.enabled".to_owned(),
                     value: serde_json::Value::Bool(true),
@@ -212,6 +175,7 @@ impl ShellGuiState {
             }
             "dock-hide" => {
                 self.dock_visible = false;
+                self.settings.config.dock.enabled = false;
                 self.settings.config.dock.enabled = false;
                 self.pending_settings_patches.push(SettingsPatch {
                     path: "dock.enabled".to_owned(),
@@ -290,24 +254,45 @@ impl ShellGuiState {
                     .toggle(PanelId::Custom("settings".into()));
             }
             "settings-open" | "settings-open-widget" => {
-                let widget_parts: Vec<_> = rest.split_whitespace().collect();
-                if verb == "settings-open-widget"
-                    && (widget_parts.is_empty() || widget_parts.len() > 2)
-                {
-                    return Err("settings-open-widget needs <bar-name> <widget-name> unless invoked from a bar widget".to_owned());
-                }
-                let trimmed = rest.trim();
-                self.last_settings_target = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                let widget_target = if verb == "settings-open-widget" {
-                    widget_parts.last().map(|value| (*value).to_owned())
+                let widget_context = if verb == "settings-open-widget" {
+                    Some(rest)
                 } else {
-                    trimmed
-                        .strip_prefix("widget:")
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned)
+                    rest.strip_prefix("widget:")
                 };
-                self.settings_target_widget = widget_target;
+                let (bar, widget) = if let Some(context) = widget_context {
+                    let mut parts = context.split_whitespace();
+                    let pair = match (parts.next(), parts.next(), parts.next()) {
+                        (Some(bar), Some(widget), None) => Some((bar, widget)),
+                        (Some(pair), None, None) if verb == "settings-open" => pair.split_once(':'),
+                        _ => None,
+                    };
+                    let (bar, widget) =
+                        pair.ok_or("settings-open-widget requires <bar-name> <widget-name>")?;
+                    let valid = self
+                        .settings
+                        .config
+                        .bars
+                        .iter()
+                        .enumerate()
+                        .any(|(i, cfg)| {
+                            (Self::bar_name(i, cfg) == bar
+                                || (cfg.name.is_empty() && bar == "main"))
+                                && bar_contains_widget(cfg, widget)
+                        });
+                    if !valid {
+                        return Err("unknown bar or widget".into());
+                    }
+                    (Some(bar.to_owned()), Some(widget.to_owned()))
+                } else {
+                    if !rest.is_empty() && resolve_settings_context(rest).is_none() {
+                        return Err("unknown settings context".into());
+                    }
+                    (None, None)
+                };
+                self.pending_settings_reset = None;
+                self.last_settings_target = (!rest.is_empty()).then(|| rest.to_owned());
+                self.settings_target_bar = bar;
+                self.settings_target_widget = widget;
                 if let Some(widget_name) = self.settings_target_widget.as_deref() {
                     self.settings.open_widget(widget_name);
                     self.settings_page =
@@ -315,22 +300,21 @@ impl ShellGuiState {
                     self.settings_subview = 4;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
-                } else if !trimmed.is_empty() {
-                    if let Some((page_idx, subtab_idx)) = resolve_settings_context(trimmed) {
-                        if let Some(tab) = SettingsTab::ALL
-                            .into_iter()
-                            .find(|&tab| settings_page(tab) == page_idx)
-                        {
-                            self.settings.select_tab(tab);
-                        }
-                        self.settings_page = Some((self.settings.active_tab(), page_idx));
-                        self.settings_subtab = subtab_idx;
-                        self.settings_expanded_groups = (subtab_idx > 0).then(|| vec![subtab_idx]);
-                        self.settings_subview = 0;
-                        self.settings_scroll = 0.0;
-                        self.settings_text_input = None;
-                    } else {
-                        self.settings_subview = 0;
+                } else if let Some((page_idx, subtab_idx)) = resolve_settings_context(rest) {
+                    if let Some(tab) = SettingsTab::ALL
+                        .into_iter()
+                        .find(|&tab| settings_page(tab) == page_idx)
+                    {
+                        self.settings.select_tab(tab);
+                    }
+                    self.settings_page = Some((self.settings.active_tab(), page_idx));
+                    self.settings_subtab = subtab_idx;
+                    self.settings_expanded_groups = (subtab_idx > 0).then(|| vec![subtab_idx]);
+                    self.settings_subview = 0;
+                    self.settings_scroll = 0.0;
+                    self.settings_text_input = None;
+                    if page_idx == parity_session::SETTINGS_OPTIMIZER_TAB {
+                        self.optimizer.ensure_loaded(&self.wallpaper_scan_wakeup);
                     }
                 } else {
                     self.settings_subview = 0;
@@ -362,7 +346,7 @@ impl ShellGuiState {
                     self.dirty = true;
                 } else if parts.first() == Some(&"hold") {
                     let mut reverse = false;
-                    let mut scope = "all";
+                    let mut scope = "";
                     for token in &parts[1..] {
                         match *token {
                             "all" | "output" | "workspace" | "current" => scope = *token,
@@ -376,9 +360,18 @@ impl ShellGuiState {
                     if self.panel_manager.active() == Some(&PanelId::Switcher) {
                         self.switcher.cycle(!reverse);
                     } else {
+                        let first_is_focused = if self.running_windows.is_empty() {
+                            true
+                        } else {
+                            self.switcher.windows.first().is_some_and(|(front_id, _)| {
+                                self.running_windows
+                                    .iter()
+                                    .any(|w| w.focused && &w.id == front_id)
+                            })
+                        };
                         self.switcher.selected = 0;
                         self.panel_manager.open(PanelId::Switcher);
-                        if self.switcher.windows.len() > 1 {
+                        if self.switcher.windows.len() > 1 && first_is_focused {
                             self.switcher.cycle(!reverse);
                         }
                     }
@@ -406,7 +399,15 @@ impl ShellGuiState {
                 self.mark_lock_dirty();
             }
             "session" if target == "lock" => {
-                self.begin_lock(false);
+                if !self.settings.config.lockscreen.enabled {
+                    return Err("lockscreen disabled".into());
+                }
+                if self.live_mode && !self.lock_supported {
+                    return Err("session lock protocol unavailable".into());
+                }
+                if !self.begin_lock(false) {
+                    return Err("lock request failed".into());
+                }
             }
             "session" if target == "lock_and_suspend" => {
                 self.execute_session_entry("lock_and_suspend", None);
@@ -584,7 +585,8 @@ impl ShellGuiState {
                 if self.wallpaper_panel.items.is_empty() {
                     self.populate_wallpapers_sync();
                 }
-                let connector_opt = (!rest.trim().is_empty()).then(|| rest.trim().to_owned());
+                let connector_opt =
+                    (!matches!(rest.trim(), "" | "ALL")).then(|| rest.trim().to_owned());
                 let candidates: Vec<String> = self
                     .wallpaper_panel
                     .items
@@ -616,26 +618,7 @@ impl ShellGuiState {
                         }
                         _ => (cur + 1) % count,
                     };
-                    let path = candidates[next].clone();
-                    if let Some(ref connector) = connector_opt {
-                        self.per_monitor_wallpapers
-                            .insert(connector.clone(), path.clone());
-                    } else {
-                        self.wallpaper_path = Some(path.clone());
-                        self.wallpaper_panel.set_active(&path);
-                    }
-                    self.pending_wallpaper_writes
-                        .push((connector_opt, path.clone()));
-                    if self.settings.config.theme.source
-                        == kaze_config::config_types::PaletteSource::Wallpaper
-                    {
-                        self.trigger_wallpaper_theme_extraction(&path);
-                    }
-                    self.pending_hooks.push((
-                        kaze_hooks::HookKind::WallpaperChanged,
-                        vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path)],
-                    ));
-                    self.mark_wallpaper_dirty();
+                    self.queue_wallpaper_selection(connector_opt, &candidates[next], false);
                 }
             }
             "dnd" => {
@@ -645,12 +628,11 @@ impl ShellGuiState {
             "notifications-clear" => {
                 self.notifications.clear_all();
                 self.notification_history.clear();
-                self.toast_paused_remaining.clear();
-                self.hovered_toast_id = None;
-                self.toast_reply_state = None;
+                self.clear_all_toast_interactions();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
-                self.save_persisted_notifications();
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearHistory);
                 self.pending_notification_ops
                     .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();
@@ -664,18 +646,17 @@ impl ShellGuiState {
             }
             "notifications-clear-active" => {
                 self.notifications.clear_all();
-                self.toast_paused_remaining.clear();
-                self.hovered_toast_id = None;
-                self.toast_reply_state = None;
+                self.clear_all_toast_interactions();
                 self.pending_notification_ops
                     .push(NotificationSyncOp::ClearAll);
                 self.mark_toast_dirty();
             }
             "notifications-clear-history" => {
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::ClearHistory);
                 self.notification_history.clear();
                 self.cc_reply_state = None;
                 self.cc_expanded_notifications.clear();
-                self.save_persisted_notifications();
                 self.mark_bar_dirty();
                 if matches!(
                     self.panel_manager.active(),
@@ -706,16 +687,26 @@ impl ShellGuiState {
                 self.push_notification(id, "Kaze Shell".to_owned(), summary, body);
             }
             "caffeine" => {
-                self.caffeine_active = matches!(target, "true" | "1" | "on");
+                let next = matches!(target, "true" | "1" | "on");
+                let changed = self.caffeine_active != next;
+                self.caffeine_active = next;
                 self.control_center.caffeine = self.caffeine_active;
                 self.pending_power_commands
                     .push(LivePowerCommand::SetCaffeine(self.caffeine_active));
+                if changed {
+                    self.show_osd(OsdKind::Caffeine, f32::from(u8::from(next)), !next);
+                }
             }
             "caffeine-toggle" => {
                 self.caffeine_active = !self.caffeine_active;
                 self.control_center.caffeine = self.caffeine_active;
                 self.pending_power_commands
                     .push(LivePowerCommand::SetCaffeine(self.caffeine_active));
+                self.show_osd(
+                    OsdKind::Caffeine,
+                    f32::from(u8::from(self.caffeine_active)),
+                    !self.caffeine_active,
+                );
             }
             "power-cycle" => {
                 let direction = if target == "prev" { -1 } else { 1 };
@@ -726,10 +717,14 @@ impl ShellGuiState {
                 if target.is_empty() {
                     return Err("power-set requires a profile name".to_owned());
                 }
+                let changed = self.power_profile != target;
                 self.power_profile = target.to_owned();
                 self.control_center.power_profile = target != "balanced";
                 self.pending_power_commands
                     .push(LivePowerCommand::SetPowerProfile(target.to_owned()));
+                if changed {
+                    self.show_osd(OsdKind::PowerProfile, 1.0, false);
+                }
             }
             "dpms-on" => {
                 self.pending_dpms = Some(true);
@@ -755,19 +750,28 @@ impl ShellGuiState {
             }
             "nightlight-set" => {
                 let enabled = matches!(target, "on" | "true" | "1");
+                let prev = self.nightlight_active || self.nightlight_forced;
                 self.nightlight_active = enabled;
-                self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
+                let now_on = self.nightlight_active || self.nightlight_forced;
+                self.control_center.night_light = now_on;
                 self.pending_gamma_sync = true;
+                if prev != now_on {
+                    self.show_osd(OsdKind::NightLight, f32::from(u8::from(now_on)), !now_on);
+                }
             }
             "nightlight-toggle" => {
                 self.nightlight_active = !self.nightlight_active;
-                self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
+                let now_on = self.nightlight_active || self.nightlight_forced;
+                self.control_center.night_light = now_on;
                 self.pending_gamma_sync = true;
+                self.show_osd(OsdKind::NightLight, f32::from(u8::from(now_on)), !now_on);
             }
             "nightlight-force-toggle" => {
                 self.nightlight_forced = !self.nightlight_forced;
-                self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
+                let now_on = self.nightlight_active || self.nightlight_forced;
+                self.control_center.night_light = now_on;
                 self.pending_gamma_sync = true;
+                self.show_osd(OsdKind::NightLight, f32::from(u8::from(now_on)), !now_on);
             }
             "theme-mode-toggle" => {
                 let current_dark = self.effective_theme_mode_dark();
@@ -867,49 +871,42 @@ impl ShellGuiState {
                     self.control_center.mic_muted,
                 );
             }
-            "mic-volume-osd" => {
-                self.show_osd(
-                    OsdKind::MicVolume,
-                    self.control_center.mic_volume,
-                    self.control_center.mic_muted,
-                );
-            }
-            "audio-volume-osd" => {
-                let val = rest
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v / 100.0).clamp(0.0, 1.5))
-                    .unwrap_or_else(|| f32::from(self.audio_volume) / 100.0);
-                self.show_osd(OsdKind::Volume, val, self.audio_muted);
-            }
-            "brightness-osd" => {
-                let val = rest
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v / 100.0).clamp(0.0, 1.0))
-                    .unwrap_or_else(|| f32::from(self.brightness_percent.unwrap_or(70)) / 100.0);
-                self.show_osd(OsdKind::Brightness, val, false);
-            }
-            "keyboard-backlight-osd" => {
-                let val = rest
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v / 100.0).clamp(0.0, 1.0))
-                    .unwrap_or_else(|| {
-                        if self.keyboard_backlight_max > 0 {
-                            self.keyboard_backlight_level as f32
-                                / self.keyboard_backlight_max as f32
-                        } else {
-                            0.0
-                        }
-                    });
-                self.show_osd(OsdKind::KeyboardBacklight, val, false);
+            "audio-volume-osd" | "mic-volume-osd" | "brightness-osd" | "keyboard-backlight-osd" => {
+                let (kind, current, muted) = match verb {
+                    "audio-volume-osd" => (
+                        OsdKind::Volume,
+                        f32::from(self.audio_volume) / 100.0,
+                        self.audio_muted,
+                    ),
+                    "mic-volume-osd" => (
+                        OsdKind::MicVolume,
+                        self.control_center.mic_volume,
+                        self.control_center.mic_muted,
+                    ),
+                    "brightness-osd" => {
+                        (OsdKind::Brightness, self.control_center.brightness, false)
+                    }
+                    _ => (
+                        OsdKind::KeyboardBacklight,
+                        self.keyboard_backlight_level as f32
+                            / self.keyboard_backlight_max.max(1) as f32,
+                        false,
+                    ),
+                };
+                let max = if verb.ends_with("volume-osd")
+                    && self.settings.config.audio.enable_overdrive
+                {
+                    150.0
+                } else {
+                    100.0
+                };
+                let value = if rest.is_empty() {
+                    current
+                } else {
+                    crate::application_ipc::normalized_or_percent(rest, max)
+                        .ok_or("invalid OSD value")?
+                };
+                self.show_osd(kind, value, muted);
             }
             "keyboard-backlight-up" | "keyboard-backlight-down" => {
                 let step = parse_percent_arg(target, 10) as i32;
@@ -949,14 +946,71 @@ impl ShellGuiState {
                 let kind = match target {
                     "brightness" => OsdKind::Brightness,
                     "mic" | "microphone" => OsdKind::Microphone,
-                    "capslock" | "caps" => OsdKind::CapsLock,
+                    "capslock" | "caps" => {
+                        self.osd_lock_key = kaze_shell_panels::parity_extras::LockKey::Caps;
+                        OsdKind::CapsLock
+                    }
+                    "numlock" | "num" => {
+                        self.osd_lock_key = kaze_shell_panels::parity_extras::LockKey::Num;
+                        OsdKind::LockKeys
+                    }
+                    "scrolllock" | "scroll" => {
+                        self.osd_lock_key = kaze_shell_panels::parity_extras::LockKey::Scroll;
+                        OsdKind::LockKeys
+                    }
                     "layout" | "keyboard-layout" => OsdKind::KeyboardLayout,
-                    _ => OsdKind::Volume,
+                    "media" => OsdKind::Media,
+                    "privacy" => OsdKind::Privacy,
+                    "power" | "power-profile" => OsdKind::PowerProfile,
+                    "wifi" | "network" => OsdKind::Wifi,
+                    "kbd" | "keyboard-backlight" => OsdKind::KeyboardBacklight,
+                    "bluetooth" => OsdKind::Bluetooth,
+                    "caffeine" => OsdKind::Caffeine,
+                    "nightlight" => OsdKind::NightLight,
+                    "dnd" => OsdKind::Dnd,
+                    "volume" => OsdKind::Volume,
+                    _ => {
+                        let content = OsdContent::parse(rest)?;
+                        self.show_osd_content(
+                            OsdKind::Media,
+                            content.progress.unwrap_or_default(),
+                            content.inactive,
+                            Some(content),
+                        );
+                        return Ok(());
+                    }
                 };
                 let val = match kind {
                     OsdKind::Brightness => f32::from(self.brightness_percent.unwrap_or(70)) / 100.0,
                     OsdKind::Microphone => self.control_center.mic_volume,
+                    OsdKind::KeyboardBacklight => {
+                        self.keyboard_backlight_level as f32
+                            / self.keyboard_backlight_max.max(1) as f32
+                    }
                     OsdKind::CapsLock => f32::from(u8::from(self.caps_lock)),
+                    OsdKind::LockKeys => match self.osd_lock_key {
+                        kaze_shell_panels::parity_extras::LockKey::Caps => {
+                            f32::from(u8::from(self.caps_lock))
+                        }
+                        kaze_shell_panels::parity_extras::LockKey::Num => {
+                            f32::from(u8::from(self.num_lock))
+                        }
+                        kaze_shell_panels::parity_extras::LockKey::Scroll => {
+                            f32::from(u8::from(self.scroll_lock))
+                        }
+                    },
+                    OsdKind::Wifi => f32::from(u8::from(self.wifi_enabled)),
+                    OsdKind::Bluetooth => f32::from(u8::from(self.bluetooth_powered)),
+                    OsdKind::Caffeine => f32::from(u8::from(self.caffeine_active)),
+                    OsdKind::NightLight => {
+                        f32::from(u8::from(self.nightlight_active || self.nightlight_forced))
+                    }
+                    OsdKind::Dnd => f32::from(u8::from(self.notifications.dnd)),
+                    OsdKind::Privacy => f32::from(u8::from(
+                        self.privacy_mic || self.privacy_camera || self.privacy_screen,
+                    )),
+                    OsdKind::Media => f32::from(u8::from(self.media_playing)),
+                    OsdKind::PowerProfile | OsdKind::KeyboardLayout => 1.0,
                     _ => f32::from(self.audio_volume) / 100.0,
                 };
                 let muted = match kind {
@@ -966,88 +1020,34 @@ impl ShellGuiState {
                 };
                 self.show_osd(kind, val, muted);
             }
-            "osd-enable" => {
-                self.settings.config.osd.enabled = true;
-            }
-            "osd-disable" => {
-                self.settings.config.osd.enabled = false;
-                self.osd.show_for_ms(0);
-                if self.osd_absorbed_active {
-                    self.osd_absorbed_active = false;
-                    self.mark_bar_dirty();
-                }
-            }
-            "osd-toggle" => {
-                self.settings.config.osd.enabled = !self.settings.config.osd.enabled;
-                if !self.settings.config.osd.enabled {
-                    self.osd.show_for_ms(0);
-                    if self.osd_absorbed_active {
-                        self.osd_absorbed_active = false;
-                        self.mark_bar_dirty();
-                    }
+            "osd-enable" | "osd-disable" | "osd-toggle" => {
+                let enabled = verb == "osd-enable" || (verb == "osd-toggle" && !self.osd_enabled());
+                self.osd_enabled_override = Some(enabled);
+                if !enabled {
+                    self.hide_osd();
                 }
             }
             "notification-invoke-latest" => {
-                if let Some(latest) = self.notifications.items.last().cloned() {
-                    let action_key = latest
-                        .data
-                        .actions
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .find(|[k, _]| k == "default")
-                        .or_else(|| latest.data.actions.as_chunks::<2>().0.first())
-                        .map(|[k, _]| k.clone());
-                    if let Some(key) = action_key {
-                        self.pending_notif_actions.push((
-                            latest.id,
-                            key,
-                            String::new(),
-                            String::new(),
-                        ));
+                if let Some(latest) = self
+                    .notifications
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| item.has_action("default"))
+                {
+                    self.pending_notif_actions.push((
+                        latest.id,
+                        "default".into(),
+                        String::new(),
+                        String::new(),
+                    ));
+                    if !latest.data.resident {
+                        self.dismiss_notification(latest.id);
                     }
-                    self.dismiss_notification(latest.id);
                 }
             }
-            "brightness-set" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                let raw_value = match parts.as_slice() {
-                    [val] => *val,
-                    [_target, val] => *val,
-                    [] => return Err("brightness-set requires <value>".to_owned()),
-                    _ => return Err("usage: brightness-set [target] <value>".to_owned()),
-                };
-                let parsed = parse_percent_strict(raw_value)
-                    .ok_or_else(|| format!("invalid brightness value: {raw_value}"))?;
-                let min_b = min_brightness_percent(&self.settings.config.brightness);
-                let value = parsed.clamp(min_b, 100);
-                self.brightness_percent = Some(value);
-                self.control_center.brightness = f32::from(value) / 100.0;
-                self.pending_power_commands
-                    .push(LivePowerCommand::SetBrightness(value));
-                self.show_osd(OsdKind::Brightness, f32::from(value) / 100.0, false);
-            }
-            "brightness-up" | "brightness-down" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                let step = match parts.as_slice() {
-                    [] => 5,
-                    [one] => parse_percent_strict(one).unwrap_or(5),
-                    [_target, step_arg] => parse_percent_strict(step_arg).unwrap_or(5),
-                    _ => 5,
-                };
-                let current = self.brightness_percent.unwrap_or(70);
-                let min_b = min_brightness_percent(&self.settings.config.brightness);
-                let value = if verb == "brightness-up" {
-                    current.saturating_add(step).clamp(min_b, 100)
-                } else {
-                    current.saturating_sub(step).clamp(min_b, 100)
-                };
-                self.brightness_percent = Some(value);
-                self.control_center.brightness = f32::from(value) / 100.0;
-                let delta = i32::from(step) * if verb == "brightness-up" { 1 } else { -1 };
-                self.pending_power_commands
-                    .push(LivePowerCommand::AdjustBrightness(delta));
-                self.show_osd(OsdKind::Brightness, f32::from(value) / 100.0, false);
+            "brightness-set" | "brightness-up" | "brightness-down" => {
+                self.brightness_command(verb, rest)?
             }
             "workspace-switch" => {
                 let parts: Vec<_> = rest.split_whitespace().collect();
@@ -1437,11 +1437,31 @@ impl ShellGuiState {
                 self.stop_focus_timer();
             }
             "settings-open-plugin" => {
-                self.settings_page = Some((
-                    self.settings.active_tab(),
-                    parity_session::SETTINGS_PLUGINS_TAB,
-                ));
+                if !kaze_config::config_types::is_valid_plugin_id(rest) {
+                    return Err("settings-open-plugin requires <author/plugin>".into());
+                }
+                let config = &self.settings.config.plugins;
+                let index = config
+                    .enabled
+                    .iter()
+                    .position(|id| id == rest)
+                    .ok_or("plugin is not enabled")?;
+                if !self.configurable_plugins.contains(rest) {
+                    return Err("plugin is missing or has no settings".into());
+                }
+                self.pending_settings_reset = None;
+                self.settings_target_bar = None;
+                self.settings_target_widget = None;
+                self.last_settings_target = Some(rest.to_owned());
+                self.settings.select_tab(SettingsTab::Plugins);
+                self.settings_page =
+                    Some((SettingsTab::Plugins, parity_session::SETTINGS_PLUGINS_TAB));
+                self.settings_subview = 3;
+                self.settings_focus = Some(format!("plugin:{rest}:toggle"));
+                self.settings_scroll = index as f32 * 64.0;
+                self.settings_text_input = None;
                 self.panel_manager.open(PanelId::Custom("settings".into()));
+                self.mark_panel_dirty();
             }
             "effects-profile-set" => {
                 let response = self.easyeffects.handle_ipc_effects_profile_set(rest, None);
@@ -1492,6 +1512,7 @@ impl ShellGuiState {
                         return self.handle_action(&format!("plugin-layer-open {pid}"));
                     }
                     "" => {
+                        self.pending_settings_reset = None;
                         self.settings_page = Some((
                             self.settings.active_tab(),
                             parity_session::SETTINGS_PLUGINS_TAB,
@@ -1685,7 +1706,9 @@ impl ShellGuiState {
                 self.pending_workspace_alerts.push(trimmed.to_owned());
             }
             "clipboard-copy" => {
-                if !rest.is_empty() {
+                if rest.is_empty() {
+                    return Err("clipboard-copy requires text".into());
+                } else {
                     if self.live_mode {
                         self.enqueue_copy_text(rest.to_owned());
                     } else if !copy_to_clipboard(rest) {
@@ -1703,13 +1726,9 @@ impl ShellGuiState {
                 }
             }
             "clipboard-clear" => {
-                self.owned_clipboard_selection = None;
                 if self.live_mode {
-                    spawn_detached_wl_copy_clear();
                     self.pending_clipboard_ops
                         .push(PendingClipboardOp::ClearUnpinned);
-                } else if !clear_clipboard() {
-                    return Err("failed to clear the clipboard selection".to_owned());
                 }
                 let mut kept_entries = Vec::new();
                 let mut kept_meta = Vec::new();
@@ -1723,8 +1742,7 @@ impl ShellGuiState {
                 self.clipboard.entries = kept_entries;
                 self.clipboard_meta = kept_meta;
                 self.clipboard.selected = 0;
-                self.clipboard_confirm_delete = None;
-                self.clipboard_confirm_clear = false;
+                self.clipboard_history_changed();
             }
             "clipboard-pause" => {
                 let next = match rest.trim() {
@@ -1757,6 +1775,65 @@ impl ShellGuiState {
 #[cfg(test)]
 mod cycle5c_tests {
     use super::*;
+
+    #[test]
+    fn settings_deep_links_validate_before_opening_and_keep_the_target(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = ShellGuiState::default();
+        state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+            name: "top".into(),
+            ..Default::default()
+        }];
+        for action in [
+            "settings-open-widget",
+            "settings-open-widget clock",
+            "settings-open widget:",
+            "settings-open-widget wrong clock",
+            "settings-open-widget top missing",
+            "settings-open-plugin",
+            "settings-open-plugin invalid",
+            "settings-open-plugin test/demo",
+            "settings-open-plugin test/demo extra",
+        ] {
+            assert!(state.handle_action(action).is_err(), "{action}");
+            assert!(state.panel_manager.active().is_none());
+        }
+        state.handle_action("settings-open-widget top clock")?;
+        assert_eq!(state.settings_target_bar.as_deref(), Some("top"));
+        assert_eq!(state.settings_target_widget.as_deref(), Some("clock"));
+        let dir = tempfile::tempdir()?;
+        let plugin = dir.path().join("demo");
+        std::fs::create_dir(&plugin)?;
+        let plugins = &mut state.settings.config.plugins;
+        plugins.enabled = vec!["test/demo".into()];
+        plugins.sources = vec![kaze_config::config_types::PluginSourceConfig {
+            name: "fixture".into(),
+            location: dir.path().to_string_lossy().into_owned(),
+            kind: kaze_config::config_types::PluginSourceKind::Path,
+            enabled: true,
+        }];
+        let manifest = "id = 'test/demo'\nname = 'Demo'\nversion = '1.0.0'\nplugin_api = 60\n[[widget]]\nid = 'bar'\nentry = 'main.luau'\n";
+        std::fs::write(plugin.join("plugin.toml"), manifest)?;
+        let mut features = LiveFeatures::new_headless();
+        features.reload_plugins(&state.settings.config);
+        state.sync_plugin_widgets(&features);
+        assert!(state
+            .handle_action("settings-open-plugin test/demo")
+            .is_err());
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                "{manifest}[[setting]]\nkey='speed'\nlabel_key='speed'\ntype='int'\ndefault=2\n"
+            ),
+        )?;
+        features.reload_plugins(&state.settings.config);
+        state.sync_plugin_widgets(&features);
+        state.handle_action("settings-open-plugin test/demo")?;
+        assert_eq!(state.last_settings_target.as_deref(), Some("test/demo"));
+        assert_eq!(state.settings.active_tab(), SettingsTab::Plugins);
+        assert!(state.settings_target_bar.is_none());
+        Ok(())
+    }
 
     #[test]
     fn lockscreen_refuses_mutating_actions_and_allows_lock_safe_verbs() {
@@ -2026,5 +2103,139 @@ mod cycle5c_tests {
         assert!(state.handle_action("osd-show capslock").is_ok());
         assert_eq!(state.osd.kind, OsdKind::CapsLock);
         assert!(!state.osd.muted);
+    }
+
+    #[test]
+    fn lock_keys_and_toggle_osds_suppress_startup_and_show_on_transitions() {
+        let mut state = ShellGuiState::new();
+        let now = std::time::Instant::now();
+        assert!(!state.osd.is_active_at(now));
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: false,
+            num_lock: true,
+            scroll_lock: false,
+        });
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+        assert!(!state.caps_lock);
+        assert!(state.num_lock);
+        assert!(!state.scroll_lock);
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        });
+        assert_eq!(state.osd.kind, OsdKind::LockKeys);
+        assert_eq!(
+            state.osd_lock_key,
+            kaze_shell_panels::parity_extras::LockKey::Caps
+        );
+        assert!(state.osd.value > 0.5);
+        assert!(state.osd.is_active_at(std::time::Instant::now()));
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: false,
+        });
+        assert_eq!(state.osd.kind, OsdKind::LockKeys);
+        assert_eq!(
+            state.osd_lock_key,
+            kaze_shell_panels::parity_extras::LockKey::Num
+        );
+        assert_eq!(state.osd.value, 0.0);
+
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: true,
+        });
+        assert_eq!(state.osd.kind, OsdKind::LockKeys);
+        assert_eq!(
+            state.osd_lock_key,
+            kaze_shell_panels::parity_extras::LockKey::Scroll
+        );
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("caffeine-toggle").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Caffeine);
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("nightlight-toggle").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::NightLight);
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("dnd on").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::Dnd);
+        assert!(state.osd.value > 0.5);
+
+        assert!(state.handle_action("power-set performance").is_ok());
+        assert_eq!(state.osd.kind, OsdKind::PowerProfile);
+
+        state.settings.config.osd.kinds.lock_keys = false;
+        state.osd.show_for_ms(0);
+        state.apply_lock_keys_state(kaze_system::lock_keys_service::LockKeysState {
+            caps_lock: false,
+            num_lock: false,
+            scroll_lock: true,
+        });
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn privacy_wifi_bluetooth_and_media_osds_fire_after_initial_snapshot() {
+        let mut state = ShellGuiState::new();
+
+        let base_audio = LiveAudioSnapshot {
+            volume: 50,
+            muted: false,
+            mic_volume: 50,
+            mic_muted: false,
+            output_device: None,
+            input_device: None,
+            sinks: Vec::new(),
+            sources: Vec::new(),
+            streams: Vec::new(),
+            privacy_mic: false,
+            privacy_camera: false,
+            privacy_screen: false,
+        };
+        state.apply_audio_snapshot(base_audio.clone());
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+
+        let mut cam_audio = base_audio;
+        cam_audio.privacy_camera = true;
+        state.apply_audio_snapshot(cam_audio);
+        assert_eq!(state.osd.kind, OsdKind::Privacy);
+        assert_eq!(
+            state.osd_privacy_device,
+            kaze_shell_panels::parity_extras::PrivacyDevice::Camera
+        );
+        assert!(state.osd.value > 0.5);
+
+        state.osd.show_for_ms(0);
+        let base_mn = LiveMediaNetSnapshot::default();
+        state.apply_media_net_snapshot(base_mn.clone());
+        assert!(!state.osd.is_active_at(std::time::Instant::now()));
+
+        let mut wifi_mn = base_mn.clone();
+        wifi_mn.wifi_enabled = true;
+        state.apply_media_net_snapshot(wifi_mn.clone());
+        assert_eq!(state.osd.kind, OsdKind::Wifi);
+        assert!(state.osd.value > 0.5);
+
+        let mut bt_mn = wifi_mn.clone();
+        bt_mn.bluetooth_powered = true;
+        state.apply_media_net_snapshot(bt_mn.clone());
+        assert_eq!(state.osd.kind, OsdKind::Bluetooth);
+        assert!(state.osd.value > 0.5);
+
+        let mut media_mn = bt_mn;
+        media_mn.media_playing = true;
+        media_mn.media_title = "Nujabes - Feather".to_owned();
+        state.apply_media_net_snapshot(media_mn);
+        assert_eq!(state.osd.kind, OsdKind::Media);
+        assert!(state.osd.value > 0.5);
     }
 }

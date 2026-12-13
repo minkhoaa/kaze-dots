@@ -190,6 +190,7 @@ pub struct ConfigService {
     pending_overrides_reload: bool,
     last_written_overrides: Option<String>,
     watcher: Option<Inotify>,
+    readonly: bool,
 }
 
 impl ConfigService {
@@ -198,8 +199,18 @@ impl ConfigService {
     }
 
     pub fn with_watch(paths: ConfigPaths, watch: bool) -> Result<Self, toml::ser::Error> {
-        if let Some(parent) = parent_dir(&paths.settings_path) {
-            let _ = fs::create_dir_all(parent);
+        Self::load(paths, watch, false)
+    }
+
+    pub fn new_readonly(paths: ConfigPaths) -> Result<Self, toml::ser::Error> {
+        Self::load(paths, false, true)
+    }
+
+    fn load(paths: ConfigPaths, watch: bool, readonly: bool) -> Result<Self, toml::ser::Error> {
+        if !readonly {
+            if let Some(parent) = parent_dir(&paths.settings_path) {
+                let _ = fs::create_dir_all(parent);
+            }
         }
         let watcher = if watch && !paths.config_dir.as_os_str().is_empty() {
             fs::create_dir_all(&paths.config_dir)
@@ -236,6 +247,7 @@ impl ConfigService {
             pending_overrides_reload: false,
             last_written_overrides: None,
             watcher,
+            readonly,
         };
         service.read_overrides();
         service.load_all(false);
@@ -248,6 +260,16 @@ impl ConfigService {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn override_only_bars(&self) -> HashSet<String> {
+        let ctx = self.override_context();
+        self.config
+            .bars
+            .iter()
+            .filter(|bar| ctx.is_override_only_bar(&bar.name))
+            .map(|bar| bar.name.clone())
+            .collect()
     }
 
     pub fn config_table(&self) -> Arc<Table> {
@@ -614,7 +636,7 @@ impl ConfigService {
             self.effective = Arc::new(effective);
             self.file_config = source.merged;
             self.legacy_issues = issues;
-            if let Some(migrated) = migrated {
+            if let Some(migrated) = migrated.filter(|_| !self.readonly) {
                 if let Err(error) = self.write_overrides(migrated) {
                     self.last_mutation_error = error.to_string();
                 }
@@ -646,6 +668,9 @@ impl ConfigService {
 
     fn update_reminder(&mut self, now: Instant) {
         self.reminder_deadline = None;
+        if self.readonly {
+            return;
+        }
         if self.legacy_issues.is_empty() {
             if self.state.contains(REMINDER_OWNER, REMINDER_KEY) {
                 self.state.clear_owner(REMINDER_OWNER);
@@ -774,6 +799,7 @@ impl ConfigService {
         }
         let mut out = Vec::new();
         collect("", &self.overrides, &mut out);
+        out.retain(|path| path != CONFIG_VERSION_KEY);
         out.sort();
         out
     }
@@ -784,7 +810,11 @@ impl ConfigService {
     }
 
     pub fn clear_override(&mut self, path: &[&str]) -> Result<bool, ConfigProblem> {
-        let candidate = self.override_context().clear_override(path);
+        self.clear_overrides(&[path])
+    }
+
+    pub fn clear_overrides(&mut self, paths: &[&[&str]]) -> Result<bool, ConfigProblem> {
+        let candidate = self.override_context().clear_overrides(paths);
         self.commit_override_candidate(candidate)
     }
 
@@ -873,6 +903,9 @@ impl ConfigService {
     }
 
     fn write_overrides(&mut self, overrides: Table) -> Result<(), ConfigProblem> {
+        if self.readonly {
+            return Err(ConfigProblem::new("read-only config service"));
+        }
         if self.paths.settings_path.as_os_str().is_empty() {
             return Err(ConfigProblem::new("settings path unavailable"));
         }
@@ -1094,6 +1127,15 @@ pub fn build_config_from_sources(
     mode: CredentialExportMode,
     backend: &dyn CredentialBackend,
 ) -> Result<String, ConfigProblem> {
+    let mut table = load_config_table_from_sources(paths, effective)?;
+    apply_credential_export_mode(&mut table, mode, backend);
+    encode(&table)
+}
+
+pub fn load_config_table_from_sources(
+    paths: &ConfigPaths,
+    effective: bool,
+) -> Result<Table, ConfigProblem> {
     let system_dirs = if effective {
         paths.system_dirs.as_slice()
     } else {
@@ -1112,8 +1154,7 @@ pub fn build_config_from_sources(
         table = serialize(&parse_config(table)?)
             .map_err(|error| ConfigProblem::new(error.to_string()))?;
     }
-    apply_credential_export_mode(&mut table, mode, backend);
-    encode(&table)
+    Ok(table)
 }
 
 fn build_layers(
@@ -1162,10 +1203,46 @@ fn build_layers(
         return Err(problem);
     }
     deep_merge(&mut merged, effective_overrides.clone());
+    propagate_radius_override(&mut merged, &effective_overrides);
     merged.remove(CONFIG_VERSION_KEY);
     let mut issues = LegacyConfigIssues::default();
     normalize_legacy_config(&mut merged, &mut issues, Some(&effective_overrides));
     Ok((merged, migrated, issues))
+}
+
+fn propagate_radius_override(merged: &mut Table, overrides: &Table) {
+    const CORNERS: [&str; 4] = [
+        "radius_top_left",
+        "radius_top_right",
+        "radius_bottom_left",
+        "radius_bottom_right",
+    ];
+    let sync_table = |target: &mut Table, ovr: &Table| {
+        let Some(radius) = ovr.get("radius") else {
+            return;
+        };
+        for corner in CORNERS {
+            if !ovr.contains_key(corner) {
+                target.insert(corner.to_owned(), radius.clone());
+            }
+        }
+    };
+    if let (Some(Value::Table(merged_dock)), Some(Value::Table(ovr_dock))) =
+        (merged.get_mut("dock"), overrides.get("dock"))
+    {
+        sync_table(merged_dock, ovr_dock);
+    }
+    if let (Some(Value::Table(merged_bar)), Some(Value::Table(ovr_bar))) =
+        (merged.get_mut("bar"), overrides.get("bar"))
+    {
+        for (name, ovr_val) in ovr_bar {
+            if let (Some(Value::Table(target_bar)), Some(ovr_tbl)) =
+                (merged_bar.get_mut(name), ovr_val.as_table())
+            {
+                sync_table(target_bar, ovr_tbl);
+            }
+        }
+    }
 }
 
 fn parse_config(merged: Table) -> Result<Config, ConfigProblem> {
@@ -1534,6 +1611,40 @@ mod tests {
             ConfigService::with_watch(paths, watch).expect("serializable config defaults");
         assert!(service.problem().is_none(), "{:?}", service.problem());
         (temp, service, source)
+    }
+
+    #[test]
+    fn batch_clear_commits_once_and_failed_write_keeps_snapshot() {
+        let (_temp, mut service, _) = fixture(false);
+        let paths: &[&[&str]] = &[&["dock", "enabled"], &["shell", "launcher", "track_usage"]];
+        service
+            .mutate_overrides(
+                &[
+                    (paths[0], Value::Boolean(false)),
+                    (paths[1], Value::Boolean(false)),
+                ],
+                &[],
+            )
+            .expect("set overrides");
+        assert_eq!(service.overridden_paths().len(), 2);
+        let before = service.config_table();
+        let settings = service.paths.settings_path.clone();
+        let saved = fs::read(&settings).expect("saved settings");
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reloads.clone();
+        service.add_reload_callback("batch", move |_| count.set(count.get() + 1));
+        service.paths.settings_path = settings.join("unwritable");
+        assert!(service.clear_overrides(paths).is_err());
+        assert!(Arc::ptr_eq(&before, &service.config_table()));
+        assert_eq!(service.overridden_paths().len(), 2);
+        assert_eq!(fs::read(&settings).expect("unchanged settings"), saved);
+        assert_eq!(reloads.get(), 0);
+        service.paths.settings_path = settings;
+        assert!(service.clear_overrides(paths).expect("batch reset"));
+        assert_eq!(reloads.get(), 1);
+        assert!(service.overridden_paths().is_empty());
+        assert!(service.config().dock.enabled);
+        assert!(service.config().shell.launcher.track_usage);
     }
 
     #[test]

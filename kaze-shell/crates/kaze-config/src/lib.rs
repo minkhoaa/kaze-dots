@@ -20,5 +20,6 @@ pub mod toml_util;
 pub mod widget_config;
 pub mod widget_setting_value;
 
+pub use config_merge::expand_config_path;
 pub use config_service::{ConfigPaths, ConfigService};
 pub use config_types::Config;

@@ -19,6 +19,19 @@ pub struct UiRoot {
     pub actions: Vec<Action>,
     dirty: bool,
     pressed: Option<WidgetId>,
+    cached_paint: HashMap<WidgetId, DrawList>,
+    last_style: Option<ThemeStyle>,
+    pending_damage: Vec<Rect>,
+    last_dirty_rects: Vec<Rect>,
+    last_repainted_widgets: usize,
+}
+fn is_valid_damage_rect(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
 }
 impl UiRoot {
     pub fn new() -> Self {
@@ -27,9 +40,10 @@ impl UiRoot {
             ..Self::default()
         }
     }
-    pub fn insert(&mut self, widget: Widget) -> WidgetId {
+    pub fn insert(&mut self, mut widget: Widget) -> WidgetId {
         self.next_id = self.next_id.saturating_add(1);
         let id = WidgetId(self.next_id);
+        widget.dirty = true;
         if widget.focusable {
             let mut order = self.focus_order();
             order.push(id.0);
@@ -51,9 +65,14 @@ impl UiRoot {
     }
     pub fn set_rect(&mut self, id: WidgetId, rect: Rect) {
         if let Some(w) = self.widgets.get_mut(&id) {
-            w.rect = rect;
-            w.dirty = true;
-            self.dirty = true;
+            if w.rect != rect {
+                if is_valid_damage_rect(w.rect) {
+                    self.pending_damage.push(w.rect);
+                }
+                w.rect = rect;
+                w.dirty = true;
+                self.dirty = true;
+            }
         }
     }
     pub fn set_content_extent(&mut self, id: WidgetId, extent: f32) {
@@ -69,11 +88,24 @@ impl UiRoot {
         if let Some(w) = self.widgets.get_mut(&id) {
             if password {
                 w.mark_secret();
+                self.cached_paint.remove(&id);
             }
             w.password = password;
             w.dirty = true;
             self.dirty = true;
         }
+    }
+    pub fn mark_dirty(&mut self, id: WidgetId) {
+        if let Some(w) = self.widgets.get_mut(&id) {
+            w.dirty = true;
+            self.dirty = true;
+        }
+    }
+    pub fn mark_all_dirty(&mut self) {
+        for w in self.widgets.values_mut() {
+            w.dirty = true;
+        }
+        self.dirty = true;
     }
     pub fn hit_test(&self, point: Point) -> Option<WidgetId> {
         let rects: Vec<_> = self
@@ -222,13 +254,19 @@ impl UiRoot {
             }
             InputEvent::Release { .. } => {}
             InputEvent::Leave => {
+                let mut changed = self.pressed.take().is_some();
                 for widget in self.widgets.values_mut() {
-                    widget.hovered = false;
-                    widget.pressed = false;
-                    widget.dragging = false;
+                    if widget.hovered || widget.pressed || widget.dragging {
+                        widget.hovered = false;
+                        widget.pressed = false;
+                        widget.dragging = false;
+                        widget.dirty = true;
+                        changed = true;
+                    }
                 }
-                self.pressed = None;
-                self.dirty = true;
+                if changed {
+                    self.dirty = true;
+                }
             }
             InputEvent::Scroll { position, dy, .. } => {
                 if !dy.is_finite() {
@@ -647,19 +685,58 @@ impl UiRoot {
     }
     pub fn paint(&mut self, style: &ThemeStyle) -> DrawList {
         let mut list = DrawList::default();
-        if self.dirty {
-            for id in &self.order {
-                if let Some(w) = self.widgets.get_mut(id) {
+        self.last_dirty_rects.clear();
+        self.last_repainted_widgets = 0;
+        let style_changed = self.last_style.as_ref() != Some(style);
+        if !self.dirty && !style_changed && self.pending_damage.is_empty() {
+            return list;
+        }
+        if style_changed {
+            self.cached_paint.clear();
+        }
+        self.last_dirty_rects.append(&mut self.pending_damage);
+        for id in &self.order {
+            if let Some(w) = self.widgets.get_mut(id) {
+                let was_dirty = w.dirty;
+                let secret = w.is_secret();
+                if secret {
+                    self.cached_paint.remove(id);
                     w.paint(style, &mut list);
                     w.dirty = false;
+                    self.last_repainted_widgets += 1;
+                    if (style_changed || was_dirty) && is_valid_damage_rect(w.rect) {
+                        self.last_dirty_rects.push(w.rect);
+                    }
+                } else if style_changed || was_dirty || !self.cached_paint.contains_key(id) {
+                    let mut widget_list = DrawList::default();
+                    w.paint(style, &mut widget_list);
+                    w.dirty = false;
+                    self.last_repainted_widgets += 1;
+                    if is_valid_damage_rect(w.rect) {
+                        self.last_dirty_rects.push(w.rect);
+                    }
+                    list.commands.extend(widget_list.commands.iter().cloned());
+                    list.hit_regions
+                        .extend(widget_list.hit_regions.iter().cloned());
+                    self.cached_paint.insert(*id, widget_list);
+                } else if let Some(cached) = self.cached_paint.get(id) {
+                    list.commands.extend(cached.commands.iter().cloned());
+                    list.hit_regions.extend(cached.hit_regions.iter().cloned());
                 }
             }
-            self.dirty = false;
         }
+        self.last_style = Some(style.clone());
+        self.dirty = false;
         list
     }
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+    pub fn last_dirty_rects(&self) -> &[Rect] {
+        &self.last_dirty_rects
+    }
+    pub fn last_repainted_widgets(&self) -> usize {
+        self.last_repainted_widgets
     }
 }
 

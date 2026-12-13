@@ -54,6 +54,7 @@ pub struct ControlTheme {
     pub popup_borders: bool,
     pub corner_radius_scale: f32,
     pub content_scale: f32,
+    pub font_scale: f32,
 }
 
 impl Default for ControlTheme {
@@ -65,6 +66,7 @@ impl Default for ControlTheme {
             popup_borders: true,
             corner_radius_scale: 1.0,
             content_scale: 1.0,
+            font_scale: 1.0,
         }
     }
 }
@@ -72,6 +74,10 @@ impl Default for ControlTheme {
 impl ControlTheme {
     pub fn px(self, value: f32) -> f32 {
         value * positive_scale(self.content_scale)
+    }
+
+    pub fn font_px(self, value: f32) -> f32 {
+        value * positive_scale(self.font_scale)
     }
 
     pub fn radius(self, value: f32) -> f32 {
@@ -96,6 +102,7 @@ pub struct ControlCanvas<'a> {
     pub theme: ControlTheme,
     pub text_engine: &'a mut ExactTextEngine,
     pub text_scale: f32,
+    pub font_family: String,
     pub rtl: bool,
     hit_clip: Option<Rect>,
 }
@@ -115,6 +122,7 @@ impl<'a> ControlCanvas<'a> {
             theme,
             text_engine,
             text_scale: 1.0,
+            font_family: String::new(),
             rtl: false,
             hit_clip: None,
         }
@@ -232,7 +240,10 @@ impl<'a> ControlCanvas<'a> {
         }
     }
 
-    pub fn text(&mut self, rect: Rect, payload: TextPayload) {
+    pub fn text(&mut self, rect: Rect, mut payload: TextPayload) {
+        if payload.font_family.is_empty() && !self.font_family.is_empty() {
+            payload.font_family.clone_from(&self.font_family);
+        }
         if valid(rect) && !payload.text.is_empty() && payload.color.a > 0.0 {
             self.ops.push(PaintOp::Text {
                 rect: render_rect(rect),

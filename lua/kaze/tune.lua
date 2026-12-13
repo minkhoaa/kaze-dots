@@ -127,6 +127,30 @@ function M.is_allowed_tune_path(path, root_prefix)
     return false
 end
 
+M.ALLOWED_SYSCTL_KEYS = {
+    ["net.core.default_qdisc"] = "qdisc",
+    ["net.ipv4.tcp_congestion_control"] = "cc",
+    ["net.core.rmem_max"] = "uint",
+    ["net.core.wmem_max"] = "uint",
+    ["net.core.optmem_max"] = "uint",
+    ["net.core.netdev_max_backlog"] = "uint",
+    ["net.core.somaxconn"] = "uint",
+    ["net.ipv4.tcp_rmem"] = "triplet",
+    ["net.ipv4.tcp_wmem"] = "triplet",
+    ["net.ipv4.tcp_mtu_probing"] = "enum012",
+    ["net.ipv4.tcp_fastopen"] = "enum0123",
+    ["net.ipv4.tcp_slow_start_after_idle"] = "enum01",
+    ["net.ipv4.tcp_window_scaling"] = "enum01",
+    ["net.ipv4.tcp_timestamps"] = "enum01",
+    ["net.ipv4.tcp_sack"] = "enum01",
+    ["vm.swappiness"] = "uint",
+    ["vm.dirty_bytes"] = "uint",
+    ["vm.dirty_background_bytes"] = "uint",
+    ["vm.vfs_cache_pressure"] = "uint",
+    ["fs.inotify.max_user_watches"] = "uint",
+    ["fs.inotify.max_user_instances"] = "uint",
+}
+
 function M.validate_sysctl_text(text)
     if type(text) ~= "string" or text == "" then
         return false, "empty sysctl content"
@@ -135,6 +159,7 @@ function M.validate_sysctl_text(text)
         return false, "control characters not allowed"
     end
     local count = 0
+    local seen = {}
     for line in text:gmatch("[^\n]+") do
         local key, val = line:match("^([a-z][a-z0-9_.-]*) = ([0-9a-zA-Z_ -]+)$")
         if not key or not val then
@@ -142,6 +167,43 @@ function M.validate_sysctl_text(text)
         end
         if val:match("^%s*$") then
             return false, "empty sysctl value for " .. key
+        end
+        local kind = M.ALLOWED_SYSCTL_KEYS[key]
+        if not kind then
+            return false, "sysctl key outside allowlist: " .. key
+        end
+        if seen[key] then
+            return false, "duplicate sysctl key: " .. key
+        end
+        seen[key] = true
+        if kind == "qdisc" then
+            if val ~= "fq" and val ~= "fq_codel" then
+                return false, "invalid qdisc value: " .. val
+            end
+        elseif kind == "cc" then
+            if not val:match("^[a-z][a-z0-9_]*$") or #val > 24 then
+                return false, "invalid congestion control value: " .. val
+            end
+        elseif kind == "uint" then
+            if not val:match("^%d+$") then
+                return false, "invalid integer value for " .. key
+            end
+        elseif kind == "triplet" then
+            if not val:match("^%d+ %d+ %d+$") then
+                return false, "invalid triplet value for " .. key
+            end
+        elseif kind == "enum01" then
+            if val ~= "0" and val ~= "1" then
+                return false, "invalid boolean sysctl value for " .. key
+            end
+        elseif kind == "enum012" then
+            if val ~= "0" and val ~= "1" and val ~= "2" then
+                return false, "invalid enum sysctl value for " .. key
+            end
+        elseif kind == "enum0123" then
+            if val ~= "0" and val ~= "1" and val ~= "2" and val ~= "3" then
+                return false, "invalid fastopen value for " .. key
+            end
         end
         count = count + 1
     end
@@ -159,16 +221,17 @@ local function valid_speed_mbps(v)
     return nil
 end
 
-local function pick_link_speed(nics, mem_gib, override_mbps)
-    local ov = tonumber(override_mbps)
-    if is_finite(ov) and ov > 0 then
-        return clamp(ov, 1, 100000), "override", false, false
-    end
+local function nic_oper_rank(oper)
+    local st = tostring(oper or ""):lower()
+    if st == "up" then return 2 end
+    if st == "unknown" then return 1 end
+    return 0
+end
 
-    local default_best = nil
-    local up_best = nil
-    local default_wireless = false
+local function pick_link_speed(nics, mem_gib, override_mbps)
     local any_wireless = false
+    local best_def = nil
+    local best_up = nil
 
     for _, nic in ipairs(nics or {}) do
         if type(nic) == "table" then
@@ -177,31 +240,74 @@ local function pick_link_speed(nics, mem_gib, override_mbps)
                 any_wireless = true
             end
             local spd = valid_speed_mbps(nic.speed_mbps) or valid_speed_mbps(nic.tx_bitrate_mbps)
+            local oper_rank = nic_oper_rank(nic.operstate)
+            local metric = tonumber(nic.route_metric)
+            if not is_finite(metric) or metric < 0 then
+                metric = 1e9
+            end
+            local has_dev = nic.has_device ~= false
             if nic.is_default_route == true then
-                if is_wl then
-                    default_wireless = true
+                local better = false
+                if not best_def then
+                    better = true
+                elseif (oper_rank > 0) ~= (best_def.oper_rank > 0) then
+                    better = oper_rank > 0
+                elseif (spd ~= nil) ~= (best_def.spd ~= nil) and oper_rank == best_def.oper_rank and metric == best_def.metric then
+                    better = spd ~= nil
+                elseif metric ~= best_def.metric then
+                    better = metric < best_def.metric
+                elseif has_dev ~= best_def.has_dev then
+                    better = has_dev
+                elseif (spd or 0) ~= (best_def.spd or 0) then
+                    better = (spd or 0) > (best_def.spd or 0)
                 end
-                if spd and (not default_best or spd > default_best) then
-                    default_best = spd
+                if better then
+                    best_def = {
+                        name = type(nic.name) == "string" and nic.name or nil,
+                        spd = spd,
+                        is_wl = is_wl,
+                        oper_rank = oper_rank,
+                        metric = metric,
+                        has_dev = has_dev,
+                    }
                 end
             end
-            local st = tostring(nic.operstate or ""):lower()
-            if (st == "up" or st == "unknown") and spd then
-                if not up_best or spd > up_best then
-                    up_best = spd
+            if oper_rank > 0 and spd then
+                if not best_up or spd > best_up.spd then
+                    best_up = {
+                        name = type(nic.name) == "string" and nic.name or nil,
+                        spd = spd,
+                        is_wl = is_wl,
+                    }
                 end
             end
         end
     end
 
-    if default_best then
-        return default_best, "default_nic", default_wireless, any_wireless
+    local default_wireless = best_def ~= nil and best_def.is_wl == true
+    local detected_mbps
+    local detected_source
+    local primary_iface = nil
+
+    if best_def and best_def.spd then
+        detected_mbps = best_def.spd
+        detected_source = "default_nic"
+        primary_iface = best_def.name
+    elseif best_up and best_up.spd then
+        detected_mbps = best_up.spd
+        detected_source = "up_nic"
+        primary_iface = (best_def and best_def.name) or best_up.name
+    else
+        detected_mbps = clamp(math.floor(mem_gib * 125), 100, 1000)
+        detected_source = "ram_fallback"
+        primary_iface = best_def and best_def.name or nil
     end
-    if up_best then
-        return up_best, "up_nic", default_wireless, any_wireless
+
+    local ov = tonumber(override_mbps)
+    if is_finite(ov) and ov > 0 then
+        return clamp(ov, 1, 100000), "override", default_wireless, any_wireless, primary_iface, detected_mbps
     end
-    local fallback = clamp(math.floor(mem_gib * 125), 100, 1000)
-    return fallback, "ram_fallback", default_wireless, any_wireless
+    return detected_mbps, detected_source, default_wireless, any_wireless, primary_iface, detected_mbps
 end
 
 local function pick_scheduler(sched_set, preferred)
@@ -216,6 +322,7 @@ end
 local function build_udev_io_rules(disks)
     local nvme_sched = nil
     local ssd_sched = nil
+    local mmc_sched = nil
     local hdd_sched = nil
 
     for _, d in ipairs(disks or {}) do
@@ -227,6 +334,10 @@ local function build_udev_io_rules(disks)
             if not rot and (transport == "nvme" or name:match("^nvme")) then
                 if not nvme_sched then
                     nvme_sched = pick_scheduler(sset, { "none" })
+                end
+            elseif not rot and (transport == "mmc" or name:match("^mmcblk")) then
+                if not mmc_sched then
+                    mmc_sched = pick_scheduler(sset, { "kyber", "mq-deadline", "none" })
                 end
             elseif not rot then
                 if not ssd_sched then
@@ -242,13 +353,16 @@ local function build_udev_io_rules(disks)
 
     local lines = {}
     if nvme_sched then
-        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="' .. nvme_sched .. '"'
+        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="' .. nvme_sched .. '"'
     end
     if ssd_sched then
-        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="sd[a-z]|vd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="' .. ssd_sched .. '"'
+        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="sd[a-z]*|vd[a-z]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="' .. ssd_sched .. '"'
+    end
+    if mmc_sched then
+        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="mmcblk[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="' .. mmc_sched .. '"'
     end
     if hdd_sched then
-        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="sd[a-z]|vd[a-z]", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="' .. hdd_sched .. '"'
+        lines[#lines + 1] = 'ACTION=="add|change", KERNEL=="sd[a-z]*|vd[a-z]*", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="' .. hdd_sched .. '"'
     end
     if #lines == 0 then
         return nil
@@ -276,24 +390,11 @@ function M.plan(snapshot, opts)
     end
 
     local existing = type(snapshot.existing_sysctl) == "table" and snapshot.existing_sysctl or {}
-    local eff_mbps, link_source, default_wireless, any_wireless = pick_link_speed(
+    local eff_mbps, link_source, default_wireless, any_wireless, primary_iface, detected_mbps = pick_link_speed(
         snapshot.nics,
         mem_gib,
         opts.bandwidth_mbps
     )
-
-    if opts.bandwidth_mbps ~= nil then
-        for _, nic in ipairs(snapshot.nics or {}) do
-            if type(nic) == "table" then
-                if nic.is_wireless == true then
-                    any_wireless = true
-                    if nic.is_default_route == true then
-                        default_wireless = true
-                    end
-                end
-            end
-        end
-    end
 
     local rtt_override = tonumber(opts.rtt_ms)
     local rtt_ms
@@ -375,7 +476,10 @@ function M.plan(snapshot, opts)
     end
 
     local dirty_cap = hdd_only and (128 * MIB) or (512 * MIB)
-    local dirty_bytes = align4k(clamp(math.floor(mem_total_bytes * 0.03), 64 * MIB, dirty_cap))
+    local dirty_floor = (mem_total_bytes < 2 * GIB)
+        and clamp(math.floor(mem_total_bytes * 0.05), 8 * MIB, 64 * MIB)
+        or (64 * MIB)
+    local dirty_bytes = align4k(clamp(math.floor(mem_total_bytes * 0.03), dirty_floor, dirty_cap))
     local dirty_bg_bytes = align4k(math.floor(dirty_bytes / 4))
     local vfs_cache_pressure = (mem_total_bytes >= 8 * GIB) and 50 or 100
 
@@ -440,13 +544,31 @@ function M.plan(snapshot, opts)
 
     local wifi_mode = opts.wifi_powersave or "auto"
     local emit_wifi = false
-    if wifi_mode ~= "keep" and snapshot.nm_active == true then
-        if wifi_mode == "off" then
-            emit_wifi = true
-        elseif any_wireless and snapshot.has_nm_wifi_override ~= true then
-            emit_wifi = true
-        end
+    local wifi_action = "noop"
+    if wifi_mode == "keep" then
+        wifi_action = "keep"
+    elseif snapshot.nm_active ~= true then
+        wifi_action = "unsupported_no_nm"
+    elseif wifi_mode == "off" then
+        emit_wifi = true
+        wifi_action = "write"
+    elseif not any_wireless then
+        wifi_action = "noop_no_wifi"
+    elseif snapshot.has_nm_wifi_override == true then
+        wifi_action = "keep_existing"
+    else
+        emit_wifi = true
+        wifi_action = "write"
     end
+    local wifi_status = {
+        requested = wifi_mode,
+        action = wifi_action,
+        nm_active = snapshot.nm_active == true,
+        has_wireless = any_wireless,
+        has_existing_override = snapshot.has_nm_wifi_override == true,
+        existing_override_file = snapshot.nm_wifi_override_file,
+        existing_override_value = snapshot.nm_wifi_override_value,
+    }
     if emit_wifi then
         files[#files + 1] = {
             rel_path = M.NM_WIFI_REL,
@@ -479,8 +601,11 @@ function M.plan(snapshot, opts)
             mem_total_bytes = mem_total_bytes,
             mem_gib = math.floor(mem_gib * 100 + 0.5) / 100,
             cpu_threads = cpu_threads,
+            primary_iface = primary_iface,
+            detected_mbps = detected_mbps,
             effective_mbps = eff_mbps,
             link_source = link_source,
+            link_estimated = link_source == "ram_fallback",
             rtt_ms = rtt_ms,
             rtt_source = rtt_source,
             bdp_bytes = bdp_bytes,
@@ -498,6 +623,7 @@ function M.plan(snapshot, opts)
             inotify_max_user_watches = inotify_watches,
             inotify_max_user_instances = inotify_instances,
             wifi_powersave_file = emit_wifi,
+            wifi_status = wifi_status,
             udev_io_file = emit_udev,
         },
         sysctl = sysctl_map,

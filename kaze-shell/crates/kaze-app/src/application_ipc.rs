@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +40,7 @@ impl kaze_idle::IdleNotifier for NoopIdleNotifier {
 
 pub struct ApplicationIpc {
     service: IpcService,
+    search_wake: Rc<RefCell<Option<UnixStream>>>,
     socket_path: PathBuf,
 }
 
@@ -99,6 +102,7 @@ impl ApplicationIpc {
             "clipboard-clear",
             "clipboard-copy",
             "clipboard-pause",
+            "clipboard-search",
             "clipboard-text",
             "window-switcher",
             "panel-open",
@@ -207,13 +211,13 @@ impl ApplicationIpc {
             "plugins",
             "session",
         ];
-        let clipboard_text = Arc::new(std::sync::Mutex::new(String::new()));
+        let search_wake = Rc::new(RefCell::new(None));
         for name in names {
             if let Some(command) = find_msg_command(name) {
+                let search_wake = Rc::clone(&search_wake);
                 let backends = Rc::clone(&backends);
                 let ui = ui.clone();
                 let shutdown = Arc::clone(&shutdown);
-                let clipboard_text = Arc::clone(&clipboard_text);
                 service.bind(command, move |args| {
                     let is_locked = || {
                         ui.as_deref().is_some_and(|host| {
@@ -458,9 +462,10 @@ impl ApplicationIpc {
                                     Err("UI action requested without a UI delegate".to_owned())
                                 }
                             }
+                            "lock" if backends.try_borrow().is_ok_and(|s| !s.config.config().lockscreen.enabled) => Err("lockscreen disabled".into()),
                             "lock" => match ui.as_deref() {
                                 Some(host) => host
-                                    .dispatch_action("session lock")
+                                    .request_lock()
                                     .map(|_| json!({"action": "lock", "message": "action dispatched"})),
                                 None => Err("UI action requested without a UI delegate".to_owned()),
                             },
@@ -567,22 +572,9 @@ impl ApplicationIpc {
                             Ok(mut services) => {
                                 match parse_notification_show_args(args) {
                                     Err(error) => Err(error),
-                                    Ok((app_name, summary, body, urgency, timeout)) => {
-                                        let id = services.notifications.add_or_replace(kaze_notification::NotificationRequest {
-                                            origin: kaze_notification::Origin::Internal,
-                                            app_name,
-                                            summary: summary.clone(),
-                                            body: body.clone(),
-                                            urgency,
-                                            timeout,
-                                            persist_in_history: true,
-                                            ..Default::default()
-                                        }, Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
-                                        let response = json!({"id": id});
-                                        match ui.as_deref() {
-                                            Some(host) => host.dispatch_action(&format!("notification-add {id}\t{summary}\t{body}")).map(|_| response),
-                                            None => Ok(response),
-                                        }
+                                    Ok(request) => {
+                                        let id = services.notifications.add_or_replace(request, Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
+                                        Ok(json!({"id": id}))
                                     }
                                 }
                             }
@@ -605,12 +597,10 @@ impl ApplicationIpc {
                             if is_locked() {
                                 Err("notification-invoke-latest refused while session is locked".to_owned())
                             } else {
-                                match ui.as_deref() {
-                                    Some(host) => host
-                                        .dispatch_action("notification-invoke-latest")
-                                        .map(|_| json!({})),
-                                    None => Ok(json!({})),
-                                }
+                                backends.try_borrow_mut().map(|mut services| {
+                                    services.notifications.invoke_latest_default();
+                                    json!({})
+                                }).map_err(|_| "backend services busy".to_owned())
                             }
                         }
                         "notification-dismiss" => {
@@ -1305,45 +1295,28 @@ impl ApplicationIpc {
                                 }
                             }
                         }
-                        "volume-osd" => {
+                        "volume-osd" | "mic-volume-osd" => {
                             let parts: Vec<_> = args.split_whitespace().collect();
                             if parts.len() > 1 {
                                 Err("volume-osd accepts at most one optional [value]".to_owned())
                             } else if parts
                                 .first()
-                                .is_some_and(|value| {
-                                    !value
-                                        .parse::<f32>()
-                                        .is_ok_and(|n| n.is_finite() && (0.0..=150.0).contains(&n))
-                                })
+                                .is_some_and(|value| normalized_or_percent(value, 150.0).is_none())
                             {
                                 Err("invalid volume value".to_owned())
                             } else if let Some(host) = ui.as_deref() {
-                                let act = if args.trim().is_empty() {
-                                    "audio-volume-osd".to_owned()
-                                } else {
-                                    format!("audio-volume-osd {}", args.trim())
-                                };
+                                let command = if name == "volume-osd" { "audio-volume-osd" } else { name };
+                                let act = format!("{command} {args}").trim_end().to_owned();
                                 host.dispatch_action(&act).map(|_| json!({}))
                             } else {
                                 Ok(json!({}))
                             }
                         }
-                        "brightness-osd" => {
-                            let parts: Vec<_> = args.split_whitespace().collect();
-                            if parts.len() > 1 {
-                                Err("brightness-osd accepts at most one optional [value]".to_owned())
-                            } else if parts
-                                .first()
-                                .is_some_and(|v| !v.parse::<f32>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
-                            {
-                                Err("invalid brightness value".to_owned())
+                        "brightness-osd" | "keyboard-backlight-osd" => {
+                            if normalized_or_percent(args.trim(), 100.0).is_none() {
+                                Err(format!("invalid {name} value"))
                             } else if let Some(host) = ui.as_deref() {
-                                let act = if args.trim().is_empty() {
-                                    "brightness-osd".to_owned()
-                                } else {
-                                    format!("brightness-osd {}", args.trim())
-                                };
+                                let act = format!("{name} {}", args.trim());
                                 host.dispatch_action(&act).map(|_| json!({}))
                             } else {
                                 Ok(json!({}))
@@ -1461,69 +1434,35 @@ impl ApplicationIpc {
                                     .map(|p| json!({"path": p.to_string_lossy()}))
                             }
                         }
-                        "clipboard-copy" => {
+                        "clipboard-copy" | "clipboard-clear" | "clipboard-text" => {
+                            use crate::application_ui::ClipboardRequest;
                             if is_locked() {
-                                Err("clipboard-copy refused while session is locked".to_owned())
+                                Err(format!("{name} refused while session is locked"))
+                            } else if name == "clipboard-copy" && args.is_empty() {
+                                Err("clipboard-copy requires text".to_owned())
+                            } else if let Some(host) = ui.as_deref() {
+                                let request = match name {
+                                    "clipboard-copy" => ClipboardRequest::Copy(args.into()),
+                                    "clipboard-clear" => ClipboardRequest::Clear,
+                                    _ => ClipboardRequest::Text,
+                                };
+                                host.clipboard_request(request).map(|text| json!({"text":text}))
                             } else {
-                                match ui.as_deref() {
-                                    Some(host) => host.dispatch_action(&format!("clipboard-copy {args}")).map(|_| {
-                                        if let Ok(mut text) = clipboard_text.lock() {
-                                            *text = args.to_owned();
-                                        }
-                                        json!({})
-                                    }),
-                                    None => Err("UI action requested without a UI delegate".to_owned()),
-                                }
+                                Err("clipboard unavailable".into())
                             }
                         }
-                        "keyboard-backlight-osd" => {
-                            let parts: Vec<_> = args.split_whitespace().collect();
-                            if parts.len() > 1 {
-                                Err("keyboard-backlight-osd accepts at most one optional [value]".to_owned())
-                            } else if parts
-                                .first()
-                                .is_some_and(|v| !v.parse::<f32>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
-                            {
-                                Err("invalid keyboard backlight value".to_owned())
-                            } else if let Some(host) = ui.as_deref() {
-                                let act = if args.trim().is_empty() {
-                                    "keyboard-backlight-osd".to_owned()
-                                } else {
-                                    format!("keyboard-backlight-osd {}", args.trim())
-                                };
-                                host.dispatch_action(&act).map(|_| json!({}))
-                            } else {
-                                Ok(json!({}))
-                            }
-                        },
-                        "clipboard-text" => {
+                        "clipboard-search" => {
                             if is_locked() {
-                                Err("clipboard-text refused while session is locked".to_owned())
-                            } else if let Some(owned) = ui
-                                .as_deref()
-                                .and_then(crate::application_ui::UiSurfaceHost::owned_clipboard_selection)
-                            {
-                                Ok(json!({"text": owned.unwrap_or_default()}))
+                                Err("clipboard-search refused while session is locked".to_owned())
                             } else {
-                                let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
-                                    .or_else(|| clipboard_text.lock().ok().map(|text| text.clone()))
-                                    .unwrap_or_default();
-                                Ok(json!({"text": text}))
-                            }
-                        },
-                        "clipboard-clear" => {
-                            if is_locked() {
-                                Err("clipboard-clear refused while session is locked".to_owned())
-                            } else {
-                                match ui.as_deref() {
-                                    Some(host) => host.dispatch_action("clipboard-clear").map(|_| {
-                                        if let Ok(mut text) = clipboard_text.lock() {
-                                            text.clear();
-                                        }
-                                        json!({})
-                                    }),
-                                    None => Err("UI action requested without a UI delegate".to_owned()),
-                                }
+                                ClipboardSearch::new(args, ui.as_deref(), &backends).and_then(|search| {
+                                    if search.archive_enabled {
+                                        search.defer(&search_wake, ui.clone())?;
+                                        Ok(serde_json::Value::Null)
+                                    } else {
+                                        Ok(search.run())
+                                    }
+                                })
                             }
                         },
                         "clipboard-pause" => {
@@ -1559,7 +1498,7 @@ impl ApplicationIpc {
                                 }
                             }
                         },
-                        "mic-mute" | "mic-volume-down" | "mic-volume-osd" | "mic-volume-set" | "mic-volume-up" => {
+                        "mic-mute" | "mic-volume-down" | "mic-volume-set" | "mic-volume-up" => {
                             let action = if args.is_empty() { name.to_owned() } else { format!("{name} {args}") };
                             match ui.as_deref() {
                                 Some(host) => host.dispatch_action(&action).map(|_| json!({})),
@@ -1621,6 +1560,7 @@ impl ApplicationIpc {
                                     "off\n".to_owned()
                                 }
                             }
+                            "clipboard-search" => format_clipboard_search(&value),
                             "clipboard-text" => value.get("text").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
                             "brightness-list-backlight-devices" => {
                                 let devices: Vec<&str> = value
@@ -1773,6 +1713,7 @@ impl ApplicationIpc {
         let _ = schema_msg::msg_command();
         Ok(Self {
             service,
+            search_wake,
             socket_path,
         })
     }
@@ -1787,15 +1728,34 @@ impl ApplicationIpc {
         &self.socket_path
     }
     pub fn dispatch(&self) {
+        use std::io::Read;
+        let mut pending = self.search_wake.borrow_mut();
+        if pending
+            .as_mut()
+            .is_some_and(|wake| matches!(wake.read(&mut [0]), Ok(0)))
+        {
+            pending.take();
+        }
+        drop(pending);
         self.service.dispatch();
     }
     pub fn append_poll_fds(&self, fds: &mut Vec<kaze_core::core::poll_source::PollFd>) {
         self.service.append_poll_fds(fds);
+        if let Some(wake) = self.search_wake.borrow().as_ref() {
+            fds.push(kaze_core::core::poll_source::readable(wake.as_raw_fd()));
+        }
     }
     pub fn poll_timeout_ms(&self) -> i32 {
         self.service.poll_timeout_ms()
     }
     pub fn dispatch_poll(&self, fds: &[kaze_core::core::poll_source::PollFd]) {
+        if self.search_wake.borrow().as_ref().is_some_and(|wake| {
+            fds.iter()
+                .any(|fd| fd.fd == wake.as_raw_fd() && fd.revents != 0)
+        }) {
+            self.search_wake.borrow_mut().take();
+            self.service.flush_deferred();
+        }
         self.service.dispatch_poll(fds);
     }
     pub fn flush_deferred(&self) {
@@ -1845,7 +1805,14 @@ fn parse_wallpaper_set_args(args: &str) -> Result<(Option<String>, String), Stri
 
 fn parse_notification_show_args(
     args: &str,
-) -> Result<(String, String, String, kaze_notification::Urgency, i32), String> {
+) -> Result<kaze_notification::NotificationRequest, String> {
+    let internal = kaze_notification::NotificationRequest {
+        origin: kaze_notification::Origin::Internal,
+        app_name: "Kaze Shell".into(),
+        timeout: 5000,
+        persist_in_history: false,
+        ..Default::default()
+    };
     let trimmed = args.trim();
     if trimmed.is_empty() {
         return Err("notification-show requires <summary> or <json-payload>".to_owned());
@@ -1884,7 +1851,7 @@ fn parse_notification_show_args(
                 )
             }
         };
-        let timeout = match object.get("timeout_ms") {
+        let timeout = match object.get("timeout_ms").or_else(|| object.get("timeout")) {
             None => 5000,
             Some(value) => {
                 let timeout = value.as_i64().ok_or_else(|| {
@@ -1899,27 +1866,47 @@ fn parse_notification_show_args(
                     })?
             }
         };
-        for key in ["icon", "category", "desktop_entry"] {
-            if object.get(key).is_some_and(|value| !value.is_string()) {
-                return Err(format!("notification-show field '{key}' must be a string"));
-            }
-        }
+        let persist_in_history = object
+            .get("save_to_history")
+            .map(|v| v.as_bool().ok_or("save_to_history must be a boolean"))
+            .transpose()?
+            .unwrap_or(false);
         if summary.trim().is_empty() {
             return Err("notification-show requires a non-empty summary".to_owned());
         }
-        return Ok((app_name, summary.trim().to_owned(), body, urgency, timeout));
+        return Ok(kaze_notification::NotificationRequest {
+            app_name,
+            summary: summary.trim().into(),
+            body,
+            urgency,
+            timeout,
+            icon: string_field("icon")?,
+            category: string_field("category")?,
+            desktop_entry: string_field("desktop_entry")?,
+            persist_in_history,
+            ..internal
+        });
     }
     let (summary, body) = trimmed.split_once(" -- ").unwrap_or((trimmed, ""));
     if summary.trim().is_empty() {
         return Err("notification-show requires a non-empty summary".to_owned());
     }
-    Ok((
-        "Kaze Shell".to_owned(),
-        summary.trim().to_owned(),
-        body.trim().to_owned(),
-        kaze_notification::Urgency::Normal,
-        5000,
-    ))
+    Ok(kaze_notification::NotificationRequest {
+        summary: summary.trim().into(),
+        body: body.trim().into(),
+        ..internal
+    })
+}
+
+#[test]
+fn notification_show_preserves_metadata_without_implicit_history() {
+    let n = parse_notification_show_args(r#"{"summary":"ok","icon":"star","desktop_entry":"test","category":"mail","urgency":"critical","timeout_ms":20}"#).expect("request");
+    assert_eq!(n.icon.as_deref(), Some("star"));
+    assert_eq!(n.desktop_entry.as_deref(), Some("test"));
+    assert_eq!(n.category.as_deref(), Some("mail"));
+    assert_eq!(n.urgency, kaze_notification::Urgency::Critical);
+    assert_eq!(n.timeout, 20);
+    assert!(!n.persist_in_history);
 }
 
 fn plugin_paths_for(
@@ -1933,6 +1920,218 @@ fn plugin_paths_for(
             local: services.config_root.join("plugins"),
         }
     }
+}
+
+pub(crate) fn normalized_or_percent(token: &str, max: f32) -> Option<f32> {
+    let raw = token.strip_suffix('%').unwrap_or(token);
+    let value = raw.parse::<f32>().ok()?;
+    if !(0.0..=max).contains(&value) {
+        return None;
+    }
+    Some(if raw == token && raw.contains('.') && value <= 1.0 {
+        value
+    } else {
+        value / 100.0
+    })
+}
+
+#[test]
+fn osd_number_contract() {
+    for (token, expected) in [
+        ("0", 0.0),
+        ("1", 0.01),
+        ("1.0", 1.0),
+        ("0.65", 0.65),
+        ("65", 0.65),
+        ("65%", 0.65),
+        ("1.0%", 0.01),
+    ] {
+        assert_eq!(normalized_or_percent(token, 100.0), Some(expected));
+    }
+    for token in ["", "-1", "NaN", "inf", "101", "65%%", "1 2"] {
+        assert!(normalized_or_percent(token, 100.0).is_none());
+    }
+}
+
+fn parse_clipboard_search_args(raw: &str) -> Result<(usize, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((25, String::new()));
+    }
+    let mut rest = trimmed;
+    let mut limit = 25usize;
+    if let Some(after) = rest
+        .strip_prefix("--limit=")
+        .or_else(|| rest.strip_prefix("-n="))
+    {
+        let (num_str, tail) = match after.find(char::is_whitespace) {
+            Some(pos) => (&after[..pos], after[pos..].trim()),
+            None => (after, ""),
+        };
+        let parsed = num_str
+            .parse::<usize>()
+            .map_err(|_| format!("invalid clipboard-search limit: {num_str}"))?;
+        if parsed == 0 {
+            return Err("clipboard-search limit must be at least 1".to_owned());
+        }
+        limit = parsed.min(200);
+        rest = tail;
+    } else if let Some(after) = rest
+        .strip_prefix("--limit")
+        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        .or_else(|| {
+            rest.strip_prefix("-n")
+                .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        })
+    {
+        let after = after.trim_start();
+        let (num_str, tail) = match after.find(char::is_whitespace) {
+            Some(pos) => (&after[..pos], after[pos..].trim()),
+            None => (after, ""),
+        };
+        if num_str.is_empty() {
+            return Err("clipboard-search requires a number after --limit".to_owned());
+        }
+        let parsed = num_str
+            .parse::<usize>()
+            .map_err(|_| format!("invalid clipboard-search limit: {num_str}"))?;
+        if parsed == 0 {
+            return Err("clipboard-search limit must be at least 1".to_owned());
+        }
+        limit = parsed.min(200);
+        rest = tail;
+    }
+    Ok((limit, rest.to_owned()))
+}
+
+struct ClipboardSearch {
+    limit: usize,
+    needle: String,
+    archive_enabled: bool,
+    archive: crate::clipboard_archive::ClipboardArchive,
+    live: Vec<(String, bool)>,
+}
+
+impl ClipboardSearch {
+    fn new(
+        raw_args: &str,
+        ui: Option<&dyn UiSurfaceHost>,
+        backends: &RefCell<BackendServices>,
+    ) -> Result<Self, String> {
+        let (limit, query) = parse_clipboard_search_args(raw_args)?;
+        let services = backends.try_borrow().map_err(|_| "backend services busy")?;
+        let cfg = &services.config.config().shell;
+        Ok(Self {
+            limit,
+            needle: query.to_ascii_lowercase(),
+            archive_enabled: cfg.clipboard_enabled && cfg.clipboard_text_archive,
+            archive: services.clipboard_archive(),
+            live: ui
+                .filter(|_| cfg.clipboard_enabled)
+                .map(UiSurfaceHost::clipboard_history_texts)
+                .unwrap_or_default(),
+        })
+    }
+
+    fn defer(
+        self,
+        pending: &RefCell<Option<UnixStream>>,
+        ui: Option<Arc<dyn UiSurfaceHost>>,
+    ) -> Result<(), String> {
+        let mut slot = pending.borrow_mut();
+        if slot.is_some() {
+            return Err("clipboard search already in progress".to_owned());
+        }
+        let (wake, done) = UnixStream::pair().map_err(|err| err.to_string())?;
+        wake.set_nonblocking(true).map_err(|err| err.to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("clipboard-search".into())
+            .spawn(move || {
+                let result = self.run();
+                let reply =
+                    if ui.is_some_and(|host| host.status_snapshot().map_or(true, |s| s.locked)) {
+                        "error: clipboard-search refused while session is locked\n".to_owned()
+                    } else {
+                        format_clipboard_search(&result)
+                    };
+                let _ = tx.send(reply);
+                drop(done);
+            })
+            .map_err(|err| err.to_string())?;
+        *slot = Some(wake);
+        kaze_ipc::defer_current_reply(rx);
+        Ok(())
+    }
+
+    fn run(self) -> serde_json::Value {
+        use crate::clipboard_archive::MAX_SEARCH_RESPONSE_BYTES;
+        const _: () = assert!(MAX_SEARCH_RESPONSE_BYTES < kaze_ipc::MAX_IPC_RESPONSE_BYTES);
+        let path = self.archive.path.to_string_lossy();
+        let mut response = json!({
+            "entries": [], "archive_enabled": self.archive_enabled,
+            "archive_path": &path[..path.floor_char_boundary(4096)],
+        });
+        let mut remaining = MAX_SEARCH_RESPONSE_BYTES - response.to_string().len();
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        let live = self
+            .live
+            .into_iter()
+            .filter(|(text, _)| {
+                self.needle.is_empty() || text.to_ascii_lowercase().contains(&self.needle)
+            })
+            .map(|(text, pinned)| (text, pinned, None));
+        let archived = std::iter::once_with(|| {
+            if !self.archive_enabled {
+                return Vec::new();
+            }
+            self.archive
+                .search_archive(&self.needle, (2 * self.limit).min(256))
+                .unwrap_or_default()
+        })
+        .flatten()
+        .map(|record| (record.text, false, Some(record.ts)));
+        for (mut text, pinned, ts) in live.chain(archived) {
+            let max_preview = MAX_SEARCH_RESPONSE_BYTES / 8;
+            if text.len() > max_preview {
+                text.truncate(text.floor_char_boundary(max_preview));
+                text.push_str("...");
+            }
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let source = if ts.is_some() { "archive" } else { "live" };
+            let row = json!({"source":source, "pinned":pinned, "ts":ts, "text":text});
+            let bytes = row.to_string().len() + 1;
+            if bytes >= remaining {
+                break;
+            }
+            remaining -= bytes;
+            entries.push(row);
+            if entries.len() == self.limit {
+                break;
+            }
+        }
+        response["entries"] = serde_json::Value::Array(entries);
+        response
+    }
+}
+
+fn format_clipboard_search(value: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for item in value["entries"].as_array().into_iter().flatten() {
+        let source = item["source"].as_str().unwrap_or("live");
+        let pin = if item["pinned"] == true { "|pin" } else { "" };
+        let text = item["text"].as_str().unwrap_or_default();
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let _ = writeln!(out, "[{source}{pin}] {one_line}");
+    }
+    if out.is_empty() {
+        out.push_str("(no matching clipboard entries)\n");
+    }
+    out
 }
 
 fn list_plugins_json(services: &BackendServices) -> serde_json::Value {
@@ -2494,5 +2693,127 @@ mod wave2_ipc_tests {
         assert!(parse_timer_start_args(&words("5m extra --label A")).is_err());
         assert!(parse_timer_start_args(&words("5m extra --label=A")).is_err());
         assert!(parse_timer_start_args(&words("")).is_err());
+    }
+
+    #[test]
+    fn clipboard_search_parses_limits_and_merges_live_with_archive() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        assert_eq!(parse_clipboard_search_args(""), Ok((25, String::new())));
+        assert_eq!(
+            parse_clipboard_search_args("--limit 5 hello world"),
+            Ok((5, "hello world".to_owned()))
+        );
+        assert_eq!(
+            parse_clipboard_search_args("-n=300 needle"),
+            Ok((200, "needle".to_owned()))
+        );
+        assert!(parse_clipboard_search_args("--limit 0 foo").is_err());
+        assert!(parse_clipboard_search_args("--limit").is_err());
+
+        struct ClipHost(Vec<(String, bool)>);
+        impl crate::application_ui::UiSurfaceHost for ClipHost {
+            fn dispatch_action(&self, _action: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
+                Ok(crate::application_ui::UiStatusSnapshot::default())
+            }
+            fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
+                self.0.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[shell]\nclipboard_text_archive = true\n",
+        )
+        .expect("write config");
+        let services = BackendServices::new_headless(dir.path()).expect("services");
+        let archive = services.clipboard_archive();
+        archive
+            .append_entry(
+                UNIX_EPOCH + Duration::from_secs(10),
+                "text/plain",
+                "older archived token",
+            )
+            .expect("append archived 1");
+        archive
+            .append_entry(
+                UNIX_EPOCH + Duration::from_secs(20),
+                "text/plain",
+                "shared token",
+            )
+            .expect("append archived 2");
+
+        let host = ClipHost(vec![
+            ("shared token".to_owned(), true),
+            ("live only value".to_owned(), false),
+        ]);
+        let backends = Rc::new(RefCell::new(services));
+        let res = ClipboardSearch::new("token", Some(&host), &backends)
+            .expect("search")
+            .run();
+        assert_eq!(res["archive_enabled"], serde_json::Value::Bool(true));
+        let rows = res["entries"].as_array().expect("entries array");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["source"], "live");
+        assert_eq!(rows[0]["pinned"], serde_json::Value::Bool(true));
+        assert_eq!(rows[0]["text"], "shared token");
+        assert_eq!(rows[1]["source"], "archive");
+        assert_eq!(rows[1]["text"], "older archived token");
+        let huge = ClipHost(vec![
+            ("\x01".repeat(4 * 1024 * 1024), true),
+            ("\u{20ac}".repeat(1_398_101), false),
+        ]);
+        let result = ClipboardSearch::new("", Some(&huge), &backends)
+            .expect("large search")
+            .run();
+        assert!(result["entries"][0]["text"]
+            .as_str()
+            .expect("preview")
+            .ends_with("..."));
+        assert!(result.to_string().len() < crate::clipboard_archive::MAX_SEARCH_RESPONSE_BYTES);
+        assert!(
+            format_clipboard_search(&result).len()
+                < crate::clipboard_archive::MAX_SEARCH_RESPONSE_BYTES
+        );
+    }
+
+    #[test]
+    fn archive_search_defers_and_wakes_the_ipc_socket() -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[shell]\nclipboard_text_archive = true\n",
+        )?;
+        let services = BackendServices::new_headless(dir.path()).expect("services");
+        services
+            .clipboard_archive()
+            .append_entry(UNIX_EPOCH, "text/plain", "result")?;
+        let ipc = ApplicationIpc::new(
+            dir.path().join("ipc.sock"),
+            Rc::new(RefCell::new(services)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("ipc");
+        let mut client = UnixStream::connect(ipc.socket_path())?;
+        client.write_all(b"clipboard-search result")?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        ipc.dispatch();
+        assert!(ipc.search_wake.borrow().is_some());
+        let mut fds = Vec::new();
+        ipc.append_poll_fds(&mut fds);
+        assert!(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 2000) } > 0);
+        ipc.dispatch_poll(&fds);
+        assert!(ipc.search_wake.borrow().is_none());
+        client.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        assert_eq!(response, "[archive] result\n");
+        Ok(())
     }
 }

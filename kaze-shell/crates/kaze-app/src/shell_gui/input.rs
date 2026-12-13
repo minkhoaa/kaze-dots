@@ -1,6 +1,43 @@
 use super::*;
 
 impl ShellGuiState {
+    pub(super) fn ime_surrounding(&self) -> Option<(&str, usize, usize)> {
+        let (enabled, password, _) = self.ime_state();
+        if !enabled || password {
+            return None;
+        }
+        let input = match self.panel_manager.active() {
+            Some(PanelId::Launcher) => &self.launcher.text_input,
+            Some(PanelId::Clipboard) => &self.clipboard_editor.search_input,
+            Some(PanelId::Custom(name))
+                if name == "settings" && self.settings_focus.as_deref() == Some("search") =>
+            {
+                &self.settings_search_input
+            }
+            Some(PanelId::Custom(name)) if name == "settings" => {
+                &self.settings_text_input.as_ref()?.1
+            }
+            Some(PanelId::Custom(name)) if name == "theme-hub" => &self.theme_hub_input,
+            Some(PanelId::Custom(name)) if name == "vm" => &self.vm_hub_name_input,
+            Some(PanelId::Custom(name)) if name == "keybinds" => &self.keybinds_input,
+            Some(PanelId::Custom(name)) if name == "wallpaper" => {
+                let query = self.wallpaper_panel.query.as_str();
+                return Some((query, query.len(), query.len()));
+            }
+            Some(PanelId::ControlCenter | PanelId::Notifications) => {
+                if let Some(prompt) = &self.cc_network_prompt {
+                    &prompt.username
+                } else if let Some(pair) = &self.cc_bluetooth_pairing {
+                    &pair.input
+                } else {
+                    &self.cc_reply_state.as_ref()?.1
+                }
+            }
+            _ => &self.toast_reply_state.as_ref()?.1,
+        };
+        input.surrounding_text()
+    }
+
     pub(super) fn ime_state(&self) -> (bool, bool, Option<ImeCursorRect>) {
         if self.locked {
             return (
@@ -34,6 +71,8 @@ impl ShellGuiState {
             Some(PanelId::Custom(name)) if name == "settings" => {
                 let text_focused = self.settings_focus.as_deref().is_some_and(|f| {
                     f == "search"
+                        || (f == "bar:rename" && self.settings_text_input.is_some())
+                        || (f.starts_with("widget-setting:") && self.settings_text_input.is_some())
                         || f.strip_prefix("setting:")
                             .and_then(|s| s.parse::<usize>().ok())
                             .and_then(|i| {
@@ -84,6 +123,32 @@ impl ShellGuiState {
         event: InputEvent,
         scroll_meta: Option<ScrollMeta>,
     ) -> bool {
+        if surface_id == "kaze-overview-capture" {
+            if !self.overview_capture_enabled() {
+                return false;
+            }
+            let query = match &event {
+                InputEvent::KeyPress { key, modifiers }
+                    if !modifiers.control
+                        && !modifiers.super_key
+                        && !modifiers.alt
+                        && key.chars().count() == 1 =>
+                {
+                    key
+                }
+                InputEvent::TextInput(TextEvent::Commit(text)) => text,
+                _ => return false,
+            };
+            if query.trim().is_empty() || query.chars().any(char::is_control) {
+                return false;
+            }
+            self.open_or_toggle_panel(false, "launcher", None, None);
+            self.sync_panel_lifecycle(None);
+            self.launcher.search(query.clone());
+            self.update_launcher_extras();
+            self.mark_panel_dirty();
+            return true;
+        }
         let prev_panel = self.panel_manager.active().cloned();
         let handled = self.handle_input_inner(surface_id, event, scroll_meta);
         self.sync_panel_lifecycle(prev_panel.as_ref());
@@ -180,172 +245,92 @@ impl ShellGuiState {
         }
         match surface_id {
             id if id == "kaze-bar" || id.starts_with("kaze-bar:") => {
-                let raw_suffix = id.strip_prefix("kaze-bar:").unwrap_or("");
-                let (out_name, bar_idx) = match raw_suffix.split_once(':') {
-                    Some((out, idx_str)) => (out, idx_str.parse::<usize>().unwrap_or(0)),
-                    None => (raw_suffix, 0),
-                };
-                if !out_name.is_empty() {
-                    self.focused_output = Some(out_name.to_owned());
+                let (output, bar_idx) = self.bar_input_target(id);
+                let out_name = output.as_deref().unwrap_or_default();
+                if let Some(name) = &output {
+                    self.focused_output = Some(name.clone());
                 }
-                let out_key = if out_name.is_empty() {
-                    "__primary__"
-                } else {
-                    out_name
-                };
-                let cache_key = if bar_idx == 0 {
-                    out_key.to_owned()
-                } else {
-                    format!("{out_key}:{bar_idx}")
-                };
-                let (ow, oh) = if out_name.is_empty() {
-                    (self.monitor_w, self.monitor_h)
-                } else {
-                    self.output_sizes
-                        .get(out_name)
-                        .copied()
-                        .unwrap_or((self.monitor_w, self.monitor_h))
-                };
-                let bars = self.matching_bars_for_output(
-                    (!out_name.is_empty()).then_some(out_name),
-                    ow,
-                    oh,
-                );
-                let mut bar_cfg = bars
-                    .into_iter()
-                    .find(|(idx, _)| *idx == bar_idx)
-                    .map(|(_, cfg)| cfg)
-                    .unwrap_or_else(|| {
-                        self.primary_bar_config_for_output(
-                            (!out_name.is_empty()).then_some(out_name),
-                            ow,
-                            oh,
-                        )
-                    });
-                if out_name.is_empty() && bar_idx == 0 {
-                    bar_cfg.background_opacity = self.bar_bg_opacity;
-                }
-                let (width, height) = if out_name.is_empty() && bar_idx == 0 {
-                    if matches!(bar_cfg.position.as_str(), "left" | "right") {
-                        (
-                            self.bar_height,
-                            oh.saturating_sub(
-                                (self.bar_margin_ends.max(0) as u32).saturating_mul(2),
-                            )
-                            .max(320),
-                        )
-                    } else {
-                        (self.bar_surface_width(ow), self.bar_height)
+                let out_key = output.as_deref().unwrap_or("__primary__");
+                let cache_key = bar_cache_key(out_key, bar_idx);
+                let (width, height) = self
+                    .output_sizes
+                    .get(out_key)
+                    .copied()
+                    .unwrap_or((self.monitor_w, self.monitor_h));
+                if !self.bar_caches.contains_key(&cache_key)
+                    && matches!(
+                        event,
+                        InputEvent::Move(_) | InputEvent::Press { .. } | InputEvent::Scroll { .. }
+                    )
+                {
+                    let primary = id == "kaze-bar" || id.starts_with("kaze-bar::");
+                    if primary {
+                        self.primary_bar_output.clone_from(&output);
                     }
-                } else {
-                    self.bar_surface_dims(&bar_cfg, ow, oh)
-                };
+                    self.append_bars_for_output(
+                        output.as_deref(),
+                        width,
+                        height,
+                        primary,
+                        Some(bar_idx),
+                        &mut Vec::new(),
+                    );
+                }
+                let bar_cfg = self
+                    .bar_caches
+                    .get(&cache_key)
+                    .map(|entry| entry.config.clone())
+                    .unwrap_or_else(|| {
+                        self.matching_bars_for_output(output.as_deref(), width, height)
+                            .into_iter()
+                            .find(|(idx, _)| *idx == bar_idx)
+                            .map(|(_, cfg)| cfg)
+                            .unwrap_or_default()
+                    });
                 match event {
                     InputEvent::Move(position) => {
                         let now_ms = self.motion_elapsed_ms();
                         let smart_keep = self.output_smart_auto_hide_keep(
                             (!out_name.is_empty()).then_some(out_name),
                         );
-                        let panel_or_menu_open = self.panel_manager.active().is_some()
-                            || self.active_tray_menu.is_some();
+                        let panel_or_menu_open = self.bar_held(&cache_key);
                         let auto_hide = bar_cfg.auto_hide || bar_cfg.smart_auto_hide;
                         let bar_smart_keep = bar_cfg.smart_auto_hide && smart_keep;
                         let was_visible =
-                            self.bar_auto_hide_by_output.get(out_key).is_some_and(|c| {
-                                c.is_visible_at(
-                                    now_ms,
-                                    auto_hide,
-                                    bar_smart_keep,
-                                    panel_or_menu_open,
-                                )
-                            });
+                            self.bar_auto_hide_by_output
+                                .get(&cache_key)
+                                .is_some_and(|c| {
+                                    c.is_visible_at(
+                                        now_ms,
+                                        auto_hide,
+                                        bar_smart_keep,
+                                        panel_or_menu_open,
+                                    )
+                                });
                         let entered = self
                             .bar_auto_hide_by_output
-                            .entry(out_key.to_owned())
+                            .entry(cache_key.clone())
                             .or_default()
                             .on_enter();
-                        self.bar_hover_by_output
-                            .insert(out_key.to_owned(), position);
-                        self.tooltip_output = if out_name.is_empty() {
-                            None
-                        } else {
-                            Some(out_name.to_owned())
-                        };
-                        let snapshot = self.build_bar_snapshot_for_output(
-                            (!out_name.is_empty()).then_some(out_name),
-                        );
-                        let widget_configs = &self.settings.config.widgets;
-                        let size = if matches!(bar_cfg.position.as_str(), "left" | "right") {
-                            (width.max(24), height.max(320))
-                        } else {
-                            (width.max(320), height.max(24))
-                        };
-                        let need_new = match self.bar_caches.get(&cache_key) {
-                            Some(e) => {
-                                e.config != bar_cfg
-                                    || &e.widget_configs != widget_configs
-                                    || e.size != size
-                            }
-                            None => true,
-                        };
-                        if need_new {
-                            let mut bar =
-                                build_configured_bar(&bar_cfg, widget_configs, size.0, size.1);
-                            bar.set_motion(self.motion.bar_motion());
-                            self.bar_caches.insert(
-                                cache_key.clone(),
-                                CachedBarEntry {
-                                    config: bar_cfg.clone(),
-                                    widget_configs: widget_configs.clone(),
-                                    size,
-                                    bar,
-                                    layout_cache: None,
-                                    hits: Vec::new(),
-                                    hovered: None,
-                                    has_marquee_overflow: false,
-                                },
-                            );
-                        }
-                        let motion = self.motion.bar_motion();
-                        let entry = self
-                            .bar_caches
-                            .get_mut(&cache_key)
-                            .expect("bar cache inserted");
-                        if entry.hits.is_empty() {
-                            let _ = render_cached_bar_entry(
-                                entry,
-                                &snapshot,
-                                &self.style,
-                                motion,
-                                &self.tray_meta,
-                                &self.icon_paths,
-                                self.live_mode,
-                            );
-                        }
-                        let next_hovered = entry
-                            .hits
-                            .iter()
-                            .rev()
-                            .find(|hit| hit.rect.contains(position))
-                            .map(|hit| (hit.widget, hit.sub_item.clone()));
-                        let hover_changed = next_hovered != entry.hovered;
-                        if hover_changed {
-                            entry.hovered = next_hovered;
-                        }
-                        let changed = hover_changed || entered || !was_visible;
-                        let hovered_tip = entry.hovered.as_ref().and_then(|(w, s)| {
-                            entry
-                                .hits
-                                .iter()
-                                .find(|h| h.widget == *w && h.sub_item == *s)
-                                .and_then(|h| {
-                                    h.tooltip
+                        self.bar_hover_by_output.insert(cache_key.clone(), position);
+                        self.tooltip_output = output;
+                        let mut hovered_tip = None;
+                        let hover_changed =
+                            self.bar_caches.get_mut(&cache_key).is_some_and(|entry| {
+                                let hit = entry.hit_at(position);
+                                hovered_tip = hit.and_then(|hit| {
+                                    hit.tooltip
                                         .as_deref()
                                         .map(str::trim)
-                                        .filter(|t| !t.is_empty())
-                                        .map(|t| (t.to_owned(), h.rect))
-                                })
-                        });
+                                        .filter(|text| !text.is_empty())
+                                        .map(|text| (text.to_owned(), hit.rect))
+                                });
+                                let next = hit.map(|hit| (hit.widget, hit.sub_item.clone()));
+                                let changed = entry.hovered != next;
+                                entry.hovered = next;
+                                changed
+                            });
+                        let changed = hover_changed || entered || !was_visible;
                         if self.panel_manager.active().is_none() && self.active_tray_menu.is_none()
                         {
                             self.update_tooltip_candidate(hovered_tip, false);
@@ -364,10 +349,10 @@ impl ShellGuiState {
                         let delay_ms = effective_auto_hide_delay_ms(&bar_cfg);
                         let left = self
                             .bar_auto_hide_by_output
-                            .entry(out_key.to_owned())
+                            .entry(cache_key.clone())
                             .or_default()
                             .on_leave(now_ms, delay_ms);
-                        let hover_taken = self.bar_hover_by_output.remove(out_key).is_some();
+                        let hover_taken = self.bar_hover_by_output.remove(&cache_key).is_some();
                         if let Some(entry) = self.bar_caches.get_mut(&cache_key) {
                             entry.hovered = None;
                         }
@@ -377,109 +362,98 @@ impl ShellGuiState {
                         }
                         changed
                     }
-                    InputEvent::Press { position, button } => {
+                    InputEvent::Press { position, button }
+                    | InputEvent::Release { position, button } => {
+                        let release = matches!(event, InputEvent::Release { .. });
+                        if release && !self.click_on_release {
+                            return false;
+                        }
                         self.clear_tooltip();
-                        let hover_pos = self.bar_hover_by_output.get(out_key).copied();
-                        let (mut bar, _snapshot) =
-                            self.build_bar_with_config(&bar_cfg, width, height, hover_pos, true);
-                        let _ = bar.set_hover(position.x, position.y);
                         let gesture = match button {
-                            0x110 | 1 => Some(Gesture::Left),
-                            0x111 | 3 => Some(Gesture::Right),
-                            0x112 | 2 => Some(Gesture::Middle),
-                            0x113 | 0x116 | 8 => Some(Gesture::Back),
-                            0x114 | 0x115 | 9 => Some(Gesture::Forward),
-                            _ => None,
+                            0x110 | 1 => Gesture::Left,
+                            0x111 | 3 => Gesture::Right,
+                            0x112 | 2 => Gesture::Middle,
+                            0x113 | 0x116 | 8 => Gesture::Back,
+                            0x114 | 0x115 | 9 => Gesture::Forward,
+                            _ => return false,
                         };
-                        let bar_event =
-                            gesture.and_then(|g| bar.dispatch_gesture(position.x, position.y, g));
-                        let clicked_rect = bar
-                            .hits()
-                            .iter()
-                            .rev()
-                            .find(|h| h.rect.contains(position))
-                            .map(|h| h.rect);
-                        if self.click_on_release && bar_event.is_some() {
-                            let rect = clicked_rect.unwrap_or(Rect {
-                                x: position.x - 12.0,
-                                y: position.y - 12.0,
-                                width: 24.0,
-                                height: 24.0,
-                            });
-                            self.pressed_target = Some(PressedTarget {
-                                surface_id: id.to_owned(),
-                                button,
-                                hit_id: "bar".to_owned(),
-                                rect,
-                            });
-                            self.motion.notify_bar_press(true);
+                        let target = if release {
+                            self.motion.notify_bar_press(false);
                             self.mark_dirty(id);
-                            return true;
+                            self.pressed_target.take()
+                        } else {
+                            None
+                        };
+                        let Some(entry) = self.bar_caches.get(&cache_key) else {
+                            return false;
+                        };
+                        let hit = entry.hit_at(position);
+                        let clicked_rect = hit.map(|hit| hit.rect);
+                        let bar_event =
+                            entry.bar.dispatch_hit(hit, position.x, position.y, gesture);
+                        if self.click_on_release {
+                            let hit_id = match hit {
+                                Some(hit) => {
+                                    format!("{cache_key}:{}:{:?}", hit.widget, hit.sub_item)
+                                }
+                                None => format!("{cache_key}:dead-zone"),
+                            };
+                            if release {
+                                if !target.is_some_and(|target| {
+                                    target.surface_id == id
+                                        && target.button == button
+                                        && target.hit_id == hit_id
+                                        && target.rect.contains(position)
+                                }) {
+                                    return false;
+                                }
+                            } else if bar_event.is_some() {
+                                self.pressed_target = Some(PressedTarget {
+                                    surface_id: id.to_owned(),
+                                    button,
+                                    hit_id,
+                                    rect: clicked_rect.unwrap_or(Rect {
+                                        x: position.x - 12.0,
+                                        y: position.y - 12.0,
+                                        width: 24.0,
+                                        height: 24.0,
+                                    }),
+                                });
+                                self.motion.notify_bar_press(true);
+                                self.mark_dirty(id);
+                                return true;
+                            }
                         }
                         if let Some(bar_event) = bar_event {
-                            self.tooltip_output =
-                                (!out_name.is_empty()).then(|| out_name.to_owned());
+                            self.tooltip_output = output.clone();
+                            let previous = self.panel_manager.active().cloned();
+                            let tray_request = matches!(
+                                bar_event,
+                                BarEvent::TrayContextMenu { .. } | BarEvent::TrayActivate(_)
+                            );
                             self.apply_bar_event_for(
                                 &bar_cfg,
-                                (!out_name.is_empty()).then_some(out_name),
+                                output.as_deref(),
                                 bar_event,
                                 clicked_rect,
                             );
+                            if self.panel_manager.active() != previous.as_ref()
+                                && self.panel_manager.active().is_some()
+                            {
+                                self.panel_bar = Some((out_key.to_owned(), bar_idx));
+                            }
+                            if tray_request
+                                || self.active_tray_menu.as_ref().is_some_and(|m| !m.from_dock)
+                            {
+                                self.tray_bar = Some((out_key.to_owned(), bar_idx));
+                            }
                             true
-                        } else if self.panel_manager.active().is_some()
-                            || self.active_tray_menu.is_some()
+                        } else if !release
+                            && (self.panel_manager.active().is_some()
+                                || self.active_tray_menu.is_some())
                         {
                             self.close_active_panel_with_cleanup();
                             self.close_tray_menu();
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    InputEvent::Release { position, button } if self.click_on_release => {
-                        self.motion.notify_bar_press(false);
-                        let Some(target) = self
-                            .pressed_target
-                            .take()
-                            .filter(|t| t.surface_id == id && t.button == button)
-                        else {
-                            self.mark_dirty(id);
-                            return false;
-                        };
-                        if !target.rect.contains(position) {
-                            self.mark_dirty(id);
-                            return false;
-                        }
-                        self.mark_dirty(id);
-                        let hover_pos = self.bar_hover_by_output.get(out_key).copied();
-                        let (mut bar, _snapshot) =
-                            self.build_bar_with_config(&bar_cfg, width, height, hover_pos, true);
-                        let _ = bar.set_hover(position.x, position.y);
-                        let gesture = match button {
-                            0x110 | 1 => Some(Gesture::Left),
-                            0x111 | 3 => Some(Gesture::Right),
-                            0x112 | 2 => Some(Gesture::Middle),
-                            0x113 | 0x116 | 8 => Some(Gesture::Back),
-                            0x114 | 0x115 | 9 => Some(Gesture::Forward),
-                            _ => None,
-                        };
-                        if let Some(bar_event) =
-                            gesture.and_then(|g| bar.dispatch_gesture(position.x, position.y, g))
-                        {
-                            let clicked_rect = bar
-                                .hits()
-                                .iter()
-                                .rev()
-                                .find(|h| h.rect.contains(position))
-                                .map(|h| h.rect);
-                            self.tooltip_output =
-                                (!out_name.is_empty()).then(|| out_name.to_owned());
-                            self.apply_bar_event_for(
-                                &bar_cfg,
-                                (!out_name.is_empty()).then_some(out_name),
-                                bar_event,
-                                clicked_rect,
-                            );
                             true
                         } else {
                             false
@@ -495,7 +469,10 @@ impl ShellGuiState {
                         if dy == 0.0 {
                             return false;
                         }
-                        let accum = self.bar_scroll_accum.entry(cache_key).or_insert(0.0);
+                        let accum = self
+                            .bar_scroll_accum
+                            .entry(cache_key.clone())
+                            .or_insert(0.0);
                         if (*accum > 0.0 && dy < 0.0) || (*accum < 0.0 && dy > 0.0) {
                             *accum = 0.0;
                         }
@@ -509,29 +486,40 @@ impl ShellGuiState {
                         } else {
                             *accum += 1.0;
                         }
-                        let hover_pos = self.bar_hover_by_output.get(out_key).copied();
-                        let (bar, _snapshot) =
-                            self.build_bar_with_config(&bar_cfg, width, height, hover_pos, true);
+                        let Some(entry) = self.bar_caches.get(&cache_key) else {
+                            return false;
+                        };
+                        let hit = entry.hit_at(position);
                         let gesture = if dir < 0.0 {
                             Gesture::ScrollUp
                         } else {
                             Gesture::ScrollDown
                         };
                         if let Some(bar_event) =
-                            bar.dispatch_gesture(position.x, position.y, gesture)
+                            entry.bar.dispatch_hit(hit, position.x, position.y, gesture)
                         {
-                            let clicked_rect = bar
-                                .hits()
-                                .iter()
-                                .rev()
-                                .find(|h| h.rect.contains(position))
-                                .map(|h| h.rect);
+                            let clicked_rect = hit.map(|hit| hit.rect);
+                            let previous = self.panel_manager.active().cloned();
+                            let tray_request = matches!(
+                                bar_event,
+                                BarEvent::TrayContextMenu { .. } | BarEvent::TrayActivate(_)
+                            );
                             self.apply_bar_event_for(
                                 &bar_cfg,
                                 (!out_name.is_empty()).then_some(out_name),
                                 bar_event,
                                 clicked_rect,
                             );
+                            if self.panel_manager.active() != previous.as_ref()
+                                && self.panel_manager.active().is_some()
+                            {
+                                self.panel_bar = Some((out_key.to_owned(), bar_idx));
+                            }
+                            if tray_request
+                                || self.active_tray_menu.as_ref().is_some_and(|m| !m.from_dock)
+                            {
+                                self.tray_bar = Some((out_key.to_owned(), bar_idx));
+                            }
                             true
                         } else {
                             false
@@ -658,15 +646,21 @@ impl ShellGuiState {
                         && self.output_smart_auto_hide_keep(
                             (!out_name.is_empty()).then_some(out_name),
                         );
+                    let popup_open = self.dock_has_open_popup(out_key);
                     let was_revealed =
                         self.dock_auto_hide_by_output.get(out_key).is_some_and(|c| {
-                            c.is_visible_at(now_ms, dock_auto, dock_smart_keep, false)
+                            c.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open)
                         });
+                    let reveal_delay_ms = if dock_auto {
+                        dock_cfg.auto_hide_reveal_delay_ms.max(0) as u64
+                    } else {
+                        0
+                    };
                     let entered = self
                         .dock_auto_hide_by_output
                         .entry(out_key.to_owned())
                         .or_default()
-                        .on_enter();
+                        .on_enter_with_delay(now_ms, reveal_delay_ms);
                     let prev_pos = self
                         .dock_hover_by_output
                         .insert(out_key.to_owned(), position);
@@ -729,13 +723,11 @@ impl ShellGuiState {
                         self.dock_drag_press = None;
                     }
                     let now_ms = self.motion_elapsed_ms();
-                    let delay_ms =
-                        self.settings.config.dock.auto_hide_reveal_delay_ms.max(0) as u64;
                     let left = self
                         .dock_auto_hide_by_output
                         .entry(out_key.to_owned())
                         .or_default()
-                        .on_leave(now_ms, delay_ms);
+                        .on_leave(now_ms, 0);
                     let hover_taken = self.dock_hover_by_output.remove(out_key).is_some();
                     self.motion.notify_dock_hover(None);
                     let changed = hover_taken || left || self.motion.has_dock_animations();
@@ -946,12 +938,30 @@ impl ShellGuiState {
                 false
             }
             "kaze-panel" => {
-                let is_escape = matches!(
+                let is_literal_escape = matches!(
                     &event,
                     InputEvent::KeyPress { key, .. } if key == "Escape"
                 );
-                if is_escape && self.try_handle_panel_escape() {
-                    return true;
+                let is_configured_cancel = matches!(
+                    &event,
+                    InputEvent::KeyPress { key, modifiers }
+                        if self.matches_configured_keybind(
+                            kaze_config::config_types::KeybindAction::Cancel,
+                            key,
+                            modifiers,
+                        )
+                );
+                if is_literal_escape || is_configured_cancel {
+                    if self.try_handle_panel_escape() {
+                        return true;
+                    }
+                    if is_configured_cancel
+                        && !is_literal_escape
+                        && self.panel_manager.active().is_some()
+                    {
+                        self.close_active_panel_with_cleanup();
+                        return true;
+                    }
                 }
                 let was_active = self.panel_manager.active().is_some();
                 if self.panel_manager.dispatch(&event) {
@@ -1185,6 +1195,9 @@ impl ShellGuiState {
                 match self.panel_manager.active().cloned() {
                     Some(PanelId::ControlCenter) | Some(PanelId::Notifications) if parity_press => {
                         if let Some((hit, _)) = released_right.as_ref() {
+                            if self.handle_notification_center_secondary_hit(&hit.id) {
+                                return true;
+                            }
                             match hit.id.as_str() {
                                 "audio-device:volume" => {
                                     self.pending_audio_ops.push(PendingAudioOp::CycleOutput);
@@ -1198,12 +1211,22 @@ impl ShellGuiState {
                                 }
                                 _ => {}
                             }
+                            if hit.id.as_str() == "toggle:5" {
+                                self.pending_power_commands
+                                    .push(LivePowerCommand::CyclePowerProfile(-1));
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
                             let tab = match hit.id.as_str() {
                                 "toggle:0" | "wifi" => Some(ControlCenterTab::Network),
                                 "toggle:1" | "bluetooth" => Some(ControlCenterTab::Bluetooth),
                                 "toggle:2" | "dnd" => Some(ControlCenterTab::Notifications),
-                                "toggle:3" | "toggle:5" => Some(ControlCenterTab::Power),
+                                "toggle:3" => Some(ControlCenterTab::Power),
                                 "toggle:4" => Some(ControlCenterTab::Monitor),
+                                "shortcut:audio" | "shortcut:mic_mute" => {
+                                    Some(ControlCenterTab::Audio)
+                                }
                                 _ => None,
                             };
                             if let Some(tab) = tab {
@@ -1219,13 +1242,26 @@ impl ShellGuiState {
                             button: 3 | 0x111,
                         } = event
                         {
-                            if let Some(hit) = self.panel_hit(position) {
-                                let tab = match hit.id.as_str() {
+                            if let Some(hit_id) = self.panel_hit(position).map(|h| h.id.clone()) {
+                                if self.handle_notification_center_secondary_hit(&hit_id) {
+                                    return true;
+                                }
+                                if hit_id == "toggle:5" {
+                                    self.pending_power_commands
+                                        .push(LivePowerCommand::CyclePowerProfile(-1));
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                let tab = match hit_id.as_str() {
                                     "toggle:0" | "wifi" => Some(ControlCenterTab::Network),
                                     "toggle:1" | "bluetooth" => Some(ControlCenterTab::Bluetooth),
                                     "toggle:2" | "dnd" => Some(ControlCenterTab::Notifications),
-                                    "toggle:3" | "toggle:5" => Some(ControlCenterTab::Power),
+                                    "toggle:3" => Some(ControlCenterTab::Power),
                                     "toggle:4" => Some(ControlCenterTab::Monitor),
+                                    "shortcut:audio" | "shortcut:mic_mute" => {
+                                        Some(ControlCenterTab::Audio)
+                                    }
                                     _ => None,
                                 };
                                 if let Some(tab) = tab {
@@ -1245,8 +1281,27 @@ impl ShellGuiState {
                             .strip_prefix("notification:")
                             .and_then(|id| id.parse::<u32>().ok())
                         {
-                            self.remove_notification_from_history(id);
+                            self.activate_notification_history_card(id);
                             return true;
+                        }
+                        return false;
+                    }
+                    Some(PanelId::ControlCenter) | Some(PanelId::Notifications)
+                        if parity
+                            && matches!(
+                                &event,
+                                InputEvent::Press {
+                                    button: 2 | 0x112,
+                                    ..
+                                }
+                            ) =>
+                    {
+                        if let InputEvent::Press { position, .. } = event {
+                            if let Some(hit_id) = self.panel_hit(position).map(|h| h.id.clone()) {
+                                if self.handle_notification_center_secondary_hit(&hit_id) {
+                                    return true;
+                                }
+                            }
                         }
                         return false;
                     }
@@ -1276,7 +1331,12 @@ impl ShellGuiState {
                             } else {
                                 &mut prompt.password
                             };
-                            if let Some(changed) = drive_text_input(target, &event, now_ms) {
+                            if let Some(result) = drive_text_input(
+                                target,
+                                &event,
+                                now_ms,
+                                self.settings.config.shell.readline_shortcuts,
+                            ) {
                                 if matches!(
                                     &event,
                                     InputEvent::KeyPress { key, .. }
@@ -1285,10 +1345,11 @@ impl ShellGuiState {
                                     let _ = self.parity_control_action("network-password-submit");
                                     return true;
                                 }
-                                if changed {
+                                if result.changed {
                                     prompt.error.clear();
-                                    self.mark_panel_dirty();
                                 }
+                                self.dispatch_text_edit(result);
+                                self.mark_panel_dirty();
                                 return true;
                             }
                             if matches!(
@@ -1307,11 +1368,14 @@ impl ShellGuiState {
                                 let _ = self.parity_control_action("bluetooth-pair-accept");
                                 return true;
                             }
-                            if let Some(changed) = drive_text_input(&mut pair.input, &event, now_ms)
-                            {
-                                if changed {
-                                    self.mark_panel_dirty();
-                                }
+                            if let Some(result) = drive_text_input(
+                                &mut pair.input,
+                                &event,
+                                now_ms,
+                                self.settings.config.shell.readline_shortcuts,
+                            ) {
+                                self.dispatch_text_edit(result);
+                                self.mark_panel_dirty();
                                 return true;
                             }
                             if matches!(
@@ -1353,13 +1417,15 @@ impl ShellGuiState {
                                 return true;
                             }
                             if let Some((_, ref mut active_input, _)) = self.cc_reply_state {
-                                if let Some(changed) =
-                                    drive_text_input(active_input, &event, now_ms)
-                                {
-                                    if changed {
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                    }
+                                if let Some(result) = drive_text_input(
+                                    active_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                ) {
+                                    self.dispatch_text_edit(result);
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
                                     return true;
                                 }
                             }
@@ -1647,10 +1713,10 @@ impl ShellGuiState {
                     }
                     Some(PanelId::Clipboard) => {
                         if matches!(&event, InputEvent::KeyPress { key, .. } if key == "Escape")
-                            && (self.clipboard_confirm_clear
+                            && (self.clipboard_confirm_clear.is_some()
                                 || self.clipboard_confirm_delete.is_some())
                         {
-                            self.clipboard_confirm_clear = false;
+                            self.clipboard_confirm_clear = None;
                             self.clipboard_confirm_delete = None;
                             self.dirty = true;
                             return true;
@@ -1661,40 +1727,40 @@ impl ShellGuiState {
                         } else if parity {
                             self.parity_clipboard_input(&event, scroll_meta)
                         } else {
-                            self.clipboard.handle_input(event.clone())
+                            match self.clipboard.handle_input(event.clone()) {
+                                Some(ClipboardAction::Delete(index)) => {
+                                    self.request_clipboard_delete(index, false)
+                                }
+                                Some(ClipboardAction::Pin(index)) => {
+                                    self.toggle_pin_clipboard_entry(index)
+                                }
+                                Some(ClipboardAction::Clear) => {
+                                    self.parity_clipboard_action("clear")
+                                }
+                                other => other,
+                            }
                         };
                         if let Some(action) = action {
                             match action {
-                                ClipboardAction::Select(index) => {
-                                    let auto_paste = self
+                                ClipboardAction::CopyOnly(index)
+                                | ClipboardAction::Activate(index) => {
+                                    let auto_paste = matches!(action, ClipboardAction::Activate(_)) && self
                                         .settings
                                         .config
                                         .shell
                                         .clipboard_auto_paste
                                         != kaze_config::config_types::ClipboardAutoPasteMode::Off;
-                                    if auto_paste {
-                                        self.pending_clipboard_auto_paste = true;
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyIndexAndPaste(index));
-                                    } else {
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyIndex(index));
-                                    }
-                                    if let Some(entry) = self.clipboard.entries.get(index) {
-                                        let is_image = self
-                                            .clipboard_meta
-                                            .get(index)
-                                            .is_some_and(|m| m.image_bytes.is_some());
-                                        if !is_image && self.live_mode {
-                                            spawn_detached_wl_copy_text(entry.text.clone());
-                                        }
-                                    }
+                                    self.pending_clipboard_ops.push(PendingClipboardOp::Copy(
+                                        self.clipboard_id(index),
+                                        auto_paste,
+                                    ));
                                     self.panel_manager.close();
                                 }
                                 ClipboardAction::Close => {
                                     self.panel_manager.close();
                                 }
-                                ClipboardAction::Pin(_)
+                                ClipboardAction::Select(_)
+                                | ClipboardAction::Pin(_)
                                 | ClipboardAction::Delete(_)
                                 | ClipboardAction::Clear => {}
                             }
@@ -1829,7 +1895,10 @@ impl ShellGuiState {
                                             .map_or(0.5_f32, |d| {
                                                 (d.subsec_nanos() % 10_000) as f32 / 10_000.0
                                             });
-                                        let cur = self.wallpaper_path.as_deref().unwrap_or("");
+                                        let cur = self
+                                            .wallpaper_target_path()
+                                            .unwrap_or_default()
+                                            .to_owned();
                                         let scope = self.wallpaper_target_monitor.clone();
                                         let category = if self.wallpaper_favorites_only {
                                             "favorites"
@@ -1840,7 +1909,7 @@ impl ShellGuiState {
                                             &scope,
                                             category,
                                             &candidates,
-                                            cur,
+                                            &cur,
                                             seed,
                                         );
                                         if !path.is_empty() {
@@ -2157,7 +2226,12 @@ impl ShellGuiState {
                                     self.active_workspace = id;
                                     self.motion.notify_workspace(id);
                                     self.trigger_bar_workspace_peek();
-                                    self.pending_workspace_switch = Some(id.to_string());
+                                    self.pending_workspace_switch = Some(
+                                        self.workspaces
+                                            .iter()
+                                            .find(|ws| ws.id == id)
+                                            .map_or_else(|| id.to_string(), Workspace::target),
+                                    );
                                     self.panel_manager.close();
                                 }
                                 OverviewAction::FocusWindow(id) => {
@@ -2203,12 +2277,16 @@ impl ShellGuiState {
                                         | "Control_R"
                                 ) =>
                             {
-                                if matches!(key.as_str(), "Control_L" | "Control_R")
-                                    && self.switcher_suppress_ctrl_release
-                                {
-                                    self.switcher_suppress_ctrl_release = false;
+                                let released_bit = match key.as_str() {
+                                    "Control_L" | "Control_R" => 2,
+                                    "Alt_L" | "Alt_R" | "Meta_L" | "Meta_R" => 4,
+                                    "Super_L" | "Super_R" => 8,
+                                    _ => 0,
+                                };
+                                if !self.switcher_handle_modifier_release(released_bit) {
                                     return true;
                                 }
+                                self.switcher_shortcut.reset();
                                 self.switcher
                                     .windows
                                     .get(self.switcher.selected)
@@ -2347,6 +2425,7 @@ impl ShellGuiState {
                             return true;
                         }
                         if self.settings.active_tab() != prev_tab {
+                            self.pending_settings_reset = None;
                             self.settings_page = None;
                             self.settings_scroll = 0.0;
                         }
@@ -2371,9 +2450,7 @@ impl ShellGuiState {
                                 if self.session_countdown.is_some()
                                     || self.session_menu.confirming()
                                 {
-                                    self.session_countdown = None;
-                                    self.session_pending_entry = None;
-                                    self.session_menu.cancel_confirmation();
+                                    self.cancel_session_countdown();
                                 } else {
                                     self.session_keyboard_selected = false;
                                     self.panel_manager.close();
@@ -2382,110 +2459,34 @@ impl ShellGuiState {
                                 self.mark_panel_dirty();
                                 return true;
                             }
-                            InputEvent::KeyPress { key, .. } if count > 0 => {
-                                let normalized_key = match key.as_str() {
-                                    "KP_1" => "1",
-                                    "KP_2" => "2",
-                                    "KP_3" => "3",
-                                    "KP_4" => "4",
-                                    "KP_5" => "5",
-                                    "KP_6" => "6",
-                                    "KP_7" => "7",
-                                    "KP_8" => "8",
-                                    "KP_9" => "9",
-                                    other => other,
-                                };
-                                match normalized_key {
-                                    "Home" => {
-                                        self.session_selected_idx = 0;
-                                        self.session_keyboard_selected = true;
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                        return true;
-                                    }
-                                    "End" => {
-                                        self.session_selected_idx = count - 1;
-                                        self.session_keyboard_selected = true;
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                        return true;
-                                    }
-                                    "Right" | "ArrowRight" | "Tab" => {
-                                        self.session_selected_idx =
-                                            (self.session_selected_idx + 1) % count;
-                                        self.session_keyboard_selected = true;
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                        return true;
-                                    }
-                                    "Left" | "ArrowLeft" | "ISO_Left_Tab" => {
-                                        self.session_selected_idx = self
-                                            .session_selected_idx
-                                            .checked_sub(1)
-                                            .unwrap_or(count - 1);
-                                        self.session_keyboard_selected = true;
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                        return true;
-                                    }
-                                    "Down" | "ArrowDown" => {
-                                        self.session_selected_idx =
-                                            (self.session_selected_idx + cols) % count;
-                                        self.session_keyboard_selected = true;
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                        return true;
-                                    }
-                                    "Up" | "ArrowUp" => {
-                                        self.session_selected_idx =
-                                            (self.session_selected_idx + count - (cols % count))
-                                                % count;
-                                        self.session_keyboard_selected = true;
-                                        self.dirty = true;
-                                        self.mark_panel_dirty();
-                                        return true;
-                                    }
-                                    "Enter" | "Return" | "KP_Enter" => {
-                                        let target_idx = self
-                                            .session_countdown
-                                            .map(|(i, _, _)| i)
-                                            .unwrap_or(self.session_selected_idx.min(count - 1));
-                                        return self.activate_session_entry_at(target_idx);
-                                    }
-                                    other => {
-                                        if let Some(idx) = session.entries.iter().position(|e| {
-                                            e.shortcut
-                                                .as_deref()
-                                                .is_some_and(|s| s.eq_ignore_ascii_case(other))
-                                        }) {
-                                            return self.activate_session_entry_at(idx);
-                                        }
-                                        let legacy_action = match other {
-                                            "l" | "L" => Some("lock"),
-                                            "e" | "E" => Some("logout"),
-                                            "s" | "S" => Some("suspend"),
-                                            "h" | "H" => Some("hibernate"),
-                                            "r" | "R" => Some("reboot"),
-                                            "p" | "P" => Some("shutdown"),
-                                            _ => None,
-                                        };
-                                        if let Some(act) = legacy_action {
-                                            if let Some(idx) =
-                                                session.entries.iter().position(|e| {
-                                                    e.action == act
-                                                        || (act == "suspend"
-                                                            && e.action == "lock_and_suspend")
-                                                        || (act == "reboot"
-                                                            && e.action == "reboot_uefi")
-                                                })
-                                            {
-                                                return self.activate_session_entry_at(idx);
-                                            }
-                                            self.execute_session_entry(act, None);
-                                            return true;
-                                        }
-                                    }
+                            InputEvent::KeyPress { key, modifiers } if count > 0 => {
+                                if let Some(index) = session.shortcut_index(key, modifiers) {
+                                    return self.activate_session_entry_at(index);
                                 }
+                                if modifiers.control || modifiers.alt || modifiers.super_key {
+                                    return false;
+                                }
+                                let current = self.session_selected_idx.min(count - 1);
+                                let next = match key.as_str() {
+                                    "Home" => 0,
+                                    "End" => count - 1,
+                                    "Tab" if modifiers.shift => {
+                                        current.checked_sub(1).unwrap_or(count - 1)
+                                    }
+                                    "Right" | "ArrowRight" | "Tab" => (current + 1) % count,
+                                    "Left" | "ArrowLeft" | "ISO_Left_Tab" => {
+                                        current.checked_sub(1).unwrap_or(count - 1)
+                                    }
+                                    "Down" | "ArrowDown" => (current + cols) % count,
+                                    "Up" | "ArrowUp" => (current + count - (cols % count)) % count,
+                                    "Enter" | "Return" | "KP_Enter" if !modifiers.shift => {
+                                        return self
+                                            .activate_session_entry_at(self.session_selected_idx);
+                                    }
+                                    _ => return false,
+                                };
+                                self.select_session_entry(&session, next, true);
+                                return true;
                             }
                             _ if parity_press && self.parity_session_action(hit_id) => {
                                 return true;
@@ -2504,15 +2505,7 @@ impl ShellGuiState {
                             let is_cancel = (parity_press && hit_id == "cancel")
                                 || matches!(&event, InputEvent::KeyPress { key, .. } if key == "Escape");
                             if is_cancel {
-                                if let Some(cookie) = self.polkit_cookie.take() {
-                                    self.pending_media_net
-                                        .push(LiveMediaNetCommand::CancelPolkit { cookie });
-                                }
-                                self.polkit_authenticating = false;
-                                self.polkit.set_password("");
-                                self.panel_manager.close();
-                                self.dirty = true;
-                                self.mark_panel_dirty();
+                                self.dismiss_polkit_and_restore();
                                 return true;
                             }
                             return false;
@@ -2526,6 +2519,7 @@ impl ShellGuiState {
                                 && matches!(key.as_str(), "u" | "U")
                             {
                                 self.polkit.set_password("");
+                                self.refresh_polkit_prompt();
                                 self.polkit.error_message.clear();
                                 self.dirty = true;
                                 self.mark_panel_dirty();
@@ -2550,6 +2544,7 @@ impl ShellGuiState {
                                     (cur + 1) % len
                                 };
                                 self.polkit.select_identity(next);
+                                self.begin_polkit_attempt();
                                 self.polkit.error_message.clear();
                                 self.dirty = true;
                                 self.mark_panel_dirty();
@@ -2599,6 +2594,7 @@ impl ShellGuiState {
                                 PolkitAction::Authenticate { identity, password } => {
                                     let secret = kaze_security::SecureBuffer::from_string(password);
                                     self.polkit.set_password("");
+                                    self.refresh_polkit_prompt();
                                     let idx = self
                                         .polkit
                                         .identities
@@ -2630,25 +2626,32 @@ impl ShellGuiState {
                                         if !self.live_mode {
                                             self.polkit_cookie = None;
                                             self.polkit_authenticating = false;
-                                            self.panel_manager.close();
+                                            if let Some(prev_panel) = self
+                                                .polkit_return_panel
+                                                .take()
+                                                .filter(|_| !self.locked)
+                                            {
+                                                self.open_panel_and_sync(prev_panel);
+                                            } else {
+                                                self.close_panel_and_sync();
+                                            }
                                         }
                                     } else {
-                                        self.panel_manager.close();
+                                        self.dismiss_polkit_and_restore();
                                     }
                                 }
                                 PolkitAction::Cancel => {
-                                    if let Some(cookie) = self.polkit_cookie.take() {
-                                        self.pending_media_net
-                                            .push(LiveMediaNetCommand::CancelPolkit { cookie });
-                                    }
-                                    self.polkit_authenticating = false;
-                                    self.polkit.set_password("");
-                                    self.panel_manager.close();
+                                    self.dismiss_polkit_and_restore();
                                 }
                             }
                             self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
+                        }
+                        if self.polkit.selected_identity() != prev_selected.as_deref() {
+                            self.begin_polkit_attempt();
+                        } else if self.polkit.echo {
+                            self.refresh_polkit_prompt();
                         }
                         if self.polkit.selected_identity() != prev_selected.as_deref()
                             || matches!(
@@ -2852,10 +2855,13 @@ impl ShellGuiState {
                                 }
                                 _ => {
                                     self.theme_hub_input.focus(true, now_ms);
-                                    if let Some(changed) =
-                                        drive_text_input(&mut self.theme_hub_input, &event, now_ms)
-                                    {
-                                        if changed {
+                                    if let Some(result) = drive_text_input(
+                                        &mut self.theme_hub_input,
+                                        &event,
+                                        now_ms,
+                                        self.settings.config.shell.readline_shortcuts,
+                                    ) {
+                                        if self.dispatch_text_edit(result) {
                                             self.theme_hub_scroll = 0.0;
                                             self.theme_hub_selected =
                                                 (self.theme_hub_filtered_count() > 0).then_some(0);
@@ -2868,10 +2874,13 @@ impl ShellGuiState {
                             },
                             InputEvent::TextInput(_) => {
                                 self.theme_hub_input.focus(true, now_ms);
-                                if let Some(changed) =
-                                    drive_text_input(&mut self.theme_hub_input, &event, now_ms)
-                                {
-                                    if changed {
+                                if let Some(result) = drive_text_input(
+                                    &mut self.theme_hub_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                ) {
+                                    if self.dispatch_text_edit(result) {
                                         self.theme_hub_scroll = 0.0;
                                         self.theme_hub_selected =
                                             (self.theme_hub_filtered_count() > 0).then_some(0);
@@ -2942,6 +2951,28 @@ impl ShellGuiState {
                                 self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
+                            }
+                            InputEvent::TextInput(
+                                TextEvent::PreeditRange { .. }
+                                | TextEvent::DeleteSurrounding { .. },
+                            )
+                            | InputEvent::KeyPress { .. }
+                                if line_edit_event(&event)
+                                    || matches!(&event, InputEvent::TextInput(_)) =>
+                            {
+                                if let Some(edit) = drive_text_input(
+                                    &mut self.keybinds_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                ) {
+                                    if edit.changed {
+                                        self.keybinds_scroll = 0.0;
+                                        self.sync_keybinds_selection();
+                                    }
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
                             }
                             InputEvent::TextInput(TextEvent::Preedit(text)) => {
                                 self.keybinds_input.set_preedit(text);
@@ -3501,6 +3532,27 @@ impl ShellGuiState {
                                 self.mark_panel_dirty();
                                 return true;
                             }
+                            InputEvent::TextInput(
+                                TextEvent::PreeditRange { .. }
+                                | TextEvent::DeleteSurrounding { .. },
+                            )
+                            | InputEvent::KeyPress { .. }
+                                if self.vm_hub_tab == extras::VmHubTab::Create
+                                    && (line_edit_event(&event)
+                                        || matches!(&event, InputEvent::TextInput(_))) =>
+                            {
+                                if drive_text_input(
+                                    &mut self.vm_hub_name_input,
+                                    &event,
+                                    now_ms,
+                                    self.settings.config.shell.readline_shortcuts,
+                                )
+                                .is_some()
+                                {
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                            }
                             InputEvent::TextInput(TextEvent::Preedit(text))
                                 if self.vm_hub_tab == extras::VmHubTab::Create =>
                             {
@@ -3709,6 +3761,16 @@ impl ShellGuiState {
                                     }
                                     return true;
                                 }
+                                "grid" => {
+                                    self.avatar_dialog_grid = true;
+                                    self.dirty = true;
+                                    return true;
+                                }
+                                "list" => {
+                                    self.avatar_dialog_grid = false;
+                                    self.dirty = true;
+                                    return true;
+                                }
                                 "apply" => {
                                     if let Some(sel_idx) = self.avatar_dialog_selected {
                                         if let Some(dlg) = self.avatar_file_dialog.as_ref() {
@@ -3718,19 +3780,22 @@ impl ShellGuiState {
                                                         .join(entry)
                                                         .to_string_lossy()
                                                         .into_owned();
-                                                    self.settings.config.shell.avatar_path =
-                                                        chosen.clone();
-                                                    self.pending_settings_patches.push(
-                                                        SettingsPatch {
-                                                            path: "shell.avatar_path".to_owned(),
-                                                            value: serde_json::Value::String(
-                                                                chosen,
-                                                            ),
-                                                        },
-                                                    );
-                                                    self.persist_settings_patches();
-                                                    self.avatar_file_dialog = None;
-                                                    self.panel_manager.open(PanelId::ControlCenter);
+                                                    match self.apply_avatar_selection(&chosen) {
+                                                        Ok(_) => {
+                                                            self.avatar_file_dialog = None;
+                                                            self.panel_manager
+                                                                .open(PanelId::ControlCenter);
+                                                        }
+                                                        Err(err) => {
+                                                            self.push_transient_notification(
+                                                                9954,
+                                                                "Avatar".to_owned(),
+                                                                "Could not apply avatar".to_owned(),
+                                                                err,
+                                                                Duration::from_secs(5),
+                                                            );
+                                                        }
+                                                    }
                                                     self.dirty = true;
                                                 }
                                             }
@@ -3859,6 +3924,12 @@ impl ShellGuiState {
                                 "file-dialog:cancel" => {
                                     self.setup_file_dialog_open = false;
                                 }
+                                "file-dialog:grid" => {
+                                    self.setup_file_dialog_grid = true;
+                                }
+                                "file-dialog:list" => {
+                                    self.setup_file_dialog_grid = false;
+                                }
                                 "file-dialog:scrim" => {}
                                 "file-dialog:apply" => {
                                     if let Some(sel) = self.setup_file_dialog_selected {
@@ -3955,6 +4026,28 @@ impl ShellGuiState {
                                         path: "theme.source".to_owned(),
                                         value: serde_json::Value::String(src.to_owned()),
                                     });
+                                }
+                                id if id.starts_with("scheme:") => {
+                                    let scheme = id.trim_start_matches("scheme:").to_owned();
+                                    self.wizard_wallpaper_colors = true;
+                                    self.settings.config.theme.wallpaper_scheme = scheme.clone();
+                                    self.settings.config.theme.source =
+                                        kaze_config::config_types::PaletteSource::Wallpaper;
+                                    self.pending_settings_patches.push(SettingsPatch {
+                                        path: "theme.wallpaper_scheme".to_owned(),
+                                        value: serde_json::Value::String(scheme.clone()),
+                                    });
+                                    self.pending_settings_patches.push(SettingsPatch {
+                                        path: "theme.source".to_owned(),
+                                        value: serde_json::Value::String("wallpaper".to_owned()),
+                                    });
+                                    let (style, _, dark) =
+                                        LiveFeatures::resolve_theme_style_with_wallpaper(
+                                            &self.settings.config,
+                                            self.wallpaper_path.as_deref(),
+                                        );
+                                    self.style = style;
+                                    self.dark_mode = dark;
                                 }
                                 "apply" => {
                                     while !self.setup_wizard.completed() {
@@ -4183,6 +4276,21 @@ impl ShellGuiState {
                             return true;
                         }
                     }
+                    if line_edit_event(&event) {
+                        let now = self.motion_elapsed_ms();
+                        let enabled = self.settings.config.shell.readline_shortcuts;
+                        if let Some(result) =
+                            drive_text_input(&mut self.launcher.text_input, &event, now, enabled)
+                        {
+                            self.launcher.finish_edit(result.changed);
+                            if result.changed {
+                                self.update_launcher_extras();
+                            }
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        return false;
+                    }
                     let prev_query = self.launcher.query().to_owned();
                     let prev_selected = self.launcher.selected();
                     let action = if let Some((hit, _)) = released_right.as_ref() {
@@ -4336,14 +4444,22 @@ impl ShellGuiState {
                                 self.panel_manager.close();
                             }
                             LauncherAction::ActivateSecondary(id) => {
+                                let is_app = self
+                                    .launcher_result(&id)
+                                    .is_some_and(|item| item.provider_id == "Applications");
                                 if let Some(entry) = self
                                     .desktop_entries
                                     .iter()
                                     .find(|e| e.path == Path::new(&id))
                                 {
                                     if let Some(act) = entry.actions.first() {
-                                        if self.live_mode && !cfg!(test) {
-                                            let _ = spawn_desktop_entry(entry, &act.exec);
+                                        if self.live_mode
+                                            && !cfg!(test)
+                                            && spawn_desktop_entry(entry, &act.id).is_ok()
+                                            && is_app
+                                        {
+                                            self.app_launched();
+                                            self.queue_launcher_usage("Applications", &id);
                                         }
                                         if self.dmenu_active && self.dmenu_finished.is_none() {
                                             self.dmenu_finished = Some(None);
@@ -4386,8 +4502,37 @@ impl ShellGuiState {
                                 }
                             }
                             LauncherAction::Activate(id) => {
+                                let result = self.launcher_result(&id).cloned();
+                                let provider =
+                                    result.as_ref().map_or("", |item| item.provider_id.as_str());
                                 if self.dmenu_active {
                                     self.dmenu_finished = Some(Some(id));
+                                    self.panel_manager.close();
+                                } else if let Some(name) = provider.strip_prefix("dmenu.") {
+                                    if let Some(entry) = self
+                                        .settings
+                                        .config
+                                        .shell
+                                        .launcher
+                                        .dmenu
+                                        .entries
+                                        .iter()
+                                        .find(|entry| entry.id == name)
+                                    {
+                                        if entry
+                                            .exec
+                                            .as_deref()
+                                            .is_some_and(|cmd| !cmd.trim().is_empty())
+                                        {
+                                            self.pending_dmenu_activate = Some((
+                                                provider.to_owned(),
+                                                id,
+                                                self.launcher_tracks_usage(provider),
+                                            ));
+                                        } else {
+                                            self.copy_launcher_result(provider, &id, &id);
+                                        }
+                                    }
                                     self.panel_manager.close();
                                 } else if id == "settings" {
                                     self.panel_manager.open(PanelId::Custom("settings".into()));
@@ -4399,14 +4544,22 @@ impl ShellGuiState {
                                     self.pending_focus_window = Some(win_id.to_owned());
                                     self.panel_manager.close();
                                 } else if let Some(wp_path) = id.strip_prefix("wallpaper:") {
-                                    self.wallpaper_path = Some(wp_path.to_owned());
-                                    self.wallpaper_panel.set_active(wp_path);
+                                    let path = Path::new(wp_path);
+                                    if path.is_file() && kaze_system::directory_scanner::DirectoryScanner::is_image_path(path) {
+                                        self.queue_wallpaper_selection(None, wp_path, self.launcher_tracks_usage(provider) && provider == "Wallpaper");
+                                    }
                                     self.panel_manager.close();
                                 } else if let Some(cmd) = id.strip_prefix("cmd:") {
                                     let _ = crate::live_features::spawn_detached_shell_command(cmd);
                                     self.panel_manager.close();
                                 } else if let Some(panel_name) = id.strip_prefix("panel:") {
                                     self.open_or_toggle_panel(false, panel_name, None, None);
+                                    if provider == "Panels"
+                                        && self.panel_manager.active()
+                                            == Some(&parse_panel_id(panel_name))
+                                    {
+                                        self.queue_launcher_usage(provider, &id);
+                                    }
                                 } else if let Some(session_act) = id.strip_prefix("session:") {
                                     let _ = self.handle_action(&format!("session {session_act}"));
                                     self.panel_manager.close();
@@ -4432,13 +4585,10 @@ impl ShellGuiState {
                                     self.panel_manager.close();
                                 } else if let Some(clip_raw) = id.strip_prefix("clip:") {
                                     if let Ok(idx) = clip_raw.parse::<usize>() {
-                                        if let Some(entry) = self.clipboard.entries.get(idx) {
-                                            if self.live_mode {
-                                                spawn_detached_wl_copy_text(entry.text.clone());
-                                            }
-                                        }
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyIndex(idx));
+                                        self.pending_clipboard_ops.push(PendingClipboardOp::Copy(
+                                            self.clipboard_id(idx),
+                                            false,
+                                        ));
                                     }
                                     self.panel_manager.close();
                                 } else if let Some(theme_act) = id.strip_prefix("theme:") {
@@ -4578,45 +4728,61 @@ impl ShellGuiState {
                                     } else {
                                         self.panel_manager.close();
                                     }
-                                } else if let Some(entry) = self
-                                    .desktop_entries
-                                    .iter()
-                                    .find(|entry| entry.path == Path::new(&id))
+                                } else if let Some(entry) =
+                                    self.desktop_entries.iter().find(|entry| {
+                                        (matches!(provider, "" | "Applications")
+                                            && entry.path == Path::new(&id))
+                                            || result.as_ref().is_some_and(|result| {
+                                                provider == "Applications"
+                                                    && !result.desktop_action_id.is_empty()
+                                                    && entry.path == result.desktop_entry_path
+                                                    && entry.actions.iter().any(|action| {
+                                                        action.id == result.desktop_action_id
+                                                    })
+                                            })
+                                    })
                                 {
-                                    let _ = spawn_desktop_entry(entry, "");
-                                    self.pending_usage_record =
-                                        Some(("Applications".to_owned(), id));
+                                    let action_id = result
+                                        .as_ref()
+                                        .map_or("", |item| item.desktop_action_id.as_str());
+                                    if spawn_desktop_entry(entry, action_id).is_ok() {
+                                        self.app_launched();
+                                        if provider == "Applications" {
+                                            self.queue_launcher_usage(provider, &id);
+                                        }
+                                    }
                                     self.panel_manager.close();
-                                } else if let Some(result) = self
-                                    .launcher
-                                    .results()
-                                    .iter()
-                                    .find(|item| item.id == id)
-                                    .cloned()
-                                {
-                                    if result.provider_id.starts_with("dmenu.") {
-                                        self.pending_usage_record =
-                                            Some((result.provider_id.clone(), result.id.clone()));
-                                        self.pending_dmenu_activate =
-                                            Some((result.provider_id, result.id));
-                                        self.panel_manager.close();
+                                } else if let Some(result) = result.as_ref() {
+                                    if let Some(glyph) = result.id.strip_prefix("emoji-") {
+                                        self.copy_launcher_result("Emoji", &id, glyph);
                                     } else {
-                                        self.pending_usage_record =
-                                            Some((result.provider_id.clone(), result.id.clone()));
-                                        let text = if let Some(glyph) =
-                                            result.id.strip_prefix("emoji-")
-                                        {
-                                            glyph
-                                        } else if !result.badge.is_empty()
-                                            && result.provider_id == "emoji"
+                                        let text = if !result.badge.is_empty()
+                                            && matches!(provider, "emoji" | "Emoji")
                                         {
                                             &result.badge
                                         } else {
                                             result.title.strip_prefix("= ").unwrap_or(&result.title)
                                         };
-                                        self.enqueue_copy_text(text.to_owned());
-                                        self.panel_manager.close();
+                                        let effective_provider = if provider.is_empty()
+                                            && result.title.starts_with("= ")
+                                        {
+                                            "Calculator"
+                                        } else {
+                                            provider
+                                        };
+                                        if crate::live_features::launcher_provider_supports_auto_paste(
+                                            effective_provider,
+                                        ) {
+                                            self.copy_launcher_result(
+                                                effective_provider,
+                                                &id,
+                                                text,
+                                            );
+                                        } else {
+                                            self.enqueue_copy_text(text.to_owned());
+                                        }
                                     }
+                                    self.panel_manager.close();
                                 } else {
                                     self.panel_manager.close();
                                 }
@@ -4652,7 +4818,9 @@ impl ShellGuiState {
                             event,
                             InputEvent::Move(_)
                                 | InputEvent::Scroll { .. }
-                                | InputEvent::TextInput(TextEvent::Preedit(_))
+                                | InputEvent::TextInput(
+                                    TextEvent::Preedit(_) | TextEvent::PreeditRange { .. }
+                                )
                         )
                     {
                         self.dirty = true;
@@ -4836,8 +5004,7 @@ impl ShellGuiState {
                         LockScreenAction::Suspend => {
                             self.lockscreen.clear_password();
                             drop(self.pending_lock_password.take());
-                            self.lock_grace_revoked = true;
-                            self.lock_started_boottime_secs = None;
+                            self.revoke_lock_grace();
                             let _ = (self.session_runner)(SessionAction::Suspend);
                         }
                         LockScreenAction::Reboot => {
@@ -4873,50 +5040,98 @@ impl ShellGuiState {
                     .or_else(|| self.toast_dismiss.get(id).map(|(nid, _)| *nid));
                 if let Some(notif_id) = notif_id {
                     match event {
-                        InputEvent::Move(_) => {
-                            if self.hovered_toast_id != Some(notif_id) {
+                        InputEvent::Move(position) => {
+                            let now = Instant::now();
+                            let hover_entered = self.hovered_toast_id != Some(notif_id);
+                            if hover_entered {
                                 self.hovered_toast_id = Some(notif_id);
-                                if let Some(item) = self
-                                    .notifications
-                                    .items
-                                    .iter()
-                                    .find(|item| item.id == notif_id)
-                                {
-                                    if let Some(deadline) = item.expiry_time {
-                                        let rem =
-                                            deadline.saturating_duration_since(Instant::now());
-                                        self.toast_paused_remaining.insert(notif_id, rem);
+                                self.pause_toast_expiry(notif_id, now);
+                            }
+                            if let Some(drag) = self.toast_drag.as_mut() {
+                                if drag.notif_id == notif_id && drag.surface_id == id {
+                                    let delta_x = position.x - drag.start_pos.x;
+                                    let delta_y = position.y - drag.start_pos.y;
+                                    if !drag.dragging
+                                        && drag.initial_hit.as_deref() != Some("reply-input")
+                                        && delta_x.abs() >= 8.0
+                                        && delta_x.abs() >= delta_y.abs() * 0.8
+                                    {
+                                        drag.dragging = true;
+                                    }
+                                    if drag.dragging {
+                                        let dt = now
+                                            .saturating_duration_since(drag.last_time)
+                                            .as_secs_f32()
+                                            .max(0.001);
+                                        let inst_vx = (position.x - drag.last_pos.x) / dt;
+                                        drag.velocity_x = drag.velocity_x * 0.4 + inst_vx * 0.6;
+                                        drag.dx = delta_x;
+                                        drag.last_pos = position;
+                                        drag.last_time = now;
+                                        self.motion.set_toast_drag_x(notif_id, delta_x);
+                                        self.mark_toast_dirty();
+                                        return true;
                                     }
                                 }
+                            }
+                            let next_hit = self
+                                .toast_hit_at(id, position)
+                                .unwrap_or_else(|| "toast".to_owned());
+                            let hit_changed = self
+                                .toast_hover_hit
+                                .as_ref()
+                                .is_none_or(|(hid, h)| *hid != notif_id || h != &next_hit);
+                            if hover_entered || hit_changed {
+                                self.toast_hover_hit = Some((notif_id, next_hit));
                                 self.mark_toast_dirty();
                                 return true;
                             }
                         }
                         InputEvent::Leave => {
-                            if self.hovered_toast_id == Some(notif_id) {
-                                self.hovered_toast_id = None;
-                                let rem = self
-                                    .toast_paused_remaining
-                                    .remove(&notif_id)
-                                    .unwrap_or_else(|| Duration::from_millis(1500));
-                                if let Some(item) = self
-                                    .notifications
-                                    .items
-                                    .iter_mut()
-                                    .find(|item| item.id == notif_id)
-                                {
-                                    if let Some(old_deadline) = item.expiry_time {
-                                        let now = Instant::now();
-                                        let new_deadline = now + rem;
-                                        if let Some(old_received) = item.received_time {
-                                            let total = old_deadline
-                                                .saturating_duration_since(old_received);
-                                            item.received_time =
-                                                new_deadline.checked_sub(total).or(Some(now));
+                            let mut changed = false;
+                            if self
+                                .toast_hover_hit
+                                .as_ref()
+                                .is_some_and(|(hid, _)| *hid == notif_id)
+                            {
+                                self.toast_hover_hit = None;
+                                changed = true;
+                            }
+                            if self
+                                .toast_drag
+                                .as_ref()
+                                .is_some_and(|d| d.notif_id == notif_id && d.surface_id == id)
+                            {
+                                if let Some(drag) = self.toast_drag.take() {
+                                    changed = true;
+                                    if drag.dragging {
+                                        let w = self.toast_effective_width();
+                                        if drag.dx.abs() >= w * 0.28 {
+                                            self.motion.begin_toast_swipe_exit(
+                                                notif_id,
+                                                drag.dx.signum(),
+                                                drag.dx,
+                                            );
+                                            self.dismiss_notification(notif_id);
+                                            return true;
                                         }
-                                        item.expiry_time = Some(new_deadline);
+                                        self.motion.release_toast_drag_snap_back(
+                                            notif_id,
+                                            drag.velocity_x,
+                                        );
                                     }
                                 }
+                            }
+                            if self.hovered_toast_id == Some(notif_id) {
+                                self.hovered_toast_id = None;
+                                self.resume_toast_expiry(
+                                    notif_id,
+                                    Instant::now(),
+                                    Duration::from_millis(800),
+                                );
+                                changed = true;
+                            }
+                            if changed {
                                 self.mark_toast_dirty();
                                 return true;
                             }
@@ -4925,98 +5140,133 @@ impl ShellGuiState {
                             position,
                             button: 1 | 0x110,
                         } => {
-                            let hit_id = self.toast_hits.get(id).and_then(|(_, hits)| {
-                                hits.iter()
-                                    .rev()
-                                    .find(|h| h.rect.contains(position))
-                                    .map(|h| h.id.clone())
-                            });
-                            if let Some(hit_id) = hit_id {
-                                if hit_id == "close" {
-                                    self.dismiss_notification(notif_id);
-                                    return true;
-                                }
-                                if hit_id == "reply-cancel" {
-                                    self.toast_reply_state = None;
-                                    self.mark_toast_dirty();
-                                    return true;
-                                }
-                                if hit_id == "reply-send" {
-                                    if self.toast_reply_state.as_ref().is_some_and(
-                                        |(_, input, _)| !input.value().trim().is_empty(),
-                                    ) {
-                                        if let Some((nid, input, action_key)) =
-                                            self.toast_reply_state.take()
-                                        {
-                                            self.pending_notif_actions.push((
-                                                nid,
-                                                action_key,
-                                                input.value().to_owned(),
-                                                String::new(),
-                                            ));
-                                            self.dismiss_notification(nid);
-                                        }
-                                    }
-                                    return true;
-                                }
-                                if hit_id == "reply-input" {
-                                    self.mark_toast_dirty();
-                                    return true;
-                                }
-                                if let Some(action_key) = hit_id.strip_prefix("action:") {
-                                    if let Some(code) = action_key.strip_prefix("kaze-copy-otp:") {
-                                        if Self::is_valid_otp_code(code) {
-                                            self.enqueue_copy_text(code.to_owned());
-                                        }
-                                        self.dismiss_notification(notif_id);
-                                        return true;
-                                    }
-                                    if action_key == "inline-reply" {
-                                        let mut ti = TextInput::new("");
-                                        ti.focus(true, self.motion_elapsed_ms());
-                                        self.toast_reply_state =
-                                            Some((notif_id, ti, action_key.to_owned()));
-                                        self.mark_toast_dirty();
-                                        return true;
-                                    }
-                                    self.pending_notif_actions.push((
-                                        notif_id,
-                                        action_key.to_owned(),
-                                        String::new(),
-                                        String::new(),
-                                    ));
-                                    self.dismiss_notification(notif_id);
-                                    return true;
-                                }
-                                if hit_id == "toast" {
-                                    let default_action = self
-                                        .notifications
-                                        .items
-                                        .iter()
-                                        .find(|item| item.id == notif_id)
-                                        .and_then(|item| {
-                                            item.data
-                                                .actions
-                                                .as_chunks::<2>()
-                                                .0
-                                                .iter()
-                                                .find(|[k, _]| k == "default")
-                                                .map(|[k, _]| k.clone())
-                                        });
-                                    if let Some(key) = default_action {
-                                        self.pending_notif_actions.push((
-                                            notif_id,
-                                            key,
-                                            String::new(),
-                                            String::new(),
-                                        ));
-                                    }
-                                    self.dismiss_notification(notif_id);
-                                    return true;
-                                }
+                            let now = Instant::now();
+                            self.pause_toast_expiry(notif_id, now);
+                            let hit_id = self.toast_hit_at(id, position);
+                            if hit_id.as_deref() == Some("close") {
+                                self.dismiss_notification(notif_id);
+                                return true;
+                            }
+                            if hit_id.as_deref() == Some("reply-input") {
+                                self.mark_toast_dirty();
+                                return true;
+                            }
+                            if hit_id.is_some() {
+                                self.toast_drag = Some(ToastDragState {
+                                    notif_id,
+                                    surface_id: id.to_owned(),
+                                    initial_hit: hit_id,
+                                    start_pos: position,
+                                    last_pos: position,
+                                    last_time: now,
+                                    dx: 0.0,
+                                    velocity_x: 0.0,
+                                    dragging: false,
+                                });
+                                self.mark_toast_dirty();
+                                return true;
                             } else if let Some(&(_, rect)) = self.toast_dismiss.get(id) {
                                 if rect.contains(position) {
                                     self.dismiss_notification(notif_id);
+                                    return true;
+                                }
+                            }
+                        }
+                        InputEvent::Release {
+                            position,
+                            button: 1 | 0x110,
+                        } => {
+                            if self
+                                .toast_drag
+                                .as_ref()
+                                .is_some_and(|d| d.notif_id == notif_id && d.surface_id == id)
+                            {
+                                if let Some(drag) = self.toast_drag.take() {
+                                    if drag.dragging {
+                                        let w = self.toast_effective_width();
+                                        let past_distance = drag.dx.abs() >= w * 0.30;
+                                        let fast_flick = drag.dx.abs() >= 28.0
+                                            && drag.velocity_x.abs() >= 450.0
+                                            && drag.dx.signum() == drag.velocity_x.signum();
+                                        if past_distance || fast_flick {
+                                            let dir = if drag.dx.abs() > 0.1 {
+                                                drag.dx.signum()
+                                            } else {
+                                                drag.velocity_x.signum()
+                                            };
+                                            self.motion
+                                                .begin_toast_swipe_exit(notif_id, dir, drag.dx);
+                                            self.dismiss_notification(notif_id);
+                                        } else {
+                                            self.motion.release_toast_drag_snap_back(
+                                                notif_id,
+                                                drag.velocity_x,
+                                            );
+                                            self.resume_toast_expiry(
+                                                notif_id,
+                                                Instant::now(),
+                                                Duration::from_millis(800),
+                                            );
+                                            self.mark_toast_dirty();
+                                        }
+                                        return true;
+                                    }
+                                    let release_hit = self.toast_hit_at(id, position);
+                                    let target_hit =
+                                        match (drag.initial_hit.as_deref(), release_hit.as_deref())
+                                        {
+                                            (Some(init), Some(rel)) if init == rel => {
+                                                Some(init.to_owned())
+                                            }
+                                            (Some("toast"), Some(_)) => Some("toast".to_owned()),
+                                            (Some("toast"), None) => Some("toast".to_owned()),
+                                            _ => None,
+                                        };
+                                    if let Some(hit) = target_hit {
+                                        return self.activate_toast_hit(notif_id, &hit);
+                                    }
+                                    self.mark_toast_dirty();
+                                    return true;
+                                }
+                            }
+                        }
+                        InputEvent::Scroll { dx, dy, .. } => {
+                            let now = Instant::now();
+                            if dx.abs() > dy.abs() && dx.abs() > 0.1 {
+                                let entry = self
+                                    .toast_scroll_accum
+                                    .entry(notif_id)
+                                    .or_insert((0.0, now));
+                                if now.saturating_duration_since(entry.1)
+                                    > Duration::from_millis(350)
+                                {
+                                    entry.0 = 0.0;
+                                }
+                                entry.0 += dx * 2.5;
+                                entry.1 = now;
+                                let accum = entry.0;
+                                self.motion.set_toast_drag_x(notif_id, accum);
+                                if accum.abs() >= 72.0 {
+                                    self.motion.begin_toast_swipe_exit(
+                                        notif_id,
+                                        accum.signum(),
+                                        accum,
+                                    );
+                                    self.dismiss_notification(notif_id);
+                                } else {
+                                    self.motion.release_toast_drag_snap_back(notif_id, 0.0);
+                                    self.mark_toast_dirty();
+                                }
+                                return true;
+                            }
+                            if dy.abs() >= 0.5 {
+                                let changed = if dy > 0.0 {
+                                    self.toast_expanded_ids.insert(notif_id)
+                                } else {
+                                    self.toast_expanded_ids.remove(&notif_id)
+                                };
+                                if changed {
+                                    self.mark_toast_dirty();
                                     return true;
                                 }
                             }
@@ -5040,6 +5290,11 @@ impl ShellGuiState {
                                     InputEvent::KeyPress { key, .. } if key == "Escape"
                                 ) {
                                     self.toast_reply_state = None;
+                                    self.resume_toast_expiry(
+                                        notif_id,
+                                        Instant::now(),
+                                        Duration::from_millis(800),
+                                    );
                                     self.mark_toast_dirty();
                                     return true;
                                 }
@@ -5054,22 +5309,41 @@ impl ShellGuiState {
                                         if let Some((nid, input, action_key)) =
                                             self.toast_reply_state.take()
                                         {
+                                            let resident = self
+                                                .notifications
+                                                .items
+                                                .iter()
+                                                .find(|item| item.id == nid)
+                                                .is_some_and(|item| item.data.resident);
                                             self.pending_notif_actions.push((
                                                 nid,
                                                 action_key,
                                                 input.value().to_owned(),
                                                 String::new(),
                                             ));
-                                            self.dismiss_notification(nid);
+                                            if resident {
+                                                self.resume_toast_expiry(
+                                                    nid,
+                                                    Instant::now(),
+                                                    Duration::from_millis(800),
+                                                );
+                                                self.mark_toast_dirty();
+                                            } else {
+                                                self.dismiss_notification(nid);
+                                            }
                                         }
                                     }
                                     return true;
                                 }
                                 if let Some((_, ref mut input, _)) = self.toast_reply_state {
-                                    if let Some(changed) = drive_text_input(input, &event, now_ms) {
-                                        if changed {
-                                            self.mark_toast_dirty();
-                                        }
+                                    if let Some(result) = drive_text_input(
+                                        input,
+                                        &event,
+                                        now_ms,
+                                        self.settings.config.shell.readline_shortcuts,
+                                    ) {
+                                        self.dispatch_text_edit(result);
+                                        self.mark_toast_dirty();
                                         return true;
                                     }
                                 }
@@ -5231,6 +5505,245 @@ impl ShellGuiState {
             }
             _ => false,
         }
+    }
+
+    fn toast_effective_width(&self) -> f32 {
+        (self.settings.config.notification.width.max(200) as f32
+            * self.settings.config.notification.scale.max(0.5)
+            * self.settings.config.accessibility.ui_scale.max(0.5))
+        .max(160.0)
+    }
+
+    fn toast_hit_at(&self, surface_id: &str, position: Point) -> Option<String> {
+        self.toast_hits.get(surface_id).and_then(|(_, hits)| {
+            hits.iter()
+                .rev()
+                .find(|h| h.rect.contains(position))
+                .map(|h| h.id.clone())
+        })
+    }
+
+    fn activate_toast_hit(&mut self, notif_id: u32, hit_id: &str) -> bool {
+        if hit_id == "close" {
+            self.dismiss_notification(notif_id);
+            return true;
+        }
+        if hit_id == "mute-app" {
+            if let Some(app_name) = self
+                .notifications
+                .items
+                .iter()
+                .find(|item| item.id == notif_id)
+                .map(|item| item.data.app_name.clone())
+                .filter(|app| !app.trim().is_empty())
+            {
+                self.toggle_mute_notification_app(&app_name);
+            }
+            return true;
+        }
+        if hit_id == "expand" {
+            if !self.toast_expanded_ids.insert(notif_id) {
+                self.toast_expanded_ids.remove(&notif_id);
+            }
+            self.mark_toast_dirty();
+            return true;
+        }
+        if hit_id == "group" {
+            if let Some(app_lower) = self
+                .notifications
+                .items
+                .iter()
+                .find(|item| item.id == notif_id)
+                .map(|item| item.data.app_name.trim().to_ascii_lowercase())
+                .filter(|app| !app.is_empty())
+            {
+                if !self.toast_expanded_groups.insert(app_lower.clone()) {
+                    self.toast_expanded_groups.remove(&app_lower);
+                }
+                self.mark_toast_dirty();
+            }
+            return true;
+        }
+        if hit_id == "reply-cancel" {
+            self.toast_reply_state = None;
+            self.resume_toast_expiry(notif_id, Instant::now(), Duration::from_millis(800));
+            self.mark_toast_dirty();
+            return true;
+        }
+        if hit_id == "reply-send" {
+            if self
+                .toast_reply_state
+                .as_ref()
+                .is_some_and(|(_, input, _)| !input.value().trim().is_empty())
+            {
+                if let Some((nid, input, action_key)) = self.toast_reply_state.take() {
+                    let resident = self
+                        .notifications
+                        .items
+                        .iter()
+                        .find(|item| item.id == nid)
+                        .is_some_and(|item| item.data.resident);
+                    self.pending_notif_actions.push((
+                        nid,
+                        action_key,
+                        input.value().to_owned(),
+                        String::new(),
+                    ));
+                    if resident {
+                        self.resume_toast_expiry(nid, Instant::now(), Duration::from_millis(800));
+                        self.mark_toast_dirty();
+                    } else {
+                        self.dismiss_notification(nid);
+                    }
+                }
+            }
+            return true;
+        }
+        if hit_id == "reply-input" {
+            self.mark_toast_dirty();
+            return true;
+        }
+        let resident = self
+            .notifications
+            .items
+            .iter()
+            .find(|item| item.id == notif_id)
+            .is_some_and(|item| item.data.resident);
+        if let Some(action_key) = hit_id.strip_prefix("action:") {
+            if let Some(code) = action_key.strip_prefix("kaze-copy-otp:") {
+                if Self::is_valid_otp_code(code) {
+                    self.enqueue_copy_text(code.to_owned());
+                }
+                if resident {
+                    self.mark_toast_dirty();
+                } else {
+                    self.dismiss_notification(notif_id);
+                }
+                return true;
+            }
+            if action_key == "inline-reply" {
+                let mut ti = TextInput::new("");
+                ti.focus(true, self.motion_elapsed_ms());
+                self.toast_reply_state = Some((notif_id, ti, action_key.to_owned()));
+                self.pause_toast_expiry(notif_id, Instant::now());
+                self.mark_toast_dirty();
+                return true;
+            }
+            self.pending_notif_actions.push((
+                notif_id,
+                action_key.to_owned(),
+                String::new(),
+                String::new(),
+            ));
+            if resident {
+                self.mark_toast_dirty();
+            } else {
+                self.dismiss_notification(notif_id);
+            }
+            return true;
+        }
+        if hit_id == "toast" {
+            let item = self
+                .notifications
+                .items
+                .iter()
+                .find(|item| item.id == notif_id)
+                .cloned();
+            if let Some(item) = item {
+                let default_action = item
+                    .data
+                    .actions
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .find(|[k, _]| k == "default")
+                    .map(|[k, _]| k.clone());
+                if let Some(key) = default_action {
+                    self.pending_notif_actions
+                        .push((notif_id, key, String::new(), String::new()));
+                    if resident {
+                        self.mark_toast_dirty();
+                    } else {
+                        self.dismiss_notification(notif_id);
+                    }
+                    return true;
+                }
+                if let Some(win_id) = self.find_window_for_notification(&item) {
+                    self.pending_focus_window = Some(win_id);
+                    if resident {
+                        self.mark_toast_dirty();
+                    } else {
+                        self.dismiss_notification(notif_id);
+                    }
+                    return true;
+                }
+            }
+            self.dismiss_notification(notif_id);
+            return true;
+        }
+        false
+    }
+
+    fn handle_notification_center_secondary_hit(&mut self, hit_id: &str) -> bool {
+        if let Some(id) = hit_id
+            .strip_prefix("notification:")
+            .or_else(|| hit_id.strip_prefix("notification-expand:"))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.remove_notification_from_history(id);
+            return true;
+        }
+        if let Some(app) = hit_id.strip_prefix("notification-group:") {
+            let remove_ids: Vec<u32> = self
+                .notification_history
+                .iter()
+                .filter(|item| item.data.app_name == app)
+                .map(|item| item.id)
+                .collect();
+            if !remove_ids.is_empty() {
+                for rid in remove_ids {
+                    self.remove_notification_from_history(rid);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn activate_notification_history_card(&mut self, id: u32) {
+        let item = self
+            .notification_history
+            .iter()
+            .find(|item| item.id == id)
+            .cloned();
+        if let Some(item) = item {
+            let default_action = item
+                .data
+                .actions
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|[k, _]| k == "default")
+                .map(|[k, _]| k.clone());
+            if let Some(key) = default_action {
+                self.pending_notif_actions
+                    .push((id, key, String::new(), String::new()));
+                if !item.data.resident {
+                    self.remove_notification_from_history(id);
+                }
+                self.close_active_panel_with_cleanup();
+                return;
+            }
+            if let Some(win_id) = self.find_window_for_notification(&item) {
+                self.pending_focus_window = Some(win_id);
+                if !item.data.resident {
+                    self.remove_notification_from_history(id);
+                }
+                self.close_active_panel_with_cleanup();
+                return;
+            }
+        }
+        self.remove_notification_from_history(id);
     }
 }
 
@@ -5593,6 +6106,29 @@ mod p0_lockscreen_hardening_tests {
             },
         ));
         assert!(state.locked);
+    }
+
+    #[test]
+    fn resume_without_suspend_lock_cannot_revive_grace() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.lockscreen.enabled = true;
+        state.settings.config.lockscreen.lock_before_suspend = false;
+        state.settings.config.lockscreen.grace_period_seconds = 30;
+        let key = || InputEvent::KeyPress {
+            key: "Shift_L".to_owned(),
+            modifiers: Modifiers::default(),
+        };
+        assert!(state.begin_lock(false));
+        state.revoke_lock_grace();
+        state.revoke_lock_grace();
+        assert!(state.lock_grace_revoked);
+        assert!(state.lock_started_boottime_secs.is_none());
+        state.handle_input("kaze-lockscreen", key());
+        assert!(state.locked);
+        state.finish_unlock_cleanup();
+        assert!(state.begin_lock(false));
+        state.handle_input("kaze-lockscreen", key());
+        assert!(!state.locked);
     }
 
     #[test]

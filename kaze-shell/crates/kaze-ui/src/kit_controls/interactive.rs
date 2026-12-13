@@ -84,7 +84,7 @@ impl ButtonVariant {
                 Self::Danger => (c(Error), c(Error), c(OnError)),
                 _ => (c(Primary), c(Primary), c(OnPrimary)),
             }
-        } else if state.focused && matches!(self, Self::Ghost | Self::Tab | Self::TabActive) {
+        } else if state.focused && matches!(self, Self::Ghost | Self::Tab) {
             (c(Secondary), clear, c(OnSecondary))
         } else if self == Self::TabActive {
             (base_fill, outlined, base_content)
@@ -212,13 +212,19 @@ impl<'a> Button<'a> {
         );
         canvas.hit(self.id, bounds, self.state);
         let (font, side, pad, _) = self.metrics(canvas.theme);
+        let text = self.label_text();
+        let pad = if text.is_empty() && (self.leading.is_some() != self.trailing.is_some()) {
+            ((bounds.width - side) * 0.5).max(0.0).min(pad)
+        } else {
+            pad.min((bounds.width * 0.35).max(0.0))
+        };
         let row = inset(bounds, pad, 0.0);
         let label = Label {
             size: font,
             weight: 700,
             color: Some(colors.content),
             ellipsis: true,
-            ..Label::new(self.label_text())
+            ..Label::new(text)
         };
         canvas.clipped(bounds, 0.0, |canvas| {
             draw_button_content(
@@ -284,13 +290,13 @@ fn draw_button_content(
         + match align {
             TextAlign::Start if canvas.rtl => free,
             TextAlign::End if !canvas.rtl => free,
-            TextAlign::Center => free * 0.5,
+            TextAlign::Center => (free * 0.5).round(),
             _ => 0.0,
         };
     let color = label
         .color
         .unwrap_or_else(|| canvas.color(ColorRole::OnSurface));
-    let y = center(row).1 - side * 0.5;
+    let y = (center(row).1 - side * 0.5).round();
     if let Some(name) = leading {
         canvas.glyph(rect(x, y, side, side), name, side, color);
         x += side

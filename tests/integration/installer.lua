@@ -2910,6 +2910,101 @@ exit 0
             end)
         end)
 
+        test("bb.dm.greetd_pam_keyring_idempotent_and_rollback", function()
+            local orig_pam = "#%PAM-1.0\n\nauth       required     pam_securetty.so\nauth       include      system-local-login\naccount    include      system-local-login\nsession    include      system-local-login"
+
+            with_sandbox({
+                units_exist = { "greetd.service" },
+                greetd_existing_content = "# OLD GREETD\n",
+            }, function(sb)
+                local pam_file = sb.root .. "/etc/pam.d/greetd"
+                local pam_so = sb.root .. "/mock_pam_gnome_keyring.so"
+                mkdir_p(sb.root .. "/etc/pam.d")
+                write_file(pam_file, orig_pam)
+                write_file(pam_so, "ELF-mock\n")
+
+                local extra_env = {
+                    KAZE_GREETD_PAM_FILE = pam_file,
+                    KAZE_PAM_GNOME_KEYRING_SO = pam_so,
+                }
+                local r1 = sb:run({
+                    INSTALL_SH, "--skip-packages", "--skip-system-setup", "--no-zsh", "--no-log", "--yes", "--dm", "kaze",
+                }, { env = extra_env })
+                assert_eq(r1.rc, 0, "first kaze DM install with PAM file exit 0: " .. r1.combined)
+
+                local updated = read_file(pam_file) or ""
+                assert_contains(updated, "session    include      system-local-login\n", "preserves original PAM lines with trailing newline")
+                assert_contains(updated, "-auth      optional     pam_gnome_keyring.so", "appends auth pam_gnome_keyring.so")
+                assert_contains(updated, "-session   optional     pam_gnome_keyring.so auto_start", "appends session pam_gnome_keyring.so auto_start")
+
+                local backup_dir = trim(read_file(sb.xdg_config .. "/kaze/last-backup") or "")
+                assert_true(backup_dir ~= "", "recorded backup dir")
+                local sys_env = read_file(backup_dir .. "/system-changes.env") or ""
+                assert_contains(sys_env, "GREETD_PAM_FILE=", "records GREETD_PAM_FILE in system-changes.env")
+                assert_contains(sys_env, "GREETD_PAM_BACKUP=", "records GREETD_PAM_BACKUP in system-changes.env")
+
+                local r2 = sb:run({
+                    INSTALL_SH, "--skip-packages", "--skip-system-setup", "--no-zsh", "--no-log", "--yes", "--dm", "kaze",
+                }, { env = extra_env })
+                assert_eq(r2.rc, 0, "reapply with greetd already enabled exit 0: " .. r2.combined)
+                local after_reapply = read_file(pam_file) or ""
+                assert_eq(after_reapply, updated, "reapply must be idempotent without duplicating PAM lines")
+
+                local backup_dir2 = trim(read_file(sb.xdg_config .. "/kaze/last-backup") or "")
+                local rb = sb:run({ backup_dir2 .. "/rollback.sh", "--yes", "--system" })
+                assert_eq(rb.rc, 0, "rollback --system exit 0: " .. rb.combined)
+                assert_eq(read_file(pam_file), orig_pam, "rollback --system restores exact original PAM file")
+            end)
+
+            with_sandbox({
+                units_exist = { "greetd.service" },
+                units_enabled = { "greetd.service" },
+                greetd_existing_content = "# PRESERVE CUSTOM GREETD\n",
+            }, function(sb)
+                local pam_file = sb.root .. "/etc/pam.d/greetd"
+                local pam_so = sb.root .. "/mock_pam_gnome_keyring.so"
+                mkdir_p(sb.root .. "/etc/pam.d")
+                write_file(pam_file, orig_pam .. "\n")
+                write_file(pam_so, "ELF-mock\n")
+
+                local r = sb:run({
+                    INSTALL_SH, "--skip-packages", "--skip-system-setup", "--no-zsh", "--no-log", "--yes", "--dm", "greetd",
+                }, {
+                    env = {
+                        KAZE_GREETD_PAM_FILE = pam_file,
+                        KAZE_PAM_GNOME_KEYRING_SO = pam_so,
+                    },
+                })
+                assert_eq(r.rc, 0, "already-enabled greetd install exit 0: " .. r.combined)
+                assert_eq(read_file(sb.greetd_cfg), "# PRESERVE CUSTOM GREETD\n", "preserves existing greetd config")
+                assert_contains(read_file(pam_file) or "", "pam_gnome_keyring.so auto_start", "still configures PAM keyring when greetd already enabled")
+
+                local backup_dir = trim(read_file(sb.xdg_config .. "/kaze/last-backup") or "")
+                local rb = sb:run({ backup_dir .. "/rollback.sh", "--yes", "--system" })
+                assert_eq(rb.rc, 0, "rollback --system restores PAM when greetd pre-enabled: " .. rb.combined)
+                assert_eq(read_file(pam_file), orig_pam .. "\n", "original PAM restored")
+            end)
+
+            with_sandbox({
+                units_exist = { "greetd.service" },
+            }, function(sb)
+                local pam_file = sb.root .. "/etc/pam.d/greetd"
+                mkdir_p(sb.root .. "/etc/pam.d")
+                write_file(pam_file, orig_pam .. "\n")
+
+                local r = sb:run({
+                    INSTALL_SH, "--skip-packages", "--skip-system-setup", "--no-zsh", "--no-log", "--yes", "--dm", "greetd",
+                }, {
+                    env = {
+                        KAZE_GREETD_PAM_FILE = pam_file,
+                        KAZE_PAM_GNOME_KEYRING_SO = sb.root .. "/missing_pam_gnome_keyring.so",
+                    },
+                })
+                assert_eq(r.rc, 0, "missing pam_gnome_keyring.so must not fail install: " .. r.combined)
+                assert_eq(read_file(pam_file), orig_pam .. "\n", "PAM file must remain untouched when module absent")
+            end)
+        end)
+
         -- =====================================================================
         -- DOMAIN 8: Opt-In AUR Helper (--aur none|yay-bin|paru-bin)
         -- =====================================================================

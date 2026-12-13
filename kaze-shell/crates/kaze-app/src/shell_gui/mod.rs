@@ -29,14 +29,17 @@ use kaze_shell_bar::tray_menu::{
 };
 use kaze_shell_bar::wallpaper::{
     compute_wallpaper_span_params, is_solid_color_spec, resolve_fill_color, wallpaper_scene_status,
-    wallpaper_transition_duration_ms, OutputRect, WallpaperFillMode, WallpaperSpanParams,
+    OutputRect, WallpaperFillMode, WallpaperSpanParams,
 };
 use kaze_shell_bar::wallpaper_scanner::WallpaperShuffleState;
 use kaze_shell_bar::widget::{
-    BarEvent, BarSnapshot, TrayItemSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    BarEvent, BarSnapshot, PluginWidgetSnapshot, TrayItemSnapshot, WindowSnapshot,
+    WorkspaceSnapshot,
 };
 use kaze_shell_bar::widget_action::WidgetAction;
-use kaze_shell_bar::widget_factory::build_configured_bar;
+use kaze_shell_bar::widget_factory::{
+    build_configured_bar_with_context, PluginWidgetSpec, WidgetFactoryContext,
+};
 use kaze_shell_bar::widget_gesture::Gesture;
 use kaze_shell_bar::widgets_shell::{
     resolve_taskbar_click, taskbar_context_menu_entries, TaskbarClickAction,
@@ -63,8 +66,8 @@ use kaze_shell_session::desktop_widgets::{DesktopSnapshot, DesktopWidgetKind, De
 use kaze_shell_session::dialogs::{ConfirmAction, ConfirmDialog};
 use kaze_shell_session::lockscreen::{AuthState, LockScreenAction, LockScreenView};
 use kaze_shell_session::parity_session::{
-    self, Countdown, DialogParity, FileEntry, FilePickerMode, LockscreenParity, PolkitParity,
-    SessionParity, SettingsParity,
+    self, Countdown, DialogParity, FileEntry, FilePickerMode, LockscreenParity,
+    PendingSettingsReset, PolkitParity, SessionParity, SettingsParity,
 };
 use kaze_shell_session::plugin_layer::PluginLayer;
 use kaze_shell_session::polkit_dialog::{PolkitAction, PolkitDialog};
@@ -79,14 +82,13 @@ use kaze_shell_wayland::{
 use kaze_system::brightness_service::{
     BrightnessConfig as SysBrightnessConfig, BrightnessDisplay, BrightnessOutput,
 };
-use kaze_system::day_night_schedule::LocationConfig;
 use kaze_system::desktop_entry::{DesktopEntry, DesktopSources};
 use kaze_system::easyeffects_service::{AudioEffectsProfileKind, EasyEffectsService};
 use kaze_system::system_monitor_service::{MonitorConfig, SystemMonitorService};
 use kaze_ui::geometry::{Point, Rect};
 use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::kit_controls::SliderMetrics;
-use kaze_ui::kit_controls::{TextInput, TextKey, TextModifiers};
+use kaze_ui::kit_controls::{TextEditResult, TextInput, TextKey, TextModifiers};
 use kaze_ui::kit_layout::scroll::{continuous_scroll_delta, OverlayScrollbar, ScrollbarGeometry};
 use kaze_ui::{Axis, HitRegion, Palette, ThemeStyle};
 use std::cell::RefCell;
@@ -101,7 +103,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::application_ipc::ApplicationIpc;
-use crate::application_services::BackendServices;
+use crate::application_services::{
+    storage::{HistoryKind, StorageAction},
+    BackendServices,
+};
 use crate::application_ui::UiSurfaceHost;
 use crate::live_backends::{
     LiveAudioDevice, LiveAudioSnapshot, LiveAudioStream, LiveBackendEvent, LiveBackends,
@@ -132,12 +137,15 @@ use kaze_wayland::shell_wl::state::ShellWayland;
 use kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind;
 
 mod actions;
+mod osd;
+use osd::OsdContent;
 mod bar_dock;
 mod bar_dock_input;
 mod capture;
 mod capture_overlays;
 mod hubs;
 mod input;
+mod optimizer;
 mod panel_actions;
 mod panel_escape;
 mod render;
@@ -155,7 +163,7 @@ use system_helpers::*;
 use timer_notifications::*;
 
 pub use system_helpers::{load_desktop_entries, parse_hyprland_snapshot, read_battery_percentage};
-pub use wayland_loop::run_live_wayland_shell;
+pub use wayland_loop::{run_live_wayland_shell, run_live_wayland_shell_with_ready};
 
 pub(super) struct ScrubbedSecret(String);
 
@@ -197,6 +205,12 @@ impl Drop for ScrubbedSecret {
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+#[derive(Clone, Debug)]
+enum PendingBarOp {
+    Create(String),
+    Rename { old: String, new: String },
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +280,48 @@ fn cc_local_ymd_of(unix_secs: i64) -> Option<(i32, u8, u8)> {
         (tm.tm_mon + 1).clamp(1, 12) as u8,
         tm.tm_mday.clamp(1, 31) as u8,
     ))
+}
+
+fn cc_local_hms_of(unix_secs: i64) -> Option<(i32, i32, i32)> {
+    let secs = unix_secs as libc::time_t;
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return None;
+    }
+    Some((tm.tm_hour, tm.tm_min, tm.tm_sec))
+}
+
+type LocalYmd = (i32, u8, u8);
+
+fn cc_event_day_range(start: i64, end: i64, all_day: bool) -> Option<(LocalYmd, LocalYmd)> {
+    let start_ymd = cc_local_ymd_of(start)?;
+    let effective_end = if end > start {
+        if all_day || cc_local_hms_of(end) == Some((0, 0, 0)) {
+            end.saturating_sub(1)
+        } else {
+            end
+        }
+    } else {
+        start
+    };
+    let end_ymd = cc_local_ymd_of(effective_end).unwrap_or(start_ymd);
+    Some((start_ymd, end_ymd.max(start_ymd)))
+}
+
+fn wallpaper_favorite_from_theme(
+    path: &str,
+    theme: &kaze_config::config_types::ThemeConfig,
+) -> kaze_config::config_types::WallpaperFavorite {
+    kaze_config::config_types::WallpaperFavorite {
+        path: path.to_owned(),
+        configured_path: path.to_owned(),
+        theme_mode: Some(theme.mode),
+        palette_source: Some(theme.source),
+        builtin_palette: theme.builtin_palette.clone(),
+        community_palette: theme.community_palette.clone(),
+        custom_palette: theme.custom_palette.clone(),
+        wallpaper_scheme: theme.wallpaper_scheme.clone(),
+    }
 }
 
 fn format_rate_bps(bps: f64) -> String {
@@ -364,11 +420,37 @@ fn bar_exec_matches_dmenu_prompt(command: &str, prompt: Option<&str>) -> bool {
     false
 }
 
-fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> Option<bool> {
+fn line_edit_event(event: &InputEvent) -> bool {
+    matches!(event,InputEvent::KeyPress{key,modifiers:m} if !m.super_key &&
+        ((m.control && !m.alt && matches!(key.to_ascii_lowercase().as_str(),"a"|"e"|"b"|"f"|"h"|"d"|"k"|"u"|"w")) ||
+        (m.alt && !m.control && matches!(key.to_ascii_lowercase().as_str(),"b"|"f"|"d"))))
+}
+
+fn drive_text_input(
+    input: &mut TextInput,
+    event: &InputEvent,
+    now_ms: u64,
+    readline_shortcuts: bool,
+) -> Option<TextEditResult> {
+    let handled = |changed| {
+        Some(TextEditResult {
+            handled: true,
+            changed,
+            ..TextEditResult::default()
+        })
+    };
     match event {
         InputEvent::TextInput(TextEvent::Preedit(text)) => {
             input.set_preedit(text);
-            Some(true)
+            handled(false)
+        }
+        InputEvent::TextInput(TextEvent::PreeditRange {
+            text,
+            cursor_begin,
+            cursor_end,
+        }) => {
+            input.set_preedit_with_range(text, *cursor_begin, *cursor_end);
+            handled(false)
         }
         InputEvent::TextInput(TextEvent::DeleteSurrounding {
             before_bytes,
@@ -389,20 +471,18 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 next.replace_range(start..end, "");
                 input.set_value(next);
                 input.set_selection(start, start);
-                Some(true)
+                handled(true)
             } else {
-                Some(false)
+                handled(false)
             }
         }
         InputEvent::TextInput(TextEvent::Commit(text)) => {
             input.set_preedit("");
-            let res = input.handle_key(TextKey::Text(text), TextModifiers::default(), now_ms);
-            Some(res.changed || res.handled)
+            Some(input.handle_key(TextKey::Text(text), TextModifiers::default(), now_ms))
         }
         InputEvent::TextInput(TextEvent::Paste(text)) => {
             input.set_preedit("");
-            let res = input.handle_key(TextKey::Paste(text), TextModifiers::default(), now_ms);
-            Some(res.changed || res.handled)
+            Some(input.handle_key(TextKey::Paste(text), TextModifiers::default(), now_ms))
         }
         InputEvent::KeyPress { key, modifiers } => {
             let mods = TextModifiers {
@@ -411,8 +491,48 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 alt: modifiers.alt,
                 logo: modifiers.super_key,
             };
-            if mods.ctrl && matches!(key.as_str(), "u" | "U") {
-                return Some(input.clear(now_ms));
+            if mods.ctrl
+                && !mods.alt
+                && !mods.logo
+                && !mods.shift
+                && matches!(key.as_str(), "u" | "U")
+            {
+                return if readline_shortcuts {
+                    Some(input.handle_key(
+                        TextKey::DeleteToLineStart,
+                        TextModifiers::default(),
+                        now_ms,
+                    ))
+                } else {
+                    handled(input.clear(now_ms))
+                };
+            }
+            if readline_shortcuts && !mods.logo {
+                let binding = match (mods.ctrl, mods.alt, key.to_ascii_lowercase().as_str()) {
+                    (true, false, "a") => Some((TextKey::Home, false)),
+                    (true, false, "e") if !mods.shift => Some((TextKey::End, false)),
+                    (true, false, "b") if !mods.shift => Some((TextKey::Left, false)),
+                    (true, false, "f") if !mods.shift => Some((TextKey::Right, false)),
+                    (true, false, "h") if !mods.shift => Some((TextKey::Backspace, false)),
+                    (true, false, "d") if !mods.shift => Some((TextKey::Delete, false)),
+                    (true, false, "k") if !mods.shift => Some((TextKey::DeleteToLineEnd, false)),
+                    (true, false, "w") => Some((TextKey::Backspace, true)),
+                    (false, true, "b") => Some((TextKey::Left, true)),
+                    (false, true, "f") => Some((TextKey::Right, true)),
+                    (false, true, "d") => Some((TextKey::Delete, true)),
+                    _ => None,
+                };
+                if let Some((action, word)) = binding {
+                    return Some(input.handle_key(
+                        action,
+                        TextModifiers {
+                            ctrl: word,
+                            shift: mods.shift && mods.alt,
+                            ..Default::default()
+                        },
+                        now_ms,
+                    ));
+                }
             }
             let tkey = match key.as_str() {
                 "BackSpace" | "Backspace" => TextKey::Backspace,
@@ -438,26 +558,82 @@ fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> O
                 "y" | "Y" if mods.ctrl => TextKey::Redo,
                 _ => return None,
             };
-            let res = input.handle_key(tkey, mods, now_ms);
-            Some(res.handled || res.changed)
+            Some(input.handle_key(tkey, mods, now_ms))
         }
         _ => None,
     }
 }
 
+fn copy_for_auto_paste<T>(entry: Option<T>, copy_entry: impl FnOnce(T) -> bool) -> bool {
+    entry.is_some_and(copy_entry)
+}
+
+pub(super) fn resolve_virtual_paste_shortcut(
+    mode: kaze_config::config_types::ClipboardAutoPasteMode,
+    is_image: bool,
+) -> Option<kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut> {
+    use kaze_config::config_types::ClipboardAutoPasteMode;
+    use kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut;
+
+    match mode {
+        ClipboardAutoPasteMode::Off => None,
+        ClipboardAutoPasteMode::Auto => Some(if is_image {
+            VirtualPasteShortcut::CtrlV
+        } else {
+            VirtualPasteShortcut::CtrlShiftV
+        }),
+        ClipboardAutoPasteMode::CtrlV => Some(VirtualPasteShortcut::CtrlV),
+        ClipboardAutoPasteMode::CtrlShiftV => Some(VirtualPasteShortcut::CtrlShiftV),
+        ClipboardAutoPasteMode::ShiftInsert => Some(VirtualPasteShortcut::ShiftInsert),
+    }
+}
+
 type ClipboardClassifyCache = (usize, u64, Option<[u8; 4]>, bool, bool, bool);
+
+struct WallpaperSelection {
+    connector: Option<String>,
+    path: String,
+    track_usage: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClipboardId(Arc<[u8]>);
+
+impl ClipboardId {
+    fn resolve(
+        &self,
+        service: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
+    ) -> Option<usize> {
+        service
+            .history()
+            .iter()
+            .position(|entry| Arc::ptr_eq(&self.0, &entry.data))
+    }
+}
 
 #[derive(Clone, Debug)]
 enum PendingClipboardOp {
-    CopyIndex(usize),
-    CopyIndexAndPaste(usize),
+    Copy(ClipboardId, bool),
+    Ipc(
+        crate::application_ui::ClipboardRequest,
+        std::sync::mpsc::Sender<String>,
+    ),
     CopyText(String),
+    CopyLauncherText(String),
     CopyImagePng(Vec<u8>),
-    TogglePin(usize),
-    Delete(usize),
+    RunImageAction(ClipboardId, String),
+    TogglePin(ClipboardId),
+    Delete(ClipboardId),
     ClearUnpinned,
     ClearAll,
     SetPaused(bool),
+}
+
+#[derive(Clone, Debug)]
+enum PendingWallpaperFavoriteThemeOp {
+    ThemeMode(String, kaze_config::config_types::ThemeMode),
+    PaletteSource(String, kaze_config::config_types::PaletteSource),
+    PaletteSelection(String, String),
 }
 
 fn expand_safe_local_clipboard_path(raw: &str) -> Option<PathBuf> {
@@ -506,21 +682,20 @@ type WallpaperPaletteRx = std::sync::mpsc::Receiver<(
     bool,
 )>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingClipboardDelete {
+    generation: u64,
+    index: usize,
+    entry: ClipboardEntry,
+    meta: Option<ClipboardItemMeta>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ClipboardItemMeta {
+    id: ClipboardId,
     mime: String,
     metadata: String,
     image_bytes: Option<Arc<[u8]>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct PersistedNotificationItem {
-    id: u32,
-    app_name: String,
-    summary: String,
-    body: String,
-    urgency: u8,
-    received_wall_ms: i64,
 }
 
 pub fn default_theme_style() -> ThemeStyle {
@@ -542,11 +717,42 @@ pub fn default_theme_style() -> ThemeStyle {
     }
 }
 
-fn format_local_clock() -> (String, String) {
-    (
-        kaze_core::time::time_format::format_local_time("%H:%M"),
-        kaze_core::time::time_format::format_local_time("%a %b %d"),
-    )
+fn normalize_shell_time_format(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "%H:%M";
+    }
+    if let Some(inner) = trimmed.strip_prefix("{:").and_then(|s| s.strip_suffix('}')) {
+        let inner = inner.trim();
+        return if inner.is_empty() { "%H:%M" } else { inner };
+    }
+    match trimmed {
+        "12h" => "%I:%M %p",
+        "24h" => "%H:%M",
+        other => other,
+    }
+}
+
+fn format_local_clock_with_format(raw_time: &str, raw_date: &str) -> (String, String) {
+    let fmt = normalize_shell_time_format(raw_time);
+    let formatted = kaze_core::time::time_format::format_local_time(fmt);
+    let clock = if formatted.is_empty() {
+        kaze_core::time::time_format::format_local_time("%H:%M")
+    } else {
+        formatted
+    };
+    let date_fmt = raw_date.trim();
+    let date_out = if date_fmt.is_empty() {
+        String::new()
+    } else {
+        kaze_core::time::time_format::format_local_time(date_fmt)
+    };
+    let date = if date_out.is_empty() {
+        kaze_core::time::time_format::format_local_time("%a %b %d")
+    } else {
+        date_out
+    };
+    (clock, date)
 }
 
 #[derive(Clone)]
@@ -581,22 +787,47 @@ struct PressedTarget {
 enum NotificationSyncOp {
     SetDnd(bool),
     ClearAll,
+    ClearHistory,
+    RemoveHistory(u32),
+    AddLocal(Box<Notification>),
     Dismiss(u32),
+    MarkSeen,
+}
+
+#[derive(Clone, Debug)]
+struct ToastDragState {
+    notif_id: u32,
+    surface_id: String,
+    initial_hit: Option<String>,
+    start_pos: Point,
+    last_pos: Point,
+    last_time: Instant,
+    dx: f32,
+    velocity_x: f32,
+    dragging: bool,
 }
 
 pub struct ShellGuiState {
     pub style: ThemeStyle,
     pub bar_visible: bool,
-    hidden_bar_outputs: HashSet<String>,
+    bar_visibility: HashMap<(String, Option<String>), bool>,
+    panel_bar: Option<(String, usize)>,
+    tray_bar: Option<(String, usize)>,
     pub dock_visible: bool,
     pub locked: bool,
     pub lock_confirmed: bool,
+    lock_owns_dnd: bool,
+    lock_supported: bool,
+    lock_replies: Vec<std::sync::mpsc::Sender<String>>,
+    lock_reply_deadline: Option<Instant>,
     pub lock_auth_generation: u64,
     pub active_workspace: i32,
     pub audio_volume: u8,
     pub audio_muted: bool,
     pub clock_text: String,
     pub date_text: String,
+    pub clock_unix_seconds: i64,
+    pub clock_utc_offset_secs: i64,
     pub panel_manager: PanelManager,
     pub launcher: LauncherPanel,
     pub control_center: ControlCenter,
@@ -605,6 +836,14 @@ pub struct ShellGuiState {
     pub clipboard: ClipboardPanel,
     pub wallpaper_panel: WallpaperPanel,
     pub osd: Osd,
+    osd_content: Option<OsdContent>,
+    osd_enabled_override: Option<bool>,
+    osd_output: Option<String>,
+    osd_layout_label: String,
+    input_method: kaze_dbus::tray::fcitx_status::FcitxInputMethodTracker,
+    media_volumes: HashMap<String, f64>,
+    osd_media_player: String,
+    brightness_outputs: Vec<BrightnessOutput>,
     pub overview: Overview,
     pub switcher: Switcher,
     pub settings: SettingsWindow,
@@ -625,6 +864,7 @@ pub struct ShellGuiState {
     workspaces: Vec<Workspace>,
     active_window_title: String,
     running_windows: Vec<LiveWindow>,
+    compositor_windows_synced: bool,
     tray_items: Vec<String>,
     network_status: String,
     wifi_enabled: bool,
@@ -645,6 +885,10 @@ pub struct ShellGuiState {
     pub nightlight_forced: bool,
     pub dark_mode: bool,
     pub settings_target_widget: Option<String>,
+    pub settings_target_bar: Option<String>,
+    pub settings_error: Option<String>,
+    installed_plugins: Vec<String>,
+    configurable_plugins: HashSet<String>,
     workspace_alerts: Vec<String>,
     pending_power_commands: Vec<LivePowerCommand>,
     last_panel_hits: Vec<HitRegion>,
@@ -660,14 +904,18 @@ pub struct ShellGuiState {
     settings_overridden_only: bool,
     clipboard_query: String,
     clipboard_filter: extras::ClipboardFilter,
+    clipboard_metrics: extras::ClipboardMetrics,
     clipboard_scroll: f32,
-    session_pending_entry: Option<usize>,
+    session_pending_entry: Option<parity_session::SessionEntry>,
+    deferred_session_config: Option<kaze_config::config_types::ShellSessionConfig>,
+    session_pending_power: Option<kaze_config::config_types::ShellSessionPowerConfig>,
     toast_dismiss: HashMap<String, (u32, Rect)>,
     audio_output_device: Option<String>,
     audio_input_device: Option<String>,
     hostname: String,
     wallpaper_sort_mode: usize,
     wallpaper_flatten: bool,
+    wallpaper_state_path: Option<PathBuf>,
     wallpaper_favorites: HashSet<String>,
     wallpaper_favorites_only: bool,
     wallpaper_keyboard_selected: bool,
@@ -696,10 +944,13 @@ pub struct ShellGuiState {
     pending_launcher_query: Option<String>,
     pending_launcher_cache_clear: bool,
     pending_settings_patches: Vec<SettingsPatch>,
-    pending_wallpaper_writes: Vec<(Option<String>, String)>,
+    pending_wallpaper_selections: Vec<WallpaperSelection>,
     pending_wallpaper_favorite_ops: Vec<(String, bool)>,
+    pending_wallpaper_favorite_theme_ops: Vec<PendingWallpaperFavoriteThemeOp>,
+    pending_accounts_avatar_sync: Option<String>,
+    avatar_cache_dir_override: Option<PathBuf>,
     pending_notification_ops: Vec<NotificationSyncOp>,
-    pending_dbus_notif_closes: Vec<u32>,
+    managed_notifications: HashSet<u32>,
     pending_workspace_switch: Option<String>,
     pending_focus_window: Option<String>,
     pending_close_window: Option<String>,
@@ -709,11 +960,12 @@ pub struct ShellGuiState {
     pending_screenshot: Option<String>,
     pending_screenshot_delay_ms: u64,
     password_verifier: fn(&str) -> Result<bool, String>,
-    session_runner: fn(SessionAction) -> Result<(), String>,
+    session_executor: fn(SessionAction) -> Result<(), String>,
+    session_runner: Box<dyn Fn(SessionAction) -> Result<(), String> + Send + Sync>,
     pub motion: crate::motion::ShellMotion,
     last_panel_spec: Option<SurfaceSpec>,
     last_panel_scene: Option<Scene>,
-    last_wallpaper_scene: Option<Scene>,
+    last_wallpaper_scenes: HashMap<String, Scene>,
     wallpaper_pending: bool,
     settings_window_size: Option<(u32, u32)>,
     pending_tray_commands: Vec<LiveTrayCommand>,
@@ -727,9 +979,34 @@ pub struct ShellGuiState {
     plugin_layer_tree: Option<UiTreeNode>,
     confirm_dialog: Option<(ConfirmDialog, String)>,
     notification_history: Vec<Notification>,
+    notification_unread_count: u32,
+    notification_panel_latch: bool,
+    screenshots_available: bool,
+    lock_keys_available: bool,
+    plugin_widget_specs: std::collections::BTreeMap<String, PluginWidgetSpec>,
+    plugin_widget_outputs: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, PluginWidgetSnapshot>,
+    >,
     hovered_toast_id: Option<u32>,
+    toast_hover_hit: Option<(u32, String)>,
+    toast_drag: Option<ToastDragState>,
+    toast_expanded_ids: HashSet<u32>,
+    toast_expanded_groups: HashSet<String>,
+    toast_scroll_accum: HashMap<u32, (f32, Instant)>,
     keyboard_layout: String,
+    layout_count: usize,
+    windows_known: bool,
+    native_overview: bool,
+    pending_close_overview: bool,
+    layout_initialized: bool,
     caps_lock: bool,
+    num_lock: bool,
+    scroll_lock: bool,
+    lock_keys_initialized: bool,
+    osd_lock_key: kaze_shell_panels::parity_extras::LockKey,
+    osd_privacy_device: kaze_shell_panels::parity_extras::PrivacyDevice,
+    media_net_initialized: bool,
     tooltip_candidate: Option<(String, Rect, Instant)>,
     tooltip_hide_deadline: Option<Instant>,
     tooltip_shown: Option<(String, Rect)>,
@@ -741,6 +1018,9 @@ pub struct ShellGuiState {
     privacy_mic: bool,
     privacy_camera: bool,
     privacy_screen: bool,
+    privacy_mic_apps: Vec<String>,
+    privacy_camera_apps: Vec<String>,
+    privacy_screen_apps: Vec<String>,
     network_connected: bool,
     network_kind: String,
     network_ssid: String,
@@ -764,6 +1044,7 @@ pub struct ShellGuiState {
     pending_audio_ops: Vec<PendingAudioOp>,
     pending_clipboard_ops: Vec<PendingClipboardOp>,
     pending_usage_record: Option<(String, String)>,
+    launcher_copy: Option<(String, String, String)>,
     launcher_section: usize,
     launcher_sort_by_usage: bool,
     clipboard_meta: Vec<ClipboardItemMeta>,
@@ -789,22 +1070,34 @@ pub struct ShellGuiState {
     live_mode: bool,
     polkit_icon_name: String,
     polkit_prompt: String,
+    polkit_challenge: String,
     polkit_authenticating: bool,
     polkit_agent_enabled: bool,
+    polkit_return_panel: Option<PanelId>,
+    pending_bar_ops: Vec<PendingBarOp>,
+    pending_export_config: bool,
     pending_lock_password: Option<ScrubbedSecret>,
     lock_started_boottime_secs: Option<u64>,
     lock_grace_revoked: bool,
     lock_last_pointer_pos: Option<Point>,
     pending_suspend_after_lock: bool,
+    pending_suspend_action: Option<SessionAction>,
     lock_output_sizes: HashMap<String, (u32, u32)>,
     session_selected_idx: usize,
     session_countdown: Option<(usize, Instant, f64)>,
     settings_overridden_paths: Vec<String>,
+    settings_renameable_bars: HashSet<String>,
     settings_expanded_groups: Option<Vec<usize>>,
     pending_settings_clears: Vec<String>,
     pending_toplevel_move: bool,
     color_picker_state: parity_session::ColorPickerState,
     settings_menu_open: bool,
+    pending_settings_reset: Option<PendingSettingsReset>,
+    clipboard_storage: String,
+    notification_storage: String,
+    storage_confirm: Option<&'static str>,
+    storage_action: Option<StorageAction>,
+    storage_error: Option<(HistoryKind, String)>,
     settings_subview: u8,
     settings_search_input: TextInput,
     settings_text_input: Option<(String, TextInput)>,
@@ -815,6 +1108,7 @@ pub struct ShellGuiState {
     setup_file_dialog_dir: String,
     setup_file_dialog_entries: Vec<String>,
     setup_file_dialog_selected: Option<usize>,
+    setup_file_dialog_grid: bool,
     setup_file_dialog_scroll: f32,
     pending_eyedropper_capture: bool,
     eyedropper_overlay: Option<EyedropperOverlayState>,
@@ -829,6 +1123,7 @@ pub struct ShellGuiState {
     current_modifiers: kaze_ui::input::Modifiers,
     capture_job_tx: std::sync::mpsc::Sender<CaptureJobResult>,
     capture_job_rx: std::sync::mpsc::Receiver<CaptureJobResult>,
+    optimizer: optimizer::OptimizerState,
     keybinds_load_gen: u64,
     vm_hub_load_gen: u64,
     drawn_wallpaper_outputs: HashSet<String>,
@@ -852,7 +1147,6 @@ pub struct ShellGuiState {
     wallpaper_palette_rx: Option<WallpaperPaletteRx>,
     async_tex_cache: kaze_render::core::async_cache::AsyncTextureCache,
     pending_theme_templates: Option<(Option<kaze_theme::palette::GeneratedPalette>, bool)>,
-    pending_save_encrypted_notifications: bool,
     theme_initialized: bool,
     setup_wizard_checked: bool,
     pending_mark_setup_complete: bool,
@@ -891,6 +1185,7 @@ pub struct ShellGuiState {
     last_slider_commit_at: Option<Instant>,
     slider_dirty_pending: bool,
     bar_scroll_accum: HashMap<String, f32>,
+    primary_bar_output: Option<String>,
     bar_caches: HashMap<String, CachedBarEntry>,
     bar_hover_by_output: HashMap<String, Point>,
     bar_auto_hide_by_output: HashMap<String, AutoHideController>,
@@ -911,6 +1206,7 @@ pub struct ShellGuiState {
     wallpaper_scan_rx: Option<std::sync::mpsc::Receiver<Vec<WallpaperEntry>>>,
     wallpaper_scan_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     toast_paused_remaining: HashMap<u32, Duration>,
+    toast_outputs: HashMap<u32, String>,
     last_input_serial: Option<u32>,
     all_output_rects: Vec<(String, OutputRect)>,
     pending_minimize_window: Option<String>,
@@ -924,6 +1220,7 @@ pub struct ShellGuiState {
     cc_cal_month: u8,
     cc_cal_today: Option<u8>,
     cc_cal_selected_day: Option<u8>,
+    cc_cal_show_hidden_past: bool,
     cc_weather_forecast_mode: usize,
     cc_weather_refresh_requested: bool,
     cc_weather_location: String,
@@ -975,11 +1272,17 @@ pub struct ShellGuiState {
     load_avg: String,
     net_rx_rate: String,
     net_tx_rate: String,
+    net_rx_bps: Option<f64>,
+    net_tx_bps: Option<f64>,
+    active_workspace_by_output: HashMap<String, i32>,
     sys_disks: Vec<(String, f32, String)>,
     top_processes: Vec<(u32, String, f32, u64)>,
+    top_processes_all: Vec<(u32, String, f32, u64)>,
     process_sort_ram: bool,
     proc_prev_ticks: HashMap<u32, u64>,
     proc_prev_total_ticks: u64,
+    proc_last_sampled_at: Option<Instant>,
+    last_sysmon_history_at: Option<Instant>,
     capture_recording_active: bool,
     capture_recording_label: String,
     capture_sharing_active: bool,
@@ -1018,10 +1321,13 @@ pub struct ShellGuiState {
     cc_screen_time_synced_app: Option<(String, String)>,
     avatar_dialog_query: String,
     avatar_dialog_selected: Option<usize>,
+    avatar_dialog_grid: bool,
     avatar_dialog_scroll: f32,
     cc_keyboard_focused_hit: Option<String>,
-    clipboard_confirm_delete: Option<usize>,
-    clipboard_confirm_clear: bool,
+    clipboard_generation: u64,
+    clipboard_revision: Option<u64>,
+    clipboard_confirm_delete: Option<PendingClipboardDelete>,
+    clipboard_confirm_clear: Option<u64>,
     pending_clipboard_auto_paste: bool,
     toast_reply_state: Option<(u32, TextInput, String)>,
     wallpaper_monitor_menu_open: bool,
@@ -1039,7 +1345,7 @@ pub struct ShellGuiState {
     cc_reply_state: Option<(u32, TextInput, String)>,
     launcher_usage: kaze_launcher::usage_tracker::UsageTracker,
     launcher_dmenu_overview: Vec<(String, String, String, String, String)>,
-    pending_dmenu_activate: Option<(String, String)>,
+    pending_dmenu_activate: Option<(String, String, bool)>,
     overview_capture: kaze_shell_panels::overview::OverviewLauncherCapture,
     minimized_windows: HashSet<String>,
     lockscreen_widgets_editing: bool,
@@ -1050,7 +1356,11 @@ fn theme_style_with_wallpaper(
     config: &kaze_config::config_types::Config,
     wallpaper_path: Option<&str>,
 ) -> (ThemeStyle, bool) {
-    let (style, _, dark) = LiveFeatures::resolve_theme_style_with_wallpaper(config, wallpaper_path);
+    let (mut style, _, dark) =
+        LiveFeatures::resolve_theme_style_with_wallpaper(config, wallpaper_path);
+    if config.accessibility.font_scale.is_finite() && config.accessibility.font_scale > 0.0 {
+        style.typography_scale = config.accessibility.font_scale.clamp(0.5, 2.5);
+    }
     (style, dark)
 }
 
@@ -1062,20 +1372,25 @@ impl Default for ShellGuiState {
 
 impl ShellGuiState {
     pub fn new() -> Self {
-        let (clock_text, date_text) = format_local_clock();
+        let clock_unix_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let clock_utc_offset_secs = local_utc_offset_secs(clock_unix_seconds);
         let (capture_tx, capture_rx) = std::sync::mpsc::channel();
         let config_service = ConfigService::with_watch(ConfigPaths::from_environment(), false).ok();
         let config = config_service
             .as_ref()
             .map(|service| service.config().clone())
             .unwrap_or_default();
+        let (clock_text, date_text) =
+            format_local_clock_with_format(&config.shell.time_format, &config.shell.date_format);
         static I18N_INIT: std::sync::Once = std::sync::Once::new();
         I18N_INIT.call_once(|| {
             crate::shell_identity::shell_application_identity();
-            if let Ok(mut i18n) = kaze_core::i18n::i18n_service::Service::instance().write() {
-                i18n.init(&config.shell.lang);
-            }
         });
+        if let Ok(mut i18n) = kaze_core::i18n::i18n_service::Service::instance().write() {
+            i18n.init(&config.shell.lang);
+        }
         let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap_or_default()
             .trim()
@@ -1086,7 +1401,12 @@ impl ShellGuiState {
             .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
         let sources = DesktopSources::from_environment();
         let desktop_entries_mtime = desktop_dirs_latest_mtime(&sources);
-        let desktop_entries = sources.scan(&std::env::var("LANG").unwrap_or_default());
+        let effective_lang = if config.shell.lang.trim().is_empty() {
+            std::env::var("LANG").unwrap_or_default()
+        } else {
+            config.shell.lang.clone()
+        };
+        let desktop_entries = sources.scan(&effective_lang);
         let icon_paths = HashMap::new();
         let mut launcher = launcher_panel_for(&desktop_entries, &icon_paths);
         launcher.columns = launcher_grid_columns(&config);
@@ -1100,10 +1420,12 @@ impl ShellGuiState {
             .unwrap_or_default();
         let (style, initial_dark) = theme_style_with_wallpaper(&config, None);
         let bar_cfg = config.bars.first();
-        let bar_visible = bar_cfg.is_none_or(|bar| bar.enabled);
-        let bar_height = bar_cfg.map_or(38, |bar| bar.thickness.clamp(28, 72) as u32);
+        let bar_visible = true;
+        let bar_height = bar_cfg.map_or(38, |bar| {
+            kaze_config::schema::ranges::bar_thickness(bar.thickness) as u32
+        });
         let bar_margin_edge = bar_cfg.map_or(0, |bar| bar.margin_edge.max(0));
-        let bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.clamp(0, 64));
+        let bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.max(0));
         let bar_bg_opacity = bar_cfg.map_or(0.92, |bar| bar.background_opacity);
         let bar_floating_islands = bar_cfg.is_some_and(|bar| {
             bar.background_opacity < 0.05 || !bar.widget_capsule_groups.is_empty()
@@ -1116,6 +1438,10 @@ impl ShellGuiState {
         let initial_overridden_paths = config_service
             .as_ref()
             .map(|service| service.overridden_paths())
+            .unwrap_or_default();
+        let initial_renameable_bars = config_service
+            .as_ref()
+            .map(|service| service.override_only_bars())
             .unwrap_or_default();
         let initial_polkit_enabled = config.shell.polkit_agent;
         let setup_palette = config.theme.builtin_palette.clone();
@@ -1141,16 +1467,24 @@ impl ShellGuiState {
         let mut state = Self {
             style,
             bar_visible,
-            hidden_bar_outputs: HashSet::new(),
+            bar_visibility: HashMap::new(),
+            panel_bar: None,
+            tray_bar: None,
             dock_visible,
             locked: false,
             lock_confirmed: false,
+            lock_owns_dnd: false,
+            lock_supported: false,
+            lock_replies: Vec::new(),
+            lock_reply_deadline: None,
             lock_auth_generation: 0,
             active_workspace: 0,
             audio_volume: 0,
             audio_muted: false,
             clock_text,
             date_text,
+            clock_unix_seconds,
+            clock_utc_offset_secs,
             panel_manager: PanelManager::default(),
             launcher,
             control_center: ControlCenter {
@@ -1168,6 +1502,14 @@ impl ShellGuiState {
             clipboard: ClipboardPanel::default(),
             wallpaper_panel,
             osd: Osd::new(OsdKind::Volume, 0.5, Duration::ZERO),
+            osd_content: None,
+            osd_enabled_override: None,
+            osd_output: None,
+            osd_layout_label: String::new(),
+            input_method: Default::default(),
+            media_volumes: HashMap::new(),
+            osd_media_player: String::new(),
+            brightness_outputs: Vec::new(),
             overview: Overview {
                 columns: 3,
                 selected: 0,
@@ -1184,7 +1526,17 @@ impl ShellGuiState {
             icon_paths,
             pinned_apps,
             wallpaper_path,
-            per_monitor_wallpapers: HashMap::new(),
+            per_monitor_wallpapers: config_service
+                .as_ref()
+                .map(|service| {
+                    service
+                        .wallpaper()
+                        .monitor_paths
+                        .clone()
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default(),
             wallpaper_next_slide_at: None,
             wallpaper_slide_index: 0,
             cpu_percent: 0.0,
@@ -1192,6 +1544,7 @@ impl ShellGuiState {
             workspaces: Vec::new(),
             active_window_title: String::new(),
             running_windows: Vec::new(),
+            compositor_windows_synced: false,
             tray_items: Vec::new(),
             network_status: String::new(),
             wifi_enabled: false,
@@ -1213,6 +1566,10 @@ impl ShellGuiState {
             dark_mode: initial_dark,
             theme_initialized: false,
             settings_target_widget: None,
+            settings_target_bar: None,
+            settings_error: None,
+            installed_plugins: Vec::new(),
+            configurable_plugins: HashSet::new(),
             workspace_alerts: Vec::new(),
             pending_power_commands: Vec::new(),
             last_panel_hits: Vec::new(),
@@ -1228,14 +1585,18 @@ impl ShellGuiState {
             settings_overridden_only: false,
             clipboard_query: String::new(),
             clipboard_filter: extras::ClipboardFilter::All,
+            clipboard_metrics: extras::ClipboardMetrics::default(),
             clipboard_scroll: 0.0,
             session_pending_entry: None,
+            deferred_session_config: None,
+            session_pending_power: None,
             toast_dismiss: HashMap::new(),
             audio_output_device: None,
             audio_input_device: None,
             hostname,
             wallpaper_sort_mode: 0,
             wallpaper_flatten: false,
+            wallpaper_state_path: None,
             wallpaper_favorites,
             wallpaper_favorites_only: false,
             wallpaper_keyboard_selected: false,
@@ -1264,10 +1625,13 @@ impl ShellGuiState {
             pending_launcher_query: None,
             pending_launcher_cache_clear: false,
             pending_settings_patches: Vec::new(),
-            pending_wallpaper_writes: Vec::new(),
+            pending_wallpaper_selections: Vec::new(),
             pending_wallpaper_favorite_ops: Vec::new(),
+            pending_wallpaper_favorite_theme_ops: Vec::new(),
+            pending_accounts_avatar_sync: None,
+            avatar_cache_dir_override: None,
             pending_notification_ops: Vec::new(),
-            pending_dbus_notif_closes: Vec::new(),
+            managed_notifications: HashSet::new(),
             pending_workspace_switch: None,
             pending_focus_window: None,
             pending_close_window: None,
@@ -1277,11 +1641,12 @@ impl ShellGuiState {
             pending_screenshot: None,
             pending_screenshot_delay_ms: 0,
             password_verifier: live_session::verify_user_password,
-            session_runner: live_session::run_session_action,
+            session_executor: live_session::run_session_action,
+            session_runner: Box::new(live_session::run_session_action),
             motion: crate::motion::ShellMotion::new(),
             last_panel_spec: None,
             last_panel_scene: None,
-            last_wallpaper_scene: None,
+            last_wallpaper_scenes: HashMap::new(),
             wallpaper_pending: false,
             settings_window_size: None,
             pending_tray_commands: Vec::new(),
@@ -1295,9 +1660,31 @@ impl ShellGuiState {
             plugin_layer_tree: None,
             confirm_dialog: None,
             notification_history: Vec::new(),
+            notification_unread_count: 0,
+            notification_panel_latch: false,
+            screenshots_available: true,
+            lock_keys_available: true,
+            plugin_widget_specs: std::collections::BTreeMap::new(),
+            plugin_widget_outputs: std::collections::BTreeMap::new(),
             hovered_toast_id: None,
+            toast_hover_hit: None,
+            toast_drag: None,
+            toast_expanded_ids: HashSet::new(),
+            toast_expanded_groups: HashSet::new(),
+            toast_scroll_accum: HashMap::new(),
             keyboard_layout: String::new(),
+            layout_count: 0,
+            windows_known: false,
+            native_overview: false,
+            pending_close_overview: false,
+            layout_initialized: false,
             caps_lock: false,
+            num_lock: false,
+            scroll_lock: false,
+            lock_keys_initialized: false,
+            osd_lock_key: kaze_shell_panels::parity_extras::LockKey::Caps,
+            osd_privacy_device: kaze_shell_panels::parity_extras::PrivacyDevice::Microphone,
+            media_net_initialized: false,
             tooltip_candidate: None,
             tooltip_hide_deadline: None,
             tooltip_shown: None,
@@ -1309,6 +1696,9 @@ impl ShellGuiState {
             privacy_mic: false,
             privacy_camera: false,
             privacy_screen: false,
+            privacy_mic_apps: Vec::new(),
+            privacy_camera_apps: Vec::new(),
+            privacy_screen_apps: Vec::new(),
             network_connected: false,
             network_kind: String::new(),
             network_ssid: String::new(),
@@ -1332,6 +1722,7 @@ impl ShellGuiState {
             pending_audio_ops: Vec::new(),
             pending_clipboard_ops: Vec::new(),
             pending_usage_record: None,
+            launcher_copy: None,
             launcher_section: 0,
             launcher_sort_by_usage: false,
             clipboard_meta: Vec::new(),
@@ -1341,7 +1732,7 @@ impl ShellGuiState {
             owned_clipboard_selection: None,
             clipboard_selected_classify: None,
             switcher_shortcut: WindowSwitcherShortcutState::default(),
-            switcher_scope: "all".to_owned(),
+            switcher_scope: String::new(),
             switcher_suppress_ctrl_release: false,
             window_mru: Vec::new(),
             ui_started_at: Instant::now(),
@@ -1357,22 +1748,34 @@ impl ShellGuiState {
             live_mode: false,
             polkit_icon_name: String::new(),
             polkit_prompt: "Password:".to_owned(),
+            polkit_challenge: String::new(),
             polkit_authenticating: false,
             polkit_agent_enabled: initial_polkit_enabled,
+            polkit_return_panel: None,
+            pending_bar_ops: Vec::new(),
+            pending_export_config: false,
             pending_lock_password: None,
             lock_started_boottime_secs: None,
             lock_grace_revoked: false,
             lock_last_pointer_pos: None,
             pending_suspend_after_lock: false,
+            pending_suspend_action: None,
             lock_output_sizes: HashMap::new(),
             session_selected_idx: 0,
             session_countdown: None,
             settings_overridden_paths: initial_overridden_paths,
+            settings_renameable_bars: initial_renameable_bars,
             settings_expanded_groups: None,
             pending_settings_clears: Vec::new(),
             pending_toplevel_move: false,
             color_picker_state,
             settings_menu_open: false,
+            pending_settings_reset: None,
+            clipboard_storage: "Unavailable".into(),
+            notification_storage: "Unavailable".into(),
+            storage_confirm: None,
+            storage_action: None,
+            storage_error: None,
             settings_subview: 0,
             settings_search_input: TextInput::new(""),
             settings_text_input: None,
@@ -1383,6 +1786,7 @@ impl ShellGuiState {
             setup_file_dialog_dir: String::new(),
             setup_file_dialog_entries: Vec::new(),
             setup_file_dialog_selected: None,
+            setup_file_dialog_grid: true,
             setup_file_dialog_scroll: 0.0,
             pending_eyedropper_capture: false,
             eyedropper_overlay: None,
@@ -1397,6 +1801,7 @@ impl ShellGuiState {
             current_modifiers: kaze_ui::input::Modifiers::default(),
             capture_job_tx: capture_tx,
             capture_job_rx: capture_rx,
+            optimizer: optimizer::OptimizerState::new(),
             keybinds_load_gen: 0,
             vm_hub_load_gen: 0,
             drawn_wallpaper_outputs: HashSet::new(),
@@ -1420,7 +1825,6 @@ impl ShellGuiState {
             wallpaper_palette_rx: None,
             async_tex_cache: kaze_render::core::async_cache::AsyncTextureCache::new(),
             pending_theme_templates: None,
-            pending_save_encrypted_notifications: false,
             setup_wizard_checked: false,
             pending_mark_setup_complete: false,
             pending_config_reload: false,
@@ -1458,6 +1862,7 @@ impl ShellGuiState {
             last_slider_commit_at: None,
             slider_dirty_pending: false,
             bar_scroll_accum: HashMap::new(),
+            primary_bar_output: None,
             bar_caches: HashMap::new(),
             bar_hover_by_output: HashMap::new(),
             bar_auto_hide_by_output: HashMap::new(),
@@ -1478,6 +1883,7 @@ impl ShellGuiState {
             wallpaper_scan_rx: None,
             wallpaper_scan_wakeup: None,
             toast_paused_remaining: HashMap::new(),
+            toast_outputs: HashMap::new(),
             last_input_serial: None,
             all_output_rects: Vec::new(),
             pending_minimize_window: None,
@@ -1491,6 +1897,7 @@ impl ShellGuiState {
             cc_cal_month: current_local_ymd().1,
             cc_cal_today: Some(current_local_ymd().2),
             cc_cal_selected_day: None,
+            cc_cal_show_hidden_past: false,
             cc_weather_forecast_mode: 0,
             cc_weather_refresh_requested: false,
             cc_weather_location: String::new(),
@@ -1542,11 +1949,17 @@ impl ShellGuiState {
             load_avg: String::new(),
             net_rx_rate: String::new(),
             net_tx_rate: String::new(),
+            net_rx_bps: None,
+            net_tx_bps: None,
+            active_workspace_by_output: HashMap::new(),
             sys_disks: Vec::new(),
             top_processes: Vec::new(),
+            top_processes_all: Vec::new(),
             process_sort_ram: false,
             proc_prev_ticks: HashMap::new(),
             proc_prev_total_ticks: 0,
+            proc_last_sampled_at: None,
+            last_sysmon_history_at: None,
             capture_recording_active: false,
             capture_recording_label: "Idle".to_owned(),
             capture_sharing_active: false,
@@ -1585,10 +1998,13 @@ impl ShellGuiState {
             cc_screen_time_synced_app: None,
             avatar_dialog_query: String::new(),
             avatar_dialog_selected: None,
+            avatar_dialog_grid: true,
             avatar_dialog_scroll: 0.0,
             cc_keyboard_focused_hit: None,
+            clipboard_generation: 0,
+            clipboard_revision: None,
             clipboard_confirm_delete: None,
-            clipboard_confirm_clear: false,
+            clipboard_confirm_clear: None,
             pending_clipboard_auto_paste: false,
             toast_reply_state: None,
             wallpaper_monitor_menu_open: false,
@@ -1630,7 +2046,18 @@ impl ShellGuiState {
     }
 
     pub fn set_session_runner(&mut self, runner: fn(SessionAction) -> Result<(), String>) {
-        self.session_runner = runner;
+        self.session_executor = runner;
+        self.configure_session_runner(self.settings.config.shell.session.power.clone());
+    }
+
+    fn configure_session_runner(
+        &mut self,
+        power: kaze_config::config_types::ShellSessionPowerConfig,
+    ) {
+        let execute = self.session_executor;
+        self.session_runner = Box::new(move |action| {
+            execute(live_session::resolve_session_action(action, None, &power))
+        });
     }
 
     pub fn init_from_live_backends(&mut self, backends: &mut LiveBackends) {
@@ -1868,38 +2295,51 @@ impl ShellGuiState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        if let Some(services) = services {
-            for event in events {
-                match event {
-                    LiveBackendEvent::NotificationAdded {
-                        id,
-                        app_name,
-                        summary,
-                        body,
-                        icon,
-                        icon_is_app_icon,
-                        image,
-                        image_bytes,
-                        actions,
-                        urgency,
-                        transient,
-                        resident: _,
-                        category,
-                        desktop_entry,
-                        sender,
-                        timeout_ms,
-                    } => {
-                        let replaces_id = dbus_to_mgr.get(&id).copied().unwrap_or(0);
-                        let flat_actions: Vec<String> = actions
-                            .into_iter()
-                            .flat_map(|(key, label)| [key, label])
-                            .collect();
-                        let urgency = match urgency {
-                            0 => kaze_notification::Urgency::Low,
-                            2 => kaze_notification::Urgency::Critical,
-                            _ => kaze_notification::Urgency::Normal,
-                        };
-                        let image_data = image
+        let mut services = services;
+        for event in events {
+            match event {
+                LiveBackendEvent::NotificationAdded {
+                    id,
+                    reply,
+                    app_name,
+                    summary,
+                    body,
+                    icon,
+                    icon_is_app_icon,
+                    image,
+                    image_bytes,
+                    actions,
+                    urgency,
+                    transient,
+                    resident,
+                    category,
+                    desktop_entry,
+                    sender,
+                    timeout_ms,
+                } => {
+                    let Some(services) = services.as_deref_mut() else {
+                        self.push_notification(id, app_name, summary, body);
+                        self.mark_toast_dirty();
+                        if self.panel_manager.active() == Some(&PanelId::Notifications) {
+                            self.mark_panel_dirty();
+                        }
+                        continue;
+                    };
+                    let replaces_id = if reply.is_some() {
+                        id
+                    } else {
+                        dbus_to_mgr.get(&id).copied().unwrap_or(0)
+                    };
+                    let flat_actions: Vec<String> = actions
+                        .into_iter()
+                        .flat_map(|(key, label)| [key, label])
+                        .collect();
+                    let urgency = match urgency {
+                        0 => kaze_notification::Urgency::Low,
+                        2 => kaze_notification::Urgency::Critical,
+                        _ => kaze_notification::Urgency::Normal,
+                    };
+                    let image_data = image
                             .map(|img| {
                                 kaze_notification::notification_image::NotificationImageData {
                                     width: img.width as i32,
@@ -1917,168 +2357,95 @@ impl ShellGuiState {
                                     kaze_notification::notification_image::NotificationImageData::decode(bytes, 96)
                                 })
                             });
-                        let mgr_id = services.notifications.add_or_replace(
-                            NotificationRequest {
-                                replaces_id,
-                                origin: Origin::External,
-                                app_name,
-                                icon: (!icon.is_empty()).then_some(icon),
-                                icon_is_app_icon,
-                                image_data,
-                                category: (!category.is_empty()).then_some(category),
-                                desktop_entry: (!desktop_entry.is_empty()).then_some(desktop_entry),
-                                sender,
-                                summary,
-                                body,
-                                actions: flat_actions,
-                                urgency,
-                                transient,
-                                timeout: timeout_ms,
-                                persist_in_history: true,
-                                ..NotificationRequest::default()
-                            },
-                            now,
-                            wall_ms,
-                        );
+                    let mgr_id = services.notifications.add_or_replace(
+                        NotificationRequest {
+                            replaces_id,
+                            origin: Origin::External,
+                            app_name,
+                            icon: (!icon.is_empty()).then_some(icon),
+                            icon_is_app_icon,
+                            image_data,
+                            category: (!category.is_empty()).then_some(category),
+                            desktop_entry: (!desktop_entry.is_empty()).then_some(desktop_entry),
+                            sender,
+                            summary,
+                            body,
+                            actions: flat_actions,
+                            urgency,
+                            transient,
+                            resident,
+                            timeout: timeout_ms,
+                            persist_in_history: true,
+                            ..NotificationRequest::default()
+                        },
+                        now,
+                        wall_ms,
+                    );
+                    if let Some(reply) = reply {
+                        dbus_to_mgr.insert(mgr_id, mgr_id);
+                        reply.resolve(mgr_id);
+                    } else {
                         dbus_to_mgr.insert(id, mgr_id);
-                        manager_mutated = true;
                     }
-                    LiveBackendEvent::NotificationClosed(id) => {
-                        if let Some(mgr_id) = dbus_to_mgr.remove(&id) {
-                            let _ = services
-                                .notifications
-                                .close(mgr_id, CloseReason::ClosedByCall);
-                            manager_mutated = true;
-                        }
-                    }
-                    LiveBackendEvent::ScreenSaverInhibited(inhibited) => {
-                        self.screensaver_inhibited = inhibited;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
-                    }
-                    LiveBackendEvent::AudioChanged { volume, muted } => {
-                        self.audio_volume = volume;
-                        self.audio_muted = muted;
-                        self.control_center.volume = f32::from(volume) / 100.0;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
-                    }
-                    LiveBackendEvent::TrayChanged(items) => {
-                        self.tray_items = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
-                    }
-                    LiveBackendEvent::TrayItemsChanged(items) => {
-                        self.tray_items = items.iter().map(|i| i.id.clone()).collect();
-                        self.tray_meta = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
-                    }
-                    LiveBackendEvent::TrayMenuLoaded {
-                        item_id,
-                        menu_path,
-                        anchor_x,
-                        anchor_y,
-                        local_anchor_rect,
-                        serial,
-                        items,
-                    } => {
-                        if self.locked {
-                            continue;
-                        }
-                        if self.panel_manager.active().is_some() {
-                            self.close_panel_and_sync();
-                        }
-                        self.dock_context_menu = None;
-                        self.tray_menu_hovered = None;
-                        self.tray_menu_scroll = 0.0;
-                        self.tray_submenu_path.clear();
-                        self.tray_submenu_hovered.clear();
-                        self.tray_submenu_scroll.clear();
-                        let output = self
-                            .tooltip_output
-                            .clone()
-                            .or_else(|| self.focused_output.clone())
-                            .or_else(|| Some(self.default_output_name()));
-                        self.active_tray_menu = Some(ActiveTrayMenu {
-                            item_id,
-                            menu_path,
-                            anchor_x,
-                            anchor_y,
-                            local_anchor_rect: local_anchor_rect.map(|(x, y, w, h)| Rect {
-                                x: x as f32,
-                                y: y as f32,
-                                width: w as f32,
-                                height: h as f32,
-                            }),
-                            output,
-                            serial,
-                            from_dock: false,
-                            view: TrayMenuView { items },
-                        });
-                        self.mark_tray_dirty();
-                    }
+                    manager_mutated = true;
                 }
-            }
-            if manager_mutated {
-                self.sync_notifications_from_backend(services);
-                let _ = services.notifications.take_events();
-            }
-        } else {
-            for event in events {
-                match event {
-                    LiveBackendEvent::NotificationAdded {
-                        id,
-                        app_name,
-                        summary,
-                        body,
-                        ..
-                    } => {
-                        self.push_notification(id, app_name, summary, body);
-                        self.mark_toast_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::Notifications) {
-                            self.mark_panel_dirty();
-                        }
-                    }
-                    LiveBackendEvent::NotificationClosed(id) => {
+                LiveBackendEvent::NotificationClosed(id) => {
+                    let Some(services) = services.as_deref_mut() else {
                         self.notifications.dismiss(id);
                         self.mark_toast_dirty();
                         if self.panel_manager.active() == Some(&PanelId::Notifications) {
                             self.mark_panel_dirty();
                         }
+                        continue;
+                    };
+                    if let Some(mgr_id) = dbus_to_mgr.remove(&id) {
+                        let _ = services
+                            .notifications
+                            .close(mgr_id, CloseReason::ClosedByCall);
+                        manager_mutated = true;
                     }
-                    LiveBackendEvent::ScreenSaverInhibited(inhibited) => {
-                        self.screensaver_inhibited = inhibited;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
+                }
+                LiveBackendEvent::ScreenSaverInhibited(inhibited) => {
+                    self.screensaver_inhibited = inhibited;
+                    self.mark_bar_dirty();
+                    if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                        self.mark_panel_dirty();
                     }
-                    LiveBackendEvent::AudioChanged { volume, muted } => {
-                        self.audio_volume = volume;
-                        self.audio_muted = muted;
-                        self.control_center.volume = f32::from(volume) / 100.0;
-                        self.mark_bar_dirty();
-                        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
-                            self.mark_panel_dirty();
-                        }
+                }
+                LiveBackendEvent::AudioChanged { volume, muted } => {
+                    self.audio_volume = volume;
+                    self.audio_muted = muted;
+                    self.control_center.volume = f32::from(volume) / 100.0;
+                    self.mark_bar_dirty();
+                    if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                        self.mark_panel_dirty();
                     }
-                    LiveBackendEvent::TrayChanged(items) => {
-                        self.tray_items = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
+                }
+                LiveBackendEvent::TrayChanged(items) => {
+                    self.tray_items = items;
+                    self.reconcile_tray_menu_with_items();
+                    self.mark_bar_dirty();
+                }
+                LiveBackendEvent::TrayItemsChanged(items, method) => {
+                    if self.input_method.update_label(method.as_deref()).is_some() {
+                        self.show_osd(OsdKind::KeyboardLayout, 1.0, false);
                     }
-                    LiveBackendEvent::TrayItemsChanged(items) => {
-                        self.tray_items = items.iter().map(|i| i.id.clone()).collect();
-                        self.tray_meta = items;
-                        self.reconcile_tray_menu_with_items();
-                        self.mark_bar_dirty();
-                    }
-                    LiveBackendEvent::TrayMenuLoaded {
+                    self.tray_items = items.iter().map(|i| i.id.clone()).collect();
+                    self.tray_meta = items;
+                    self.reconcile_tray_menu_with_items();
+                    self.mark_bar_dirty();
+                }
+                LiveBackendEvent::SecretServiceChanged => {}
+                LiveBackendEvent::TrayMenuLoaded {
+                    item_id,
+                    menu_path,
+                    anchor_x,
+                    anchor_y,
+                    local_anchor_rect,
+                    serial,
+                    items,
+                } => {
+                    self.apply_tray_menu_loaded(
                         item_id,
                         menu_path,
                         anchor_x,
@@ -2086,44 +2453,26 @@ impl ShellGuiState {
                         local_anchor_rect,
                         serial,
                         items,
-                    } => {
-                        if self.locked {
-                            continue;
-                        }
-                        if self.panel_manager.active().is_some() {
-                            self.close_panel_and_sync();
-                        }
-                        self.dock_context_menu = None;
-                        self.tray_menu_hovered = None;
-                        self.tray_menu_scroll = 0.0;
-                        self.tray_submenu_path.clear();
-                        self.tray_submenu_hovered.clear();
-                        self.tray_submenu_scroll.clear();
-                        let output = self
-                            .tooltip_output
-                            .clone()
-                            .or_else(|| self.focused_output.clone())
-                            .or_else(|| Some(self.default_output_name()));
-                        self.active_tray_menu = Some(ActiveTrayMenu {
-                            item_id,
-                            menu_path,
-                            anchor_x,
-                            anchor_y,
-                            local_anchor_rect: local_anchor_rect.map(|(x, y, w, h)| Rect {
-                                x: x as f32,
-                                y: y as f32,
-                                width: w as f32,
-                                height: h as f32,
-                            }),
-                            output,
-                            serial,
-                            from_dock: false,
-                            view: TrayMenuView { items },
-                        });
-                        self.mark_tray_dirty();
-                    }
+                    );
+                }
+                LiveBackendEvent::TraySubmenuRefreshed {
+                    item_id,
+                    menu_path,
+                    parent_menu_item_id,
+                    items,
+                } => {
+                    self.apply_tray_submenu_refresh(
+                        &item_id,
+                        &menu_path,
+                        parent_menu_item_id,
+                        items,
+                    );
                 }
             }
+        }
+        if let Some(services) = services.filter(|_| manager_mutated) {
+            self.sync_notifications_from_backend(services);
+            self.sync_notification_unread_from_backend(services);
         }
         true
     }
@@ -2134,20 +2483,27 @@ impl ShellGuiState {
         dbus_to_mgr: Option<&mut HashMap<u32, u32>>,
         live_backends: Option<&LiveBackends>,
     ) {
-        let wallpaper_writes = std::mem::take(&mut self.pending_wallpaper_writes);
-        for (connector, wp_path) in wallpaper_writes {
-            if let Err(err) = services
-                .config
-                .set_wallpaper_path(connector.as_deref(), &wp_path)
-            {
-                eprintln!("[kaze-shell] failed to persist wallpaper path '{wp_path}': {err}");
-            }
-        }
         let favorite_ops = std::mem::take(&mut self.pending_wallpaper_favorite_ops);
         if !favorite_ops.is_empty() {
+            let active_target = self
+                .wallpaper_target_path()
+                .map(|p| {
+                    kaze_config::expand_config_path(p)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
             for (path, added) in favorite_ops {
                 let res = if added {
-                    services.config.add_wallpaper_favorite(&path, None)
+                    let norm = kaze_config::expand_config_path(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let preset = (!active_target.is_empty() && norm == active_target).then(|| {
+                        wallpaper_favorite_from_theme(&path, &services.config.config().theme)
+                    });
+                    services
+                        .config
+                        .add_wallpaper_favorite(&path, preset.as_ref())
                 } else {
                     services.config.remove_wallpaper_favorite(&path)
                 };
@@ -2158,26 +2514,104 @@ impl ShellGuiState {
             self.sync_wallpaper_favorites(services.config.wallpaper());
             self.settings_overridden_paths = services.config.overridden_paths();
         }
+        let favorite_theme_ops = std::mem::take(&mut self.pending_wallpaper_favorite_theme_ops);
+        if !favorite_theme_ops.is_empty() {
+            for op in favorite_theme_ops {
+                let res = match op {
+                    PendingWallpaperFavoriteThemeOp::ThemeMode(path, mode) => services
+                        .config
+                        .set_wallpaper_favorite_theme_mode(&path, mode),
+                    PendingWallpaperFavoriteThemeOp::PaletteSource(path, source) => services
+                        .config
+                        .set_wallpaper_favorite_palette_source(&path, Some(source)),
+                    PendingWallpaperFavoriteThemeOp::PaletteSelection(path, selection) => services
+                        .config
+                        .set_wallpaper_favorite_palette_selection(&path, &selection),
+                };
+                if let Err(err) = res {
+                    eprintln!("[kaze-shell] failed to update wallpaper favorite theme: {err}");
+                }
+            }
+            self.sync_wallpaper_favorites(services.config.wallpaper());
+            self.settings_overridden_paths = services.config.overridden_paths();
+        }
+        if let Some(icon_path) = self.pending_accounts_avatar_sync.take() {
+            if let Some(backends) = live_backends {
+                backends.set_account_avatar(icon_path);
+            }
+        }
+        for selection in std::mem::take(&mut self.pending_wallpaper_selections) {
+            self.commit_wallpaper_selection(&mut services.config, selection);
+        }
+        self.flush_launcher_usage();
+        let bar_ops = std::mem::take(&mut self.pending_bar_ops);
         let patches = std::mem::take(&mut self.pending_settings_patches);
         let clears = std::mem::take(&mut self.pending_settings_clears);
-        if !patches.is_empty() || !clears.is_empty() {
+        if !bar_ops.is_empty() || !patches.is_empty() || !clears.is_empty() {
+            let before_config = services.config.config().clone();
+            let clearing_wallpaper = clears
+                .iter()
+                .any(|p| p == "wallpaper" || p.starts_with("wallpaper."));
             let mut applied = false;
-            for path in clears {
-                let segments: Vec<&str> = path
-                    .split('.')
-                    .filter(|segment| !segment.is_empty())
-                    .collect();
-                if segments.is_empty() {
-                    continue;
-                }
-                match services.config.clear_override(&segments) {
-                    Ok(changed) => {
-                        if changed {
-                            applied = true;
+            let mut mutation_error: Option<String> = None;
+            for op in bar_ops {
+                match op {
+                    PendingBarOp::Create(name) => {
+                        let cand = services
+                            .config
+                            .override_context()
+                            .create_bar_override(&name);
+                        match services.config.commit_override_candidate(cand) {
+                            Ok(changed) => {
+                                if changed {
+                                    applied = true;
+                                }
+                                self.settings_target_bar = Some(name);
+                            }
+                            Err(err) => {
+                                mutation_error = Some(format!("New bar failed: {err}"));
+                                self.settings_target_bar = None;
+                            }
                         }
                     }
+                    PendingBarOp::Rename { old, new } => {
+                        let cand = services
+                            .config
+                            .override_context()
+                            .rename_bar_override(&old, &new);
+                        match services.config.commit_override_candidate(cand) {
+                            Ok(changed) => {
+                                if changed {
+                                    applied = true;
+                                }
+                                self.settings_target_bar = Some(new);
+                            }
+                            Err(err) => {
+                                mutation_error = Some(format!("Rename bar failed: {err}"));
+                                self.settings_target_bar = Some(old);
+                            }
+                        }
+                    }
+                }
+            }
+            if !clears.is_empty() {
+                let paths: Vec<Vec<_>> = clears
+                    .iter()
+                    .map(|path| path.split('.').collect())
+                    .collect();
+                let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+                match services.config.clear_overrides(&paths) {
+                    Ok(changed) => applied |= changed,
                     Err(err) => {
-                        eprintln!("[kaze-shell] failed to clear setting override '{path}': {err}");
+                        eprintln!("[kaze-shell] failed to clear settings: {err}");
+                        mutation_error = Some(format!("Reset failed: {err}"));
+                        self.push_transient_notification(
+                            9952,
+                            "Settings".into(),
+                            "Reset failed".into(),
+                            err.to_string(),
+                            Duration::from_secs(6),
+                        );
                     }
                 }
             }
@@ -2202,6 +2636,7 @@ impl ShellGuiState {
                                 "[kaze-shell] failed to persist setting override '{}': {err}",
                                 patch.path
                             );
+                            mutation_error = Some(format!("{}: {err}", patch.path));
                         }
                     },
                     None => {
@@ -2209,11 +2644,57 @@ impl ShellGuiState {
                             "[kaze-shell] skipped unsupported setting override value for '{}'",
                             patch.path
                         );
+                        mutation_error = Some(format!("{}: unsupported value", patch.path));
                     }
                 }
             }
             self.settings_overridden_paths = services.config.overridden_paths();
+            self.settings_renameable_bars = services.config.override_only_bars();
+            if let Some(err_msg) = mutation_error {
+                self.settings_error = Some(err_msg);
+                self.settings.config = services.config.config().clone();
+                self.mark_panel_dirty();
+            } else {
+                self.settings_error = None;
+            }
             if applied {
+                let current = services.config.config().clone();
+                if current.notification.enable_daemon != before_config.notification.enable_daemon {
+                    if let Some(live) = live_backends {
+                        live.set_notification_daemon(current.notification.enable_daemon);
+                    }
+                }
+                if current.brightness != before_config.brightness
+                    || current.location != before_config.location
+                {
+                    self.pending_monitor_refresh = true;
+                }
+                if current.storage != before_config.storage
+                    || current.shell.clipboard_enabled != before_config.shell.clipboard_enabled
+                    || current.shell.clipboard_keep_from_closed_apps
+                        != before_config.shell.clipboard_keep_from_closed_apps
+                    || current.shell.clipboard_history_max_entries
+                        != before_config.shell.clipboard_history_max_entries
+                    || current.shell.clipboard_text_archive
+                        != before_config.shell.clipboard_text_archive
+                    || current.shell.clipboard_text_archive_path
+                        != before_config.shell.clipboard_text_archive_path
+                    || current.calendar != before_config.calendar
+                    || current.weather != before_config.weather
+                    || current.location != before_config.location
+                    || current.plugins != before_config.plugins
+                    || current.idle != before_config.idle
+                    || current.hooks != before_config.hooks
+                    || current.system.monitor != before_config.system.monitor
+                    || current.shell.launcher != before_config.shell.launcher
+                    || current.notification.keep_dismissed_in_history
+                        != before_config.notification.keep_dismissed_in_history
+                    || current.notification.filters != before_config.notification.filters
+                    || current.notification.history_retention_hours
+                        != before_config.notification.history_retention_hours
+                {
+                    self.pending_config_reload = true;
+                }
                 let wallpaper = Some(
                     services
                         .config
@@ -2222,8 +2703,35 @@ impl ShellGuiState {
                         .to_owned(),
                 )
                 .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+                if clearing_wallpaper
+                    && wallpaper.is_none()
+                    && !services.config.wallpaper().has_configured_wallpaper()
+                {
+                    self.wallpaper_path = None;
+                    self.wallpaper_pending = true;
+                }
                 self.sync_wallpaper_favorites(services.config.wallpaper());
-                self.apply_config(services.config.config().clone(), wallpaper);
+                self.settings.config = before_config;
+                self.apply_config(current, wallpaper);
+            }
+        }
+        if self.pending_export_config {
+            self.pending_export_config = false;
+            let manifests = kaze_config::config_credentials::CredentialManifests::default();
+            match services.config.build_effective_config(
+                kaze_config::config_credentials::CredentialExportMode::Omit,
+                &manifests,
+            ) {
+                Ok(toml_text) => {
+                    if !self.export_config_text_with_home(std::env::var_os("HOME"), &toml_text) {
+                        self.settings_error = Some("Failed to write exported config file".into());
+                        self.mark_panel_dirty();
+                    }
+                }
+                Err(err) => {
+                    self.settings_error = Some(format!("Config export failed: {err}"));
+                    self.mark_panel_dirty();
+                }
             }
         }
         if self.pending_mark_setup_complete {
@@ -2242,29 +2750,43 @@ impl ShellGuiState {
                     summary,
                 );
             } else {
-                self.dismiss_notification(9950);
+                self.remove_notification_from_history(9950);
             }
         }
-        self.sync_notifications_from_config(services);
+        if self.sync_notifications_from_config(services) {
+            self.sync_notifications_from_backend(services);
+        }
         let pending_actions = std::mem::take(&mut self.pending_notif_actions);
-        if !self.locked && !pending_actions.is_empty() {
-            if let (Some(map), Some(live)) = (dbus_to_mgr.as_deref(), live_backends) {
-                for (mgr_id, action_key, reply_text, token) in pending_actions {
-                    if let Some((&dbus_id, _)) = map.iter().find(|(_, &m)| m == mgr_id) {
-                        live.invoke_notification_action_full(
-                            dbus_id, action_key, reply_text, token,
-                        );
-                    }
+        if !self.locked {
+            for (id, action, text, token) in pending_actions {
+                if action == "inline-reply" {
+                    services
+                        .notifications
+                        .invoke_reply(id, &text, &token, false);
+                } else {
+                    services
+                        .notifications
+                        .invoke_action(id, &action, &token, false);
                 }
             }
         }
         let ops = std::mem::take(&mut self.pending_notification_ops);
         if !ops.is_empty() {
-            let mut dbus_map = dbus_to_mgr;
             for op in ops {
                 match op {
                     NotificationSyncOp::SetDnd(enabled) => {
                         services.notifications.set_dnd(enabled);
+                    }
+                    NotificationSyncOp::ClearHistory => services.notifications.clear_history(),
+                    NotificationSyncOp::AddLocal(notification) => {
+                        if !services
+                            .notifications
+                            .all()
+                            .iter()
+                            .any(|item| item.id == notification.id)
+                        {
+                            services.notifications.add_local(*notification);
+                        }
                     }
                     NotificationSyncOp::ClearAll => {
                         let ids: Vec<u32> = services
@@ -2276,38 +2798,27 @@ impl ShellGuiState {
                         for id in ids {
                             let _ = services.notifications.close(id, CloseReason::Dismissed);
                         }
-                        if let Some(map) = dbus_map.as_deref_mut() {
-                            for dbus_id in map.keys().copied().collect::<Vec<_>>() {
-                                map.remove(&dbus_id);
-                                self.pending_dbus_notif_closes.push(dbus_id);
-                            }
-                        }
                     }
-                    NotificationSyncOp::Dismiss(id) => {
+                    NotificationSyncOp::Dismiss(id) | NotificationSyncOp::RemoveHistory(id) => {
+                        if matches!(op, NotificationSyncOp::RemoveHistory(_)) {
+                            services.notifications.remove_history(id);
+                        }
                         let _ = services.notifications.close(id, CloseReason::Dismissed);
-                        if let Some(map) = dbus_map.as_deref_mut() {
-                            let matched: Vec<u32> = map
-                                .iter()
-                                .filter_map(|(&dbus_id, &mgr_id)| (mgr_id == id).then_some(dbus_id))
-                                .collect();
-                            for dbus_id in matched {
-                                map.remove(&dbus_id);
-                                self.pending_dbus_notif_closes.push(dbus_id);
-                            }
-                        }
                     }
-                }
-            }
-            if let Some(live) = live_backends {
-                for dbus_id in std::mem::take(&mut self.pending_dbus_notif_closes) {
-                    live.close_notification(dbus_id);
+                    NotificationSyncOp::MarkSeen => {
+                        services.notifications.mark_seen();
+                    }
                 }
             }
             self.sync_notifications_from_backend(services);
-            let _ = services.notifications.take_events();
+            self.sync_notification_unread_from_backend(services);
         }
-        if std::mem::take(&mut self.pending_save_encrypted_notifications) {
-            let _ = services.save_encrypted_notification_history();
+        if let (Some(map), Some(live)) = (dbus_to_mgr, live_backends) {
+            Self::forward_notification_events(services, map, live);
+        } else if self.live_mode && services.notification_history_changed() {
+            let _ = services.sync_encrypted_notification_history();
+            self.load_notification_snapshot(services.notifications.history());
+            self.sync_notification_unread_from_backend(services);
         }
     }
 
@@ -2317,7 +2828,7 @@ impl ShellGuiState {
         self.last_panel_spec = None;
         self.last_panel_hits.clear();
         self.last_panel_hits.shrink_to_fit();
-        self.last_wallpaper_scene = None;
+        self.last_wallpaper_scenes.clear();
         self.clipboard_tex_cache.clear();
         self.clipboard_tex_cache.shrink_to_fit();
         self.clipboard_tex_order.clear();
@@ -2329,14 +2840,20 @@ impl ShellGuiState {
         self.notifications.items.shrink_to_fit();
         self.cc_expanded_notifications.shrink_to_fit();
         self.toast_paused_remaining.shrink_to_fit();
+        self.toast_expanded_ids.shrink_to_fit();
+        self.toast_expanded_groups.shrink_to_fit();
+        self.toast_scroll_accum.clear();
+        self.toast_scroll_accum.shrink_to_fit();
         self.clipboard.entries.shrink_to_fit();
         self.clipboard_meta.shrink_to_fit();
     }
 
     fn has_pending_backend_work(&self) -> bool {
-        self.pending_save_encrypted_notifications
-            || !self.pending_wallpaper_writes.is_empty()
+        self.pending_usage_record.is_some()
+            || !self.pending_wallpaper_selections.is_empty()
             || !self.pending_wallpaper_favorite_ops.is_empty()
+            || !self.pending_wallpaper_favorite_theme_ops.is_empty()
+            || self.pending_accounts_avatar_sync.is_some()
             || !self.pending_settings_patches.is_empty()
             || !self.pending_settings_clears.is_empty()
             || self.pending_mark_setup_complete
@@ -2344,9 +2861,55 @@ impl ShellGuiState {
             || !self.pending_notif_actions.is_empty()
     }
 
+    pub fn apply_lock_keys_state(&mut self, next: kaze_system::lock_keys_service::LockKeysState) {
+        let caps_changed = self.caps_lock != next.caps_lock;
+        let num_changed = self.num_lock != next.num_lock;
+        let scroll_changed = self.scroll_lock != next.scroll_lock;
+        let was_initialized = self.lock_keys_initialized;
+        self.lock_keys_initialized = true;
+        if !caps_changed && !num_changed && !scroll_changed {
+            return;
+        }
+        self.caps_lock = next.caps_lock;
+        self.lockscreen.caps_lock = next.caps_lock;
+        self.num_lock = next.num_lock;
+        self.scroll_lock = next.scroll_lock;
+        self.mark_bar_dirty();
+        if self.locked {
+            self.mark_lock_dirty();
+        }
+        if was_initialized {
+            let (key, enabled) = if caps_changed {
+                (
+                    kaze_shell_panels::parity_extras::LockKey::Caps,
+                    next.caps_lock,
+                )
+            } else if num_changed {
+                (
+                    kaze_shell_panels::parity_extras::LockKey::Num,
+                    next.num_lock,
+                )
+            } else {
+                (
+                    kaze_shell_panels::parity_extras::LockKey::Scroll,
+                    next.scroll_lock,
+                )
+            };
+            self.osd_lock_key = key;
+            self.show_osd(OsdKind::LockKeys, f32::from(u8::from(enabled)), !enabled);
+        }
+    }
+
     fn apply_audio_snapshot(&mut self, snap: LiveAudioSnapshot) {
         let prev_vol = self.audio_volume;
         let prev_muted = self.audio_muted;
+        let prev_privacy_mic = self.privacy_mic;
+        let prev_privacy_cam = self.privacy_camera;
+        let prev_privacy_screen = self.privacy_screen;
+        let mic_changed = self.control_center.mic_muted != snap.mic_muted
+            || self.control_center.mic_volume != f32::from(snap.mic_volume) / 100.0;
+        let output_changed = self.audio_output_device != snap.output_device;
+        let input_changed = self.audio_input_device != snap.input_device;
         let initialized = self.audio_initialized;
         self.audio_initialized = true;
         self.audio_volume = snap.volume;
@@ -2363,11 +2926,63 @@ impl ShellGuiState {
         self.control_center.audio_muted = snap.muted;
         self.control_center.mic_volume = f32::from(snap.mic_volume) / 100.0;
         self.control_center.mic_muted = snap.mic_muted;
-        if initialized
-            && (prev_vol != snap.volume || prev_muted != snap.muted)
-            && self.panel_manager.active() != Some(&PanelId::ControlCenter)
-        {
+        let feedback = initialized && self.panel_manager.active() != Some(&PanelId::ControlCenter);
+        if feedback && (output_changed || input_changed) {
+            let (kind, icon, name, level, muted) = if output_changed {
+                (
+                    OsdKind::Volume,
+                    "volume",
+                    &self.audio_output_device,
+                    self.control_center.volume,
+                    snap.muted,
+                )
+            } else {
+                (
+                    OsdKind::MicVolume,
+                    "microphone",
+                    &self.audio_input_device,
+                    self.control_center.mic_volume,
+                    snap.mic_muted,
+                )
+            };
+            let content = name.as_ref().map(|name| OsdContent {
+                icon: icon.into(),
+                text: name.clone(),
+                inactive: muted,
+                progress: None,
+            });
+            self.show_osd_content(kind, level, muted, content);
+        } else if feedback && mic_changed {
+            self.show_osd(
+                OsdKind::MicVolume,
+                self.control_center.mic_volume,
+                snap.mic_muted,
+            );
+        } else if feedback && (prev_vol != snap.volume || prev_muted != snap.muted) {
             self.show_osd(OsdKind::Volume, f32::from(snap.volume) / 100.0, snap.muted);
+        } else if initialized {
+            let privacy_change = if prev_privacy_screen != snap.privacy_screen {
+                Some((
+                    kaze_shell_panels::parity_extras::PrivacyDevice::Screen,
+                    snap.privacy_screen,
+                ))
+            } else if prev_privacy_cam != snap.privacy_camera {
+                Some((
+                    kaze_shell_panels::parity_extras::PrivacyDevice::Camera,
+                    snap.privacy_camera,
+                ))
+            } else if prev_privacy_mic != snap.privacy_mic {
+                Some((
+                    kaze_shell_panels::parity_extras::PrivacyDevice::Microphone,
+                    snap.privacy_mic,
+                ))
+            } else {
+                None
+            };
+            if let Some((device, active)) = privacy_change {
+                self.osd_privacy_device = device;
+                self.show_osd(OsdKind::Privacy, f32::from(u8::from(active)), !active);
+            }
         }
         self.mark_bar_dirty();
         if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
@@ -2376,6 +2991,12 @@ impl ShellGuiState {
     }
 
     fn apply_media_net_snapshot(&mut self, snap: LiveMediaNetSnapshot) {
+        let prev_wifi = self.wifi_enabled;
+        let prev_bt = self.bluetooth_powered;
+        let prev_title = self.media_title.clone();
+        let prev_playing = self.media_playing;
+        let initialized = self.media_net_initialized;
+        self.media_net_initialized = true;
         self.wifi_enabled = snap.wifi_enabled;
         self.control_center.wifi = snap.wifi_enabled;
         self.network_connected = snap.network_connected;
@@ -2406,6 +3027,8 @@ impl ShellGuiState {
         self.media_artist = snap.media_artist;
         self.media_player = snap.media_player;
         self.media_players = snap.media_players;
+        self.media_volumes
+            .retain(|name, _| self.media_players.contains(name));
         if snap.media_art_path.is_some() {
             self.media_art_path = snap.media_art_path;
         } else if snap.media_art_url.is_none() {
@@ -2417,6 +3040,37 @@ impl ShellGuiState {
         self.media_position_us = snap.media_position_us;
         self.media_length_us = snap.media_length_us;
         self.media_position_synced_at = Some(Instant::now());
+        if initialized {
+            if prev_wifi != self.wifi_enabled {
+                self.show_osd(
+                    OsdKind::Wifi,
+                    f32::from(u8::from(self.wifi_enabled)),
+                    !self.wifi_enabled,
+                );
+            } else if prev_bt != self.bluetooth_powered {
+                self.show_osd(
+                    OsdKind::Bluetooth,
+                    f32::from(u8::from(self.bluetooth_powered)),
+                    !self.bluetooth_powered,
+                );
+            } else if !self.media_title.is_empty()
+                && (prev_title != self.media_title || prev_playing != self.media_playing)
+            {
+                self.show_osd(
+                    OsdKind::Media,
+                    f32::from(u8::from(self.media_playing)),
+                    !self.media_playing,
+                );
+            }
+        }
+        for (name, identity, volume) in snap.media_volumes {
+            let previous = self.media_volumes.entry(name.clone()).or_insert(volume);
+            if (volume - *previous).abs() > 0.003 {
+                *previous = volume;
+                self.osd_media_player = if identity.is_empty() { name } else { identity };
+                self.show_osd(OsdKind::MediaVolume, volume as f32, false);
+            }
+        }
         self.mark_bar_dirty();
         if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
             self.mark_panel_dirty();
@@ -2441,6 +3095,8 @@ impl ShellGuiState {
         if tab != ControlCenterTab::System {
             self.proc_prev_ticks.clear();
             self.proc_prev_total_ticks = 0;
+            self.proc_last_sampled_at = None;
+            self.last_sysmon_history_at = None;
         }
         match tab {
             ControlCenterTab::Audio => {
@@ -2451,10 +3107,17 @@ impl ShellGuiState {
                 self.pending_monitor_refresh = true;
             }
             ControlCenterTab::System => {
+                self.proc_last_sampled_at = None;
                 self.sample_top_processes();
             }
             ControlCenterTab::Capture => {
                 self.refresh_capture_status();
+            }
+            ControlCenterTab::Notifications => {
+                self.notification_unread_count = 0;
+                self.pending_notification_ops
+                    .push(NotificationSyncOp::MarkSeen);
+                self.mark_bar_dirty();
             }
             _ => {}
         }
@@ -2477,12 +3140,23 @@ impl ShellGuiState {
     }
 
     fn sample_top_processes(&mut self) {
+        let now = Instant::now();
+        if !self.top_processes.is_empty()
+            && self
+                .proc_last_sampled_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200))
+        {
+            return;
+        }
         let total_ticks = read_proc_total_cpu_ticks();
         let delta_total = if self.proc_prev_total_ticks > 0 {
             total_ticks.saturating_sub(self.proc_prev_total_ticks)
         } else {
             0
         };
+        if !self.top_processes.is_empty() && self.proc_prev_total_ticks > 0 && delta_total == 0 {
+            return;
+        }
         let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
         let mut next_ticks = HashMap::new();
         let mut rows: Vec<(u32, String, f32, u64)> = Vec::new();
@@ -2518,9 +3192,10 @@ impl ShellGuiState {
         }
         self.proc_prev_ticks = next_ticks;
         self.proc_prev_total_ticks = total_ticks;
+        self.proc_last_sampled_at = Some(now);
         self.sort_top_processes(&mut rows);
-        rows.truncate(5);
-        self.top_processes = rows;
+        self.top_processes_all = rows;
+        self.top_processes = self.top_processes_all.iter().take(5).cloned().collect();
     }
 
     fn refresh_capture_status(&mut self) {
@@ -2583,7 +3258,11 @@ impl ShellGuiState {
     }
 
     pub(super) fn push_clipboard_text_entry(&mut self, text: String) {
+        if !self.settings.config.shell.clipboard_enabled {
+            return;
+        }
         let meta = ClipboardItemMeta {
+            id: ClipboardId(Arc::from(text.as_bytes())),
             mime: "text/plain".to_owned(),
             metadata: format!("{} chars", text.len()),
             image_bytes: None,
@@ -2591,21 +3270,41 @@ impl ShellGuiState {
         while self.clipboard_meta.len() < self.clipboard.entries.len() {
             self.clipboard_meta.push(ClipboardItemMeta::default());
         }
+        if let Some(index) = self
+            .clipboard
+            .entries
+            .iter()
+            .enumerate()
+            .position(|(i, entry)| {
+                entry.text == text && self.clipboard_meta[i].image_bytes.is_none()
+            })
+        {
+            if self.clipboard.entries[index].pinned {
+                return;
+            }
+            self.clipboard.entries.remove(index);
+            self.clipboard_meta.remove(index);
+        }
+        let target = self.clipboard.entries.partition_point(|entry| entry.pinned);
         self.clipboard.entries.insert(
-            0,
+            target,
             ClipboardEntry {
                 text,
                 pinned: false,
             },
         );
-        self.clipboard_meta.insert(0, meta);
+        self.clipboard_meta.insert(target, meta);
+        self.clipboard_history_changed();
+    }
+
+    fn dispatch_text_edit(&mut self, result: TextEditResult) -> bool {
+        if let Some(text) = result.clipboard {
+            self.enqueue_copy_text(text);
+        }
+        result.changed
     }
 
     fn enqueue_copy_text(&mut self, text: String) {
-        if self.live_mode {
-            self.owned_clipboard_selection = Some(Some(text.clone()));
-            spawn_detached_wl_copy_text(text.clone());
-        }
         self.pending_clipboard_ops
             .push(PendingClipboardOp::CopyText(text));
     }
@@ -2820,14 +3519,175 @@ impl ShellGuiState {
         }
     }
 
+    fn clear_clipboard_mirror(&mut self) {
+        self.invalidate_clipboard_mutations();
+        self.clipboard_history_changed();
+        self.clipboard.entries.clear();
+        self.clipboard_meta.clear();
+        self.clipboard.selected = 0;
+        self.clipboard_tex_cache.clear();
+        self.clipboard_tex_order.clear();
+        self.mark_panel_dirty();
+    }
+
+    fn clipboard_history_changed(&mut self) {
+        self.clipboard_generation = self.clipboard_generation.saturating_add(1);
+        self.clipboard_confirm_delete = None;
+        self.clipboard_confirm_clear = None;
+        self.clipboard_selected_classify = None;
+        self.mark_panel_dirty();
+    }
+
+    fn pending_delete_matches(&self, index: usize) -> bool {
+        self.clipboard_confirm_delete
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.generation == self.clipboard_generation
+                    && pending.index == index
+                    && self.clipboard.entries.get(index) == Some(&pending.entry)
+                    && self.clipboard_meta.get(index) == pending.meta.as_ref()
+            })
+    }
+
+    fn clipboard_id(&self, index: usize) -> ClipboardId {
+        self.clipboard_meta
+            .get(index)
+            .map(|m| m.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn take_clipboard_ops(&mut self, revision: u64) -> Vec<PendingClipboardOp> {
+        if self.clipboard_revision != Some(revision) {
+            self.pending_clipboard_ops.retain(|op| {
+                !matches!(
+                    op,
+                    PendingClipboardOp::ClearUnpinned | PendingClipboardOp::ClearAll
+                )
+            });
+        }
+        std::mem::take(&mut self.pending_clipboard_ops)
+    }
+
+    fn invalidate_clipboard_mutations(&mut self) {
+        self.pending_clipboard_ops.retain(|op| {
+            !matches!(
+                op,
+                PendingClipboardOp::Delete(_)
+                    | PendingClipboardOp::ClearUnpinned
+                    | PendingClipboardOp::ClearAll
+                    | PendingClipboardOp::TogglePin(_)
+            )
+        });
+    }
+
+    pub(super) fn sync_notification_storage_status(&mut self, services: &BackendServices) {
+        let next = services.notification_status();
+        if next.starts_with("Ready")
+            && matches!(self.storage_error, Some((HistoryKind::Notifications, _)))
+        {
+            self.storage_error = None;
+        }
+        let status = match &self.storage_error {
+            Some((HistoryKind::Notifications, error)) => format!("Error: {error}"),
+            _ => next,
+        };
+        if self.notification_storage != status {
+            self.notification_storage = status;
+            self.mark_panel_dirty();
+        }
+    }
+
+    fn sync_clipboard_storage_status(
+        &mut self,
+        clipboard: Option<&kaze_wayland::shell_wl::clipboard_service::ClipboardService>,
+    ) {
+        use kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState;
+        if clipboard
+            .is_some_and(|service| service.persistence_state() == ClipboardPersistenceState::Ready)
+            && matches!(self.storage_error, Some((HistoryKind::Clipboard, _)))
+        {
+            self.storage_error = None;
+        }
+        let status = match &self.storage_error {
+            Some((HistoryKind::Clipboard, error)) => format!("Error: {error}"),
+            _ => match clipboard {
+                Some(service) if !service.history_retention() => {
+                    "Disabled - clipboard history retention is off".into()
+                }
+                Some(service) => {
+                    crate::application_services::storage::diagnostic(service.persistence_state())
+                        .into()
+                }
+                None => "Unavailable - clipboard service inactive".into(),
+            },
+        };
+        if self.clipboard_storage != status {
+            self.clipboard_storage = status;
+            self.mark_panel_dirty();
+        }
+    }
+
+    pub(super) fn sync_storage_status(
+        &mut self,
+        services: &BackendServices,
+        clipboard: Option<&kaze_wayland::shell_wl::clipboard_service::ClipboardService>,
+    ) {
+        self.sync_notification_storage_status(services);
+        self.sync_clipboard_storage_status(clipboard);
+    }
+
+    pub(super) fn apply_storage_action(
+        &mut self,
+        services: &mut BackendServices,
+        mut clipboard: Option<&mut kaze_wayland::shell_wl::clipboard_service::ClipboardService>,
+    ) {
+        let Some(action) = self.storage_action.take() else {
+            return;
+        };
+        let kind = match action {
+            StorageAction::Retry(kind) | StorageAction::Reset(kind) => kind,
+        };
+        if matches!(self.storage_error, Some((existing, _)) if existing == kind) {
+            self.storage_error = None;
+        }
+        match services.storage_action(action, clipboard.as_deref_mut()) {
+            Ok(()) => match kind {
+                HistoryKind::Notifications => {
+                    self.sync_notifications_from_backend(services);
+                }
+                HistoryKind::Clipboard => {
+                    if let Some(service) = clipboard.as_deref() {
+                        self.sync_clipboard_from_wayland(service);
+                    }
+                }
+            },
+            Err(error) => {
+                self.storage_error = Some((kind, error.to_string()));
+            }
+        }
+        self.sync_storage_status(services, clipboard.as_deref());
+        self.mark_panel_dirty();
+    }
+
     fn sync_clipboard_from_wayland(
         &mut self,
         service: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
     ) {
-        let history = service.history();
-        if history.is_empty() && !self.clipboard.entries.is_empty() {
+        self.sync_clipboard_storage_status(Some(service));
+        let revision = service.change_serial();
+        if let Some((provider, id, text)) = self.launcher_copy.take() {
+            if self.clipboard_revision != Some(revision)
+                && service.owned_clipboard_text().flatten().as_deref() == Some(&text)
+            {
+                self.queue_launcher_usage(&provider, &id);
+            }
+        }
+        if !service.history_retention() {
+            self.clipboard_revision = Some(revision);
+            self.clear_clipboard_mirror();
             return;
         }
+        let history = service.history();
         let mut entries = Vec::with_capacity(history.len());
         let mut meta = Vec::with_capacity(history.len());
         for entry in history {
@@ -2846,6 +3706,7 @@ impl ShellGuiState {
                 pinned: entry.pinned,
             });
             meta.push(ClipboardItemMeta {
+                id: ClipboardId(Arc::clone(&entry.data)),
                 mime: entry.mime_type.clone(),
                 metadata: if is_image {
                     format!("{} bytes", entry.data.len())
@@ -2855,12 +3716,22 @@ impl ShellGuiState {
                 image_bytes: is_image.then(|| Arc::clone(&entry.data)),
             });
         }
+        if self.clipboard_revision == Some(revision)
+            && self.clipboard.entries == entries
+            && self.clipboard_meta == meta
+        {
+            return;
+        }
+        let selected = self.clipboard_id(self.clipboard.selected);
+        self.clipboard_revision = Some(revision);
+        self.clipboard_history_changed();
         self.clipboard.entries = entries;
         self.clipboard_meta = meta;
-        self.clipboard.selected = self
-            .clipboard
-            .selected
-            .min(self.clipboard.entries.len().saturating_sub(1));
+        self.clipboard.selected = selected.resolve(service).unwrap_or_else(|| {
+            self.clipboard
+                .selected
+                .min(self.clipboard.entries.len().saturating_sub(1))
+        });
         self.clipboard_tex_cache.clear();
         self.clipboard_tex_order.clear();
         if self.panel_manager.active() == Some(&PanelId::Clipboard) {
@@ -2870,47 +3741,128 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn switcher_scope_predicates(&self) -> (bool, bool) {
+        let sw_cfg = &self.settings.config.shell.window_switcher;
+        match self.switcher_scope.as_str() {
+            "all" => (true, false),
+            "output" => (false, false),
+            "workspace" => (true, true),
+            "current" => (false, true),
+            _ => (sw_cfg.show_all_outputs, sw_cfg.current_workspace_only),
+        }
+    }
+
+    pub(super) fn switcher_scope_label(&self) -> &'static str {
+        match self.switcher_scope_predicates() {
+            (true, false) => "All",
+            (false, false) => "Output",
+            (true, true) => "Workspace",
+            (false, true) => "Current",
+        }
+    }
+
+    pub(super) fn switcher_current_mod_bits(&self) -> u32 {
+        (u32::from(self.current_modifiers.control) << 1)
+            | (u32::from(self.current_modifiers.alt) << 2)
+            | (u32::from(self.current_modifiers.super_key) << 3)
+    }
+
+    pub(super) fn switcher_handle_modifier_release(&mut self, released_bit: u32) -> bool {
+        if released_bit == 0 {
+            return false;
+        }
+        if released_bit == 2 && self.switcher_suppress_ctrl_release {
+            self.switcher_suppress_ctrl_release = false;
+            return false;
+        }
+        let current_bits = self.switcher_current_mod_bits() & !released_bit;
+        if self.switcher_shortcut.modifiers() != 0 {
+            if self.switcher_shortcut.modifiers() & released_bit == 0 {
+                return false;
+            }
+            if !self
+                .switcher_shortcut
+                .note_release(released_bit, current_bits)
+            {
+                return false;
+            }
+            self.switcher_shortcut.begin_release_check();
+            return self.switcher_shortcut.complete_release_check(current_bits);
+        }
+        if self
+            .switcher_shortcut
+            .note_release(released_bit, current_bits)
+        {
+            self.switcher_shortcut.begin_release_check();
+            return self.switcher_shortcut.complete_release_check(current_bits);
+        }
+        false
+    }
+
+    pub(super) fn window_output_name(&self, win: &LiveWindow) -> Option<&str> {
+        self.workspaces
+            .iter()
+            .find(|w| w.name == win.workspace || w.id.to_string() == win.workspace)
+            .and_then(|w| self.workspace_outputs.get(&w.id))
+            .map(String::as_str)
+    }
+
     fn rebuild_switcher_windows(&mut self) {
+        let prev_selected = self.switcher.selected;
+        let prev_selected_id = self
+            .switcher
+            .windows
+            .get(prev_selected)
+            .map(|(id, _)| id.clone());
+        if !self.running_windows.is_empty() {
+            self.compositor_windows_synced = true;
+        }
         if self.running_windows.is_empty() {
+            if self.compositor_windows_synced {
+                self.switcher.set_windows(Vec::new());
+                self.switcher.selected = 0;
+                self.switcher_grid_row = 0;
+            }
             return;
         }
         let sw_cfg = &self.settings.config.shell.window_switcher;
+        let (all_outputs, current_workspace_only) = self.switcher_scope_predicates();
         let active_ws_id = self.active_workspace;
-        let active_ws_name = self
+        let active_ws_id_str = active_ws_id.to_string();
+        let focused_out = self.focused_output.clone();
+        let active_ws_keys: HashSet<String> = self
+            .workspaces
+            .iter()
+            .filter(|w| {
+                w.active
+                    && (all_outputs
+                        || focused_out.as_deref().is_none_or(|fo| {
+                            self.workspace_outputs.get(&w.id).is_none_or(|wo| wo == fo)
+                        }))
+            })
+            .flat_map(|w| [w.name.clone(), w.id.to_string()])
+            .collect();
+        let fallback_active_name = self
             .workspaces
             .iter()
             .find(|w| w.active)
             .map(|w| w.name.clone())
-            .unwrap_or_else(|| active_ws_id.to_string());
-        let active_ws_id_str = active_ws_id.to_string();
-        let focused_out = self.focused_output.clone();
-        let ws_output_for = |win: &LiveWindow| -> Option<&str> {
-            self.workspaces
-                .iter()
-                .find(|w| w.name == win.workspace || w.id.to_string() == win.workspace)
-                .and_then(|w| self.workspace_outputs.get(&w.id))
-                .map(String::as_str)
-        };
+            .unwrap_or_else(|| active_ws_id_str.clone());
         let mut filtered: Vec<&LiveWindow> = self
             .running_windows
             .iter()
-            .filter(|w| match self.switcher_scope.as_str() {
-                "workspace" | "current" => {
-                    w.workspace == active_ws_name || w.workspace == active_ws_id_str
-                }
-                "output" => focused_out
-                    .as_deref()
-                    .is_none_or(|fo| ws_output_for(w).is_none_or(|wo| wo == fo)),
-                _ => {
-                    let ws_ok = !sw_cfg.current_workspace_only
-                        || w.workspace == active_ws_name
-                        || w.workspace == active_ws_id_str;
-                    let out_ok = sw_cfg.show_all_outputs
-                        || focused_out
-                            .as_deref()
-                            .is_none_or(|fo| ws_output_for(w).is_none_or(|wo| wo == fo));
-                    ws_ok && out_ok
-                }
+            .filter(|w| {
+                let out_ok = all_outputs
+                    || focused_out
+                        .as_deref()
+                        .is_none_or(|fo| self.window_output_name(w).is_none_or(|wo| wo == fo));
+                let ws_ok = !current_workspace_only
+                    || if !active_ws_keys.is_empty() {
+                        active_ws_keys.contains(&w.workspace)
+                    } else {
+                        w.workspace == fallback_active_name || w.workspace == active_ws_id_str
+                    };
+                out_ok && ws_ok
             })
             .collect();
         if sw_cfg.mru {
@@ -2921,14 +3873,16 @@ impl ShellGuiState {
                     .unwrap_or(usize::MAX)
             });
         }
-        let prev_selected = self.switcher.selected;
         let ordered: Vec<(String, String)> = filtered
             .into_iter()
             .map(|w| (w.id.clone(), w.title.clone()))
             .collect();
         let len = ordered.len();
+        let preserved = prev_selected_id
+            .and_then(|target_id| ordered.iter().position(|(id, _)| id == &target_id));
         self.switcher.set_windows(ordered);
-        self.switcher.selected = prev_selected.min(len.saturating_sub(1));
+        self.switcher.selected =
+            preserved.unwrap_or_else(|| prev_selected.min(len.saturating_sub(1)));
         self.switcher_grid_row = 0;
     }
 
@@ -3001,7 +3955,21 @@ impl ShellGuiState {
         self.compositor_detected = compositor.detected_name().to_owned();
         self.compositor_socket_connected = compositor.is_socket_connected();
         let workspaces = compositor.workspaces().to_vec();
+        let output_map_changed = &self.workspace_outputs != compositor.workspace_outputs();
         self.workspace_outputs = compositor.workspace_outputs().clone();
+        if self.native_overview != compositor.overview()
+            || self.windows_known != compositor.windows_known()
+            || (compositor.active_layout().is_some()
+                && self.layout_count != compositor.layout_count())
+        {
+            self.native_overview = compositor.overview();
+            if compositor.active_layout().is_some() {
+                self.layout_count = compositor.layout_count();
+            }
+            self.windows_known = compositor.windows_known();
+            self.mark_bar_dirty();
+            self.mark_dirty("kaze-overview-capture");
+        }
         let alerts = compositor
             .alerts()
             .tokens()
@@ -3065,27 +4033,58 @@ impl ShellGuiState {
             self.mark_dirty("kaze-submap");
         }
         if let Some(layout) = compositor.active_layout() {
+            let was_initialized = self.layout_initialized;
+            self.layout_initialized = true;
             if self.keyboard_layout != layout {
                 self.keyboard_layout = layout.to_owned();
+                if was_initialized && !self.input_method.available() && !layout.is_empty() {
+                    self.show_osd(OsdKind::KeyboardLayout, 1.0, false);
+                }
                 self.mark_bar_dirty();
                 if self.locked {
                     self.mark_lock_dirty();
                 }
             }
         }
-        if workspaces != self.workspaces
+        if focused_changed
+            || output_map_changed
+            || workspaces != self.workspaces
             || title != self.active_window_title
             || windows != self.running_windows
             || alerts != self.workspace_alerts
         {
             self.workspace_alerts = alerts;
-            if let Some(ws) = workspaces.iter().find(|w| w.active) {
-                let ws_changed = ws.id != self.active_workspace;
+            let mut next_active_by_output: HashMap<String, i32> = HashMap::new();
+            for ws in workspaces.iter().filter(|w| w.active) {
+                let out_key = self
+                    .workspace_outputs
+                    .get(&ws.id)
+                    .cloned()
+                    .or_else(|| self.focused_output.clone())
+                    .unwrap_or_else(|| "__primary__".to_owned());
+                next_active_by_output.insert(out_key, ws.id);
+            }
+            let mut changed_outputs = Vec::new();
+            if !self.active_workspace_by_output.is_empty() {
+                for (out_key, ws_id) in &next_active_by_output {
+                    if self.active_workspace_by_output.get(out_key) != Some(ws_id) {
+                        changed_outputs.push(out_key.clone());
+                    }
+                }
+            }
+            if !next_active_by_output.is_empty() {
+                self.active_workspace_by_output = next_active_by_output;
+            }
+            if let Some(ws) = workspaces
+                .iter()
+                .filter(|w| w.active)
+                .max_by_key(|ws| self.workspace_outputs.get(&ws.id) == self.focused_output.as_ref())
+            {
                 self.active_workspace = ws.id;
                 self.motion.notify_workspace(ws.id);
-                if ws_changed {
-                    self.trigger_bar_workspace_peek();
-                }
+            }
+            if !changed_outputs.is_empty() {
+                self.trigger_bar_workspace_peek_for_outputs(&changed_outputs);
             }
             if let Some(focused) = windows.iter().find(|w| w.focused) {
                 self.window_mru.retain(|id| id != &focused.id);
@@ -3099,6 +4098,7 @@ impl ShellGuiState {
             self.workspaces = workspaces;
             self.active_window_title = title;
             self.running_windows = windows;
+            self.compositor_windows_synced = true;
             self.rebuild_switcher_windows();
             self.mark_bar_dirty();
             self.mark_dock_dirty();
@@ -3109,6 +4109,30 @@ impl ShellGuiState {
                 self.mark_panel_dirty();
             }
         }
+    }
+
+    fn overview_capture_enabled(&self) -> bool {
+        let shell = &self.settings.config.shell;
+        !self.locked
+            && self.native_overview
+            && !self.motion.has_panel_animations()
+            && self.panel_manager.active().is_none()
+            && self.active_tray_menu.is_none()
+            && match self.compositor_detected.as_str() {
+                "niri" => shell.niri_overview_type_to_launch_enabled,
+                "umbriel" => shell.umbriel_overview_type_to_launch_enabled,
+                _ => false,
+            }
+    }
+
+    fn app_launched(&mut self) {
+        let shell = &self.settings.config.shell;
+        self.pending_close_overview = self.native_overview
+            && match self.compositor_detected.as_str() {
+                "niri" => shell.niri_overview_close_on_launch_enabled,
+                "umbriel" => shell.umbriel_overview_close_on_launch_enabled,
+                _ => false,
+            };
     }
 
     pub fn flush_compositor(&mut self, compositor: &mut LiveCompositor) {
@@ -3147,6 +4171,10 @@ impl ShellGuiState {
                 compositor.refresh();
                 self.sync_from_compositor(compositor);
             }
+        }
+        if std::mem::take(&mut self.pending_close_overview) && !self.locked && self.native_overview
+        {
+            let _ = compositor.close_overview();
         }
         if self.pending_layout_cycle {
             self.pending_layout_cycle = false;
@@ -3206,6 +4234,27 @@ impl ShellGuiState {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             self.dirty = true;
+        }
+    }
+
+    fn sync_spectrum(&mut self, backends: &mut LiveBackends) {
+        let want_spectrum = (self.panel_manager.active() == Some(&PanelId::ControlCenter)
+            && self.control_center.active_tab == ControlCenterTab::Media
+            && self.media_playing
+            && self
+                .settings
+                .config
+                .control_center
+                .media_tab
+                .show_visualizer)
+            || self.bar_has_audio_visualizer();
+        if !self.locked && want_spectrum && !self.spectrum_listening {
+            backends.set_spectrum_listening(true);
+            self.spectrum_listening = true;
+        } else if (self.locked || !want_spectrum) && self.spectrum_listening {
+            backends.set_spectrum_listening(false);
+            self.spectrum_listening = false;
+            self.media_spectrum.clear();
         }
     }
 
@@ -3326,9 +4375,6 @@ impl ShellGuiState {
                 }
             }
         }
-        for dbus_id in std::mem::take(&mut self.pending_dbus_notif_closes) {
-            backends.close_notification(dbus_id);
-        }
         for cmd in std::mem::take(&mut self.pending_tray_commands) {
             backends.send_tray_command(cmd);
         }
@@ -3344,14 +4390,15 @@ impl ShellGuiState {
                 self.mark_panel_dirty();
             }
         }
-        if let Some((provider_id, item_id)) = self.pending_dmenu_activate.take() {
-            if !self.locked {
-                let _ = features.activate_dmenu_result(&provider_id, &item_id);
+        self.flush_launcher_usage();
+        if let Some((provider, id, track)) = self.pending_dmenu_activate.take() {
+            if !self.locked && features.activate_dmenu_result(&provider, &id) && track {
+                self.queue_launcher_usage(&provider, &id);
+                self.flush_launcher_usage();
             }
         }
-        if let Some((provider, id)) = self.pending_usage_record.take() {
-            let _ = self.launcher_usage.record(&provider, &id);
-            features.record_usage(&provider, &id);
+        if self.pending_clipboard_ops.is_empty() {
+            self.launcher_copy = None;
         }
         self.launcher_dmenu_overview = features.dmenu_provider_overview();
         if std::mem::take(&mut self.pending_launcher_cache_clear) {
@@ -3365,7 +4412,10 @@ impl ShellGuiState {
                 let extras = if query.is_empty() && self.launcher_section != 2 {
                     Vec::new()
                 } else {
-                    let mut combined = backends.search_launcher_extras(&query);
+                    let mut combined = backends.search_launcher_extras_with_config(
+                        &query,
+                        &self.settings.config.shell.launcher,
+                    );
                     let win_pairs: Vec<(String, String)> = self
                         .running_windows
                         .iter()
@@ -3389,11 +4439,12 @@ impl ShellGuiState {
                         })
                         .map(|(idx, e)| (idx, e.text.clone(), e.pinned))
                         .collect();
-                    combined.extend(features.search_providers(
+                    combined.extend(features.search_providers_with_config(
                         &query,
                         &win_pairs,
                         &wallpapers,
                         &clip_entries,
+                        &self.settings.config.shell.launcher,
                     ));
                     combined
                 };
@@ -3449,87 +4500,78 @@ impl ShellGuiState {
                 features.request_media_art_download(&url);
             }
         }
-        let want_spectrum = (self.panel_manager.active() == Some(&PanelId::ControlCenter)
-            && self.control_center.active_tab == ControlCenterTab::Media
-            && self.media_playing
-            && self
-                .settings
-                .config
-                .control_center
-                .media_tab
-                .show_visualizer)
-            || self.settings.config.bars.iter().any(|b| {
-                b.enabled
-                    && b.start_widgets
-                        .iter()
-                        .chain(b.center_widgets.iter())
-                        .chain(b.end_widgets.iter())
-                        .any(|w| matches!(w.as_str(), "audio-visualizer" | "audio_visualizer"))
-            });
-        if want_spectrum && !self.spectrum_listening {
-            backends.set_spectrum_listening(true);
-            self.spectrum_listening = true;
-        } else if !want_spectrum && self.spectrum_listening {
-            backends.set_spectrum_listening(false);
-            self.spectrum_listening = false;
-            self.media_spectrum.clear();
-        }
         if self.cc_weather_refresh_requested {
             self.cc_weather_refresh_requested = false;
             features.reload_weather(&self.settings.config, true);
             features.request_weather_refresh();
         }
-        if self.cc_screen_time_synced_app != self.cc_last_focused_app {
-            self.cc_screen_time_synced_app = self.cc_last_focused_app.clone();
-            features.ensure_screen_time_loaded(self.desktop_entries.clone());
-            let app_id = self.cc_last_focused_app.as_ref().map(|(a, _)| a.as_str());
-            let title = self.cc_last_focused_app.as_ref().map(|(_, t)| t.as_str());
-            features
-                .screen_time
-                .on_focus_change(app_id, title, Instant::now(), SystemTime::now());
-        }
-        if self.cc_screen_time_refresh
-            || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
-                && self.control_center.active_tab == ControlCenterTab::ScreenTime)
-        {
+        if !self.settings.config.shell.screen_time_enabled {
+            self.cc_screen_time_synced_app = None;
             self.cc_screen_time_refresh = false;
-            features.ensure_screen_time_loaded(self.desktop_entries.clone());
-            features.screen_time.tick(Instant::now(), SystemTime::now());
-            let range_days = match self.cc_screen_time_range {
-                1 => 7,
-                2 => 30,
-                _ => 1,
-            };
-            let snap = features.screen_time.snapshot(range_days);
-            self.cc_screen_time_total = format_duration_short(snap.total);
-            let max_app = snap.apps.first().map_or(1, |a| a.total.as_secs().max(1));
-            self.cc_screen_time_apps = snap
-                .apps
-                .iter()
-                .take(12)
-                .map(|app| {
-                    let frac = (app.total.as_secs() as f32 / max_app as f32).clamp(0.02, 1.0);
-                    (
-                        app.app_key.clone(),
-                        app.display_name.clone(),
-                        format_duration_short(app.total),
-                        frac,
-                    )
-                })
-                .collect();
-            let max_bucket = snap
-                .buckets
-                .iter()
-                .map(|d| d.as_secs())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            self.cc_screen_time_bars = snap
-                .bucket_labels
-                .iter()
-                .zip(snap.buckets.iter())
-                .map(|(lbl, dur)| (lbl.clone(), dur.as_secs() as f32 / max_bucket as f32))
-                .collect();
+            if self.cc_screen_time_total != "Disabled"
+                || !self.cc_screen_time_apps.is_empty()
+                || !self.cc_screen_time_bars.is_empty()
+            {
+                self.cc_screen_time_total = "Disabled".to_owned();
+                self.cc_screen_time_apps.clear();
+                self.cc_screen_time_bars.clear();
+            }
+        } else {
+            if self.cc_screen_time_synced_app != self.cc_last_focused_app {
+                self.cc_screen_time_synced_app = self.cc_last_focused_app.clone();
+                features.ensure_screen_time_loaded(self.desktop_entries.clone());
+                let app_id = self.cc_last_focused_app.as_ref().map(|(a, _)| a.as_str());
+                let title = self.cc_last_focused_app.as_ref().map(|(_, t)| t.as_str());
+                features.screen_time.on_focus_change(
+                    app_id,
+                    title,
+                    Instant::now(),
+                    SystemTime::now(),
+                );
+            }
+            if self.cc_screen_time_refresh
+                || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
+                    && self.control_center.active_tab == ControlCenterTab::ScreenTime)
+            {
+                self.cc_screen_time_refresh = false;
+                features.ensure_screen_time_loaded(self.desktop_entries.clone());
+                features.screen_time.tick(Instant::now(), SystemTime::now());
+                let range_days = match self.cc_screen_time_range {
+                    1 => 7,
+                    2 => 30,
+                    _ => 1,
+                };
+                let snap = features.screen_time.snapshot(range_days);
+                self.cc_screen_time_total = format_duration_short(snap.total);
+                let max_app = snap.apps.first().map_or(1, |a| a.total.as_secs().max(1));
+                self.cc_screen_time_apps = snap
+                    .apps
+                    .iter()
+                    .take(12)
+                    .map(|app| {
+                        let frac = (app.total.as_secs() as f32 / max_app as f32).clamp(0.02, 1.0);
+                        (
+                            app.app_key.clone(),
+                            app.display_name.clone(),
+                            format_duration_short(app.total),
+                            frac,
+                        )
+                    })
+                    .collect();
+                let max_bucket = snap
+                    .buckets
+                    .iter()
+                    .map(|d| d.as_secs())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                self.cc_screen_time_bars = snap
+                    .bucket_labels
+                    .iter()
+                    .zip(snap.buckets.iter())
+                    .map(|(lbl, dur)| (lbl.clone(), dur.as_secs() as f32 / max_bucket as f32))
+                    .collect();
+            }
         }
         self.resolve_needed_icons(backends);
         if let Some(mode) = self.pending_screenshot.take() {
@@ -3581,31 +4623,101 @@ impl ShellGuiState {
         }
     }
 
+    pub fn lock_output_is_interactive(&self, output_name: &str) -> bool {
+        let selected = &self.settings.config.lockscreen.monitors;
+        if selected.is_empty() || output_name.is_empty() {
+            return true;
+        }
+        let known_outputs: Vec<&str> = self
+            .output_sizes
+            .keys()
+            .map(String::as_str)
+            .chain(self.lock_output_sizes.keys().map(String::as_str))
+            .chain(std::iter::once(output_name))
+            .collect();
+        let any_present = known_outputs.iter().any(|candidate| {
+            let ident = Self::output_identity(candidate);
+            selected
+                .iter()
+                .any(|matcher| kaze_config::config_types::output_matches_selector(matcher, &ident))
+        });
+        if !any_present {
+            return true;
+        }
+        let ident = Self::output_identity(output_name);
+        selected
+            .iter()
+            .any(|matcher| kaze_config::config_types::output_matches_selector(matcher, &ident))
+    }
+
+    pub fn lock_wallpaper_path_for_output(&self, output_name: Option<&str>) -> Option<String> {
+        let dedicated = self.settings.config.lockscreen.wallpaper.trim();
+        if !dedicated.is_empty() {
+            return Some(
+                kaze_config::expand_config_path(dedicated)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if !self.settings.config.wallpaper.enabled {
+            return None;
+        }
+        if let Some(name) = output_name.filter(|name| !name.is_empty()) {
+            if let Some(path) = self.per_monitor_wallpapers.get(name) {
+                if !path.is_empty() {
+                    return Some(path.clone());
+                }
+            }
+        }
+        self.wallpaper_path.clone()
+    }
+
     pub fn render_lock_scene_for(&mut self, width: u32, height: u32) -> Scene {
+        self.render_lock_scene_for_output(None, width, height)
+    }
+
+    pub fn render_lock_scene_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Scene {
         let monitor_w = width.max(640);
         let monitor_h = height.max(480);
         self.sync_lockscreen_status();
-        let wallpaper = self.wallpaper_path.as_deref().and_then(|path| {
-            if self.live_mode {
-                kaze_render::load_scaled_image_texture(path, monitor_w, monitor_h)
-            } else {
-                kaze_render::load_scaled_image_texture_sync(path, monitor_w, monitor_h)
-            }
-        });
-        let avatar = if self.live_mode {
-            kaze_render::load_scaled_image_texture(
-                &self.settings.config.shell.avatar_path,
-                128,
-                128,
-            )
-        } else {
-            kaze_render::load_scaled_image_texture_sync(
-                &self.settings.config.shell.avatar_path,
-                128,
-                128,
-            )
-        };
+        let interactive = output_name.is_none_or(|name| self.lock_output_is_interactive(name));
         let mut state = self.lock_parity_state(monitor_w, monitor_h);
+        state.blackout = !interactive;
+        let wallpaper = if interactive {
+            self.lock_wallpaper_path_for_output(output_name)
+                .as_deref()
+                .and_then(|path| {
+                    if self.live_mode {
+                        kaze_render::load_scaled_image_texture(path, monitor_w, monitor_h)
+                    } else {
+                        kaze_render::load_scaled_image_texture_sync(path, monitor_w, monitor_h)
+                    }
+                })
+        } else {
+            None
+        };
+        let avatar = if interactive {
+            if self.live_mode {
+                kaze_render::load_scaled_image_texture(
+                    &self.settings.config.shell.avatar_path,
+                    128,
+                    128,
+                )
+            } else {
+                kaze_render::load_scaled_image_texture_sync(
+                    &self.settings.config.shell.avatar_path,
+                    128,
+                    128,
+                )
+            }
+        } else {
+            None
+        };
         state.wallpaper = wallpaper.as_ref();
         state.avatar = avatar.as_ref();
         let mut scene = parity_bridge::render_lockscreen_scene_parity(&self.style, &state);
@@ -3646,8 +4758,21 @@ impl ShellGuiState {
             media_playing: self.media_playing,
             keyboard_layout: (!self.keyboard_layout.is_empty())
                 .then_some(self.keyboard_layout.as_str()),
+            blurred_desktop: self.settings.config.lockscreen.blurred_desktop,
             theme: parity_session::control_theme_from_config(&self.settings.config),
             ..LockscreenParity::default()
+        }
+    }
+
+    fn revoke_lock_grace(&mut self) {
+        self.lock_grace_revoked = true;
+        self.lock_started_boottime_secs = None;
+    }
+
+    fn resolve_lock_requests(&mut self, message: &str) {
+        self.lock_reply_deadline = None;
+        for reply in self.lock_replies.drain(..) {
+            let _ = reply.send(message.into());
         }
     }
 
@@ -3658,8 +4783,7 @@ impl ShellGuiState {
         let was_locked = self.locked;
         self.locked = true;
         if from_suspend {
-            self.lock_grace_revoked = true;
-            self.lock_started_boottime_secs = None;
+            self.revoke_lock_grace();
         } else if !was_locked {
             self.lock_grace_revoked = false;
             self.lock_started_boottime_secs = Some(live_session::clock_boottime_secs());
@@ -3676,6 +4800,7 @@ impl ShellGuiState {
         self.dock_drag_press = None;
         self.pending_bar_exec_commands.clear();
         self.pending_dmenu_activate = None;
+        self.launcher_copy = None;
         self.pending_launcher_query = None;
         self.pending_screenshot = None;
         self.pending_screenshot_delay_ms = 0;
@@ -3699,6 +4824,11 @@ impl ShellGuiState {
         self.lockscreen_widgets_editing = false;
         self.toast_reply_state = None;
         self.hovered_toast_id = None;
+        self.toast_hover_hit = None;
+        self.toast_drag = None;
+        self.toast_expanded_ids.clear();
+        self.toast_expanded_groups.clear();
+        self.toast_scroll_accum.clear();
         self.toast_paused_remaining.clear();
         self.pressed_target = None;
         self.panel_slider = None;
@@ -3747,9 +4877,9 @@ impl ShellGuiState {
         self.locked = false;
         self.lock_confirmed = false;
         self.lock_started_boottime_secs = None;
-        self.lock_grace_revoked = false;
         self.lock_last_pointer_pos = None;
         self.pending_suspend_after_lock = false;
+        self.pending_suspend_action = None;
         self.lockscreen_widgets_editing = false;
         drop(self.pending_lock_password.take());
         self.lock_auth_generation = self.lock_auth_generation.wrapping_add(1);
@@ -3758,9 +4888,32 @@ impl ShellGuiState {
     }
 
     fn run_session_action(&mut self, sa: SessionAction) -> Result<(), String> {
-        let hook = match sa {
+        self.dispatch_session_action(sa, None)
+    }
+
+    fn dispatch_session_action(
+        &mut self,
+        sa: SessionAction,
+        command: Option<&str>,
+    ) -> Result<(), String> {
+        let resolved = live_session::resolve_session_action(
+            sa.clone(),
+            command,
+            &self.settings.config.shell.session.power,
+        );
+        self.dispatch_resolved_session_action(sa, resolved)
+    }
+
+    fn dispatch_resolved_session_action(
+        &mut self,
+        original: SessionAction,
+        sa: SessionAction,
+    ) -> Result<(), String> {
+        let hook = match original {
             SessionAction::Logout => Some(kaze_hooks::HookKind::LoggingOut),
-            SessionAction::Reboot => Some(kaze_hooks::HookKind::Rebooting),
+            SessionAction::Reboot | SessionAction::RebootUefi => {
+                Some(kaze_hooks::HookKind::Rebooting)
+            }
             SessionAction::Shutdown => Some(kaze_hooks::HookKind::ShuttingDown),
             _ => None,
         };
@@ -3771,70 +4924,94 @@ impl ShellGuiState {
                 return Ok(());
             }
         }
-        (self.session_runner)(sa)
+        (self.session_executor)(sa)
     }
 
     fn execute_session_entry(&mut self, action: &str, command: Option<&str>) {
-        self.session_countdown = None;
-        self.session_pending_entry = None;
-        self.session_menu.cancel_confirmation();
+        let armed_power = self.session_pending_power.take();
+        self.cancel_session_countdown();
+        let command = command.map(str::trim).filter(|cmd| !cmd.is_empty());
         match action {
-            "lock" => {
+            "lock" if command.is_none() => {
                 self.begin_lock(false);
             }
-            "lock_and_suspend" => {
+            "lock_and_suspend" if command.is_none() => {
+                let suspend = armed_power.as_ref().map(|power| {
+                    live_session::resolve_session_action(SessionAction::Suspend, None, power)
+                });
                 if self.live_mode {
                     if self.begin_lock(true) {
                         self.pending_suspend_after_lock = true;
-                    } else {
-                        self.close_panel_and_sync();
-                        let _ = self.run_session_action(SessionAction::Suspend);
+                        self.pending_suspend_action = suspend;
                     }
                 } else {
                     self.close_panel_and_sync();
-                    let _ = self.run_session_action(SessionAction::Suspend);
+                    if let Some(resolved) = suspend {
+                        let _ =
+                            self.dispatch_resolved_session_action(SessionAction::Suspend, resolved);
+                    } else {
+                        let _ = self.run_session_action(SessionAction::Suspend);
+                    }
                 }
             }
-            "reboot_uefi" => {
-                self.close_panel_and_sync();
-                let _ = live_session::run_reboot_uefi();
-            }
-            "command" => {
-                self.close_panel_and_sync();
-                if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
-                    let _ = crate::live_features::spawn_detached_shell_command(cmd);
-                }
-            }
+            "command" if command.is_none() => self.close_panel_and_sync(),
             other => {
                 if let Some(sa) = session_action(other) {
                     self.close_panel_and_sync();
-                    let _ = self.run_session_action(sa);
+                    if let Some(power) = armed_power {
+                        let resolved =
+                            live_session::resolve_session_action(sa.clone(), command, &power);
+                        let _ = self.dispatch_resolved_session_action(sa, resolved);
+                    } else {
+                        let _ = self.dispatch_session_action(sa, command);
+                    }
                 }
             }
         }
         self.dirty = true;
     }
 
+    fn session_countdown_matches(&self, session: &SessionParity) -> bool {
+        self.session_countdown.is_some_and(|(index, _, _)| {
+            index == self.session_selected_idx
+                && session
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| self.session_pending_entry.as_ref() == Some(entry))
+        })
+    }
+
+    fn cancel_session_countdown(&mut self) {
+        self.session_countdown = None;
+        self.session_pending_entry = None;
+        self.session_pending_power = None;
+        if let Some(config) = self.deferred_session_config.take() {
+            self.settings.config.shell.session = config;
+        }
+        self.session_menu.cancel_confirmation();
+    }
+
     fn tick_session_countdown(&mut self, now: Instant) -> bool {
         if self.locked {
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+            self.cancel_session_countdown();
             return false;
         }
-        let Some((idx, deadline, _)) = self.session_countdown else {
+        let Some((_, deadline, _)) = self.session_countdown else {
             return false;
         };
+        let session = SessionParity::from_config(&self.settings.config);
+        if !matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "session")
+            || !self.session_countdown_matches(&session)
+        {
+            self.cancel_session_countdown();
+            self.mark_panel_dirty();
+            return false;
+        }
         if now >= deadline {
-            let session = SessionParity::from_config(&self.settings.config);
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
-            if let Some(entry) = session.entries.get(idx) {
-                let action = entry.action.clone();
-                let cmd = entry.command.clone();
-                self.execute_session_entry(&action, cmd.as_deref());
-            }
+            let Some(entry) = self.session_pending_entry.take() else {
+                return false;
+            };
+            self.execute_session_entry(&entry.action, entry.command.as_deref());
             return true;
         }
         self.dirty = true;
@@ -3870,7 +5047,7 @@ impl ShellGuiState {
                     .is_none_or(|(cand, cand_rect, _)| cand != &text || *cand_rect != rect)
                 {
                     self.tooltip_candidate =
-                        Some((text, rect, Instant::now() + Duration::from_millis(180)));
+                        Some((text, rect, Instant::now() + Duration::from_millis(500)));
                 }
             }
             _ => {
@@ -3964,8 +5141,154 @@ impl ShellGuiState {
             })
     }
 
+    fn launcher_result(&self, id: &str) -> Option<&LauncherResult> {
+        let results = self.launcher.results();
+        results
+            .get(self.launcher.selected())
+            .filter(|item| item.id == id)
+            .or_else(|| results.iter().find(|item| item.id == id))
+    }
+
+    fn launcher_tracks_usage(&self, provider: &str) -> bool {
+        use kaze_launcher::launcher_provider::LauncherProvider;
+        let config = &self.settings.config.shell.launcher;
+        config.track_usage
+            && match provider {
+                "Applications" => kaze_launcher::app_provider::AppProvider::default().track_usage(),
+                "Panels" => kaze_launcher::panel_provider::PanelProvider::default().track_usage(),
+                "Wallpaper" => {
+                    kaze_launcher::wallpaper_provider::WallpaperProvider::default().track_usage()
+                }
+                "emoji" | "Emoji" => true,
+                _ => provider
+                    .strip_prefix("dmenu.")
+                    .and_then(|id| config.dmenu.entries.iter().find(|entry| entry.id == id))
+                    .is_some_and(|entry| LiveFeatures::dmenu_provider(entry).track_usage()),
+            }
+    }
+
+    fn queue_launcher_usage(&mut self, provider: &str, id: &str) {
+        if !id.is_empty() && self.launcher_tracks_usage(provider) {
+            self.pending_usage_record = Some((provider.to_owned(), id.to_owned()));
+        }
+    }
+
+    fn flush_launcher_usage(&mut self) {
+        if let Some((provider, id)) = self.pending_usage_record.take() {
+            if self.launcher_tracks_usage(&provider) {
+                if let Err(error) = self.launcher_usage.record(&provider, &id) {
+                    eprintln!("[kaze-shell] failed to save launcher usage: {error}");
+                }
+            }
+        }
+    }
+
+    fn copy_launcher_result(&mut self, provider: &str, id: &str, text: &str) {
+        self.launcher_copy = (!text.is_empty() && self.launcher_tracks_usage(provider))
+            .then(|| (provider.to_owned(), id.to_owned(), text.to_owned()));
+        if crate::live_features::launcher_provider_supports_auto_paste(provider) {
+            self.pending_clipboard_ops
+                .push(PendingClipboardOp::CopyLauncherText(text.to_owned()));
+        } else {
+            self.enqueue_copy_text(text.to_owned());
+        }
+    }
+
+    pub(super) fn should_pause_wallpaper_automation(&self) -> bool {
+        self.locked
+            || (self
+                .settings
+                .config
+                .wallpaper
+                .automation
+                .pause_on_fullscreen
+                && self.fullscreen_active)
+    }
+
+    pub(super) fn load_persisted_wallpaper_browser_state(&mut self, path: Option<PathBuf>) {
+        self.wallpaper_state_path = path;
+        if let Some(ref p) = self.wallpaper_state_path {
+            let (sort, flatten) = crate::live_features::load_wallpaper_browser_state(p);
+            self.wallpaper_sort_mode = sort;
+            self.wallpaper_flatten = flatten;
+        }
+    }
+
+    pub(super) fn persist_wallpaper_browser_state(&self) {
+        if let Some(ref path) = self.wallpaper_state_path {
+            crate::live_features::save_wallpaper_browser_state(
+                path,
+                self.wallpaper_sort_mode,
+                self.wallpaper_flatten,
+            );
+        }
+    }
+
+    pub(super) fn sort_wallpaper_items(&mut self) {
+        let mtime = |path: &str| {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH)
+        };
+        match self.wallpaper_sort_mode % 5 {
+            0 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| a.name.to_lowercase()),
+            1 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+            2 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| std::cmp::Reverse(mtime(&a.path))),
+            3 => self
+                .wallpaper_panel
+                .items
+                .sort_by_cached_key(|a| mtime(&a.path)),
+            _ => {
+                let mut seed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(1_u64, |d| u64::from(d.subsec_nanos()));
+                let len = self.wallpaper_panel.items.len();
+                for i in (1..len).rev() {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let j = (seed as usize) % (i + 1);
+                    self.wallpaper_panel.items.swap(i, j);
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_avatar_selection(&mut self, raw_path: &str) -> Result<String, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Avatar path is empty".to_owned());
+        }
+        let expanded_path = kaze_config::expand_config_path(trimmed);
+        let prepared = crate::live_features::prepare_avatar_for_accounts(
+            &expanded_path,
+            self.avatar_cache_dir_override.as_deref(),
+        )?;
+        let expanded = expanded_path.to_string_lossy().into_owned();
+        self.pending_accounts_avatar_sync = Some(prepared.to_string_lossy().into_owned());
+        self.settings.config.shell.avatar_path = expanded.clone();
+        self.pending_settings_patches.push(SettingsPatch {
+            path: "shell.avatar_path".to_owned(),
+            value: serde_json::Value::String(expanded.clone()),
+        });
+        self.persist_settings_patches();
+        self.dirty = true;
+        Ok(expanded)
+    }
+
     fn sync_launcher_from_config(&mut self) {
         let lcfg = &self.settings.config.shell.launcher;
+        if !lcfg.track_usage {
+            self.pending_usage_record = None;
+            self.launcher_copy = None;
+        }
         let mut next = launcher_panel_for(&self.desktop_entries, &self.icon_paths);
         next.columns = launcher_grid_columns(&self.settings.config);
         next.ignore_mouse = lcfg.ignore_mouse;
@@ -4071,6 +5394,9 @@ impl ShellGuiState {
         if curr.is_some() {
             self.cancel_pending_screen_capture();
         }
+        if curr.is_none() || self.panel_manager.context().anchor_x.is_none() {
+            self.panel_bar = None;
+        }
         if curr.is_some() && self.active_tray_menu.is_some() {
             self.close_tray_menu();
         }
@@ -4085,7 +5411,7 @@ impl ShellGuiState {
         self.panel_keyboard_relax_at = match curr.as_ref() {
             Some(id)
                 if self.use_focus_grab
-                    && panel_keyboard_mode(id) == KeyboardMode::OnDemand
+                    && relaxed_keyboard_mode(id).is_some()
                     && !matches!(id, PanelId::Custom(name) if name == "settings") =>
             {
                 Some((id.clone(), Instant::now() + Duration::from_millis(100)))
@@ -4115,7 +5441,7 @@ impl ShellGuiState {
             self.clipboard_cursor = 0;
             self.clipboard.selected = 0;
             self.clipboard_confirm_delete = None;
-            self.clipboard_confirm_clear = false;
+            self.clipboard_confirm_clear = None;
             self.clipboard_selected_classify = None;
         }
         if prev == Some(&PanelId::Overview) && curr != Some(PanelId::Overview) {
@@ -4137,9 +5463,21 @@ impl ShellGuiState {
             self.cancel_pending_network_and_bluetooth_prompts();
             self.cc_reply_state = None;
         }
+        if !matches!(curr, Some(PanelId::ControlCenter | PanelId::Notifications))
+            && self.notification_panel_latch
+        {
+            self.notification_panel_latch = false;
+            self.mark_bar_dirty();
+        }
+        if curr == Some(PanelId::Notifications) && prev != Some(&PanelId::Notifications) {
+            self.notification_unread_count = 0;
+            self.pending_notification_ops
+                .push(NotificationSyncOp::MarkSeen);
+            self.mark_bar_dirty();
+        }
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();
-            self.switcher_scope = "all".to_owned();
+            self.switcher_scope.clear();
             self.switcher_suppress_ctrl_release = false;
             self.switcher_thumbnails.clear();
             self.pending_switcher_capture = false;
@@ -4203,9 +5541,7 @@ impl ShellGuiState {
             self.pending_region_geom_tx = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "session") {
-            self.session_countdown = None;
-            self.session_pending_entry = None;
-            self.session_menu.cancel_confirmation();
+            self.cancel_session_countdown();
             self.session_keyboard_selected = false;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "polkit")
@@ -4217,11 +5553,16 @@ impl ShellGuiState {
             }
             self.polkit_authenticating = false;
             self.polkit.set_password("");
+            self.polkit_return_panel = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "settings")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "settings")
         {
+            self.pending_settings_reset = None;
+            self.storage_confirm = None;
+            self.settings_menu_open = false;
             self.avatar_file_dialog = None;
+            self.optimizer.disarm_confirmations();
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "color-picker") {
             self.color_picker_state.focused_field = None;
@@ -4289,27 +5630,15 @@ impl ShellGuiState {
         }
         match focus_surface {
             Some(id) if id == "kaze-bar" || id.starts_with("kaze-bar:") => {
-                let out_key = id.strip_prefix("kaze-bar:").unwrap_or("__primary__");
-                let hover_pos = self.bar_hover_by_output.get(out_key).copied();
-                if let Some(pos) = hover_pos {
-                    let is_hit = self.tooltip_candidate.is_some()
-                        || self
-                            .bar_caches
-                            .get(out_key)
-                            .or_else(|| self.bar_caches.get("__primary__"))
-                            .is_some_and(|entry| {
-                                entry.hits.iter().any(|hit| {
-                                    pos.x >= hit.rect.x
-                                        && pos.x <= hit.rect.x + hit.rect.width
-                                        && pos.y >= hit.rect.y
-                                        && pos.y <= hit.rect.y + hit.rect.height
-                                })
-                            });
-                    if is_hit {
-                        CursorShape::Pointer
-                    } else {
-                        CursorShape::Default
-                    }
+                let (output, index) = self.bar_input_target(id);
+                let key = bar_cache_key(output.as_deref().unwrap_or("__primary__"), index);
+                if self.bar_hover_by_output.get(&key).is_some_and(|&pos| {
+                    self.bar_caches
+                        .get(&key)
+                        .and_then(|entry| entry.hit_at(pos))
+                        .is_some()
+                }) {
+                    CursorShape::Pointer
                 } else {
                     CursorShape::Default
                 }
@@ -4382,6 +5711,7 @@ impl ShellGuiState {
         &mut self,
         wallpaper: &kaze_config::config_overrides::WallpaperState,
     ) {
+        self.per_monitor_wallpapers = wallpaper.monitor_paths.clone().into_iter().collect();
         self.wallpaper_favorites = wallpaper
             .favorites
             .iter()
@@ -4392,10 +5722,36 @@ impl ShellGuiState {
 
     fn apply_config(
         &mut self,
-        config: kaze_config::config_types::Config,
+        mut config: kaze_config::config_types::Config,
         wallpaper_path: Option<String>,
     ) {
+        if config.osd.enabled != self.settings.config.osd.enabled {
+            self.osd_enabled_override = None;
+            if !config.osd.enabled {
+                self.hide_osd();
+            }
+        }
+        if !config.shell.clipboard_enabled {
+            self.clear_clipboard_mirror();
+        }
+        self.configure_session_runner(config.shell.session.power.clone());
+        if self.session_countdown.is_some() {
+            self.deferred_session_config = Some(std::mem::replace(
+                &mut config.shell.session,
+                self.settings.config.shell.session.clone(),
+            ));
+        }
         let bar_cfg = config.bars.first();
+        if config.wallpaper != self.settings.config.wallpaper {
+            self.wallpaper_pending = true;
+            if self.theme_initialized
+                && (config.wallpaper.directory != self.settings.config.wallpaper.directory
+                    || config.wallpaper.automation.recursive
+                        != self.settings.config.wallpaper.automation.recursive)
+            {
+                self.wallpaper_panel.items.clear();
+            }
+        }
         let prev_wallpaper = self.wallpaper_path.clone();
         if wallpaper_path.is_some() {
             self.wallpaper_path = wallpaper_path;
@@ -4438,7 +5794,8 @@ impl ShellGuiState {
         self.nightlight_forced = config.nightlight.force;
         self.control_center.night_light = self.nightlight_active || self.nightlight_forced;
         self.pending_gamma_sync = true;
-        self.wallpaper_next_slide_at = if config.wallpaper.automation.enabled
+        self.wallpaper_next_slide_at = if config.wallpaper.enabled
+            && config.wallpaper.automation.enabled
             && config.wallpaper.automation.interval_seconds > 0
         {
             Some(
@@ -4450,10 +5807,13 @@ impl ShellGuiState {
         } else {
             None
         };
-        self.bar_visible = bar_cfg.is_none_or(|bar| bar.enabled);
-        self.bar_height = bar_cfg.map_or(38, |bar| bar.thickness.clamp(28, 72) as u32);
+        self.bar_auto_hide_by_output.clear();
+        self.bar_hover_by_output.clear();
+        self.bar_height = bar_cfg.map_or(38, |bar| {
+            kaze_config::schema::ranges::bar_thickness(bar.thickness) as u32
+        });
         self.bar_margin_edge = bar_cfg.map_or(0, |bar| bar.margin_edge.max(0));
-        self.bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.clamp(0, 64));
+        self.bar_margin_ends = bar_cfg.map_or(0, |bar| bar.margin_ends.value.max(0));
         self.bar_bg_opacity = bar_cfg.map_or(0.92, |bar| bar.background_opacity);
         self.bar_floating_islands = bar_cfg.is_some_and(|bar| {
             bar.background_opacity < 0.05 || !bar.widget_capsule_groups.is_empty()
@@ -4472,11 +5832,6 @@ impl ShellGuiState {
             config.shell.animation.speed,
             !config.shell.animation.enabled,
         );
-        self.motion
-            .set_wallpaper_transition_duration_ms(wallpaper_transition_duration_ms(
-                &config.wallpaper,
-                config.shell.animation.speed,
-            ));
         self.motion.invalidate_panel_cache();
         self.bar_caches.clear();
         self.wizard_wallpaper_colors =
@@ -4496,7 +5851,37 @@ impl ShellGuiState {
             .push(LivePowerCommand::SetLockBeforeSuspend(
                 config.lockscreen.enabled && config.lockscreen.lock_before_suspend,
             ));
+        let screen_time_changed =
+            config.shell.screen_time_enabled != self.settings.config.shell.screen_time_enabled;
+        let time_format_changed = config.shell.time_format
+            != self.settings.config.shell.time_format
+            || config.shell.date_format != self.settings.config.shell.date_format;
+        let lang_changed = config.shell.lang != self.settings.config.shell.lang;
         self.settings.config = config;
+        if lang_changed {
+            if let Ok(mut i18n) = kaze_core::i18n::i18n_service::Service::instance().write() {
+                i18n.init(&self.settings.config.shell.lang);
+            }
+            let sources = DesktopSources::from_environment();
+            let effective_lang = if self.settings.config.shell.lang.trim().is_empty() {
+                std::env::var("LANG").unwrap_or_default()
+            } else {
+                self.settings.config.shell.lang.clone()
+            };
+            self.desktop_entries = sources.scan(&effective_lang);
+            self.desktop_entries_mtime = desktop_dirs_latest_mtime(&sources);
+        }
+        if !self.settings.config.shell.screen_time_enabled {
+            self.cc_screen_time_synced_app = None;
+            self.cc_screen_time_total = "Disabled".to_owned();
+            self.cc_screen_time_apps.clear();
+            self.cc_screen_time_bars.clear();
+        } else if screen_time_changed {
+            self.cc_screen_time_refresh = true;
+        }
+        if time_format_changed {
+            self.refresh_clock();
+        }
         self.color_picker_state.theme =
             parity_session::control_theme_from_config(&self.settings.config);
         if theme_changed && !self.theme_hub_palettes.is_empty() {
@@ -4674,52 +6059,35 @@ impl ShellGuiState {
     }
 
     fn bar_visible_for_osd(&self, output_name: Option<&str>) -> bool {
-        if self.locked || !self.bar_visible || self.fullscreen_active {
+        if self.locked || self.fullscreen_active {
             return false;
         }
-        if output_name.is_some_and(|n| self.hidden_bar_outputs.contains(n)) {
-            return false;
-        }
-        let Some(bar_cfg) = self.settings.config.bars.first() else {
-            return false;
-        };
-        if !bar_cfg.enabled {
-            return false;
-        }
-        let auto_hide = bar_cfg.auto_hide || bar_cfg.smart_auto_hide;
-        if auto_hide {
-            let out_key = output_name
-                .filter(|n| !n.is_empty())
-                .unwrap_or("__primary__");
-            let smart_keep =
-                bar_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(output_name);
-            let panel_open = self.panel_manager.active().is_some()
-                || self.active_tray_menu.is_some()
-                || self.bar_peek_forced;
-            let now_ms = self.motion_elapsed_ms();
-            let visible = self
-                .bar_auto_hide_by_output
-                .get(out_key)
-                .map_or(smart_keep || panel_open, |c| {
-                    c.is_visible_at(now_ms, true, smart_keep, panel_open)
-                });
-            if !visible {
-                return false;
-            }
-        }
-        true
+        let (w, h) = output_name
+            .and_then(|name| self.output_sizes.get(name).copied())
+            .unwrap_or((self.monitor_w, self.monitor_h));
+        self.matching_bars_for_output(output_name, w, h)
+            .into_iter()
+            .any(|(idx, cfg)| {
+                let key = bar_cache_key(output_name.unwrap_or("__primary__"), idx);
+                self.bar_target(&key, output_name, &cfg)
+            })
     }
 
     fn should_absorb_osd(&self, output_name: Option<&str>) -> bool {
-        self.settings.config.island.effective_absorb_osd()
+        self.osd_content.is_none()
+            && self.settings.config.island.effective_absorb_osd()
             && Self::osd_kind_absorbable(self.osd.kind)
             && self.bar_visible_for_osd(output_name)
     }
 
-    fn absorbed_osd_snapshot(&self) -> Option<kaze_shell_bar::widget::AbsorbedOsdSnapshot> {
+    fn absorbed_osd_snapshot(
+        &self,
+        output: Option<&str>,
+    ) -> Option<kaze_shell_bar::widget::AbsorbedOsdSnapshot> {
         if !self.osd_absorbed_active
             || !self.osd.is_active_at(Instant::now())
-            || !self.should_absorb_osd(self.focused_output.as_deref())
+            || !self.osd_enabled_for_output(output, output.is_none())
+            || !self.should_absorb_osd(output)
         {
             return None;
         }
@@ -4774,7 +6142,31 @@ impl ShellGuiState {
         self.pending_hooks.push((kind, pairs));
     }
 
+    fn lock_dnd_enabled(&self) -> bool {
+        let lock = &self.settings.config.lockscreen;
+        lock.auto_dnd || lock.dnd
+    }
+
+    fn sync_lock_dnd(
+        &mut self,
+        locked: bool,
+        manager: &mut kaze_notification::NotificationManager,
+    ) {
+        let enable = locked && self.lock_dnd_enabled();
+        if enable {
+            if manager.dnd() || self.notifications.dnd {
+                return;
+            }
+        } else if !self.lock_owns_dnd {
+            return;
+        }
+        manager.set_dnd(enable);
+        self.set_dnd_state(enable, false);
+        self.lock_owns_dnd = enable;
+    }
+
     fn set_dnd_state(&mut self, enabled: bool, sync_backend: bool) {
+        self.lock_owns_dnd = false;
         let changed = self.notifications.dnd != enabled;
         self.notifications.dnd = enabled;
         self.control_center.dnd = enabled;
@@ -4790,6 +6182,7 @@ impl ShellGuiState {
                     if enabled { "on" } else { "off" }.to_owned(),
                 )],
             );
+            self.show_osd(OsdKind::Dnd, f32::from(u8::from(enabled)), !enabled);
             self.mark_bar_dirty();
         }
     }
@@ -4805,7 +6198,9 @@ impl ShellGuiState {
         self.layout_preset_index = index;
         self.bar_visible = true;
         self.bar_peek_forced = false;
-        self.hidden_bar_outputs.clear();
+        self.bar_visibility.clear();
+        self.panel_bar = None;
+        self.tray_bar = None;
         if let Some(bar) = self.settings.config.bars.first_mut() {
             bar.enabled = true;
             match index {
@@ -4846,7 +6241,7 @@ impl ShellGuiState {
                     bar.reserve_space = false;
                 }
             }
-            self.bar_height = bar.thickness.clamp(28, 72) as u32;
+            self.bar_height = kaze_config::schema::ranges::bar_thickness(bar.thickness) as u32;
             self.bar_margin_edge = bar.margin_edge;
             self.bar_margin_ends = bar.margin_ends.value.clamp(0, 64);
         }
@@ -4865,11 +6260,22 @@ impl ShellGuiState {
     }
 
     fn show_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
+        self.show_osd_content(kind, value, muted, None);
+    }
+
+    fn show_osd_content(
+        &mut self,
+        kind: OsdKind,
+        value: f32,
+        muted: bool,
+        content: Option<OsdContent>,
+    ) {
         let osd_cfg = &self.settings.config.osd;
-        if !osd_cfg.enabled {
+        if !self.osd_enabled() {
             return;
         }
         let kind_enabled = match kind {
+            OsdKind::Media if content.is_some() => osd_cfg.kinds.custom,
             OsdKind::Volume => osd_cfg.kinds.volume && osd_cfg.kinds.volume_output,
             OsdKind::Microphone | OsdKind::MicVolume => {
                 osd_cfg.kinds.volume && osd_cfg.kinds.volume_input
@@ -4879,30 +6285,44 @@ impl ShellGuiState {
             OsdKind::CapsLock | OsdKind::LockKeys => osd_cfg.kinds.lock_keys,
             OsdKind::KeyboardLayout => osd_cfg.kinds.keyboard_layout,
             OsdKind::Media => osd_cfg.kinds.media,
+            OsdKind::MediaVolume => osd_cfg.kinds.media_volume,
             OsdKind::Privacy => osd_cfg.kinds.privacy,
             OsdKind::PowerProfile => osd_cfg.kinds.power_profile,
+            OsdKind::Wifi => osd_cfg.kinds.wifi,
+            OsdKind::Bluetooth => osd_cfg.kinds.bluetooth,
+            OsdKind::Caffeine => osd_cfg.kinds.caffeine,
+            OsdKind::NightLight => osd_cfg.kinds.nightlight,
+            OsdKind::Dnd => osd_cfg.kinds.dnd,
         };
         if !kind_enabled {
             return;
         }
         let delay = osd_cfg.hide_delay_ms.clamp(300, 10_000) as u64;
+        if !osd_cfg.follow_focused_output {
+            self.osd_output = None;
+        } else if !self.osd.visible(Instant::now()) || self.osd_output.is_none() {
+            self.osd_output = self.connected_focus().map(str::to_owned);
+        }
+        if kind == OsdKind::KeyboardLayout {
+            self.osd_layout_label = self.keyboard_osd_label();
+        }
+        self.osd_content = content;
         self.osd.kind = kind;
         self.osd.value = value.clamp(0.0, 1.5);
         self.osd.set_muted(muted);
         self.osd.show_for_ms(delay);
-        if self.should_absorb_osd(self.focused_output.as_deref()) {
-            self.osd_absorbed_active = true;
-            self.mark_bar_dirty();
-            if self.motion.has_osd_animations() {
-                self.mark_osd_dirty();
-            }
+        let absorbed = if self.output_sizes.is_empty() {
+            self.should_absorb_osd(None)
         } else {
-            if self.osd_absorbed_active {
-                self.osd_absorbed_active = false;
-                self.mark_bar_dirty();
-            }
-            self.mark_osd_dirty();
+            self.output_sizes.keys().any(|name| {
+                self.osd_enabled_for_output(Some(name), true) && self.should_absorb_osd(Some(name))
+            })
+        };
+        if absorbed || self.osd_absorbed_active {
+            self.mark_bar_dirty();
         }
+        self.osd_absorbed_active = absorbed;
+        self.mark_osd_dirty();
     }
 
     fn wallpaper_for_output(&self, output_name: Option<&str>) -> Option<&str> {
@@ -4943,19 +6363,7 @@ impl ShellGuiState {
                 }
             };
             if !chosen.is_empty() {
-                self.wallpaper_path = Some(chosen.clone());
-                self.wallpaper_panel.set_active(&chosen);
-                self.pending_wallpaper_writes.push((None, chosen.clone()));
-                if self.settings.config.theme.source
-                    == kaze_config::config_types::PaletteSource::Wallpaper
-                {
-                    self.trigger_wallpaper_theme_extraction(&chosen);
-                }
-                self.pending_hooks.push((
-                    kaze_hooks::HookKind::WallpaperChanged,
-                    vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), chosen)],
-                ));
-                self.mark_wallpaper_dirty();
+                self.queue_wallpaper_selection(None, &chosen, false);
             }
         }
         let secs = self.settings.config.wallpaper.automation.interval_seconds;
@@ -5046,6 +6454,9 @@ impl ShellGuiState {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         self.wallpaper_panel.set_items(entries);
+        if self.wallpaper_sort_mode != 0 {
+            self.sort_wallpaper_items();
+        }
         if matches!(
             self.panel_manager.active(),
             Some(PanelId::Custom(name)) if name == "wallpaper"
@@ -5170,23 +6581,106 @@ impl ShellGuiState {
         }
     }
 
+    fn wallpaper_connectors(&self) -> Vec<String> {
+        let mut outputs: Vec<_> = self
+            .all_output_rects
+            .iter()
+            .map(|(name, _)| name)
+            .chain(self.output_sizes.keys())
+            .filter(|name| !name.is_empty() && name.as_str() != "__primary__")
+            .cloned()
+            .collect();
+        outputs.sort();
+        outputs.dedup();
+        outputs
+    }
+
+    fn wallpaper_target_path(&self) -> Option<&str> {
+        self.wallpaper_for_output(
+            (self.wallpaper_target_monitor != "ALL").then_some(&self.wallpaper_target_monitor),
+        )
+    }
+
     fn apply_selected_wallpaper(&mut self, path: &str) {
-        let target_monitor = self.wallpaper_target_monitor.clone();
-        let connector =
-            (target_monitor != "ALL" && !target_monitor.is_empty()).then_some(target_monitor);
-        if connector.is_none() {
+        let target = &self.wallpaper_target_monitor;
+        let connector = (!target.is_empty() && target != "ALL").then(|| target.clone());
+        self.queue_wallpaper_selection(connector, path, false);
+    }
+
+    fn queue_wallpaper_selection(
+        &mut self,
+        connector: Option<String>,
+        path: &str,
+        track_usage: bool,
+    ) {
+        if let Some(output) = connector.as_ref() {
+            self.per_monitor_wallpapers
+                .insert(output.clone(), path.to_owned());
+        } else {
             self.wallpaper_path = Some(path.to_owned());
-            self.wallpaper_panel.set_active(path);
+            for output in self.wallpaper_connectors() {
+                self.per_monitor_wallpapers.insert(output, path.to_owned());
+            }
         }
-        self.pending_wallpaper_writes
-            .push((connector, path.to_owned()));
+        self.wallpaper_panel.set_active(path);
+        self.mark_wallpaper_dirty();
+        self.pending_wallpaper_selections.push(WallpaperSelection {
+            connector,
+            path: path.to_owned(),
+            track_usage,
+        });
+        self.mark_panel_dirty();
+    }
+
+    fn commit_wallpaper_selection(
+        &mut self,
+        service: &mut ConfigService,
+        selection: WallpaperSelection,
+    ) {
+        let WallpaperSelection {
+            connector,
+            path,
+            track_usage,
+        } = selection;
+        let preset = service.wallpaper().wallpaper_favorite(&path).cloned();
+        let result = service.apply_wallpaper_selection(
+            connector.as_deref(),
+            &path,
+            preset.as_ref(),
+            &self.wallpaper_connectors(),
+        );
+        let wallpaper = service.wallpaper();
+        self.sync_wallpaper_favorites(wallpaper);
+        self.wallpaper_path =
+            (!wallpaper.default_path.is_empty()).then(|| wallpaper.default_path.clone());
+        let active = self.wallpaper_target_path().unwrap_or_default().to_owned();
+        self.wallpaper_panel.set_active(&active);
+        self.mark_wallpaper_dirty();
+        self.mark_panel_dirty();
+        if let Err(err) = result {
+            self.push_transient_notification(
+                9951,
+                "Wallpaper".into(),
+                "Could not save wallpaper".into(),
+                err.to_string(),
+                Duration::from_secs(5),
+            );
+            return;
+        }
+        self.settings_overridden_paths = service.overridden_paths();
+        if self.settings.config.theme != service.config().theme {
+            self.apply_config(service.config().clone(), self.wallpaper_path.clone());
+        }
         if self.settings.config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper
         {
-            self.trigger_wallpaper_theme_extraction(path);
+            self.trigger_wallpaper_theme_extraction(&path);
+        }
+        if track_usage {
+            self.queue_launcher_usage("Wallpaper", &format!("wallpaper:{path}"));
         }
         self.pending_hooks.push((
             kaze_hooks::HookKind::WallpaperChanged,
-            vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path.to_owned())],
+            vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path)],
         ));
     }
 
@@ -5369,6 +6863,56 @@ impl ShellGuiState {
         }
     }
 
+    fn begin_polkit_attempt(&mut self) {
+        self.polkit.set_password("");
+        self.polkit.echo = false;
+        self.polkit_challenge.clear();
+        self.polkit_prompt = "Password:".into();
+        if !self.live_mode {
+            return;
+        }
+        let Some(cookie) = self.polkit_cookie.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .polkit
+            .identities
+            .iter()
+            .position(|id| Some(id.as_str()) == self.polkit.selected_identity())
+        else {
+            return;
+        };
+        if let Some(&uid) = self.polkit_uids.get(index) {
+            self.polkit_authenticating = true;
+            self.pending_media_net
+                .push(LiveMediaNetCommand::BeginPolkit { cookie, uid });
+        }
+    }
+
+    fn refresh_polkit_prompt(&mut self) {
+        self.polkit_prompt.clone_from(&self.polkit_challenge);
+        if self.polkit.echo {
+            self.polkit_prompt.push(' ');
+            self.polkit_prompt.push_str(&self.polkit.password_mask());
+        }
+    }
+
+    pub(super) fn dismiss_polkit_and_restore(&mut self) {
+        if let Some(cookie) = self.polkit_cookie.take() {
+            self.pending_media_net
+                .push(LiveMediaNetCommand::CancelPolkit { cookie });
+        }
+        self.polkit_authenticating = false;
+        self.polkit.set_password("");
+        if let Some(prev_panel) = self.polkit_return_panel.take().filter(|_| !self.locked) {
+            self.open_panel_and_sync(prev_panel);
+        } else {
+            self.close_panel_and_sync();
+        }
+        self.dirty = true;
+        self.mark_panel_dirty();
+    }
+
     fn cancel_polkit_if_inactive(&mut self) {
         let polkit_active = matches!(
             self.panel_manager.active(),
@@ -5379,6 +6923,8 @@ impl ShellGuiState {
                 self.pending_media_net
                     .push(LiveMediaNetCommand::CancelPolkit { cookie });
             }
+            self.polkit_authenticating = false;
+            self.polkit_return_panel = None;
             if !self.polkit.password_mask().is_empty() {
                 let _ = self.polkit.cancel();
             }
@@ -5480,8 +7026,250 @@ impl ShellGuiState {
         changed
     }
 
+    pub fn sync_notification_unread_from_backend(&mut self, services: &BackendServices) {
+        let unread = services
+            .notifications
+            .history()
+            .entries
+            .iter()
+            .filter(|entry| !entry.seen)
+            .count() as u32;
+        if unread != self.notification_unread_count {
+            self.notification_unread_count = unread;
+            self.mark_bar_dirty();
+        }
+    }
+
+    pub fn apply_privacy_captures(&mut self, captures: (Vec<String>, Vec<String>, Vec<String>)) {
+        let (mic, cam, screen) = captures;
+        if self.privacy_mic_apps != mic
+            || self.privacy_camera_apps != cam
+            || self.privacy_screen_apps != screen
+        {
+            self.privacy_mic_apps = mic;
+            self.privacy_camera_apps = cam;
+            self.privacy_screen_apps = screen;
+            self.mark_bar_dirty();
+        }
+    }
+
+    pub fn sync_plugin_widgets(&mut self, features: &LiveFeatures) {
+        self.configurable_plugins = features.configurable_plugins().map(str::to_owned).collect();
+        self.installed_plugins = features.installed_plugin_ids(&self.settings.config);
+        self.installed_plugins.sort();
+        self.installed_plugins.dedup();
+        let specs = features.plugin_widget_specs(&self.settings.config);
+        let mut outputs = std::collections::BTreeMap::new();
+        if !specs.is_empty() {
+            for (out, rect) in &self.all_output_rects {
+                for (idx, base) in self.settings.config.bars.iter().enumerate() {
+                    let bar = ConfigService::resolve_bar_for_output(
+                        base,
+                        &Self::output_identity(out),
+                        rect.width as i32,
+                        rect.height as i32,
+                    );
+                    if !bar.enabled {
+                        continue;
+                    }
+                    let widgets =
+                        features.plugin_widget_outputs(&self.settings.config, &bar, out, &specs);
+                    if !widgets.is_empty() {
+                        outputs.insert(bar_cache_key(out, idx), widgets);
+                    }
+                }
+            }
+        }
+        if self.plugin_widget_specs != specs || self.plugin_widget_outputs != outputs {
+            self.plugin_widget_specs = specs;
+            self.plugin_widget_outputs = outputs;
+            self.mark_bar_dirty();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tray_menu_loaded(
+        &mut self,
+        item_id: String,
+        menu_path: String,
+        anchor_x: i32,
+        anchor_y: i32,
+        local_anchor_rect: Option<(i32, i32, i32, i32)>,
+        serial: Option<u32>,
+        items: Vec<TrayMenuItem>,
+    ) {
+        if self.locked {
+            return;
+        }
+        let same_open_menu = serial.is_none()
+            && self
+                .active_tray_menu
+                .as_ref()
+                .is_some_and(|open| open.item_id == item_id && open.menu_path == menu_path);
+        if same_open_menu {
+            let old_ids = self.tray_selection_ids();
+            if let Some(open) = self.active_tray_menu.as_mut() {
+                open.view.items = items;
+            }
+            self.reconcile_tray_submenu_stack_by_ids(&old_ids);
+            self.mark_tray_dirty();
+            return;
+        }
+        if self.panel_manager.active().is_some() {
+            self.close_panel_and_sync();
+        }
+        self.dock_context_menu = None;
+        self.tray_menu_hovered = None;
+        self.tray_menu_scroll = 0.0;
+        self.tray_submenu_path.clear();
+        self.tray_submenu_hovered.clear();
+        self.tray_submenu_scroll.clear();
+        let output = self
+            .tray_bar
+            .as_ref()
+            .map(|(out, _)| out.clone())
+            .filter(|out| out != "__primary__")
+            .or_else(|| self.tooltip_output.clone())
+            .or_else(|| self.focused_output.clone())
+            .or_else(|| Some(self.default_output_name()));
+        self.active_tray_menu = Some(ActiveTrayMenu {
+            item_id,
+            menu_path,
+            anchor_x,
+            anchor_y,
+            local_anchor_rect: local_anchor_rect.map(|(x, y, w, h)| Rect {
+                x: x as f32,
+                y: y as f32,
+                width: w as f32,
+                height: h as f32,
+            }),
+            output,
+            serial,
+            from_dock: false,
+            view: TrayMenuView { items },
+        });
+        self.mark_tray_dirty();
+    }
+
+    fn apply_tray_submenu_refresh(
+        &mut self,
+        item_id: &str,
+        menu_path: &str,
+        parent_menu_item_id: i32,
+        children: Vec<TrayMenuItem>,
+    ) {
+        if self.locked {
+            return;
+        }
+        let matches_open = self
+            .active_tray_menu
+            .as_ref()
+            .is_some_and(|open| open.item_id == item_id && open.menu_path == menu_path);
+        if !matches_open {
+            return;
+        }
+        let old_ids = self.tray_selection_ids();
+        let updated = self.active_tray_menu.as_mut().is_some_and(|open| {
+            replace_tray_submenu_children(&mut open.view.items, parent_menu_item_id, children)
+        });
+        if updated {
+            self.reconcile_tray_submenu_stack_by_ids(&old_ids);
+            self.mark_tray_dirty();
+        }
+    }
+
+    fn tray_selection_ids(&self) -> Vec<(Option<i32>, Option<i32>)> {
+        let Some(open) = self.active_tray_menu.as_ref() else {
+            return Vec::new();
+        };
+        let mut level = &open.view.items[..];
+        let mut ids = Vec::new();
+        for depth in 0..=self.tray_submenu_path.len() {
+            let hover = if depth == 0 {
+                self.tray_menu_hovered
+            } else {
+                self.tray_submenu_hovered.get(depth - 1).copied().flatten()
+            };
+            let child = self.tray_submenu_path.get(depth).copied();
+            let id = |idx| level.iter().filter_map(tray_entry_id).nth(idx);
+            ids.push((child.and_then(id), hover.and_then(id)));
+            let Some(next) = child.and_then(|idx| TrayMenu::children_at(level, idx)) else {
+                break;
+            };
+            level = next;
+        }
+        ids
+    }
+
+    fn reconcile_tray_submenu_stack_by_ids(&mut self, ids: &[(Option<i32>, Option<i32>)]) {
+        let Some(open) = self.active_tray_menu.as_ref() else {
+            return;
+        };
+        let mut level = &open.view.items[..];
+        self.tray_submenu_path.clear();
+        self.tray_submenu_hovered.clear();
+        for (depth, &(child, hover)) in ids.iter().enumerate() {
+            let position = |id| {
+                level
+                    .iter()
+                    .filter_map(tray_entry_id)
+                    .position(|other| other == id)
+            };
+            let hovered = hover.and_then(position);
+            if depth == 0 {
+                self.tray_menu_hovered = hovered;
+            } else {
+                self.tray_submenu_hovered.push(hovered);
+            }
+            let Some(idx) = child.and_then(position) else {
+                break;
+            };
+            let Some(next) =
+                TrayMenu::children_at(level, idx).filter(|children| !children.is_empty())
+            else {
+                break;
+            };
+            self.tray_submenu_path.push(idx);
+            level = next;
+        }
+        self.tray_submenu_scroll
+            .resize(self.tray_submenu_path.len(), 0.);
+    }
+
+    pub(super) fn has_pending_live_backends(&self) -> bool {
+        self.pending_screenshot.is_some()
+            || self.pending_theme_templates.is_some()
+            || !self.pending_media_net.is_empty()
+            || !self.pending_power_commands.is_empty()
+            || !self.pending_audio_ops.is_empty()
+    }
+
+    pub(super) fn drain_optimizer_events(&mut self) -> bool {
+        let changed = self.optimizer.drain(&self.wallpaper_scan_wakeup);
+        if changed
+            && matches!(
+                self.panel_manager.active(),
+                Some(PanelId::Custom(name)) if name == "settings"
+            )
+        {
+            self.mark_panel_dirty();
+        }
+        changed
+    }
+
     pub fn refresh_clock(&mut self) -> bool {
-        let (clock, date) = format_local_clock();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let utc_offset = local_utc_offset_secs(now_unix);
+        let second_changed =
+            now_unix != self.clock_unix_seconds || utc_offset != self.clock_utc_offset_secs;
+        self.clock_unix_seconds = now_unix;
+        self.clock_utc_offset_secs = utc_offset;
+        let (clock, date) = format_local_clock_with_format(
+            &self.settings.config.shell.time_format,
+            &self.settings.config.shell.date_format,
+        );
         let date_key = format_local_time("%Y-%m-%d");
         let mut changed = false;
         if date_key != self.last_date_key {
@@ -5514,9 +7302,44 @@ impl ShellGuiState {
             ) {
                 self.mark_panel_dirty();
             }
+        } else if second_changed
+            && (self.bar_wants_second_ticks() || self.bar_media_progress_active())
+        {
+            self.mark_bar_dirty();
+            changed = true;
         }
         changed
     }
+}
+
+fn tray_entry_id(item: &TrayMenuItem) -> Option<i32> {
+    match item {
+        TrayMenuItem::Entry { id, .. } | TrayMenuItem::ToggleEntry { id, .. } => Some(*id),
+        TrayMenuItem::Separator => None,
+    }
+}
+
+fn replace_tray_submenu_children(
+    items: &mut [TrayMenuItem],
+    parent_id: i32,
+    next_children: Vec<TrayMenuItem>,
+) -> bool {
+    for item in items.iter_mut() {
+        match item {
+            TrayMenuItem::Entry { id, children, .. }
+            | TrayMenuItem::ToggleEntry { id, children, .. } => {
+                if *id == parent_id {
+                    *children = next_children;
+                    return true;
+                }
+                if replace_tray_submenu_children(children, parent_id, next_children.clone()) {
+                    return true;
+                }
+            }
+            TrayMenuItem::Separator => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -5586,7 +7409,7 @@ mod p0_lockscreen_hardening_tests {
         state.lockscreen_widgets_editing = true;
         state.dmenu_active = false;
         state.dmenu_finished = Some(Some("picked-item".to_owned()));
-        state.pending_dmenu_activate = Some(("dmenu.test".to_owned(), "item-1".to_owned()));
+        state.pending_dmenu_activate = Some(("dmenu.test".to_owned(), "item-1".to_owned(), false));
         state.active_dmenu_source_command = Some("kaze-keys --menu".to_owned());
         state.pending_blocking_session =
             Some((kaze_hooks::HookKind::ShuttingDown, SessionAction::Shutdown));
@@ -5646,10 +7469,15 @@ mod p0_lockscreen_hardening_tests {
         state.wallpaper_monitor_menu_open = true;
         state.wallpaper_palette_menu_open = true;
         state.wallpaper_color_picker_open = true;
-        state.clipboard_confirm_delete = Some(0);
-        state.clipboard_confirm_clear = true;
+        state.push_clipboard_text_entry("entry".to_owned());
+        state.request_clipboard_delete(0, false);
+        assert!(state.clipboard_confirm_delete.is_some());
+        state.clipboard_confirm_clear = Some(state.clipboard_generation);
         state.session_countdown = Some((0, now + Duration::from_secs(5), 5.0));
-        state.session_pending_entry = Some(0);
+        state.session_pending_entry = SessionParity::from_config(&state.settings.config)
+            .entries
+            .first()
+            .cloned();
         state.pending_lock_password = Some(ScrubbedSecret::new("stale-secret".to_owned()));
 
         assert!(state.begin_lock(false));
@@ -5711,7 +7539,7 @@ mod p0_lockscreen_hardening_tests {
         assert!(!state.wallpaper_palette_menu_open);
         assert!(!state.wallpaper_color_picker_open);
         assert!(state.clipboard_confirm_delete.is_none());
-        assert!(!state.clipboard_confirm_clear);
+        assert!(state.clipboard_confirm_clear.is_none());
         assert!(state.session_countdown.is_none());
         assert!(state.session_pending_entry.is_none());
         assert!(state.pending_lock_password.is_none());
@@ -5779,7 +7607,7 @@ mod p0_lockscreen_hardening_tests {
     #[test]
     fn hot_corners_and_session_countdown_noop_while_locked() {
         let mut state = ShellGuiState::new();
-        state.session_runner = spy_session_runner;
+        state.set_session_runner(spy_session_runner);
         state.settings.config.hot_corners.enabled = true;
         state.settings.config.hot_corners.top_left.action = "launcher".to_owned();
         state.settings.config.hot_corners.top_right.action = "command".to_owned();
@@ -5812,7 +7640,10 @@ mod p0_lockscreen_hardening_tests {
 
         let calls_before = SESSION_RUNNER_CALLS.load(Ordering::SeqCst);
         state.session_countdown = Some((0, now - Duration::from_secs(1), 5.0));
-        state.session_pending_entry = Some(0);
+        state.session_pending_entry = SessionParity::from_config(&state.settings.config)
+            .entries
+            .first()
+            .cloned();
         assert!(!state.tick_session_countdown(now));
         assert!(state.session_countdown.is_none());
         assert!(state.session_pending_entry.is_none());

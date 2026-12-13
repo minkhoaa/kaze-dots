@@ -11,11 +11,33 @@ pub enum BarPosition {
     Right,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Workspace {
+    pub selector: String,
+    pub coordinate: Option<u32>,
+    pub occupied: bool,
+    pub urgent: bool,
     pub id: i32,
     pub name: String,
     pub active: bool,
+}
+
+impl Workspace {
+    pub fn target(&self) -> String {
+        if self.selector.is_empty() {
+            self.id.to_string()
+        } else {
+            self.selector.clone()
+        }
+    }
+    pub fn contains(&self, key: &str) -> bool {
+        if !self.selector.is_empty() && !self.selector.starts_with("wl:") {
+            key == self.selector
+        } else {
+            !key.is_empty()
+                && (key == self.selector || key == self.name || key == self.id.to_string())
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

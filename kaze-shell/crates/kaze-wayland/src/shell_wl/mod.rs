@@ -23,6 +23,7 @@ pub mod state;
 pub mod virtual_keyboard_service;
 pub mod wayland_protocol_policy;
 pub mod wayland_toplevels;
+pub mod workspace_protocols;
 
 macro_rules! global_group {
     ($name:ident { $($field:ident: $proxy:ty => $min:literal..=$max:literal, $release:expr;)+ }) => {

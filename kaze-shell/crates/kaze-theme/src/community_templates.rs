@@ -892,7 +892,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-fn legacy_md5(bytes: &[u8]) -> String {
+pub(crate) fn legacy_md5(bytes: &[u8]) -> String {
     const SHIFT: [[u32; 4]; 4] = [
         [7, 12, 17, 22],
         [5, 9, 14, 20],

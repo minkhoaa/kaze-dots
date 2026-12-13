@@ -46,6 +46,8 @@ pub enum TextKey<'a> {
     End,
     Backspace,
     Delete,
+    DeleteToLineStart,
+    DeleteToLineEnd,
     SelectAll,
     Copy,
     Cut,
@@ -86,6 +88,7 @@ pub struct TextInput {
     redo: Vec<Snapshot>,
     typing_at: Option<u64>,
     preedit: String,
+    preedit_cursor: Option<(usize, usize)>,
     pub placeholder: String,
     multiline: bool,
     password: bool,
@@ -154,6 +157,7 @@ impl TextInput {
         } else {
             self.preedit.clear();
         }
+        self.preedit_cursor = None;
     }
 
     fn zeroize_history_and_preedit(&mut self) {
@@ -269,11 +273,39 @@ impl TextInput {
     }
 
     pub fn set_preedit(&mut self, text: &str) {
+        self.set_preedit_with_range(text, -1, -1);
+    }
+
+    pub fn set_preedit_with_range(&mut self, text: &str, cursor_begin: i32, cursor_end: i32) {
         if self.enabled && !self.read_only && !self.is_secret() {
-            self.preedit = self.clean(text);
+            let cleaned = self.clean(text);
+            let len = cleaned.len();
+            if cleaned.is_empty() {
+                self.preedit.clear();
+                self.preedit_cursor = None;
+            } else {
+                let raw_begin = if cursor_begin < 0 {
+                    len
+                } else {
+                    (cursor_begin as usize).min(len)
+                };
+                let raw_end = if cursor_end < 0 {
+                    raw_begin
+                } else {
+                    (cursor_end as usize).min(len)
+                };
+                let begin = boundary(&cleaned, raw_begin);
+                let end = boundary(&cleaned, raw_end);
+                self.preedit = cleaned;
+                self.preedit_cursor = Some((begin, end));
+            }
         } else {
             self.clear_preedit();
         }
+    }
+
+    pub fn preedit_cursor_range(&self) -> Option<(usize, usize)> {
+        self.preedit_cursor
     }
 
     pub fn surrounding_text(&self) -> Option<(&str, usize, usize)> {
@@ -350,6 +382,7 @@ impl TextInput {
         } else {
             self.preedit.clear();
         }
+        self.preedit_cursor = None;
         if self.value[range.clone()] == text {
             if secret {
                 crate::zeroize_string(&mut text);
@@ -456,15 +489,60 @@ impl TextInput {
                 });
                 result.changed = self.replace(range, "", now_ms, false);
             }
+            TextKey::DeleteToLineStart if editable => {
+                let range = line.start..cursor;
+                if !range.is_empty() {
+                    result.changed = self.replace(range, "", now_ms, false);
+                }
+            }
+            TextKey::DeleteToLineEnd if editable => {
+                let range = selection.unwrap_or(cursor..line.end);
+                if !range.is_empty() {
+                    result.changed = self.replace(range, "", now_ms, false);
+                }
+            }
             TextKey::Left | TextKey::Right => {
                 let left = key == TextKey::Left;
-                let next = match selection.filter(|_| !mods.shift && !mods.ctrl) {
-                    Some(range) if left => range.start,
-                    Some(range) => range.end,
-                    None if left && mods.ctrl => word_left(&self.value, cursor),
-                    None if left => prev_stop(&self.value, cursor),
-                    None if mods.ctrl => word_right(&self.value, cursor),
-                    None => next_stop(&self.value, cursor),
+                let line_str = &self.value[line.clone()];
+                let line_stops = stops(line_str);
+                let visual = kaze_render::text::bidi_visual_stops(line_str, &line_stops);
+                let next = if let Some(visual_stops) = visual {
+                    let find_visual = |byte: usize| {
+                        let rel = byte.saturating_sub(line.start).min(line_str.len());
+                        visual_stops.iter().position(|&s| s == rel).unwrap_or(0)
+                    };
+                    match selection.filter(|_| !mods.shift) {
+                        Some(range) => {
+                            let s_vis = find_visual(range.start);
+                            let e_vis = find_visual(range.end);
+                            let start_on_left = s_vis <= e_vis;
+                            if left == start_on_left {
+                                range.start
+                            } else {
+                                range.end
+                            }
+                        }
+                        None => {
+                            let cur_vis = find_visual(cursor);
+                            let target_vis = if mods.ctrl {
+                                visual_word_step(line_str, &visual_stops, cur_vis, left)
+                            } else if left {
+                                cur_vis.saturating_sub(1)
+                            } else {
+                                (cur_vis + 1).min(visual_stops.len().saturating_sub(1))
+                            };
+                            line.start + visual_stops[target_vis]
+                        }
+                    }
+                } else {
+                    match selection.filter(|_| !mods.shift && !mods.ctrl) {
+                        Some(range) if left => range.start,
+                        Some(range) => range.end,
+                        None if left && mods.ctrl => word_left(&self.value, cursor),
+                        None if left => prev_stop(&self.value, cursor),
+                        None if mods.ctrl => word_right(&self.value, cursor),
+                        None => next_stop(&self.value, cursor),
+                    }
                 };
                 self.move_to(next, mods.shift, now_ms);
             }
@@ -500,7 +578,7 @@ impl TextInput {
             }
             TextKey::SelectAll => self.set_selection(0, self.value.len()),
             TextKey::Copy | TextKey::Cut => {
-                if let Some(range) = selection.filter(|_| !self.password) {
+                if let Some(range) = selection.filter(|_| !self.is_secret()) {
                     result.clipboard = Some(self.value[range.clone()].to_owned());
                     if key == TextKey::Cut && editable {
                         result.changed = self.replace(range, "", now_ms, false);
@@ -655,6 +733,47 @@ fn word_right(text: &str, cursor: usize) -> usize {
         .map_or(text.len(), |&(i, _)| boundary(text, cursor + i))
 }
 
+fn visual_word_step(line: &str, visual_stops: &[usize], cur: usize, left: bool) -> usize {
+    if visual_stops.len() <= 1 {
+        return cur;
+    }
+    let char_class_between = |a: usize, b: usize| -> u8 {
+        let lo = a.min(b).min(line.len());
+        let hi = a.max(b).min(line.len());
+        line.get(lo..hi)
+            .and_then(|slice| slice.chars().find(|&c| !is_extend(c)))
+            .map_or(0, word_class)
+    };
+    let mut idx = cur;
+    let step = |pos: usize| -> Option<usize> {
+        if left {
+            pos.checked_sub(1)
+        } else if pos + 1 < visual_stops.len() {
+            Some(pos + 1)
+        } else {
+            None
+        }
+    };
+    while let Some(next) = step(idx) {
+        if char_class_between(visual_stops[idx], visual_stops[next]) != 0 {
+            break;
+        }
+        idx = next;
+    }
+    let Some(first_next) = step(idx) else {
+        return idx;
+    };
+    let target_class = char_class_between(visual_stops[idx], visual_stops[first_next]);
+    idx = first_next;
+    while let Some(next) = step(idx) {
+        if char_class_between(visual_stops[idx], visual_stops[next]) != target_class {
+            break;
+        }
+        idx = next;
+    }
+    idx
+}
+
 fn logical_line(text: &str, cursor: usize) -> Range<usize> {
     let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
     let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
@@ -807,15 +926,30 @@ impl TextInput {
             let range = self.selection().unwrap_or(self.cursor..self.cursor);
             let mut text = self.value.clone();
             text.replace_range(range.clone(), &self.preedit);
-            let caret = range.start + self.preedit.len();
-            (text, caret, None, Some(range.start..caret))
+            let preedit_end = range.start + self.preedit.len();
+            let (begin_off, end_off) = self
+                .preedit_cursor
+                .unwrap_or((self.preedit.len(), self.preedit.len()));
+            let caret = (range.start + begin_off).min(preedit_end);
+            let sel_end = (range.start + end_off).min(preedit_end);
+            let preedit_sel = (caret != sel_end).then(|| caret.min(sel_end)..caret.max(sel_end));
+            (text, caret, preedit_sel, Some(range.start..preedit_end))
         } else {
             (self.value.clone(), self.cursor, self.selection(), None)
         };
-        let metrics =
-            canvas
-                .text_engine
-                .measure_font(style.font_family, font, 600, false, canvas.text_scale);
+        let font_family = if style.font_family.is_empty() {
+            canvas.font_family.as_str()
+        } else {
+            style.font_family
+        };
+        let scaled_font = theme.font_px(font);
+        let metrics = canvas.text_engine.measure_font(
+            font_family,
+            scaled_font,
+            600,
+            false,
+            canvas.text_scale,
+        );
         let line_height = if self.multiline {
             metrics.logical_height.max(font)
         } else {
@@ -838,7 +972,7 @@ impl TextInput {
             line_height,
             font,
             mask_width: if self.password && !placeholder {
-                (font * MASK_SCALE).round().max(1.0)
+                (scaled_font * MASK_SCALE).round().max(1.0)
             } else {
                 0.0
             },
@@ -1176,7 +1310,7 @@ fn cursor_x(
     if layout.mask_width > 0.0 {
         return stops(text).into_iter().take_while(|&i| i < at).count() as f32 * layout.mask_width;
     }
-    let spec = style.label(text, layout.font).spec(canvas.text_scale, None);
+    let spec = style.label(text, layout.font).canvas_spec(canvas, None);
     canvas.text_engine.measure_cursor_x(&spec, at)
 }
 
@@ -1338,5 +1472,49 @@ mod password_zeroize_tests {
                     .color(ColorRole::SurfaceContainerHigh),
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod wave2b {
+    use super::*;
+    #[test]
+    fn ime_preedit_offsets_and_secret_suppression() {
+        let mut field = TextInput::new("a\u{20ac}");
+        field.set_selection(1, 4);
+        assert_eq!(field.surrounding_text(), Some(("a\u{20ac}", 4, 1)));
+        field.set_preedit_with_range("x\u{20ac}y", 4, 2);
+        assert_eq!(field.preedit_cursor_range(), Some((4, 1)));
+        field.set_password(true);
+        field.set_preedit_with_range("private", 0, 1);
+        assert!(field.preedit_cursor_range().is_none() && field.surrounding_text().is_none());
+    }
+    #[test]
+    fn mixed_bidi_visual_moves_selection_and_words() {
+        let mut field = TextInput::new("abc \u{05d0}\u{05d1}\u{05d2}");
+        field.set_selection(3, 3);
+        for expected in [10, 8, 6, 4] {
+            field.handle_key(TextKey::Right, Default::default(), 1);
+            assert_eq!(field.cursor(), expected);
+        }
+        field.set_selection(4, 10);
+        field.handle_key(TextKey::Left, Default::default(), 2);
+        assert_eq!(field.cursor(), 10);
+        field.handle_key(
+            TextKey::Right,
+            TextModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            3,
+        );
+        assert_eq!(field.cursor(), 4);
+        field.set_selection(4, 10);
+        field.handle_key(TextKey::Right, Default::default(), 4);
+        assert_eq!(field.cursor(), 4);
+        let mut ltr = TextInput::new("abc");
+        ltr.set_selection(1, 1);
+        ltr.handle_key(TextKey::Right, Default::default(), 1);
+        assert_eq!(ltr.cursor(), 2);
     }
 }

@@ -23,6 +23,11 @@ pub enum InputEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextEvent {
     Preedit(String),
+    PreeditRange {
+        text: String,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
     Commit(String),
     DeleteSurrounding {
         before_bytes: usize,

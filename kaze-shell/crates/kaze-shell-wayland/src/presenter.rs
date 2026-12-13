@@ -59,6 +59,9 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
     zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
@@ -220,7 +223,22 @@ struct LockSurface {
     frame_callback: Option<WlCallback>,
     frame_pending: bool,
     frame_ready: bool,
+    sleep_frame: Option<WlCallback>,
+    sleep_ready: bool,
 }
+
+impl LockSurface {
+    fn request_sleep_frame(&mut self, queue: &QueueHandle<WaylandState>) {
+        if !self.sleep_ready && self.sleep_frame.is_none() {
+            self.sleep_frame = Some(self.surface.frame(queue, self.surface.id()));
+        }
+    }
+}
+
+fn all_lock_frames_ready(outputs: impl Iterator<Item = Option<(bool, bool)>>) -> bool {
+    outputs.into_iter().all(|frame| frame == Some((true, true)))
+}
+
 struct LockState {
     lock: ExtSessionLockV1,
     confirmed: bool,
@@ -650,7 +668,13 @@ fn is_wallpaper_surface_id(id: &str) -> bool {
 type BlurRect = (i32, i32, i32, i32, f32);
 type AppliedBlurKey = (Option<BlurRect>, u32, u32);
 
+fn idle_anchor(enabled: bool, namespace: &str) -> bool {
+    enabled && matches!(namespace, "kaze-bar" | "kaze-wallpaper")
+}
+
 struct LiveSurface {
+    inhibitor: Option<ZwpIdleInhibitorV1>,
+    input_exclusions: Vec<(i32, i32, i32, i32)>,
     surface: WlSurface,
     role: SurfaceRole,
     viewport: Option<WpViewport>,
@@ -687,6 +711,8 @@ struct WaylandState {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    idle_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
+    idle_inhibited: bool,
     xdg_wm_base: Option<XdgWmBase>,
     viewporter: Option<WpViewporter>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
@@ -706,7 +732,10 @@ struct WaylandState {
     ime_enabled: bool,
     ime_password: bool,
     ime_cursor_rect: Option<(i32, i32, i32, i32)>,
-    ime_pending_preedit: Option<String>,
+    ime_surrounding_text: String,
+    ime_surrounding_cursor: i32,
+    ime_surrounding_anchor: i32,
+    ime_pending_preedit: Option<(String, i32, i32)>,
     ime_pending_commit: Option<String>,
     ime_pending_delete: Option<(u32, u32)>,
     ime_active_preedit: bool,
@@ -746,7 +775,7 @@ struct WaylandState {
     repeat_delay: i32,
     held_key: Option<HeldKey>,
     modifiers: Modifiers,
-    caps_lock: bool,
+    lock_keys: Option<(bool, bool, bool)>,
     keyboard_layout: String,
     #[cfg(feature = "gpu-gles")]
     egl: Option<crate::egl_surface::EglRuntime>,
@@ -779,6 +808,21 @@ impl WaylandState {
     fn queue_redraw(&mut self, id: &str) {
         if !self.pending_redraws.iter().any(|existing| existing == id) {
             self.pending_redraws.push(id.to_owned());
+        }
+    }
+
+    fn sync_idle_inhibitors(&mut self, queue: &QueueHandle<Self>) {
+        for live in self.surfaces.values_mut() {
+            if let Some((_, manager)) = self
+                .idle_manager
+                .as_ref()
+                .filter(|_| idle_anchor(self.idle_inhibited, &live.spec.namespace))
+            {
+                live.inhibitor
+                    .get_or_insert_with(|| manager.create_inhibitor(&live.surface, queue, ()));
+            } else if let Some(inhibitor) = live.inhibitor.take() {
+                inhibitor.destroy();
+            }
         }
     }
 
@@ -819,6 +863,9 @@ impl Drop for WaylandPresenter {
         let ids: Vec<String> = self.state.surfaces.keys().cloned().collect();
         for id in ids {
             teardown_surface_tree(&mut self.state, &id);
+        }
+        if let Some((_, manager)) = self.state.idle_manager.take() {
+            manager.destroy();
         }
         if let Some(grab) = self.state.focus_grab.take() {
             if grab.is_alive() {
@@ -1156,6 +1203,17 @@ impl WaylandPresenter {
             .as_ref()
             .is_some_and(|lock| lock.confirmed)
     }
+    pub fn lock_ready_for_sleep(&self) -> bool {
+        self.state.lock_state.as_ref().is_some_and(|lock| {
+            lock.confirmed
+                && all_lock_frames_ready(self.state.outputs.keys().map(|id| {
+                    lock.surfaces
+                        .get(id)
+                        .map(|surface| (surface.configured, surface.sleep_ready))
+                }))
+        })
+    }
+
     pub fn has_lock_state(&self) -> bool {
         self.state.lock_state.is_some()
     }
@@ -1206,10 +1264,26 @@ impl WaylandPresenter {
         }
     }
     pub fn caps_lock(&self) -> bool {
-        self.state.caps_lock
+        self.lock_keys().is_some_and(|(caps, _, _)| caps)
+    }
+    pub fn lock_keys(&self) -> Option<(bool, bool, bool)> {
+        self.state.lock_keys
+    }
+
+    pub fn set_idle_inhibited(&mut self, enabled: bool) {
+        if self.state.idle_inhibited != enabled {
+            self.state.idle_inhibited = enabled;
+            self.state.sync_idle_inhibitors(&self.queue.handle());
+        }
     }
     pub fn modifiers(&self) -> Modifiers {
         self.state.modifiers
+    }
+    pub fn keyboard_layout_count(&self) -> usize {
+        self.state
+            .xkb_keymap
+            .as_ref()
+            .map_or(0, |map| map.num_layouts() as usize)
     }
     pub fn keyboard_layout(&self) -> &str {
         &self.state.keyboard_layout
@@ -1434,6 +1508,9 @@ impl WaylandPresenter {
                 live.frame_callback = None;
             }
         }
+    }
+    pub fn has_focus_grab(&self) -> bool {
+        self.state.focus_grab.is_some()
     }
     pub fn supports_focus_grab(&self) -> bool {
         self.state.focus_grab_manager.is_some()
@@ -1675,15 +1752,38 @@ impl WaylandPresenter {
         password: bool,
         cursor_rect: Option<(i32, i32, i32, i32)>,
     ) {
+        self.set_text_input_state_with_surrounding(enabled, password, cursor_rect, None);
+    }
+
+    pub fn set_text_input_state_with_surrounding(
+        &mut self,
+        enabled: bool,
+        password: bool,
+        cursor_rect: Option<(i32, i32, i32, i32)>,
+        surrounding: Option<(&str, usize, usize)>,
+    ) {
+        let (next_text, next_cursor, next_anchor) = if enabled && !password {
+            surrounding
+                .map(|(text, cursor, anchor)| clamp_surrounding_text(text, cursor, anchor))
+                .unwrap_or_default()
+        } else {
+            (String::new(), 0, 0)
+        };
         if self.state.ime_enabled == enabled
             && self.state.ime_password == password
             && self.state.ime_cursor_rect == cursor_rect
+            && self.state.ime_surrounding_text == next_text
+            && self.state.ime_surrounding_cursor == next_cursor
+            && self.state.ime_surrounding_anchor == next_anchor
         {
             return;
         }
         self.state.ime_enabled = enabled;
         self.state.ime_password = password;
         self.state.ime_cursor_rect = cursor_rect;
+        self.state.ime_surrounding_text = next_text;
+        self.state.ime_surrounding_cursor = next_cursor;
+        self.state.ime_surrounding_anchor = next_anchor;
         sync_text_input(&self.state);
         let _ = self.connection.flush();
     }
@@ -1819,6 +1919,9 @@ impl WaylandPresenter {
                 || (spec.width == 0 && stretch_w_changed)
                 || (spec.height == 0 && stretch_h_changed);
             let surface_id = spec.id.clone();
+            if surface.spec.width != spec.width || surface.spec.height != spec.height {
+                surface.input_exclusions.clear();
+            }
             surface.spec = spec;
             surface.scene = Some(scene.clone());
             if !surface.configured {
@@ -1937,6 +2040,8 @@ impl WaylandPresenter {
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
+                inhibitor: None,
+                input_exclusions: Vec::new(),
                 surface,
                 role,
                 viewport,
@@ -1968,6 +2073,9 @@ impl WaylandPresenter {
                 wants_frame: wants_frame.unwrap_or(false),
             },
         );
+        if self.state.idle_inhibited {
+            self.state.sync_idle_inhibitors(&self.queue.handle());
+        }
         self.connection.flush().map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -2171,6 +2279,8 @@ impl WaylandPresenter {
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
+                inhibitor: None,
+                input_exclusions: Vec::new(),
                 surface,
                 role: SurfaceRole::Popup {
                     xdg_surface,
@@ -2261,6 +2371,29 @@ impl WaylandPresenter {
     pub fn remove_popup(&mut self, id: &str) {
         self.remove_surface(id);
     }
+    pub fn set_input_exclusions(&mut self, id: &str, rects: &[(i32, i32, i32, i32)]) {
+        let (Some(compositor), Some(live)) = (
+            self.state.compositor.as_ref(),
+            self.state.surfaces.get_mut(id),
+        ) else {
+            return;
+        };
+        if live.input_exclusions == rects {
+            return;
+        }
+        live.input_exclusions = rects.to_vec();
+        let region = compositor.create_region(&self.queue.handle(), ());
+        region.add(0, 0, live.spec.width as i32, live.spec.height as i32);
+        for &(x, y, w, h) in rects {
+            if w > 0 && h > 0 {
+                region.subtract(x, y, w, h);
+            }
+        }
+        live.surface.set_input_region(Some(&region));
+        region.destroy();
+        live.surface.commit();
+    }
+
     pub fn set_surface_input_rect(&mut self, id: &str, rect: Option<(i32, i32, i32, i32)>) {
         let (Some(compositor), Some(live)) = (
             self.state.compositor.as_ref(),
@@ -2378,6 +2511,8 @@ impl WaylandPresenter {
                     frame_callback: None,
                     frame_pending: false,
                     frame_ready: false,
+                    sleep_frame: None,
+                    sleep_ready: false,
                 },
             );
         }
@@ -2386,12 +2521,8 @@ impl WaylandPresenter {
             confirmed: false,
             surfaces,
         });
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|error| error.to_string())?;
-        self.flush_pending_redraws();
-        self.connection.flush().map_err(|error| error.to_string())?;
-        Ok(self.state.lock_state.is_some())
+        self.flush_nonblocking()?;
+        Ok(true)
     }
     pub fn lock_surface_sizes(&self) -> Vec<(String, u32, u32)> {
         let Some(lock) = &self.state.lock_state else {
@@ -2508,6 +2639,8 @@ impl WaylandPresenter {
                     frame_callback: None,
                     frame_pending: false,
                     frame_ready: false,
+                    sleep_frame: None,
+                    sleep_ready: false,
                 },
             );
             added = true;
@@ -2734,6 +2867,9 @@ fn teardown_live_surface(state: &mut WaylandState, id: &str, surface: LiveSurfac
     }
     if let Some(vp) = surface.viewport {
         vp.destroy();
+    }
+    if let Some(inhibitor) = surface.inhibitor {
+        inhibitor.destroy();
     }
     surface.role.destroy();
     surface.surface.destroy();
@@ -3385,6 +3521,9 @@ fn render_lock_surface_state(
                         live.scale,
                     );
                     egl.render_scene(win, &scene, render_scale)?;
+                    if !live.sleep_ready && live.sleep_frame.is_none() {
+                        live.sleep_frame = Some(live.surface.frame(queue, live.surface.id()));
+                    }
                     egl.swap_buffers(win, None)?;
                     live.using_gpu = true;
                     live.last_buffer_size = Some((width, height));
@@ -3533,6 +3672,7 @@ fn render_lock_surface(
     live.surface.attach(Some(&slot.buffer), 0, 0);
     live.surface
         .damage_buffer(0, 0, width as i32, height as i32);
+    live.request_sleep_frame(queue);
     live.surface.commit();
     Ok(())
 }
@@ -3570,6 +3710,10 @@ impl Dispatch<WlCallback, ObjectId> for WaylandState {
             if let Some(lock) = state.lock_state.as_mut() {
                 for live in lock.surfaces.values_mut() {
                     if live.surface.id() == *surface_id {
+                        if live.sleep_frame.as_ref() == Some(cb_proxy) {
+                            live.sleep_frame = None;
+                            live.sleep_ready = true;
+                        }
                         if live.frame_callback.as_ref() == Some(cb_proxy) {
                             live.frame_pending = false;
                             live.frame_ready = true;
@@ -3652,6 +3796,8 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandState {
                     }
                     live.width = next_w;
                     live.height = next_h;
+                    live.sleep_frame = None;
+                    live.sleep_ready = false;
                     live.configured = true;
                     should_redraw = true;
                 }
@@ -3683,8 +3829,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         queue: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::GlobalRemove { name } = event {
+            if state
+                .idle_manager
+                .as_ref()
+                .is_some_and(|(global, _)| *global == name)
+            {
+                if let Some((_, manager)) = state.idle_manager.take() {
+                    state.sync_idle_inhibitors(queue);
+                    manager.destroy();
+                }
+            }
             if state.seat_global_name == Some(name) {
                 state.seat_global_name = None;
+                state.lock_keys = None;
                 if let Some(dev) = state.cursor_shape_device.take() {
                     dev.destroy();
                 }
@@ -3842,6 +3999,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     state.compositor = Some(registry.bind(name, version.min(6), queue, ()))
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, queue, ())),
+                "zwp_idle_inhibit_manager_v1" if state.idle_manager.is_none() => {
+                    state.idle_manager = Some((name, registry.bind(name, 1, queue, ())));
+                    state.sync_idle_inhibitors(queue);
+                }
                 "ext_session_lock_manager_v1" => {
                     state.lock_manager = Some(registry.bind(name, version.min(1), queue, ()))
                 }
@@ -4080,6 +4241,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 state.pending_scroll = PendingScroll::default();
             }
             if keyboard_lost {
+                state.lock_keys = None;
                 if let Some(keyboard) = state.keyboard.take() {
                     keyboard.release();
                 }
@@ -4477,7 +4639,11 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                         alt: mod_active("Mod1"),
                         super_key: mod_active("Mod4"),
                     };
-                    state.caps_lock = mod_active("Lock");
+                    state.lock_keys = Some((
+                        xkb_state.led_name_is_active(xkb::LED_NAME_CAPS),
+                        xkb_state.led_name_is_active(xkb::LED_NAME_NUM),
+                        xkb_state.led_name_is_active(xkb::LED_NAME_SCROLL),
+                    ));
                     state.keyboard_layout = keymap.layout_get_name(group).to_owned();
                 }
             }
@@ -4940,10 +5106,29 @@ fn is_transient_wayland_error(error: &wayland_client::backend::WaylandError) -> 
 #[cfg(test)]
 mod unit_tests {
     use super::{
-        apply_lock_transition, compute_render_scale, output_index_by_name, LockTransition,
-        OutputInfo,
+        apply_lock_transition, compute_render_scale, idle_anchor, output_index_by_name,
+        LockTransition, OutputInfo,
     };
     use kaze_render::Scene;
+
+    #[test]
+    fn sleep_requires_all_output_frames() {
+        let ready = Some((true, true));
+        for stalled in [None, Some((false, true)), Some((true, false))] {
+            assert!(!super::all_lock_frames_ready([ready, stalled].into_iter()));
+        }
+        assert!(super::all_lock_frames_ready([ready, ready].into_iter()));
+    }
+
+    #[test]
+    fn caffeine_only_inhibits_managed_anchors_while_active() {
+        for namespace in ["kaze-wallpaper", "kaze-bar"] {
+            assert!(idle_anchor(true, namespace));
+            assert!(!idle_anchor(false, namespace));
+        }
+        assert!(!idle_anchor(true, "kaze-panel"));
+        assert!(!idle_anchor(true, "kaze-toast"));
+    }
 
     #[test]
     fn lock_state_transitions_confirm_and_finish() {
@@ -5212,6 +5397,8 @@ impl Dispatch<WlSurface, ()> for WaylandState {
     }
 }
 
+wayland_client::delegate_noop!(WaylandState: ignore ZwpIdleInhibitManagerV1);
+wayland_client::delegate_noop!(WaylandState: ignore ZwpIdleInhibitorV1);
 wayland_client::delegate_noop!(WaylandState: ignore WlCompositor);
 wayland_client::delegate_noop!(WaylandState: ignore WlRegion);
 wayland_client::delegate_noop!(WaylandState: ignore WlShm);
@@ -5228,6 +5415,40 @@ wayland_client::delegate_noop!(WaylandState: ignore ZwpTextInputManagerV3);
 wayland_client::delegate_noop!(WaylandState: ignore HyprlandFocusGrabManagerV1);
 wayland_client::delegate_noop!(WaylandState: ignore ExtBackgroundEffectSurfaceV1);
 
+fn clamp_surrounding_text(text: &str, cursor: usize, anchor: usize) -> (String, i32, i32) {
+    const MAX_BYTES: usize = 4000;
+    let len = text.len();
+    let mut cur = cursor.min(len);
+    while cur > 0 && !text.is_char_boundary(cur) {
+        cur -= 1;
+    }
+    let mut anc = anchor.min(len);
+    while anc > 0 && !text.is_char_boundary(anc) {
+        anc -= 1;
+    }
+    if len <= MAX_BYTES {
+        return (text.to_owned(), cur as i32, anc as i32);
+    }
+    let half = MAX_BYTES / 2;
+    let mut start = cur.saturating_sub(half).min(len - MAX_BYTES);
+    if cur.abs_diff(anc) <= MAX_BYTES {
+        start = start
+            .min(cur.min(anc))
+            .max(cur.max(anc).saturating_sub(MAX_BYTES));
+    }
+    while start < len && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = (start + MAX_BYTES).min(len);
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[start..end];
+    let rel_cur = cur.saturating_sub(start).min(slice.len()) as i32;
+    let rel_anc = anc.saturating_sub(start).min(slice.len()) as i32;
+    (slice.to_owned(), rel_cur, rel_anc)
+}
+
 fn sync_text_input(state: &WaylandState) {
     let Some(ti) = state.text_input.as_ref() else {
         return;
@@ -5237,6 +5458,13 @@ fn sync_text_input(state: &WaylandState) {
     }
     if state.ime_enabled {
         ti.enable();
+        if !state.ime_password {
+            ti.set_surrounding_text(
+                state.ime_surrounding_text.clone(),
+                state.ime_surrounding_cursor,
+                state.ime_surrounding_anchor,
+            );
+        }
         let (hint, purpose) = if state.ime_password {
             (ContentHint::SensitiveData, ContentPurpose::Password)
         } else {
@@ -5304,9 +5532,14 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                     state.ime_pending_delete = None;
                 }
             }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
                 if state.ime_surface.is_some() {
-                    state.ime_pending_preedit = Some(text.unwrap_or_default());
+                    state.ime_pending_preedit =
+                        Some((text.unwrap_or_default(), cursor_begin, cursor_end));
                 }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
@@ -5360,13 +5593,20 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                         ));
                     }
                 }
-                if let Some(text) = preedit {
+                if let Some((text, cursor_begin, cursor_end)) = preedit {
                     state.ime_active_preedit = !text.is_empty();
-                    state.input_events.push((
-                        id,
-                        InputEvent::TextInput(TextEvent::Preedit(text)),
-                        None,
-                    ));
+                    let ev = if text.is_empty() {
+                        TextEvent::Preedit(text)
+                    } else {
+                        TextEvent::PreeditRange {
+                            text,
+                            cursor_begin,
+                            cursor_end,
+                        }
+                    };
+                    state
+                        .input_events
+                        .push((id, InputEvent::TextInput(ev), None));
                 }
             }
             _ => {}
@@ -5561,4 +5801,17 @@ mod keysym_tests {
         assert!(super::surface_eligible_for_gpu(1920, 44, false));
         assert!(super::surface_eligible_for_gpu(220, 48, false));
     }
+}
+
+#[test]
+fn wave2b_surrounding_text_preserves_utf8_selection_under_byte_limit() {
+    let text = "\u{20ac}".repeat(3100);
+    let (s, cur, anchor) = clamp_surrounding_text(&text, 7801, 4052);
+    assert!(s.len() <= 4000);
+    assert_eq!(cur - anchor, 3750);
+    assert!(s.is_char_boundary(cur as usize) && s.is_char_boundary(anchor as usize));
+    let (s, cur, anchor) = clamp_surrounding_text(&text, 1, usize::MAX);
+    assert!(s.len() <= 4000);
+    assert_eq!(cur, 0);
+    assert_eq!(anchor as usize, s.len());
 }

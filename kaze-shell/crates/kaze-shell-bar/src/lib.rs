@@ -56,11 +56,19 @@ mod tests {
         let state = BarState {
             workspaces: vec![
                 Workspace {
+                    selector: String::new(),
+                    coordinate: None,
+                    occupied: false,
+                    urgent: false,
                     id: 1,
                     name: "1".into(),
                     active: true,
                 },
                 Workspace {
+                    selector: String::new(),
+                    coordinate: None,
+                    occupied: false,
+                    urgent: false,
                     id: 2,
                     name: "2".into(),
                     active: false,

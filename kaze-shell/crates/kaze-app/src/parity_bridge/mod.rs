@@ -116,6 +116,7 @@ fn panel_style(config: &Config) -> PanelRenderStyle {
         runtime,
         font_family: shell.font_family.clone(),
         content_scale: config.accessibility.ui_scale,
+        font_scale: config.accessibility.font_scale,
         background_opacity,
         card_opacity: panel_card_opacity_for_transparency_mode(mode, background_opacity),
         shadow: ShadowStyle {
@@ -194,6 +195,7 @@ fn extra_style(style: PanelRenderStyle) -> ExtraStyle {
         runtime: style.runtime,
         font_family: style.font_family,
         ui_scale: style.content_scale,
+        font_scale: style.font_scale,
         buffer_scale: style.buffer_scale,
         panel_opacity: style.background_opacity,
         card_opacity: style.card_opacity,
@@ -218,7 +220,15 @@ fn launcher_render_config_sized(
 ) -> LauncherRenderConfig {
     let launcher = &config.shell.launcher;
     let (layout, mut width, mut height): (LauncherLayout, f32, f32) = match launcher.layout {
-        ConfigLauncherLayout::Simple => (LauncherLayout::Simple, 560.0, 500.0),
+        ConfigLauncherLayout::Simple => {
+            let simple_w =
+                if launcher.width == kaze_config::config_types::LauncherConfig::DEFAULT_WIDTH {
+                    560.0
+                } else {
+                    launcher.width.max(1) as f32
+                };
+            (LauncherLayout::Simple, simple_w, 500.0)
+        }
         ConfigLauncherLayout::Full => (
             if launcher.app_grid {
                 LauncherLayout::Grid
@@ -249,14 +259,35 @@ fn launcher_render_config_sized(
         show_session_button: launcher.show_session_button,
         show_settings_button: launcher.show_settings_button,
         show_sort_button: launcher.track_usage,
+        show_icons: launcher.show_icons,
+        show_navigation_labels: launcher.show_navigation_labels,
         categories: if launcher.categories {
             categories.to_vec()
         } else {
             Vec::new()
         },
         avatar_path: avatar_path(config),
+        app_icon_colorization: None,
         style: panel_style,
     }
+}
+
+fn resolve_launcher_app_icon_colorization(
+    config: &Config,
+    palette: &Palette,
+) -> Option<kaze_ui::kit_controls::AppIconColorization> {
+    if !config.shell.launcher.colorize_icons {
+        return None;
+    }
+    let spec = config
+        .shell
+        .app_icon_color
+        .unwrap_or(ColorSpec::Role(CfgColorRole::Primary));
+    let tint = palette_color_spec(&spec, palette);
+    Some(kaze_ui::kit_controls::AppIconColorization {
+        tint,
+        monochrome: true,
+    })
 }
 
 pub fn launcher_metrics_for(
@@ -297,8 +328,10 @@ pub fn render_launcher_panel_parity_sized(
     categories: &[String],
     max_body_size: Option<(f32, f32)>,
 ) -> RenderedPanel {
-    let render_config = launcher_render_config_sized(config, categories, max_body_size);
-    let surface = render_launcher_parity(&render_config, state, &Palette::from_theme_style(style));
+    let mut render_config = launcher_render_config_sized(config, categories, max_body_size);
+    let palette = Palette::from_theme_style(style);
+    render_config.app_icon_colorization = resolve_launcher_app_icon_colorization(config, &palette);
+    let surface = render_launcher_parity(&render_config, state, &palette);
     detached_panel(surface, config, render_config.style.shadow, |_| {
         bar.body_top_y(config)
     })
@@ -340,17 +373,34 @@ pub fn render_control_center_panel_parity_sized(
         width = width.min((max_w / scale).max(320.0));
         height = height.min((max_h / scale).max(240.0));
     }
+    let sidebar_section_mode = match control_center.sidebar_section_mode {
+        ControlCenterSidebarMode::Compact => SidebarMode::Compact,
+        ControlCenterSidebarMode::Full => SidebarMode::Full,
+        ControlCenterSidebarMode::None => SidebarMode::None,
+    };
     let render_config = ControlCenterRenderConfig {
         width,
         height,
         sidebar,
+        sidebar_section_mode: Some(sidebar_section_mode),
         hidden_tabs: control_center
             .hidden_tabs
             .iter()
             .filter_map(|tab| ControlCenterTab::parse(tab.trim()))
             .collect(),
+        sidebar_order: control_center
+            .sidebar_order
+            .iter()
+            .filter_map(|tab| ControlCenterTab::parse(tab.trim()))
+            .collect(),
         shadow_enabled: config.shell.panel.shadow,
         border_width: config.shell.panel.border_width,
+        show_shortcut_labels: control_center.show_shortcut_labels,
+        show_session_button: control_center.show_session_button,
+        show_avatar_border: control_center.show_avatar_border,
+        calendar_show_week_numbers: control_center.calendar_tab.show_week_numbers,
+        calendar_show_events_card: control_center.calendar_tab.show_events_card,
+        media_show_visualizer: control_center.media_tab.show_visualizer,
         wallpaper_path: metadata.wallpaper_path.map(Path::to_path_buf),
         avatar_path: avatar_path(config),
         username: std::env::var("USER").unwrap_or_default(),
@@ -373,20 +423,29 @@ pub fn render_clipboard_panel_parity(
     style: &ThemeStyle,
     monitor_h: u32,
     state: &ClipboardState<'_>,
-) -> RenderedPanel {
+) -> (RenderedPanel, parity_extras::ClipboardMetrics) {
     let render_style = extra_style(detached_panel_style(config));
     let state = ClipboardState {
         row_backgrounds: config.shell.panel.list_item_background,
         ..state.clone()
     };
-    let surface = parity_extras::render_clipboard_parity(
+    let (surface, mut metrics) = parity_extras::render_clipboard_measured(
         &Palette::from_theme_style(style),
         &render_style,
         &state,
     );
-    detached_panel(surface, config, render_style.shadow, |body_height| {
+    let panel = detached_panel(surface, config, render_style.shadow, |body_height| {
         (monitor_h.saturating_sub(body_height) / 2) as i32
-    })
+    });
+    if !config.shell.panel.shadow {
+        if let Some((x, y, _, _)) = panel.input_rect {
+            for pane in [&mut metrics.history, &mut metrics.preview] {
+                pane.viewport.x += x as f32;
+                pane.viewport.y += y as f32;
+            }
+        }
+    }
+    (panel, metrics)
 }
 
 pub fn render_theme_hub_panel_parity(
@@ -597,7 +656,10 @@ pub fn render_lockscreen_scene_parity(style: &ThemeStyle, state: &LockscreenPari
 }
 
 pub fn resolve_color_spec_f(spec: &ColorSpec, style: &ThemeStyle) -> ColorF {
-    let palette = Palette::from_theme_style(style);
+    palette_color_spec(spec, &Palette::from_theme_style(style))
+}
+
+fn palette_color_spec(spec: &ColorSpec, palette: &Palette) -> ColorF {
     match *spec {
         ColorSpec::Fixed([r, g, b, a]) => ColorF::rgba(
             f32::from(r) / 255.0,
@@ -636,7 +698,7 @@ pub fn resolve_color_spec_f(spec: &ColorSpec, style: &ThemeStyle) -> ColorF {
                 CfgColorRole::Hover => UiColorRole::Hover,
                 CfgColorRole::OnHover => UiColorRole::OnHover,
             };
-            ControlPalette(&palette).color(ui_role)
+            ControlPalette(palette).color(ui_role)
         }
     }
 }
@@ -663,20 +725,77 @@ pub fn resolve_panel_anchor_and_margins(
     let bleed_b = (ph - bleed_t - body_h).max(0);
     let body_cx = bleed_l + body_w / 2;
     let body_cy = bleed_t + body_h / 2;
-    let (anchor_x, anchor_y) = anchor_xy;
+    let pinned = !is_dropdown && !matches!(screen_position.trim(), "" | "auto");
+    let (anchor_x, anchor_y) = if open_near_click && !pinned {
+        anchor_xy
+    } else {
+        (None, None)
+    };
+    let (anchor_x, anchor_y) = if is_dropdown {
+        let pos = screen_position_anchor(screen_position.trim(), 0);
+        let flags = Anchor::from_bits_truncate(pos.anchor);
+        let along = |start, end, extent: i32| {
+            if flags.contains(start) {
+                Some(0.)
+            } else if flags.contains(end) {
+                Some(extent as f32)
+            } else {
+                None
+            }
+        };
+        match bar_pos {
+            "left" | "right"
+                if flags.contains(if bar_pos == "left" {
+                    Anchor::LEFT
+                } else {
+                    Anchor::RIGHT
+                }) =>
+            {
+                (
+                    anchor_x,
+                    anchor_y.or_else(|| along(Anchor::TOP, Anchor::BOTTOM, mh)),
+                )
+            }
+            "top" | "bottom"
+                if flags.contains(if bar_pos == "top" {
+                    Anchor::TOP
+                } else {
+                    Anchor::BOTTOM
+                }) =>
+            {
+                (
+                    anchor_x.or_else(|| along(Anchor::LEFT, Anchor::RIGHT, mw)),
+                    anchor_y,
+                )
+            }
+            _ => (anchor_x, anchor_y),
+        }
+    } else {
+        (anchor_x, anchor_y)
+    };
+    if pinned && screen_position.trim() == "center" {
+        return (Anchor::empty(), (0, 0, 0, 0));
+    }
     let (f_top, f_right, f_bottom, f_left) = (
         frame_insets.0.max(0),
         frame_insets.1.max(0),
         frame_insets.2.max(0),
         frame_insets.3.max(0),
     );
-    let bar_edge = (bar_strip - 6).max(0);
+    let bar_edge = (bar_strip
+        - match bar_pos {
+            "left" => bleed_l,
+            "right" => bleed_r,
+            "bottom" => bleed_b,
+            _ => bleed_t,
+        })
+    .max(0);
     let edge_top = f_top.max(bar_strip_for(bar_pos, "top", bar_edge));
     let edge_right = f_right.max(bar_strip_for(bar_pos, "right", bar_edge));
     let edge_bottom = f_bottom.max(bar_strip_for(bar_pos, "bottom", bar_edge));
     let edge_left = f_left.max(bar_strip_for(bar_pos, "left", bar_edge));
 
-    if !is_dropdown && !open_near_click {
+    if pinned || !is_dropdown && (!open_near_click || anchor_x.is_none() || anchor_y.is_none()) {
         let pos = screen_position.trim();
         if !pos.is_empty() && pos != "auto" && pos != "center" {
             let sp = screen_position_anchor(pos, 12);
@@ -759,42 +878,6 @@ pub fn resolve_panel_anchor_and_margins(
         }
     }
 
-    let pos = screen_position.trim();
-    if is_dropdown && !pos.is_empty() && pos != "auto" && anchor_x.is_none() && anchor_y.is_none() {
-        if pos == "center" {
-            return (Anchor::empty(), (0, 0, 0, 0));
-        }
-        let sp = screen_position_anchor(pos, 12);
-        let anchor = Anchor::from_bits_truncate(sp.anchor);
-        if !anchor.is_empty() {
-            return (
-                anchor,
-                (
-                    if sp.margin_top > 0 {
-                        (sp.margin_top + f_top - bleed_t).max(edge_top)
-                    } else {
-                        0
-                    },
-                    if sp.margin_right > 0 {
-                        (sp.margin_right + f_right - bleed_r).max(edge_right)
-                    } else {
-                        0
-                    },
-                    if sp.margin_bottom > 0 {
-                        (sp.margin_bottom + f_bottom - bleed_b).max(edge_bottom)
-                    } else {
-                        0
-                    },
-                    if sp.margin_left > 0 {
-                        (sp.margin_left + f_left - bleed_l).max(edge_left)
-                    } else {
-                        0
-                    },
-                ),
-            );
-        }
-    }
-
     match bar_pos {
         "bottom" => {
             let bottom_margin = (bar_strip - bleed_b).max(edge_bottom);
@@ -817,7 +900,7 @@ pub fn resolve_panel_anchor_and_margins(
                 .max(min_top);
             let top = anchor_y
                 .map(|ay| (ay.round() as i32 - body_cy).clamp(min_top, max_top))
-                .unwrap_or_else(|| (24 + f_top - bleed_t).max(edge_top));
+                .unwrap_or_else(|| ((mh - ph) / 2).clamp(min_top, max_top));
             (Anchor::TOP | Anchor::LEFT, (top, 0, 0, left_margin))
         }
         "right" => {
@@ -828,11 +911,11 @@ pub fn resolve_panel_anchor_and_margins(
                 .max(min_top);
             let top = anchor_y
                 .map(|ay| (ay.round() as i32 - body_cy).clamp(min_top, max_top))
-                .unwrap_or_else(|| (24 + f_top - bleed_t).max(edge_top));
+                .unwrap_or_else(|| ((mh - ph) / 2).clamp(min_top, max_top));
             (Anchor::TOP | Anchor::RIGHT, (top, right_margin, 0, 0))
         }
         _ => {
-            let top_margin = (bar_strip - bleed_t).max(default_margins.0).max(edge_top);
+            let top_margin = (bar_strip - bleed_t).max(edge_top);
             if let Some(ax) = anchor_x {
                 let min_left = (f_left + 8 - bleed_l).max(edge_left);
                 let max_left = (mw - pw - (f_right + 8) + bleed_r)

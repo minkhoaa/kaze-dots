@@ -73,7 +73,10 @@ fn session_default_matches_surface_geometry_and_shortcuts() {
     for (i, hit) in hits.iter().enumerate() {
         assert_eq!(hit.id, format!("action:{i}"));
         assert_eq!(hit.rect, rect(28.0 + 164.0 * i as f32, 28.0, 152.0, 112.0));
-        assert_eq!(model.entries[i].shortcut, Some((i + 1).to_string()));
+        assert_eq!(
+            model.entries[i].shortcut.as_ref().map(ToString::to_string),
+            Some((i + 1).to_string())
+        );
     }
     paint(&scene, Some("session.png"));
 }
@@ -123,7 +126,7 @@ fn settings_default_matches_window_and_controls() {
     assert_eq!((scene.width, scene.height), (1080, 918));
     assert_eq!(
         hits.iter().filter(|hit| hit.id.starts_with("tab:")).count(),
-        12
+        SETTINGS_TABS.len()
     );
     assert_eq!(
         hits.iter()
@@ -577,14 +580,7 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
 
     for index in 0..256 {
         if let Some(path) = setting_path(index) {
-            for forbidden in [
-                "offline_mode",
-                "telemetry",
-                "external_ip",
-                "community_palette",
-                "enable_community_templates",
-                "setup_wizard",
-            ] {
+            for forbidden in ["offline_mode", "telemetry", "external_ip", "setup_wizard"] {
                 assert!(!path.contains(forbidden), "unexpected removed path {path}");
             }
         } else if setting_action_title(index).is_none() {
@@ -1764,4 +1760,455 @@ fn caelestia_fixes_disabled_contrast_borderless_inputs_confirming_rings_and_ligh
         &light,
     );
     paint(&wz_scene, Some("caelestia_wizard_light.png"));
+}
+
+#[test]
+fn settings_optimizer_tab_renders_mirror_tune_progress_and_hits() {
+    let cfg = Config::default();
+    let mut opt = OptimizerView::default();
+    opt.mirror.loaded = true;
+    opt.mirror.parallel_downloads = 5;
+    opt.mirror.recommended_pd = Some(8);
+    opt.mirror.recommended_pd_heuristic = true;
+    opt.mirror.backup_count = 3;
+    opt.mirror.has_rollback = true;
+    opt.mirror.staged_writes = 2;
+    opt.mirror.active_timers = vec!["reflector.timer".to_owned()];
+    opt.mirror.last_scan_summary = "Last Bench: 420 Mbps (staged)".to_owned();
+    opt.mirror.bench_summary =
+        "Stage 3 A/B: Pre 260 Mbps | PD=5 (310 Mbps) | PD=8 (420 Mbps) | PD=12 (395 Mbps)"
+            .to_owned();
+    opt.mirror.groups = vec![
+        MirrorGroupView {
+            basename: "cachyos-v3-mirrorlist".to_owned(),
+            repos_summary: "cachyos-v3, cachyos-extra-v3".to_owned(),
+            primary_host: "mirror5.krfoss.org".to_owned(),
+            server_count: 17,
+            gain_pct: Some(0.0),
+            changed: false,
+            urgent: false,
+            multi_streams: 4,
+            reason: String::new(),
+            live_state: "done".to_owned(),
+            live_detail: "#1 cdn77.cachyos.org (510 Mbps)".to_owned(),
+            ranked: vec![MirrorRankedRowView {
+                rank: 1,
+                host: "cdn77.cachyos.org".to_owned(),
+                score: 505.0,
+                b_eff_mbps: 510.2,
+                b4_mbps: Some(920.0),
+                ttfb_ms: 14.0,
+                is_current: true,
+                burst_throttled: false,
+            }],
+        },
+        MirrorGroupView {
+            basename: "mirrorlist".to_owned(),
+            repos_summary: "core, extra, multilib".to_owned(),
+            primary_host: "mirror.old.example".to_owned(),
+            server_count: 26,
+            gain_pct: Some(42.5),
+            changed: true,
+            urgent: false,
+            multi_streams: 6,
+            reason: String::new(),
+            live_state: "active".to_owned(),
+            live_detail: "2A stream 3/6".to_owned(),
+            ranked: vec![
+                MirrorRankedRowView {
+                    rank: 1,
+                    host: "mirror.fast.example".to_owned(),
+                    score: 410.0,
+                    b_eff_mbps: 420.5,
+                    b4_mbps: Some(850.0),
+                    ttfb_ms: 18.0,
+                    is_current: false,
+                    burst_throttled: false,
+                },
+                MirrorRankedRowView {
+                    rank: 2,
+                    host: "mirror.old.example".to_owned(),
+                    score: 290.0,
+                    b_eff_mbps: 295.0,
+                    b4_mbps: None,
+                    ttfb_ms: 32.0,
+                    is_current: true,
+                    burst_throttled: false,
+                },
+            ],
+        },
+    ];
+    opt.tune.loaded = true;
+    opt.tune.applied = true;
+    opt.tune.hardware_summary = "16 threads | 32.0 GiB RAM | zram".to_owned();
+    opt.tune.network_summary = "enp5s0 | 1000 Mbps @ 40 ms | bbr+fq | TCP 16.0 MiB".to_owned();
+    opt.tune.storage_summary = "nvme0n1 (nvme)".to_owned();
+    opt.tune.detected_bw_mbps = 1000;
+    opt.tune.effective_rtt_ms = 40;
+    opt.tune.wifi_powersave = "auto".to_owned();
+    opt.tune.planned_files = vec![
+        "90-kaze-tune.conf".to_owned(),
+        "90-kaze-io.rules".to_owned(),
+    ];
+
+    let state = SettingsParity {
+        tab: SETTINGS_OPTIMIZER_TAB,
+        ..SettingsParity::default()
+    };
+    let extras = SettingsParityExtras {
+        optimizer: Some(&opt),
+        ..SettingsParityExtras::default()
+    };
+    let extent = settings_content_extent(&cfg, &state, &extras, 1080, 918);
+    assert!(
+        extent > 520.0,
+        "expected substantial optimizer extent, got {extent}"
+    );
+
+    let (scene, hits) =
+        render_settings_parity_with_extras(&cfg, &state, &extras, &palette(), 1080, 918);
+    paint(&scene, None);
+
+    let m3_cfg = caelestia_config();
+    let (scene_m3, _) = render_settings_parity_with_extras(
+        &m3_cfg,
+        &state,
+        &extras,
+        &caelestia_palette(),
+        1080,
+        918,
+    );
+    paint(&scene_m3, None);
+
+    let (scene_light, _) = render_settings_parity_with_extras(
+        &m3_cfg,
+        &state,
+        &extras,
+        &caelestia_light_palette(),
+        1080,
+        918,
+    );
+    paint(&scene_light, None);
+
+    let (scene_640, _) =
+        render_settings_parity_with_extras(&cfg, &state, &extras, &palette(), 640, 900);
+    paint(&scene_640, None);
+
+    let scrolled_state = SettingsParity {
+        tab: SETTINGS_OPTIMIZER_TAB,
+        content_scroll: (extent - 780.0).max(0.0),
+        ..SettingsParity::default()
+    };
+    let (scroll_scene, _) =
+        render_settings_parity_with_extras(&cfg, &scrolled_state, &extras, &palette(), 1080, 918);
+    paint(&scroll_scene, None);
+
+    for id in [
+        "opt:mirror:fast",
+        "opt:mirror:deep",
+        "opt:mirror:bench",
+        "opt:mirror:apply",
+        "opt:mirror:rollback",
+        "opt:mirror:refresh",
+        "opt:mirror:tui",
+        "opt:tune:bw-dec",
+        "opt:tune:bw-inc",
+        "opt:tune:bw-auto",
+        "opt:tune:rtt-dec",
+        "opt:tune:rtt-inc",
+        "opt:tune:rtt-auto",
+        "opt:tune:wifi:auto",
+        "opt:tune:wifi:off",
+        "opt:tune:wifi:keep",
+        "opt:tune:apply",
+        "opt:tune:rollback",
+        "opt:tune:refresh",
+    ] {
+        hit(&hits, id);
+    }
+
+    opt.mirror.running = true;
+    opt.mirror.cancellable = true;
+    opt.mirror.running_label = "Fast Scan".to_owned();
+    opt.mirror.progress_pct = 64;
+    opt.mirror.phase = "mirrorlist: Phase 2A: sustained (3/6)".to_owned();
+    opt.mirror.elapsed_secs = 4.2;
+    opt.mirror.leaders = vec![
+        MirrorLeaderView {
+            host: "mirror.fast.example".to_owned(),
+            mbps: 420.5,
+            ttfb_ms: 18.0,
+        },
+        MirrorLeaderView {
+            host: "mirror.second.example".to_owned(),
+            mbps: 310.0,
+            ttfb_ms: 24.0,
+        },
+    ];
+    let running_extras = SettingsParityExtras {
+        optimizer: Some(&opt),
+        ..SettingsParityExtras::default()
+    };
+    let (run_scene_wide, _) =
+        render_settings_parity_with_extras(&cfg, &state, &running_extras, &palette(), 1080, 918);
+    paint(&run_scene_wide, None);
+
+    let (run_scene, run_hits) =
+        render_settings_parity_with_extras(&cfg, &state, &running_extras, &palette(), 640, 720);
+    paint(&run_scene, None);
+    hit(&run_hits, "opt:mirror:cancel");
+    assert!(
+        !run_hits.iter().any(|h| h.id == "opt:mirror:fast"),
+        "scan triggers should be replaced by Cancel while running"
+    );
+
+    opt.mirror.cancellable = false;
+    let commit_extras = SettingsParityExtras {
+        optimizer: Some(&opt),
+        ..SettingsParityExtras::default()
+    };
+    let (_, commit_hits) =
+        render_settings_parity_with_extras(&cfg, &state, &commit_extras, &palette(), 640, 720);
+    assert!(
+        !commit_hits.iter().any(|h| h.id == "opt:mirror:cancel"),
+        "non-cancellable commit must not show Cancel button"
+    );
+}
+
+#[test]
+fn sharp_settings_active_tab_focus_ring_and_optimizer_stay_square() {
+    use kaze_render::core::styles::FillStyle;
+
+    let pal = palette();
+    let sharp = sharp_config();
+    let primary = ColorF::rgba(pal.primary.r, pal.primary.g, pal.primary.b, pal.primary.a);
+
+    let active_tab_state = SettingsParity {
+        tab: 0,
+        active_subtab: 0,
+        focused_hit: Some("tab:0"),
+        ..SettingsParity::default()
+    };
+    let (active_scene, active_hits) = render_settings_parity_with_extras(
+        &sharp,
+        &active_tab_state,
+        &SettingsParityExtras::default(),
+        &pal,
+        1080,
+        918,
+    );
+    let tab0_rect = hit(&active_hits, "tab:0").rect;
+    let active_ops = &active_scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp active tab paint scene")
+        .ops;
+    let tab0_ops: Vec<_> = active_ops
+        .iter()
+        .filter_map(|op| match op {
+            PaintOp::Rect { rect: r, style, .. }
+                if (r.x - tab0_rect.x).abs() < 0.5
+                    && (r.y - tab0_rect.y).abs() < 0.5
+                    && (r.width - tab0_rect.width).abs() < 0.5
+                    && (r.height - tab0_rect.height).abs() < 0.5 =>
+            {
+                Some(style)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tab0_ops.iter().any(|style| {
+            matches!(style.fill, FillStyle::Solid(c)
+                if (c.r - primary.r).abs() < 0.01
+                    && (c.g - primary.g).abs() < 0.01
+                    && (c.b - primary.b).abs() < 0.01)
+                && style.radii.tl == 0.0
+                && style.radii.tr == 0.0
+                && style.radii.br == 0.0
+                && style.radii.bl == 0.0
+        }),
+        "active focused sidebar tab must keep sharp Primary fill"
+    );
+    assert!(
+        tab0_ops.iter().all(|style| {
+            style.border_width == 0.0
+                && style.radii.tl == 0.0
+                && style.radii.tr == 0.0
+                && style.radii.br == 0.0
+                && style.radii.bl == 0.0
+        }),
+        "active focused sidebar tab must not draw a rounded ring: {tab0_ops:?}"
+    );
+
+    let inactive_focus_state = SettingsParity {
+        tab: 0,
+        focused_hit: Some("tab:1"),
+        ..SettingsParity::default()
+    };
+    let (inactive_scene, inactive_hits) = render_settings_parity_with_extras(
+        &sharp,
+        &inactive_focus_state,
+        &SettingsParityExtras::default(),
+        &pal,
+        1080,
+        918,
+    );
+    let tab1_rect = hit(&inactive_hits, "tab:1").rect;
+    let inactive_ops = &inactive_scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp inactive focus paint scene")
+        .ops;
+    assert!(
+        inactive_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.x - tab1_rect.x).abs() < 0.5
+                        && (r.y - tab1_rect.y).abs() < 0.5
+                        && (r.width - tab1_rect.width).abs() < 0.5
+                        && (r.height - tab1_rect.height).abs() < 0.5
+                        && (style.border_width - 2.0).abs() < 0.01
+                        && style.radii.tl == 0.0
+                        && style.radii.tr == 0.0
+                        && style.radii.br == 0.0
+                        && style.radii.bl == 0.0
+            )
+        }),
+        "keyboard-focused inactive sidebar tab must draw a sharp 0px focus ring"
+    );
+
+    let subtab_state = SettingsParity {
+        tab: 0,
+        active_subtab: 0,
+        focused_hit: Some("subtab:0"),
+        ..SettingsParity::default()
+    };
+    let (subtab_scene, subtab_hits) = render_settings_parity_with_extras(
+        &sharp,
+        &subtab_state,
+        &SettingsParityExtras::default(),
+        &pal,
+        1080,
+        918,
+    );
+    let sub0_rect = hit(&subtab_hits, "subtab:0").rect;
+    let subtab_ops = &subtab_scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp subtab paint scene")
+        .ops;
+    assert!(
+        subtab_ops.iter().all(|op| {
+            if let PaintOp::Rect { rect: r, style, .. } = op {
+                if (r.x - sub0_rect.x).abs() < 0.5
+                    && (r.y - sub0_rect.y).abs() < 0.5
+                    && (r.width - sub0_rect.width).abs() < 0.5
+                    && (r.height - sub0_rect.height).abs() < 0.5
+                {
+                    return style.radii.tl == 0.0
+                        && style.radii.tr == 0.0
+                        && style.radii.br == 0.0
+                        && style.radii.bl == 0.0
+                        && style.border_width == 0.0;
+                }
+            }
+            true
+        }),
+        "active focused subtab must stay sharp without a rounded focus ring"
+    );
+
+    let mut opt = OptimizerView::default();
+    opt.mirror.loaded = true;
+    opt.mirror.parallel_downloads = 5;
+    opt.mirror.backup_count = 2;
+    opt.mirror.bench_summary = "Pre 200 Mbps | Post 400 Mbps".to_owned();
+    opt.mirror.groups.push(MirrorGroupView {
+        basename: "mirrorlist".to_owned(),
+        repos_summary: "core".to_owned(),
+        primary_host: "mirror.example".to_owned(),
+        server_count: 5,
+        changed: true,
+        gain_pct: Some(25.0),
+        ..MirrorGroupView::default()
+    });
+    opt.tune.loaded = true;
+    opt.tune.applied = true;
+    opt.tune.wifi_powersave = "auto".to_owned();
+    for running in [false, true] {
+        opt.mirror.running = running;
+        opt.mirror.cancellable = running;
+        opt.mirror.progress_pct = if running { 55 } else { 0 };
+        opt.mirror.leaders = if running {
+            vec![MirrorLeaderView {
+                host: "fast.example".to_owned(),
+                mbps: 380.0,
+                ttfb_ms: 19.0,
+            }]
+        } else {
+            Vec::new()
+        };
+        let opt_state = SettingsParity {
+            tab: SETTINGS_OPTIMIZER_TAB,
+            focused_hit: Some("opt:tune:wifi:auto"),
+            ..SettingsParity::default()
+        };
+        let opt_extras = SettingsParityExtras {
+            optimizer: Some(&opt),
+            ..SettingsParityExtras::default()
+        };
+        let (opt_scene, _) =
+            render_settings_parity_with_extras(&sharp, &opt_state, &opt_extras, &pal, 1080, 918);
+        let opt_ops = &opt_scene
+            .paint_scene
+            .as_ref()
+            .expect("sharp optimizer paint scene")
+            .ops;
+        for op in opt_ops {
+            if let PaintOp::Rect { rect: r, style, .. } = op {
+                if r.y >= 60.0 {
+                    assert!(
+                        style.radii.tl == 0.0
+                            && style.radii.tr == 0.0
+                            && style.radii.br == 0.0
+                            && style.radii.bl == 0.0,
+                        "sharp Optimizer/Settings rect below header had non-zero radii: rect={r:?} radii={:?}",
+                        style.radii
+                    );
+                }
+            }
+        }
+    }
+
+    let m3_cfg = caelestia_config();
+    let (m3_scene, m3_hits) = render_settings_parity_with_extras(
+        &m3_cfg,
+        &inactive_focus_state,
+        &SettingsParityExtras::default(),
+        &caelestia_palette(),
+        1080,
+        918,
+    );
+    let m3_tab1 = hit(&m3_hits, "tab:1").rect;
+    let m3_ops = &m3_scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 inactive focus paint scene")
+        .ops;
+    assert!(
+        m3_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.x - m3_tab1.x).abs() < 0.5
+                        && (r.y - m3_tab1.y).abs() < 0.5
+                        && (r.width - m3_tab1.width).abs() < 0.5
+                        && (r.height - m3_tab1.height).abs() < 0.5
+                        && (style.border_width - 2.0).abs() < 0.01
+                        && style.radii.tl >= 17.5
+            )
+        }),
+        "M3 keyboard-focused sidebar tab must use pill focus ring radius"
+    );
 }

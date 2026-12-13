@@ -97,6 +97,7 @@ use crate::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
 
 #[derive(Default)]
 pub struct ShellState {
+    pub workspaces: super::workspace_protocols::WorkspaceProtocols,
     pub focus_grab: FocusGrabService,
     pub layers: LayerShell,
     pub foreign_toplevels: ForeignToplevels,
@@ -171,6 +172,12 @@ impl ShellWayland {
         let globals = core.advertised_globals();
         let queue = self.queue.handle();
         let state = &mut self.state;
+        if !matches!(
+            self.compositor,
+            CompositorKind::Hyprland | CompositorKind::Sway | CompositorKind::Niri
+        ) {
+            state.workspaces.synchronize(core, &queue);
+        }
         state.focus_grab.bind(registry, globals, &queue);
         state.layers.globals.bind(registry, globals, &queue);
         state

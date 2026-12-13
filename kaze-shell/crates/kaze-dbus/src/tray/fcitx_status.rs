@@ -15,7 +15,14 @@ pub struct FcitxInputMethodTracker {
 
 impl FcitxInputMethodTracker {
     pub fn update(&mut self, items: &[TrayItemInfo]) -> Option<&str> {
-        let next = resolve_input_method(items);
+        self.update_label(resolve_input_method(items))
+    }
+
+    pub fn current(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    pub fn update_label(&mut self, next: Option<&str>) -> Option<&str> {
         let changed = self.current.is_some() && self.current.as_deref() != next;
         self.current = next.map(str::to_owned);
         if changed {

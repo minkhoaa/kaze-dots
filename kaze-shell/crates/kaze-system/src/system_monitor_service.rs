@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub const HISTORY_SIZE: usize = 120;
 pub const CPU_CORE_INTERVAL: Duration = Duration::from_secs(1);
+const BASELINE_WARMUP_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorConfig {
@@ -118,6 +119,7 @@ pub struct SystemMonitorService {
     disks: HashMap<PathBuf, Disk>,
     cpu_freq: cpu_freq::Reader,
     cpu: Option<cpu_stat::Totals>,
+    cpu_delta_ready: bool,
     cores: Option<Vec<cpu_stat::Totals>>,
     gpu: GpuMonitor,
     network: Option<(Instant, NetBytes)>,
@@ -159,6 +161,7 @@ impl SystemMonitorService {
             history: VecDeque::new(),
             disks: HashMap::new(),
             cpu: None,
+            cpu_delta_ready: false,
             cores: None,
             gpu: GpuMonitor::default(),
             network: None,
@@ -167,6 +170,10 @@ impl SystemMonitorService {
 
     pub fn is_running(&self) -> bool {
         self.running && self.config.enabled
+    }
+
+    pub fn has_cpu_usage(&self) -> bool {
+        self.cpu_delta_ready
     }
 
     pub fn set_active(&mut self, active: bool) {
@@ -203,6 +210,7 @@ impl SystemMonitorService {
         }
         if after[CPU].is_none() {
             self.cpu = None;
+            self.cpu_delta_ready = false;
         }
         if after[NETWORK].is_none() {
             self.network = None;
@@ -218,6 +226,7 @@ impl SystemMonitorService {
     fn reset_samples(&mut self) {
         self.due.fill(None);
         self.cpu = None;
+        self.cpu_delta_ready = false;
         self.cores = None;
         self.network = None;
         self.gpu = GpuMonitor::default();
@@ -393,11 +402,24 @@ impl SystemMonitorService {
                 false
             }
         });
+        let had_cpu = self.cpu.is_some();
+        let had_cores = self.cores.is_some();
+        let had_network = self.network.is_some();
         if due[CPU] {
             self.sample_cpu();
+            if !had_cpu && self.cpu.is_some() {
+                if let Some(interval) = intervals[CPU] {
+                    self.due[CPU] = now.checked_add(BASELINE_WARMUP_INTERVAL.min(interval));
+                }
+            }
         }
         if due[CORES] {
             self.sample_cores();
+            if !had_cores && self.cores.is_some() {
+                if let Some(interval) = intervals[CORES] {
+                    self.due[CORES] = now.checked_add(BASELINE_WARMUP_INTERVAL.min(interval));
+                }
+            }
         }
         if let Some(mem) = (due[MEMORY] || due[DISK]).then(|| self.memory()).flatten() {
             if due[MEMORY] {
@@ -412,6 +434,11 @@ impl SystemMonitorService {
         }
         if due[NETWORK] {
             self.sample_network(now);
+            if !had_network && self.network.is_some() {
+                if let Some(interval) = intervals[NETWORK] {
+                    self.due[NETWORK] = now.checked_add(BASELINE_WARMUP_INTERVAL.min(interval));
+                }
+            }
         }
         if due[GPU] {
             let gpu = self.gpu.sample(
@@ -454,6 +481,7 @@ impl SystemMonitorService {
         if let Some(cpu) = cpu_stat::read_totals(&self.paths.procfs.join("stat")) {
             if let Some(usage) = self.cpu.and_then(|prev| cpu_stat::usage_between(prev, cpu)) {
                 self.latest.cpu_usage_percent = usage;
+                self.cpu_delta_ready = true;
             }
             self.cpu = Some(cpu);
         }

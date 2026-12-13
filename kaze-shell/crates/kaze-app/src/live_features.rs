@@ -22,8 +22,8 @@ use kaze_capture::screenshot_service::{
 };
 use kaze_config::{
     config_types::{
-        CalendarCredentialSource, PaletteSource as ConfigPaletteSource, ShellThemeMode,
-        TerminalColors as ConfigTerminalColors, ThemeMode,
+        CalendarCredentialSource, LauncherConfig, PaletteSource as ConfigPaletteSource,
+        ShellThemeMode, TerminalColors as ConfigTerminalColors, ThemeMode,
     },
     Config as PublicConfig,
 };
@@ -38,7 +38,6 @@ use kaze_launcher::{
     panel_provider::PanelProvider,
     plugin_launcher_provider::PluginLauncherProvider,
     session_provider::{SessionAction as LauncherSessionAction, SessionEntry, SessionProvider},
-    usage_tracker::UsageTracker,
     wallpaper_provider::WallpaperProvider,
     window_provider::{Window, WindowProvider},
 };
@@ -52,7 +51,10 @@ use kaze_system::{
 };
 use kaze_theme::{
     builtin_palettes::find_builtin_palette,
-    community_palettes::{community_palette_cache_path, community_palette_download_url},
+    community_palettes::{
+        community_palette_cache_path, community_palette_catalog_md5,
+        community_palette_download_url, file_md5_hex,
+    },
     custom_palettes::{
         allocate_custom_palette_name, custom_palette_path, save_custom_palette_from_generated,
     },
@@ -1051,15 +1053,27 @@ impl ThemeHost for LiveThemeHost {
 
     fn load_community(&self, name: &str) -> CommunityPalette {
         let path = community_palette_cache_path(&self.cache_root, name);
-        match parse_palette_file(&path) {
-            Some(parsed) => CommunityPalette {
-                generated: Some(parsed.expand()),
-                stale: false,
-            },
-            None => CommunityPalette {
-                generated: None,
-                stale: true,
-            },
+        if path.exists() {
+            match parse_palette_file(&path) {
+                Some(parsed) => {
+                    let expected = community_palette_catalog_md5(&self.cache_root, name)
+                        .trim()
+                        .to_ascii_lowercase();
+                    let stale = !expected.is_empty()
+                        && file_md5_hex(&path).as_deref() != Some(expected.as_str());
+                    return CommunityPalette {
+                        generated: Some(parsed.expand()),
+                        stale,
+                    };
+                }
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        CommunityPalette {
+            generated: None,
+            stale: true,
         }
     }
 
@@ -1098,13 +1112,19 @@ impl ThemeHost for LiveThemeHost {
 struct LiveTemplateApplyHost {
     config: Mutex<ApplyConfig>,
     state: Mutex<HashMap<(String, String), String>>,
+    state_path: Option<PathBuf>,
 }
 
 impl LiveTemplateApplyHost {
-    fn new() -> Self {
+    fn new(state_path: Option<PathBuf>) -> Self {
+        let loaded = state_path
+            .as_deref()
+            .map(load_template_apply_state)
+            .unwrap_or_default();
         Self {
             config: Mutex::new(ApplyConfig::default()),
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(loaded),
+            state_path,
         }
     }
 
@@ -1112,6 +1132,43 @@ impl LiveTemplateApplyHost {
         if let Ok(mut cfg) = self.config.lock() {
             *cfg = next;
         }
+    }
+}
+
+fn load_template_apply_state(path: &Path) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    let Ok(table) = raw.parse::<toml::Table>() else {
+        return map;
+    };
+    for (owner, section) in table {
+        if let Some(entries) = section.as_table() {
+            for (key, val) in entries {
+                if let Some(s) = val.as_str() {
+                    map.insert((owner.clone(), key.clone()), s.to_owned());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn save_template_apply_state(path: &Path, map: &HashMap<(String, String), String>) {
+    let mut root = toml::Table::new();
+    let mut sorted: Vec<_> = map.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for ((owner, key), value) in sorted {
+        let section = root
+            .entry(owner.clone())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(tbl) = section.as_table_mut() {
+            tbl.insert(key.clone(), toml::Value::String(value.clone()));
+        }
+    }
+    if let Ok(text) = toml::to_string_pretty(&root) {
+        let _ = write_file_atomic(path, text.as_bytes());
     }
 }
 
@@ -1133,6 +1190,9 @@ impl TemplateApplyHost for LiveTemplateApplyHost {
     fn set_state_string(&self, owner: &str, key: &str, value: &str) {
         if let Ok(mut map) = self.state.lock() {
             map.insert((owner.to_owned(), key.to_owned()), value.to_owned());
+            if let Some(path) = self.state_path.as_deref() {
+                save_template_apply_state(path, &map);
+            }
         }
     }
 }
@@ -1195,9 +1255,9 @@ pub struct LiveFeatures {
     dmenu_fd: Option<RawFd>,
     pending_dmenu: Option<u64>,
     active_dmenu_provider: Option<DmenuStdinProvider>,
-    usage: UsageTracker,
     calendar_events: Vec<kaze_calendar::CalendarEvent>,
     calendar_service: Option<CalendarService>,
+    calendar_credentials: Option<std::sync::mpsc::Receiver<(String, SecureBuffer)>>,
     calendar_cache_path: Option<PathBuf>,
     calendar_cache_loaded: bool,
     calendar_reminders: CalendarReminderMonitor,
@@ -1478,7 +1538,7 @@ pub fn spawn_detached_shell_command(cmd: &str) -> std::io::Result<()> {
 
 impl LiveFeatures {
     pub fn new_headless() -> Self {
-        let usage_dir = std::env::var_os("XDG_STATE_HOME")
+        let state_dir = std::env::var_os("XDG_STATE_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
@@ -1488,7 +1548,6 @@ impl LiveFeatures {
             })
             .map(|p| p.join("kaze-shell"))
             .unwrap_or_default();
-        let state_dir = usage_dir;
         let weather_cache =
             (!state_dir.as_os_str().is_empty()).then(|| state_dir.join("weather-cache.json"));
         let loc_cache =
@@ -1498,6 +1557,8 @@ impl LiveFeatures {
         } else {
             state_dir.join("screen-time.json")
         };
+        let template_state_path = (!state_dir.as_os_str().is_empty())
+            .then(|| state_dir.join("theme-templates-state.toml"));
         let calendar_cache_path =
             (!state_dir.as_os_str().is_empty()).then(|| state_dir.join("calendar-cache.enc"));
         let cache_root = std::env::var_os("XDG_CACHE_HOME")
@@ -1518,9 +1579,9 @@ impl LiveFeatures {
             dmenu_fd: None,
             pending_dmenu: None,
             active_dmenu_provider: None,
-            usage: UsageTracker::load(state_dir.clone()),
             calendar_events: Vec::new(),
             calendar_service: None,
+            calendar_credentials: None,
             calendar_cache_path,
             calendar_cache_loaded: false,
             calendar_reminders: CalendarReminderMonitor::default(),
@@ -1547,7 +1608,7 @@ impl LiveFeatures {
                 ServiceThemeConfig::default(),
                 PathBuf::new(),
             ),
-            template_apply_host: Arc::new(LiveTemplateApplyHost::new()),
+            template_apply_host: Arc::new(LiveTemplateApplyHost::new(template_state_path)),
             template_apply_service: None,
             community_palette_ready: false,
             cache_root,
@@ -1695,12 +1756,18 @@ impl LiveFeatures {
         }
     }
 
-    pub fn record_usage(&mut self, provider: &str, id: &str) {
-        let _ = self.usage.record(provider, id);
-    }
-
-    pub fn usage_count(&self, provider: &str, id: &str) -> u32 {
-        self.usage.count(provider, id)
+    pub(crate) fn dmenu_provider(
+        entry: &kaze_config::config_types::DmenuEntryConfig,
+    ) -> DmenuProvider {
+        let mut provider = DmenuProvider::new(
+            &entry.id,
+            entry.prefix.clone().unwrap_or_default(),
+            entry.command.clone(),
+        );
+        provider.execute = entry.exec.clone();
+        provider.freeform = entry.freeform;
+        provider.global_search = entry.global;
+        provider
     }
 
     pub fn reload_launcher_providers(&mut self, config: &PublicConfig) {
@@ -1712,12 +1779,7 @@ impl LiveFeatures {
             .entries
             .iter()
             .map(|entry| {
-                let prefix = entry.prefix.clone().unwrap_or_default();
-                let mut provider =
-                    DmenuProvider::new(&entry.id, prefix.clone(), entry.command.clone());
-                provider.execute = entry.exec.clone();
-                provider.freeform = entry.freeform;
-                provider.global_search = entry.global;
+                let provider = Self::dmenu_provider(entry);
                 let label = entry
                     .label
                     .clone()
@@ -1758,8 +1820,7 @@ impl LiveFeatures {
         };
         if let Some(template) = &provider.execute {
             let cmd = template.replace("{selection}", id).replace("{}", id);
-            let _ = spawn_detached_shell_command(&cmd);
-            return true;
+            return !cmd.trim().is_empty() && spawn_detached_shell_command(&cmd).is_ok();
         }
         false
     }
@@ -1771,18 +1832,38 @@ impl LiveFeatures {
         wallpapers: &[PathBuf],
         clipboard_entries: &[(usize, String, bool)],
     ) -> Vec<LauncherResult> {
+        self.search_providers_with_config(
+            query,
+            windows,
+            wallpapers,
+            clipboard_entries,
+            &LauncherConfig::default(),
+        )
+    }
+
+    pub fn search_providers_with_config(
+        &mut self,
+        query: &str,
+        windows: &[(String, String)],
+        wallpapers: &[PathBuf],
+        clipboard_entries: &[(usize, String, bool)],
+        config: &LauncherConfig,
+    ) -> Vec<LauncherResult> {
         let trimmed = query.trim();
-        if trimmed == "/emoji" || trimmed.starts_with("/emoji ") {
-            return Vec::new();
-        }
-        if trimmed == "/" {
+        let common_prefix = launcher_common_prefix(config);
+        if trimmed == common_prefix {
             return Vec::new();
         }
         if let Some(dev_results) = search_dev_utils(trimmed) {
             return dev_results;
         }
-        if trimmed == "/calc" || trimmed.starts_with("/calc ") || trimmed.starts_with('=') {
+        let calc_prefix = launcher_provider_prefix_for(config, "calc");
+        if strip_launcher_prefix(trimmed, &calc_prefix).is_some() || trimmed.starts_with('=') {
             return Vec::new();
+        }
+        let emoji_prefix = launcher_provider_prefix_for(config, "emoji");
+        if let Some(sub) = strip_launcher_prefix(trimmed, &emoji_prefix) {
+            return search_emoji(sub);
         }
         if let Some(cmd) = trimmed.strip_prefix('>') {
             let cmd = cmd.trim();
@@ -1825,26 +1906,22 @@ impl LiveFeatures {
             }
             r
         };
-        if trimmed == "/win" || trimmed.starts_with("/win ") || trimmed.starts_with('@') {
-            let sub = trimmed
-                .strip_prefix("/win")
-                .or_else(|| trimmed.strip_prefix('@'))
-                .unwrap_or("")
-                .trim();
+        let win_prefix = launcher_provider_prefix_for(config, "window");
+        if let Some(sub) =
+            strip_launcher_prefix(trimmed, &win_prefix).or_else(|| trimmed.strip_prefix('@'))
+        {
             return window_provider
-                .query(sub)
+                .query(sub.trim())
                 .into_iter()
                 .map(normalize_window)
                 .collect();
         }
-        if trimmed == "/wall" || trimmed.starts_with("/wall ") || trimmed.starts_with('#') {
-            let sub = trimmed
-                .strip_prefix("/wall")
-                .or_else(|| trimmed.strip_prefix('#'))
-                .unwrap_or("")
-                .trim();
+        let wall_prefix = launcher_provider_prefix_for(config, "wallpaper");
+        if let Some(sub) =
+            strip_launcher_prefix(trimmed, &wall_prefix).or_else(|| trimmed.strip_prefix('#'))
+        {
             return wallpaper_provider
-                .query(sub)
+                .query(sub.trim())
                 .into_iter()
                 .map(normalize_wallpaper)
                 .collect();
@@ -1871,8 +1948,8 @@ impl LiveFeatures {
             .collect(),
             ..PanelProvider::default()
         };
-        if trimmed == "/pan" || trimmed.starts_with("/pan ") {
-            let sub = trimmed.strip_prefix("/pan").unwrap_or("").trim();
+        let panel_prefix = launcher_provider_prefix_for(config, "panel");
+        if let Some(sub) = strip_launcher_prefix(trimmed, &panel_prefix) {
             return panel_provider
                 .query(sub)
                 .into_iter()
@@ -1903,12 +1980,9 @@ impl LiveFeatures {
             .collect(),
             lock_enabled: true,
         };
-        if trimmed == "/vm" || trimmed.starts_with("/vm ") {
-            let sub = trimmed
-                .strip_prefix("/vm")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let vm_prefix = launcher_provider_prefix_for(config, "vm");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &vm_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let vms = self
                 .launcher_cache
                 .vms
@@ -2009,12 +2083,9 @@ impl LiveFeatures {
             out.sort_by(|a, b| b.score.total_cmp(&a.score));
             return out;
         }
-        if trimmed == "/p" || trimmed.starts_with("/p ") {
-            let sub = trimmed
-                .strip_prefix("/p")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let projects_prefix = launcher_provider_prefix_for(config, "projects");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &projects_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let projects = self
                 .launcher_cache
                 .projects
@@ -2051,12 +2122,9 @@ impl LiveFeatures {
             out.sort_by(|a, b| b.score.total_cmp(&a.score));
             return out;
         }
-        if trimmed == "/clip" || trimmed.starts_with("/clip ") {
-            let sub = trimmed
-                .strip_prefix("/clip")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let clip_prefix = launcher_provider_prefix_for(config, "clipboard");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &clip_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let mut out = Vec::new();
             for (rank, (idx, text, pinned)) in clipboard_entries.iter().enumerate() {
                 let single: String = text
@@ -2069,7 +2137,10 @@ impl LiveFeatures {
                 if single.is_empty() {
                     continue;
                 }
-                if sub.is_empty() || single.to_ascii_lowercase().contains(&sub) {
+                if sub.is_empty()
+                    || text.to_ascii_lowercase().contains(&sub)
+                    || single.to_ascii_lowercase().contains(&sub)
+                {
                     let base = (900.0 - rank as f64).max(100.0) + if *pinned { 50.0 } else { 0.0 };
                     out.push(LauncherResult {
                         id: format!("clip:{idx}"),
@@ -2095,12 +2166,9 @@ impl LiveFeatures {
             out.truncate(40);
             return out;
         }
-        if trimmed == "/k" || trimmed.starts_with("/k ") {
-            let sub = trimmed
-                .strip_prefix("/k")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let keybinds_prefix = launcher_provider_prefix_for(config, "keybinds");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &keybinds_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let binds = self
                 .launcher_cache
                 .keybinds
@@ -2133,12 +2201,9 @@ impl LiveFeatures {
             out.truncate(50);
             return out;
         }
-        if trimmed == "/theme" || trimmed.starts_with("/theme ") {
-            let sub = trimmed
-                .strip_prefix("/theme")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let theme_prefix = launcher_provider_prefix_for(config, "theme");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &theme_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let mut out = Vec::new();
             for (id, title, subtitle, badge, base) in [
                 (
@@ -2193,12 +2258,9 @@ impl LiveFeatures {
             out.sort_by(|a, b| b.score.total_cmp(&a.score));
             return out;
         }
-        if trimmed == "/ssh" || trimmed.starts_with("/ssh ") {
-            let sub = trimmed
-                .strip_prefix("/ssh")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let ssh_prefix = launcher_provider_prefix_for(config, "ssh");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &ssh_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let hosts = self
                 .launcher_cache
                 .ssh_hosts
@@ -2232,12 +2294,9 @@ impl LiveFeatures {
             out.sort_by(|a, b| b.score.total_cmp(&a.score));
             return out;
         }
-        if trimmed == "/kill" || trimmed.starts_with("/kill ") {
-            let sub = trimmed
-                .strip_prefix("/kill")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let kill_prefix = launcher_provider_prefix_for(config, "kill");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &kill_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let procs = self
                 .launcher_cache
                 .processes
@@ -2274,12 +2333,9 @@ impl LiveFeatures {
             out.truncate(40);
             return out;
         }
-        if trimmed == "/svc" || trimmed.starts_with("/svc ") {
-            let sub = trimmed
-                .strip_prefix("/svc")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+        let svc_prefix = launcher_provider_prefix_for(config, "services");
+        if let Some(raw_sub) = strip_launcher_prefix(trimmed, &svc_prefix) {
+            let sub = raw_sub.to_ascii_lowercase();
             let svcs = self
                 .launcher_cache
                 .services
@@ -2316,8 +2372,8 @@ impl LiveFeatures {
             out.truncate(40);
             return out;
         }
-        if trimmed == "/session" || trimmed.starts_with("/session ") {
-            let sub = trimmed.strip_prefix("/session").unwrap_or("").trim();
+        let session_prefix = launcher_provider_prefix_for(config, "session");
+        if let Some(sub) = strip_launcher_prefix(trimmed, &session_prefix) {
             return session_provider
                 .query(sub)
                 .into_iter()
@@ -2344,32 +2400,45 @@ impl LiveFeatures {
                 return provider.query(sub);
             }
         }
-        if trimmed.starts_with('/') {
+        if !common_prefix.is_empty() && trimmed.starts_with(common_prefix) {
             return Vec::new();
         }
-        let mut results: Vec<LauncherResult> = window_provider
-            .query(trimmed)
-            .into_iter()
-            .map(normalize_window)
-            .collect();
-        results.extend(
-            wallpaper_provider
-                .query(trimmed)
-                .into_iter()
-                .map(normalize_wallpaper),
-        );
-        results.extend(panel_provider.query(trimmed).into_iter().map(|mut r| {
-            if !r.id.starts_with("panel:") {
-                r.id = format!("panel:{}", r.id);
-            }
-            r
-        }));
-        results.extend(session_provider.query(trimmed).into_iter().map(|mut r| {
-            if !r.id.starts_with("session:") {
-                r.id = format!("session:{}", r.id);
-            }
-            r
-        }));
+        let mut results = Vec::new();
+        if launcher_provider_global_for(config, "window") {
+            results.extend(
+                window_provider
+                    .query(trimmed)
+                    .into_iter()
+                    .map(normalize_window),
+            );
+        }
+        if launcher_provider_global_for(config, "wallpaper") {
+            results.extend(
+                wallpaper_provider
+                    .query(trimmed)
+                    .into_iter()
+                    .map(normalize_wallpaper),
+            );
+        }
+        if launcher_provider_global_for(config, "panel") {
+            results.extend(panel_provider.query(trimmed).into_iter().map(|mut r| {
+                if !r.id.starts_with("panel:") {
+                    r.id = format!("panel:{}", r.id);
+                }
+                r
+            }));
+        }
+        if launcher_provider_global_for(config, "session") {
+            results.extend(session_provider.query(trimmed).into_iter().map(|mut r| {
+                if !r.id.starts_with("session:") {
+                    r.id = format!("session:{}", r.id);
+                }
+                r
+            }));
+        }
+        if launcher_provider_global_for(config, "emoji") && !trimmed.is_empty() {
+            results.extend(search_emoji(trimmed).into_iter().take(12));
+        }
         for (provider, _, _, loaded) in &mut self.dmenu_providers {
             if provider.include_in_global_search() {
                 if !*loaded {
@@ -2417,6 +2486,51 @@ impl LiveFeatures {
             return true;
         }
         false
+    }
+
+    pub fn request_calendar_credentials(
+        &mut self,
+        config: &PublicConfig,
+        store: Option<kaze_calendar::calendar_credential_store::CalendarCredentialStore>,
+    ) {
+        use kaze_calendar::calendar_credential_store::CredentialKind;
+        self.calendar_credentials = None;
+        let Some(store) = store.filter(|_| config.calendar.enabled) else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut requested = false;
+        for account in &config.calendar.accounts {
+            if account.credential_source != CalendarCredentialSource::SecretService
+                || account.id.is_empty()
+            {
+                continue;
+            }
+            let kind = match account.r#type.to_ascii_lowercase().as_str() {
+                "google" => CredentialKind::RefreshToken,
+                "caldav" => CredentialKind::Password,
+                _ => continue,
+            };
+            let tx = tx.clone();
+            let id = account.id.clone();
+            store.lookup(kind, &account.id, move |result| {
+                if let Ok(secret) = result {
+                    let _ = tx.send((id, secret));
+                }
+            });
+            requested = true;
+        }
+        self.calendar_credentials = requested.then_some(rx);
+    }
+
+    pub fn apply_calendar_credentials(&mut self) {
+        if let (Some(service), Some(credentials)) =
+            (&mut self.calendar_service, &self.calendar_credentials)
+        {
+            for (id, secret) in credentials.try_iter() {
+                service.update_credential(&id, secret);
+            }
+        }
     }
 
     pub fn reload_calendar(&mut self, config: &PublicConfig) {
@@ -3251,7 +3365,16 @@ impl LiveFeatures {
                 });
             }
         }
+        let typography_scale = if config.accessibility.font_scale.is_finite()
+            && config.accessibility.font_scale > 0.0
+        {
+            config.accessibility.font_scale.clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
         let Some(mut gen) = generated else {
+            let mut fallback = fallback;
+            fallback.typography_scale = typography_scale;
             return (fallback, None, dark);
         };
         if config.theme.pure_black_dark {
@@ -3265,6 +3388,7 @@ impl LiveFeatures {
         let style = ThemeStyle {
             surface_variant: ui_palette.surface_container,
             resolved_palette: Some(ui_palette),
+            typography_scale,
             ..ThemeStyle::from_palette(&ui_palette)
         };
         (style, Some(gen), dark)
@@ -3533,7 +3657,17 @@ impl LiveFeatures {
         }
         let dest = community_palette_cache_path(&self.cache_root, name);
         if dest.is_file() {
-            return;
+            if parse_palette_file(&dest).is_some() {
+                let expected = community_palette_catalog_md5(&self.cache_root, name)
+                    .trim()
+                    .to_ascii_lowercase();
+                if expected.is_empty() || file_md5_hex(&dest).as_deref() == Some(expected.as_str())
+                {
+                    return;
+                }
+            } else {
+                let _ = fs::remove_file(&dest);
+            }
         }
         let key = format!("community-palette:{name}");
         if self.http_in_flight.contains_key(&key) {
@@ -3706,6 +3840,182 @@ impl LiveFeatures {
 
     pub fn plugin_count(&self) -> usize {
         self.plugin_providers.len()
+    }
+
+    pub(crate) fn configurable_plugins(&self) -> impl Iterator<Item = &str> {
+        self.plugin_manager
+            .registry()
+            .plugins()
+            .filter(|plugin| !plugin.manifest.settings.is_empty())
+            .map(|plugin| plugin.manifest.id.as_str())
+    }
+
+    pub(crate) fn installed_plugin_ids(&self, config: &PublicConfig) -> Vec<String> {
+        let paths = PluginPaths::default();
+        let mut ids: Vec<String> = config.plugins.enabled.clone();
+        let roots = config
+            .plugins
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .filter_map(|s| paths.registry_root(s))
+            .chain(std::iter::once(paths.local.clone()));
+        for root in roots {
+            for loaded in kaze_scripting::plugin_registry::scan_root(&root).flatten() {
+                if !ids.contains(&loaded.manifest.id) {
+                    ids.push(loaded.manifest.id);
+                }
+            }
+        }
+        for loaded in self.plugin_manager.registry().plugins() {
+            if !ids.contains(&loaded.manifest.id) {
+                ids.push(loaded.manifest.id.clone());
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub fn plugin_widget_specs(
+        &self,
+        config: &PublicConfig,
+    ) -> std::collections::BTreeMap<String, kaze_shell_bar::widget_factory::PluginWidgetSpec> {
+        use kaze_scripting::plugin_manifest::PluginEntryKind;
+        use kaze_shell_bar::widget_factory::PluginWidgetSpec;
+        let mut specs = std::collections::BTreeMap::new();
+        let mut short_counts: HashMap<String, usize> = HashMap::new();
+        let entries = self
+            .plugin_manager
+            .registry()
+            .entries_of_kind(PluginEntryKind::Widget)
+            .collect::<Vec<_>>();
+        for entry in &entries {
+            *short_counts.entry(entry.entry.id.clone()).or_default() += 1;
+        }
+        let empty = Default::default();
+        for entry in entries {
+            let plugin = config
+                .plugins
+                .plugin_settings
+                .get(&entry.manifest.id)
+                .unwrap_or(&empty);
+            let spec = PluginWidgetSpec {
+                full_id: entry.full_id(),
+                short_id: entry.entry.id.clone(),
+                hover_highlight: entry.entry.widget_hover_highlight,
+                default_actions: entry.entry.widget_actions.clone(),
+                seeded_settings: entry.manifest.seed_settings(entry.entry, plugin, &empty),
+            };
+            if short_counts[&spec.short_id] == 1 {
+                specs.insert(spec.short_id.clone(), spec.clone());
+            }
+            specs.insert(spec.full_id.clone(), spec);
+        }
+        specs
+    }
+
+    pub fn plugin_widget_outputs(
+        &self,
+        config: &PublicConfig,
+        bar: &kaze_config::config_types::BarConfig,
+        output: &str,
+        specs: &std::collections::BTreeMap<
+            String,
+            kaze_shell_bar::widget_factory::PluginWidgetSpec,
+        >,
+    ) -> std::collections::BTreeMap<String, kaze_shell_bar::widget::PluginWidgetSnapshot> {
+        use kaze_scripting::{
+            luau_host::{LuauHost, LuauLimits, MAX_SOURCE_BYTES},
+            plugin_runtime_context::PluginRuntimeContext,
+            plugin_source_paths::read_bounded_text,
+            script_runtime_types::ScriptSnapshot,
+        };
+        use kaze_shell_bar::{widget::PluginWidgetSnapshot, widget_factory::expand_lane_tokens};
+        let mut outputs = std::collections::BTreeMap::new();
+        let names = [&bar.start_widgets, &bar.center_widgets, &bar.end_widgets]
+            .into_iter()
+            .flat_map(|lane| expand_lane_tokens(lane, bar));
+        let empty = Default::default();
+        for name in names {
+            let cfg = config.widgets.get(&name);
+            if outputs.contains_key(&name) || cfg.is_some_and(|c| !c.get_bool("enabled", true)) {
+                continue;
+            }
+            let kind = cfg
+                .map(|c| c.r#type.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name);
+            let Some(spec) = specs.get(kind) else {
+                continue;
+            };
+            let Some(entry) = self.plugin_manager.registry().resolve(&spec.full_id) else {
+                continue;
+            };
+            let mut instance = cfg.map(|c| c.settings.clone()).unwrap_or_default();
+            if let Some(cfg) = cfg {
+                for (key, table) in &cfg.tables {
+                    instance.insert(
+                        key.clone(),
+                        kaze_config::widget_setting_value::WidgetSettingValue::StringMap(
+                            table.clone(),
+                        ),
+                    );
+                }
+            }
+            let plugin = config
+                .plugins
+                .plugin_settings
+                .get(&entry.manifest.id)
+                .unwrap_or(&empty);
+            let settings = entry.manifest.seed_settings(entry.entry, plugin, &instance);
+            let (context, _) = PluginRuntimeContext::from_entry(
+                &entry,
+                &PluginPaths::default(),
+                Default::default(),
+                "",
+            );
+            let Ok(source) = read_bounded_text(&entry.source_path, MAX_SOURCE_BYTES) else {
+                continue;
+            };
+            let Ok(host) = LuauHost::new(context, settings, LuauLimits::default(), None) else {
+                continue;
+            };
+            let snapshot = ScriptSnapshot {
+                is_vertical: matches!(bar.position.as_str(), "left" | "right"),
+                output_name: output.to_owned(),
+                bar_name: bar.name.clone(),
+                ..Default::default()
+            };
+            let load = host.load(
+                &source,
+                &spec.full_id,
+                snapshot.clone(),
+                Duration::from_millis(100),
+            );
+            if !load.is_ok() {
+                continue;
+            }
+            let update = host.call("update", &Vec::new(), snapshot, Duration::from_millis(25));
+            if !update.is_ok() {
+                continue;
+            }
+            let mut patch = load.patch;
+            patch.merge(update.patch);
+            let result = PluginWidgetSnapshot {
+                label: patch.text.or(patch.label).unwrap_or_default(),
+                icon: patch.glyph.unwrap_or_default(),
+                tooltip: patch
+                    .tooltip
+                    .filter(|t| !t.clear)
+                    .map(|t| t.text)
+                    .unwrap_or_default(),
+                active: patch.active.unwrap_or(false),
+                visible: patch.visible.unwrap_or(true),
+            };
+            outputs.insert(name, result);
+        }
+        outputs
     }
 }
 
@@ -5395,6 +5705,1397 @@ fn ensure_private_art_dir(dir: &Path) -> bool {
         && (meta.mode() & 0o077) == 0
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinLauncherProvider {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub title: &'static str,
+    pub default_trigger: &'static str,
+    pub description: &'static str,
+    pub glyph: &'static str,
+    pub default_global: bool,
+    pub supports_auto_paste: bool,
+}
+
+const BUILTIN_LAUNCHER_PROVIDERS: &[BuiltinLauncherProvider] = &[
+    BuiltinLauncherProvider {
+        id: "window",
+        aliases: &["windows", "win"],
+        title: "Windows",
+        default_trigger: "win",
+        description: "Switch open windows",
+        glyph: "layout-grid",
+        default_global: true,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "calc",
+        aliases: &["calculator", "math"],
+        title: "Calculator",
+        default_trigger: "calc",
+        description: "Evaluate math expressions",
+        glyph: "calculator",
+        default_global: true,
+        supports_auto_paste: true,
+    },
+    BuiltinLauncherProvider {
+        id: "emoji",
+        aliases: &["emojis", "unicode"],
+        title: "Emoji",
+        default_trigger: "emoji",
+        description: "Search emoji and Unicode symbols",
+        glyph: "smile",
+        default_global: false,
+        supports_auto_paste: true,
+    },
+    BuiltinLauncherProvider {
+        id: "wallpaper",
+        aliases: &["wallpapers", "wall"],
+        title: "Wallpapers",
+        default_trigger: "wall",
+        description: "Browse and apply wallpapers",
+        glyph: "photo",
+        default_global: true,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "panel",
+        aliases: &["panels", "pan"],
+        title: "Panels",
+        default_trigger: "pan",
+        description: "Open shell panels",
+        glyph: "layout-dashboard",
+        default_global: true,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "session",
+        aliases: &["power"],
+        title: "Session",
+        default_trigger: "session",
+        description: "Lock, suspend, reboot, or shut down",
+        glyph: "power",
+        default_global: true,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "vm",
+        aliases: &["vms"],
+        title: "Virtual Machines",
+        default_trigger: "vm",
+        description: "Launch, SSH, and manage KVM virtual machines",
+        glyph: "cpu",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "projects",
+        aliases: &["project", "p"],
+        title: "Projects",
+        default_trigger: "p",
+        description: "Jump to recent projects and workspaces",
+        glyph: "folder",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "clipboard",
+        aliases: &["clip"],
+        title: "Clipboard",
+        default_trigger: "clip",
+        description: "Search and copy clipboard history",
+        glyph: "clipboard",
+        default_global: false,
+        supports_auto_paste: true,
+    },
+    BuiltinLauncherProvider {
+        id: "keybinds",
+        aliases: &["keys", "k"],
+        title: "Keybinds",
+        default_trigger: "k",
+        description: "Search compositor keybindings",
+        glyph: "key",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "theme",
+        aliases: &["themes"],
+        title: "Themes",
+        default_trigger: "theme",
+        description: "Switch color scheme or light/dark mode",
+        glyph: "palette",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "ssh",
+        aliases: &[],
+        title: "SSH Hosts",
+        default_trigger: "ssh",
+        description: "Open SSH host from ~/.ssh/config",
+        glyph: "terminal",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "kill",
+        aliases: &["processes"],
+        title: "Kill Process",
+        default_trigger: "kill",
+        description: "Send SIGTERM to a user process",
+        glyph: "x",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+    BuiltinLauncherProvider {
+        id: "services",
+        aliases: &["svc"],
+        title: "User Services",
+        default_trigger: "svc",
+        description: "Restart systemd user services",
+        glyph: "server",
+        default_global: false,
+        supports_auto_paste: false,
+    },
+];
+
+pub fn launcher_common_prefix(config: &LauncherConfig) -> &str {
+    let trimmed = config.provider_prefix.trim();
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn find_builtin_launcher_provider(id: &str) -> Option<&'static BuiltinLauncherProvider> {
+    let key = id.trim().to_ascii_lowercase();
+    BUILTIN_LAUNCHER_PROVIDERS
+        .iter()
+        .find(|spec| spec.id == key || spec.aliases.contains(&key.as_str()))
+}
+
+fn find_provider_override<'a>(
+    config: &'a LauncherConfig,
+    spec: &BuiltinLauncherProvider,
+) -> Option<&'a kaze_config::config_types::LauncherProviderConfig> {
+    config.providers.iter().find(|entry| {
+        let key = entry.name.trim().to_ascii_lowercase();
+        key == spec.id || spec.aliases.contains(&key.as_str())
+    })
+}
+
+pub fn launcher_provider_prefix_for(config: &LauncherConfig, id: &str) -> String {
+    let common = launcher_common_prefix(config);
+    let Some(spec) = find_builtin_launcher_provider(id) else {
+        let trimmed = id.trim();
+        return if trimmed.is_empty() {
+            common.to_owned()
+        } else {
+            format!("{common}{trimmed}")
+        };
+    };
+    let trigger = find_provider_override(config, spec)
+        .map(|entry| entry.prefix.trim())
+        .filter(|prefix| !prefix.is_empty())
+        .unwrap_or(spec.default_trigger);
+    if trigger.is_empty() {
+        String::new()
+    } else if trigger.starts_with(common) {
+        trigger.to_owned()
+    } else {
+        format!("{common}{trigger}")
+    }
+}
+
+pub fn launcher_provider_global_for(config: &LauncherConfig, id: &str) -> bool {
+    let Some(spec) = find_builtin_launcher_provider(id) else {
+        return false;
+    };
+    find_provider_override(config, spec)
+        .and_then(|entry| entry.global)
+        .unwrap_or(spec.default_global)
+}
+
+pub fn launcher_provider_supports_auto_paste(provider_id: &str) -> bool {
+    let lower = provider_id.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "calc" | "calculator" | "math" | "emoji" | "dev" | "clipboard"
+    ) {
+        return true;
+    }
+    find_builtin_launcher_provider(&lower).is_some_and(|spec| spec.supports_auto_paste)
+}
+
+pub fn strip_launcher_prefix<'a>(trimmed: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    if trimmed == prefix {
+        return Some("");
+    }
+    trimmed
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .map(str::trim)
+}
+
+pub fn builtin_launcher_provider_overview(
+    config: &LauncherConfig,
+) -> Vec<(String, String, String, String, String)> {
+    BUILTIN_LAUNCHER_PROVIDERS
+        .iter()
+        .map(|spec| {
+            (
+                spec.id.to_owned(),
+                spec.title.to_owned(),
+                launcher_provider_prefix_for(config, spec.id),
+                spec.description.to_owned(),
+                spec.glyph.to_owned(),
+            )
+        })
+        .collect()
+}
+
+struct EmojiEntry {
+    glyph: &'static str,
+    name: &'static str,
+    category: &'static str,
+    keywords: &'static str,
+    codepoint: u32,
+}
+
+const EMOJI_DATA: &[EmojiEntry] = &[
+    EmojiEntry {
+        glyph: "\u{1F600}",
+        name: "Grinning Face",
+        category: "Smileys",
+        keywords: "smile happy grin face",
+        codepoint: 0x1F600,
+    },
+    EmojiEntry {
+        glyph: "\u{1F603}",
+        name: "Grinning Face with Big Eyes",
+        category: "Smileys",
+        keywords: "smile happy joy",
+        codepoint: 0x1F603,
+    },
+    EmojiEntry {
+        glyph: "\u{1F604}",
+        name: "Grinning Face with Smiling Eyes",
+        category: "Smileys",
+        keywords: "smile happy laugh",
+        codepoint: 0x1F604,
+    },
+    EmojiEntry {
+        glyph: "\u{1F601}",
+        name: "Beaming Face with Smiling Eyes",
+        category: "Smileys",
+        keywords: "grin beam smile",
+        codepoint: 0x1F601,
+    },
+    EmojiEntry {
+        glyph: "\u{1F606}",
+        name: "Grinning Squinting Face",
+        category: "Smileys",
+        keywords: "laugh xd haha",
+        codepoint: 0x1F606,
+    },
+    EmojiEntry {
+        glyph: "\u{1F605}",
+        name: "Grinning Face with Sweat",
+        category: "Smileys",
+        keywords: "phew relief nervous sweat",
+        codepoint: 0x1F605,
+    },
+    EmojiEntry {
+        glyph: "\u{1F602}",
+        name: "Face with Tears of Joy",
+        category: "Smileys",
+        keywords: "laugh cry lol joy",
+        codepoint: 0x1F602,
+    },
+    EmojiEntry {
+        glyph: "\u{1F923}",
+        name: "Rolling on the Floor Laughing",
+        category: "Smileys",
+        keywords: "rofl lmao laugh",
+        codepoint: 0x1F923,
+    },
+    EmojiEntry {
+        glyph: "\u{1F642}",
+        name: "Slightly Smiling Face",
+        category: "Smileys",
+        keywords: "smile ok polite",
+        codepoint: 0x1F642,
+    },
+    EmojiEntry {
+        glyph: "\u{1F609}",
+        name: "Winking Face",
+        category: "Smileys",
+        keywords: "wink flirt",
+        codepoint: 0x1F609,
+    },
+    EmojiEntry {
+        glyph: "\u{1F60A}",
+        name: "Smiling Face with Smiling Eyes",
+        category: "Smileys",
+        keywords: "blush warm smile",
+        codepoint: 0x1F60A,
+    },
+    EmojiEntry {
+        glyph: "\u{1F60D}",
+        name: "Smiling Face with Heart-Eyes",
+        category: "Smileys",
+        keywords: "love crush heart",
+        codepoint: 0x1F60D,
+    },
+    EmojiEntry {
+        glyph: "\u{1F970}",
+        name: "Smiling Face with Hearts",
+        category: "Smileys",
+        keywords: "love adore cute",
+        codepoint: 0x1F970,
+    },
+    EmojiEntry {
+        glyph: "\u{1F60E}",
+        name: "Smiling Face with Sunglasses",
+        category: "Smileys",
+        keywords: "cool shades sunglasses",
+        codepoint: 0x1F60E,
+    },
+    EmojiEntry {
+        glyph: "\u{1F914}",
+        name: "Thinking Face",
+        category: "Smileys",
+        keywords: "think hmm wonder",
+        codepoint: 0x1F914,
+    },
+    EmojiEntry {
+        glyph: "\u{1F928}",
+        name: "Face with Raised Eyebrow",
+        category: "Smileys",
+        keywords: "skeptical doubt suspect",
+        codepoint: 0x1F928,
+    },
+    EmojiEntry {
+        glyph: "\u{1F610}",
+        name: "Neutral Face",
+        category: "Smileys",
+        keywords: "meh blank neutral",
+        codepoint: 0x1F610,
+    },
+    EmojiEntry {
+        glyph: "\u{1F644}",
+        name: "Face with Rolling Eyes",
+        category: "Smileys",
+        keywords: "eyeroll annoyed",
+        codepoint: 0x1F644,
+    },
+    EmojiEntry {
+        glyph: "\u{1F60F}",
+        name: "Smirking Face",
+        category: "Smileys",
+        keywords: "smirk smug",
+        codepoint: 0x1F60F,
+    },
+    EmojiEntry {
+        glyph: "\u{1F622}",
+        name: "Crying Face",
+        category: "Smileys",
+        keywords: "sad tear cry",
+        codepoint: 0x1F622,
+    },
+    EmojiEntry {
+        glyph: "\u{1F62D}",
+        name: "Loudly Crying Face",
+        category: "Smileys",
+        keywords: "sob sad cry",
+        codepoint: 0x1F62D,
+    },
+    EmojiEntry {
+        glyph: "\u{1F621}",
+        name: "Enraged Face",
+        category: "Smileys",
+        keywords: "angry mad rage",
+        codepoint: 0x1F621,
+    },
+    EmojiEntry {
+        glyph: "\u{1F631}",
+        name: "Face Screaming in Fear",
+        category: "Smileys",
+        keywords: "shock omg fear scream",
+        codepoint: 0x1F631,
+    },
+    EmojiEntry {
+        glyph: "\u{1F92F}",
+        name: "Exploding Head",
+        category: "Smileys",
+        keywords: "mindblown shocked boom",
+        codepoint: 0x1F92F,
+    },
+    EmojiEntry {
+        glyph: "\u{1F973}",
+        name: "Partying Face",
+        category: "Smileys",
+        keywords: "party celebrate birthday",
+        codepoint: 0x1F973,
+    },
+    EmojiEntry {
+        glyph: "\u{1F634}",
+        name: "Sleeping Face",
+        category: "Smileys",
+        keywords: "sleep zzz tired",
+        codepoint: 0x1F634,
+    },
+    EmojiEntry {
+        glyph: "\u{1F913}",
+        name: "Nerd Face",
+        category: "Smileys",
+        keywords: "nerd glasses geek",
+        codepoint: 0x1F913,
+    },
+    EmojiEntry {
+        glyph: "\u{1F47B}",
+        name: "Ghost",
+        category: "Smileys",
+        keywords: "spooky halloween ghost",
+        codepoint: 0x1F47B,
+    },
+    EmojiEntry {
+        glyph: "\u{1F480}",
+        name: "Skull",
+        category: "Smileys",
+        keywords: "dead skull rip",
+        codepoint: 0x1F480,
+    },
+    EmojiEntry {
+        glyph: "\u{1F916}",
+        name: "Robot",
+        category: "Smileys",
+        keywords: "bot ai robot",
+        codepoint: 0x1F916,
+    },
+    EmojiEntry {
+        glyph: "\u{1F44D}",
+        name: "Thumbs Up",
+        category: "Gestures",
+        keywords: "yes ok approve like +1",
+        codepoint: 0x1F44D,
+    },
+    EmojiEntry {
+        glyph: "\u{1F44E}",
+        name: "Thumbs Down",
+        category: "Gestures",
+        keywords: "no dislike reject -1",
+        codepoint: 0x1F44E,
+    },
+    EmojiEntry {
+        glyph: "\u{1F44B}",
+        name: "Waving Hand",
+        category: "Gestures",
+        keywords: "hello hi bye wave",
+        codepoint: 0x1F44B,
+    },
+    EmojiEntry {
+        glyph: "\u{1F44F}",
+        name: "Clapping Hands",
+        category: "Gestures",
+        keywords: "clap applause bravo",
+        codepoint: 0x1F44F,
+    },
+    EmojiEntry {
+        glyph: "\u{1F64F}",
+        name: "Folded Hands",
+        category: "Gestures",
+        keywords: "please thanks pray namaste",
+        codepoint: 0x1F64F,
+    },
+    EmojiEntry {
+        glyph: "\u{1F64C}",
+        name: "Raising Hands",
+        category: "Gestures",
+        keywords: "hooray celebrate yay",
+        codepoint: 0x1F64C,
+    },
+    EmojiEntry {
+        glyph: "\u{1F91D}",
+        name: "Handshake",
+        category: "Gestures",
+        keywords: "deal agree partner",
+        codepoint: 0x1F91D,
+    },
+    EmojiEntry {
+        glyph: "\u{270C}\u{FE0F}",
+        name: "Victory Hand",
+        category: "Gestures",
+        keywords: "peace victory two",
+        codepoint: 0x270C,
+    },
+    EmojiEntry {
+        glyph: "\u{1F44C}",
+        name: "OK Hand",
+        category: "Gestures",
+        keywords: "ok perfect nice",
+        codepoint: 0x1F44C,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4AA}",
+        name: "Flexed Biceps",
+        category: "Gestures",
+        keywords: "strong muscle gym power",
+        codepoint: 0x1F4AA,
+    },
+    EmojiEntry {
+        glyph: "\u{1F440}",
+        name: "Eyes",
+        category: "Gestures",
+        keywords: "look see watch review",
+        codepoint: 0x1F440,
+    },
+    EmojiEntry {
+        glyph: "\u{2764}\u{FE0F}",
+        name: "Red Heart",
+        category: "Hearts",
+        keywords: "love heart red",
+        codepoint: 0x2764,
+    },
+    EmojiEntry {
+        glyph: "\u{1F9E1}",
+        name: "Orange Heart",
+        category: "Hearts",
+        keywords: "love heart orange",
+        codepoint: 0x1F9E1,
+    },
+    EmojiEntry {
+        glyph: "\u{1F49B}",
+        name: "Yellow Heart",
+        category: "Hearts",
+        keywords: "love heart yellow",
+        codepoint: 0x1F49B,
+    },
+    EmojiEntry {
+        glyph: "\u{1F49A}",
+        name: "Green Heart",
+        category: "Hearts",
+        keywords: "love heart green",
+        codepoint: 0x1F49A,
+    },
+    EmojiEntry {
+        glyph: "\u{1F499}",
+        name: "Blue Heart",
+        category: "Hearts",
+        keywords: "love heart blue",
+        codepoint: 0x1F499,
+    },
+    EmojiEntry {
+        glyph: "\u{1F49C}",
+        name: "Purple Heart",
+        category: "Hearts",
+        keywords: "love heart purple",
+        codepoint: 0x1F49C,
+    },
+    EmojiEntry {
+        glyph: "\u{1F5A4}",
+        name: "Black Heart",
+        category: "Hearts",
+        keywords: "love heart black dark",
+        codepoint: 0x1F5A4,
+    },
+    EmojiEntry {
+        glyph: "\u{1F494}",
+        name: "Broken Heart",
+        category: "Hearts",
+        keywords: "heartbreak sad",
+        codepoint: 0x1F494,
+    },
+    EmojiEntry {
+        glyph: "\u{1F525}",
+        name: "Fire",
+        category: "Nature",
+        keywords: "hot lit flame burn",
+        codepoint: 0x1F525,
+    },
+    EmojiEntry {
+        glyph: "\u{2728}",
+        name: "Sparkles",
+        category: "Nature",
+        keywords: "shine magic clean star",
+        codepoint: 0x2728,
+    },
+    EmojiEntry {
+        glyph: "\u{2B50}",
+        name: "Star",
+        category: "Nature",
+        keywords: "star favorite rating",
+        codepoint: 0x2B50,
+    },
+    EmojiEntry {
+        glyph: "\u{1F31F}",
+        name: "Glowing Star",
+        category: "Nature",
+        keywords: "star glow bright",
+        codepoint: 0x1F31F,
+    },
+    EmojiEntry {
+        glyph: "\u{26A1}",
+        name: "High Voltage",
+        category: "Nature",
+        keywords: "lightning fast zap electric",
+        codepoint: 0x26A1,
+    },
+    EmojiEntry {
+        glyph: "\u{2600}\u{FE0F}",
+        name: "Sun",
+        category: "Nature",
+        keywords: "sun bright light weather",
+        codepoint: 0x2600,
+    },
+    EmojiEntry {
+        glyph: "\u{1F319}",
+        name: "Crescent Moon",
+        category: "Nature",
+        keywords: "moon night dark sleep",
+        codepoint: 0x1F319,
+    },
+    EmojiEntry {
+        glyph: "\u{1F308}",
+        name: "Rainbow",
+        category: "Nature",
+        keywords: "rainbow colors pride",
+        codepoint: 0x1F308,
+    },
+    EmojiEntry {
+        glyph: "\u{2601}\u{FE0F}",
+        name: "Cloud",
+        category: "Nature",
+        keywords: "cloud weather sky",
+        codepoint: 0x2601,
+    },
+    EmojiEntry {
+        glyph: "\u{1F327}\u{FE0F}",
+        name: "Cloud with Rain",
+        category: "Nature",
+        keywords: "rain weather storm",
+        codepoint: 0x1F327,
+    },
+    EmojiEntry {
+        glyph: "\u{2744}\u{FE0F}",
+        name: "Snowflake",
+        category: "Nature",
+        keywords: "snow cold winter freeze",
+        codepoint: 0x2744,
+    },
+    EmojiEntry {
+        glyph: "\u{1F331}",
+        name: "Seedling",
+        category: "Nature",
+        keywords: "plant grow sprout green",
+        codepoint: 0x1F331,
+    },
+    EmojiEntry {
+        glyph: "\u{1F389}",
+        name: "Party Popper",
+        category: "Objects",
+        keywords: "tada celebrate launch release",
+        codepoint: 0x1F389,
+    },
+    EmojiEntry {
+        glyph: "\u{1F680}",
+        name: "Rocket",
+        category: "Objects",
+        keywords: "ship deploy launch fast space",
+        codepoint: 0x1F680,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4BB}",
+        name: "Laptop",
+        category: "Objects",
+        keywords: "computer code dev work",
+        codepoint: 0x1F4BB,
+    },
+    EmojiEntry {
+        glyph: "\u{1F5A5}\u{FE0F}",
+        name: "Desktop Computer",
+        category: "Objects",
+        keywords: "monitor pc screen",
+        codepoint: 0x1F5A5,
+    },
+    EmojiEntry {
+        glyph: "\u{2328}\u{FE0F}",
+        name: "Keyboard",
+        category: "Objects",
+        keywords: "type input keyboard",
+        codepoint: 0x2328,
+    },
+    EmojiEntry {
+        glyph: "\u{1F41B}",
+        name: "Bug",
+        category: "Objects",
+        keywords: "bug issue defect insect",
+        codepoint: 0x1F41B,
+    },
+    EmojiEntry {
+        glyph: "\u{1F527}",
+        name: "Wrench",
+        category: "Objects",
+        keywords: "fix tool config settings",
+        codepoint: 0x1F527,
+    },
+    EmojiEntry {
+        glyph: "\u{2699}\u{FE0F}",
+        name: "Gear",
+        category: "Objects",
+        keywords: "settings config cog",
+        codepoint: 0x2699,
+    },
+    EmojiEntry {
+        glyph: "\u{1F512}",
+        name: "Locked",
+        category: "Objects",
+        keywords: "lock security private",
+        codepoint: 0x1F512,
+    },
+    EmojiEntry {
+        glyph: "\u{1F513}",
+        name: "Unlocked",
+        category: "Objects",
+        keywords: "unlock open security",
+        codepoint: 0x1F513,
+    },
+    EmojiEntry {
+        glyph: "\u{1F511}",
+        name: "Key",
+        category: "Objects",
+        keywords: "key password auth secret",
+        codepoint: 0x1F511,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4E6}",
+        name: "Package",
+        category: "Objects",
+        keywords: "box release build crate",
+        codepoint: 0x1F4E6,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4C1}",
+        name: "File Folder",
+        category: "Objects",
+        keywords: "dir folder directory",
+        codepoint: 0x1F4C1,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4C4}",
+        name: "Page Facing Up",
+        category: "Objects",
+        keywords: "file document doc",
+        codepoint: 0x1F4C4,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4DD}",
+        name: "Memo",
+        category: "Objects",
+        keywords: "note write edit docs",
+        codepoint: 0x1F4DD,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4CB}",
+        name: "Clipboard",
+        category: "Objects",
+        keywords: "copy paste clipboard",
+        codepoint: 0x1F4CB,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4CC}",
+        name: "Pushpin",
+        category: "Objects",
+        keywords: "pin attach",
+        codepoint: 0x1F4CC,
+    },
+    EmojiEntry {
+        glyph: "\u{1F50D}",
+        name: "Magnifying Glass Tilted Left",
+        category: "Objects",
+        keywords: "search find zoom",
+        codepoint: 0x1F50D,
+    },
+    EmojiEntry {
+        glyph: "\u{1F514}",
+        name: "Bell",
+        category: "Objects",
+        keywords: "notification alert bell",
+        codepoint: 0x1F514,
+    },
+    EmojiEntry {
+        glyph: "\u{1F4A1}",
+        name: "Light Bulb",
+        category: "Objects",
+        keywords: "idea tip insight",
+        codepoint: 0x1F4A1,
+    },
+    EmojiEntry {
+        glyph: "\u{1F3AF}",
+        name: "Bullseye",
+        category: "Objects",
+        keywords: "target goal focus",
+        codepoint: 0x1F3AF,
+    },
+    EmojiEntry {
+        glyph: "\u{1F3C6}",
+        name: "Trophy",
+        category: "Objects",
+        keywords: "win award prize",
+        codepoint: 0x1F3C6,
+    },
+    EmojiEntry {
+        glyph: "\u{2615}",
+        name: "Hot Beverage",
+        category: "Food",
+        keywords: "coffee tea cafe break",
+        codepoint: 0x2615,
+    },
+    EmojiEntry {
+        glyph: "\u{1F355}",
+        name: "Pizza",
+        category: "Food",
+        keywords: "pizza food slice",
+        codepoint: 0x1F355,
+    },
+    EmojiEntry {
+        glyph: "\u{1F37A}",
+        name: "Beer Mug",
+        category: "Food",
+        keywords: "beer drink cheers",
+        codepoint: 0x1F37A,
+    },
+    EmojiEntry {
+        glyph: "\u{2705}",
+        name: "Check Mark Button",
+        category: "Symbols",
+        keywords: "done pass ok yes check",
+        codepoint: 0x2705,
+    },
+    EmojiEntry {
+        glyph: "\u{274C}",
+        name: "Cross Mark",
+        category: "Symbols",
+        keywords: "no fail wrong error x",
+        codepoint: 0x274C,
+    },
+    EmojiEntry {
+        glyph: "\u{26A0}\u{FE0F}",
+        name: "Warning",
+        category: "Symbols",
+        keywords: "warn caution alert",
+        codepoint: 0x26A0,
+    },
+    EmojiEntry {
+        glyph: "\u{2139}\u{FE0F}",
+        name: "Information",
+        category: "Symbols",
+        keywords: "info help details",
+        codepoint: 0x2139,
+    },
+    EmojiEntry {
+        glyph: "\u{2753}",
+        name: "Red Question Mark",
+        category: "Symbols",
+        keywords: "question help what",
+        codepoint: 0x2753,
+    },
+    EmojiEntry {
+        glyph: "\u{2757}",
+        name: "Red Exclamation Mark",
+        category: "Symbols",
+        keywords: "important alert bang",
+        codepoint: 0x2757,
+    },
+    EmojiEntry {
+        glyph: "\u{2714}\u{FE0F}",
+        name: "Check Mark",
+        category: "Symbols",
+        keywords: "check tick yes",
+        codepoint: 0x2714,
+    },
+    EmojiEntry {
+        glyph: "\u{2716}\u{FE0F}",
+        name: "Multiply",
+        category: "Symbols",
+        keywords: "times cross multiply",
+        codepoint: 0x2716,
+    },
+    EmojiEntry {
+        glyph: "\u{2014}",
+        name: "Em Dash",
+        category: "Unicode",
+        keywords: "dash emdash punctuation",
+        codepoint: 0x2014,
+    },
+    EmojiEntry {
+        glyph: "\u{2013}",
+        name: "En Dash",
+        category: "Unicode",
+        keywords: "dash endash range",
+        codepoint: 0x2013,
+    },
+    EmojiEntry {
+        glyph: "\u{2026}",
+        name: "Horizontal Ellipsis",
+        category: "Unicode",
+        keywords: "dots ellipsis",
+        codepoint: 0x2026,
+    },
+    EmojiEntry {
+        glyph: "\u{2022}",
+        name: "Bullet",
+        category: "Unicode",
+        keywords: "bullet dot list",
+        codepoint: 0x2022,
+    },
+    EmojiEntry {
+        glyph: "\u{2192}",
+        name: "Rightwards Arrow",
+        category: "Unicode",
+        keywords: "arrow right ->",
+        codepoint: 0x2192,
+    },
+    EmojiEntry {
+        glyph: "\u{2190}",
+        name: "Leftwards Arrow",
+        category: "Unicode",
+        keywords: "arrow left <-",
+        codepoint: 0x2190,
+    },
+    EmojiEntry {
+        glyph: "\u{2191}",
+        name: "Upwards Arrow",
+        category: "Unicode",
+        keywords: "arrow up",
+        codepoint: 0x2191,
+    },
+    EmojiEntry {
+        glyph: "\u{2193}",
+        name: "Downwards Arrow",
+        category: "Unicode",
+        keywords: "arrow down",
+        codepoint: 0x2193,
+    },
+    EmojiEntry {
+        glyph: "\u{2194}",
+        name: "Left Right Arrow",
+        category: "Unicode",
+        keywords: "arrow both <->",
+        codepoint: 0x2194,
+    },
+    EmojiEntry {
+        glyph: "\u{00D7}",
+        name: "Multiplication Sign",
+        category: "Unicode",
+        keywords: "multiply times math",
+        codepoint: 0x00D7,
+    },
+    EmojiEntry {
+        glyph: "\u{00F7}",
+        name: "Division Sign",
+        category: "Unicode",
+        keywords: "divide math",
+        codepoint: 0x00F7,
+    },
+    EmojiEntry {
+        glyph: "\u{00B1}",
+        name: "Plus-Minus Sign",
+        category: "Unicode",
+        keywords: "plus minus approx math",
+        codepoint: 0x00B1,
+    },
+    EmojiEntry {
+        glyph: "\u{2260}",
+        name: "Not Equal To",
+        category: "Unicode",
+        keywords: "neq not equal math",
+        codepoint: 0x2260,
+    },
+    EmojiEntry {
+        glyph: "\u{2264}",
+        name: "Less-Than or Equal To",
+        category: "Unicode",
+        keywords: "lte math",
+        codepoint: 0x2264,
+    },
+    EmojiEntry {
+        glyph: "\u{2265}",
+        name: "Greater-Than or Equal To",
+        category: "Unicode",
+        keywords: "gte math",
+        codepoint: 0x2265,
+    },
+    EmojiEntry {
+        glyph: "\u{221E}",
+        name: "Infinity",
+        category: "Unicode",
+        keywords: "infinity forever math",
+        codepoint: 0x221E,
+    },
+    EmojiEntry {
+        glyph: "\u{00B0}",
+        name: "Degree Sign",
+        category: "Unicode",
+        keywords: "degree temp celsius angle",
+        codepoint: 0x00B0,
+    },
+    EmojiEntry {
+        glyph: "\u{00A9}",
+        name: "Copyright Sign",
+        category: "Unicode",
+        keywords: "copyright legal",
+        codepoint: 0x00A9,
+    },
+    EmojiEntry {
+        glyph: "\u{2122}",
+        name: "Trade Mark Sign",
+        category: "Unicode",
+        keywords: "trademark tm",
+        codepoint: 0x2122,
+    },
+    EmojiEntry {
+        glyph: "\u{20AC}",
+        name: "Euro Sign",
+        category: "Unicode",
+        keywords: "euro currency money",
+        codepoint: 0x20AC,
+    },
+    EmojiEntry {
+        glyph: "\u{00A3}",
+        name: "Pound Sign",
+        category: "Unicode",
+        keywords: "gbp pound currency money",
+        codepoint: 0x00A3,
+    },
+    EmojiEntry {
+        glyph: "\u{00A5}",
+        name: "Yen Sign",
+        category: "Unicode",
+        keywords: "jpy yen currency money",
+        codepoint: 0x00A5,
+    },
+    EmojiEntry {
+        glyph: "\u{20AB}",
+        name: "Dong Sign",
+        category: "Unicode",
+        keywords: "vnd dong vietnam currency money",
+        codepoint: 0x20AB,
+    },
+];
+
+fn parse_unicode_codepoint_query(lower: &str) -> Option<u32> {
+    let (prefixed, hex) = if let Some(rest) = lower.strip_prefix("u+") {
+        (true, rest)
+    } else {
+        (false, lower)
+    };
+    let min_digits = if prefixed { 1 } else { 4 };
+    if hex.len() < min_digits || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().filter(|&cp| cp > 0)
+}
+
+pub fn search_emoji(query: &str) -> Vec<LauncherResult> {
+    let lower = query.trim().to_ascii_lowercase();
+    let make_result = |entry: &EmojiEntry, score: f64| LauncherResult {
+        id: format!("emoji-{}", entry.glyph),
+        provider_id: "Emoji".to_owned(),
+        title: entry.name.to_owned(),
+        subtitle: format!("U+{:04X} - {}", entry.codepoint, entry.category),
+        badge: entry.glyph.to_owned(),
+        score,
+        ..LauncherResult::default()
+    };
+    if lower.is_empty() {
+        return EMOJI_DATA
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| make_result(entry, 500.0 - idx as f64 * 0.1))
+            .collect();
+    }
+    let codepoint_query = parse_unicode_codepoint_query(&lower);
+    let mut scored: Vec<(f64, usize)> = Vec::new();
+    for (idx, entry) in EMOJI_DATA.iter().enumerate() {
+        let name_lower = entry.name.to_ascii_lowercase();
+        let cat_lower = entry.category.to_ascii_lowercase();
+        let score = if codepoint_query == Some(entry.codepoint) {
+            1000.0
+        } else if entry.glyph == query.trim() || name_lower == lower {
+            980.0
+        } else if name_lower.starts_with(&lower) {
+            920.0
+        } else if entry.keywords.split_whitespace().any(|kw| kw == lower) {
+            900.0
+        } else if entry
+            .keywords
+            .split_whitespace()
+            .any(|kw| kw.starts_with(&lower))
+        {
+            840.0
+        } else if name_lower.contains(&lower) {
+            800.0
+        } else if entry.keywords.contains(&lower) || cat_lower.contains(&lower) {
+            720.0
+        } else {
+            0.0
+        };
+        if score > 0.0 {
+            scored.push((score, idx));
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut results: Vec<LauncherResult> = scored
+        .into_iter()
+        .take(100)
+        .map(|(score, idx)| make_result(&EMOJI_DATA[idx], score))
+        .collect();
+    if let Some(cp) = codepoint_query {
+        if let Some(ch) = char::from_u32(cp) {
+            if !ch.is_control()
+                && !results
+                    .iter()
+                    .any(|r| r.id.strip_prefix("emoji-") == Some(ch.to_string().as_str()))
+            {
+                let s = ch.to_string();
+                results.insert(
+                    0,
+                    LauncherResult {
+                        id: format!("emoji-{s}"),
+                        provider_id: "Emoji".to_owned(),
+                        title: format!("Unicode U+{cp:04X}"),
+                        subtitle: "Unicode codepoint".to_owned(),
+                        badge: s,
+                        score: 990.0,
+                        ..LauncherResult::default()
+                    },
+                );
+            }
+        }
+    }
+    results
+}
+
+fn shell_quote_posix(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+pub fn build_clipboard_image_action_command(command: &str, image_path: &Path) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_path = trimmed.contains("{path}");
+    let has_stdin = trimmed.contains("{stdin}");
+    let quoted_path = shell_quote_posix(&image_path.to_string_lossy());
+    let mut rendered = trimmed.to_owned();
+    if has_path {
+        rendered = rendered.replace("{path}", &quoted_path);
+    }
+    if has_stdin {
+        rendered = rendered.replace("{stdin}", "-");
+    }
+    if !has_path || has_stdin {
+        format!("cat -- {quoted_path} | {rendered}")
+    } else {
+        rendered
+    }
+}
+
+pub fn export_clipboard_image_temp(mime: &str, data: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !mime.starts_with("image/") || data.is_empty() {
+        return Err("Clipboard entry does not contain image data".to_owned());
+    }
+    let ext = match mime.split(';').next().unwrap_or(mime).trim() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/avif" => "avif",
+        _ => "img",
+    };
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("kaze-shell-{}", unsafe { libc::geteuid() }))
+        })
+        .join("kaze-shell-clipboard");
+    if !ensure_private_art_dir(&dir) {
+        return Err("Could not create private clipboard export directory".to_owned());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    let pid = std::process::id();
+    for attempt in 0_u32..32 {
+        let candidate = dir.join(format!("clip-{pid}-{stamp}-{attempt}.{ext}"));
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate);
+        match opened {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(data) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("Failed to write clipboard image: {err}"));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed to create clipboard export file: {err}")),
+        }
+    }
+    Err("Failed to allocate clipboard export file".to_owned())
+}
+
+pub fn prepare_avatar_for_accounts(
+    source: &Path,
+    cache_dir_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta =
+        fs::metadata(source).map_err(|_| format!("Avatar file not found: {}", source.display()))?;
+    if !meta.is_file() {
+        return Err("Selected avatar path is not a regular file".to_owned());
+    }
+    let path_str = source.to_string_lossy();
+    let texture = kaze_render::load_scaled_image_texture_sync(&path_str, 512, 512)
+        .ok_or_else(|| "Selected file is not a valid or supported image".to_owned())?;
+    let image = kaze_capture::ScreencopyImage::from_raw(
+        texture.width,
+        texture.height,
+        (*texture.pixels).clone(),
+    )
+    .ok_or_else(|| "Failed to convert avatar image pixels".to_owned())?;
+    let mut png = Vec::new();
+    kaze_capture::screenshot_image::encode(&image, CaptureScreenshotFormat::Png, 90, &mut png)
+        .map_err(|err| format!("Failed to encode avatar image: {err}"))?;
+    let cache_dir = if let Some(dir) = cache_dir_override {
+        dir.to_path_buf()
+    } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("kaze-shell")
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home).join(".cache").join("kaze-shell")
+    } else {
+        return Err("Avatar cache directory is unavailable".to_owned());
+    };
+    kaze_core::util::file_utils::create_private_directories(&cache_dir)
+        .map_err(|err| format!("Failed to create avatar cache directory: {err}"))?;
+    let destination = cache_dir.join("avatar.png");
+    let temp = cache_dir.join(format!("avatar.{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)
+        .map_err(|err| format!("Failed to create cached avatar file: {err}"))?;
+    if let Err(err) = file.write_all(&png) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Failed to write cached avatar file: {err}"));
+    }
+    drop(file);
+    fs::rename(&temp, &destination).map_err(|err| {
+        let _ = fs::remove_file(&temp);
+        format!("Failed to finalize cached avatar file: {err}")
+    })?;
+    Ok(destination)
+}
+
+pub fn wallpaper_browser_state_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("kaze-shell").join("ui-state.toml"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("kaze-shell")
+                .join("ui-state.toml")
+        })
+}
+
+pub fn load_wallpaper_browser_state(path: &Path) -> (usize, bool) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return (0, false);
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return (0, false);
+    };
+    let Some(wp) = table.get("wallpaper_panel").and_then(toml::Value::as_table) else {
+        return (0, false);
+    };
+    let sort = match wp.get("sort").and_then(toml::Value::as_str) {
+        Some("name_desc") => 1,
+        Some("date_desc") => 2,
+        Some("date_asc") => 3,
+        Some("random") => 4,
+        _ => 0,
+    };
+    let flatten = wp
+        .get("flatten")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    (sort, flatten)
+}
+
+pub fn save_wallpaper_browser_state(path: &Path, sort_mode: usize, flatten: bool) {
+    let mut root = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .unwrap_or_default();
+    let mut wp = root
+        .get("wallpaper_panel")
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let sort_str = match sort_mode % 5 {
+        1 => "name_desc",
+        2 => "date_desc",
+        3 => "date_asc",
+        4 => "random",
+        _ => "name_asc",
+    };
+    wp.insert("sort".to_owned(), toml::Value::String(sort_str.to_owned()));
+    wp.insert("flatten".to_owned(), toml::Value::Boolean(flatten));
+    root.insert("wallpaper_panel".to_owned(), toml::Value::Table(wp));
+    if let Some(parent) = path.parent() {
+        let _ = kaze_core::util::file_utils::create_private_directories(parent);
+    }
+    if let Ok(text) = toml::to_string_pretty(&root) {
+        let _ = write_file_atomic(path, text.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::LiveFeatures;
@@ -5582,6 +7283,65 @@ mod tests {
         assert!(result.is_err());
         assert!(output.is_dir());
         assert!(std::fs::read_dir(&output)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn secret_calendar_credentials_reload_on_unlock_without_file_accounts() -> std::io::Result<()> {
+        use kaze_calendar::calendar_credential_store::{CalendarCredentialStore, CredentialKind};
+        use kaze_config::config_types::{CalendarAccount, CalendarCredentialSource};
+        let dir = tempfile::tempdir()?;
+        let key = kaze_security::SecureKey::from_bytes(&[42; 32]).expect("key");
+        let store = CalendarCredentialStore::encrypted(dir.path().join("credentials"), key);
+        let mut config = Config::default();
+        config.calendar.enabled = true;
+        let mut features = LiveFeatures::new_headless();
+        features.request_calendar_credentials(&config, Some(store.clone()));
+        assert!(features.calendar_credentials.is_none());
+        for (name, kind) in [
+            ("caldav", CredentialKind::Password),
+            ("google", CredentialKind::RefreshToken),
+        ] {
+            config.calendar.accounts.push(CalendarAccount {
+                id: name.into(),
+                r#type: name.into(),
+                credential_source: CalendarCredentialSource::SecretService,
+                ..Default::default()
+            });
+            store.store(
+                kind,
+                name,
+                kaze_security::SecureBuffer::from_bytes(name.as_bytes()),
+                |_| {},
+            );
+        }
+        for _ in 0..2 {
+            features.request_calendar_credentials(&config, Some(store.clone()));
+            let rx = features.calendar_credentials.as_ref().expect("lookup");
+            for name in ["caldav", "google"] {
+                let mut fd = libc::pollfd {
+                    fd: store.secret_store().poll_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let (id, secret) = loop {
+                    if let Ok(result) = rx.try_recv() {
+                        break result;
+                    }
+                    assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+                    store.secret_store().dispatch_ready(
+                        &[kaze_core::core::poll_source::PollFd {
+                            fd: fd.fd,
+                            events: fd.events,
+                            revents: fd.revents,
+                        }],
+                        0,
+                    );
+                };
+                assert_eq!(id, name);
+                assert_eq!(secret.bytes(), name.as_bytes());
+            }
+        }
         Ok(())
     }
 
@@ -5858,6 +7618,7 @@ mod tests {
 
     #[test]
     fn read_pipe_text_bounded_handles_small_oversized_failing_and_slow_pipes() {
+        let _env = EnvVarGuard::set(&[]);
         let spawn = |script: &str| {
             std::process::Command::new("/bin/sh")
                 .args(["-c", script])
@@ -6080,4 +7841,107 @@ mod tests {
         std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
         assert!(!super::ensure_private_art_dir(&wide));
     }
+}
+
+#[cfg(test)]
+mod wave2b {
+    use super::*;
+    #[test]
+    fn community_cache_detects_stale_and_removes_corrupt_files() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let host = LiveThemeHost::new(tmp.path().into(), tmp.path().into());
+        let path = community_palette_cache_path(tmp.path(), "Ocean");
+        let catalog = kaze_theme::community_palettes::community_palette_catalog_path(tmp.path());
+        fs::create_dir_all(catalog.parent().expect("catalog directory"))?;
+        fs::create_dir_all(path.parent().expect("directory"))?;
+        fs::write(
+            &path,
+            br##"{"version":2,"dark":{"primary":"#aabbcc","terminal":{}}}"##,
+        )?;
+        assert!(!host.load_community("Ocean").stale);
+        for (md5, stale) in [
+            ("other".into(), true),
+            (
+                file_md5_hex(&path).expect("md5").to_ascii_uppercase(),
+                false,
+            ),
+        ] {
+            fs::write(
+                &catalog,
+                serde_json::json!({"palettes":[{"name":"Ocean","md5":md5}]}).to_string(),
+            )?;
+            let cached = host.load_community("Ocean");
+            assert!(cached.generated.is_some());
+            assert_eq!(cached.stale, stale);
+        }
+        fs::write(&path, b"broken")?;
+        let cached = host.load_community("Ocean");
+        assert!(cached.stale && cached.generated.is_none() && !path.exists());
+        Ok(())
+    }
+    #[test]
+    fn template_state_preserves_unresolved_ids_across_restarts() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state/theme-templates-state.toml");
+        let host = || LiveTemplateApplyHost::new(Some(path.clone()));
+        let owner = "theme_templates";
+        host().set_state_string(owner, "builtin", "foot shell");
+        host().set_state_string(owner, "community", "editor");
+        assert_eq!(
+            host().state_string(owner, "builtin").as_deref(),
+            Some("foot shell")
+        );
+        host().set_state_string(owner, "builtin", "shell");
+        assert_eq!(
+            host().state_string(owner, "builtin").as_deref(),
+            Some("shell")
+        );
+        assert_eq!(
+            host().state_string(owner, "community").as_deref(),
+            Some("editor")
+        );
+        assert_eq!(fs::read_dir(path.parent().expect("dir"))?.count(), 1);
+        Ok(())
+    }
+}
+
+#[test]
+fn wave2b_registered_widget_seeds_script_and_manifest_actions() -> io::Result<()> {
+    crate::shell_identity::shell_application_identity();
+    let tmp = tempfile::tempdir()?;
+    let plugin = tmp.path().join("demo");
+    fs::create_dir_all(&plugin)?;
+    fs::write(plugin.join("plugin.toml"),"id = 'test/demo'\nname = 'Demo'\nversion = '1.0.0'\nplugin_api = 60\n[[setting]]\nkey = 'speed'\nlabel_key = 'speed'\ntype = 'int'\ndefault = 2\n[[widget]]\nid = 'meter'\nentry = 'main.luau'\nhover_highlight = false\n[widget.actions]\nleft = 'panel-open settings'\n")?;
+    fs::write(plugin.join("main.luau"),"function update() widget.setText(widget.outputName() .. tostring(kaze.getConfig('speed'))) end")?;
+    let mut cfg = PublicConfig::default();
+    cfg.plugins.enabled = vec!["test/demo".into()];
+    cfg.plugins
+        .plugin_settings
+        .entry("test/demo".into())
+        .or_default()
+        .insert(
+            "speed".into(),
+            kaze_config::widget_setting_value::WidgetSettingValue::Integer(7),
+        );
+    let mut features = LiveFeatures::new_headless();
+    features.plugin_manager = PluginManager::new(
+        PluginPaths {
+            local: tmp.path().into(),
+            state: tmp.path().join("state"),
+        },
+        cfg.plugins.clone(),
+    );
+    let errors = features.plugin_manager.refresh();
+    assert!(errors.is_empty(), "{errors:?}");
+    let specs = features.plugin_widget_specs(&cfg);
+    assert_eq!(specs["meter"], specs["test/demo:meter"]);
+    assert!(!specs["meter"].hover_highlight);
+    assert_eq!(specs["meter"].default_actions[0].1, "panel-open settings");
+    let bar = kaze_config::config_types::BarConfig {
+        start_widgets: vec!["meter".into()],
+        ..Default::default()
+    };
+    let output = features.plugin_widget_outputs(&cfg, &bar, "HDMI", &specs);
+    assert_eq!(output["meter"].label, "HDMI7");
+    Ok(())
 }

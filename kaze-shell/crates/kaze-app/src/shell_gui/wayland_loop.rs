@@ -18,6 +18,23 @@ impl UiSurfaceHost for SharedGuiHost {
         }
     }
 
+    fn request_lock(&self) -> Result<(), String> {
+        let mut state = self
+            .gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned")?;
+        state.handle_action("session lock")?;
+        if !state.lock_confirmed {
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.lock_replies.push(tx);
+            state
+                .lock_reply_deadline
+                .get_or_insert(Instant::now() + Duration::from_secs(3));
+            kaze_ipc::defer_current_reply(rx);
+        }
+        Ok(())
+    }
+
     fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
         let mut state = self
             .gui
@@ -36,11 +53,45 @@ impl UiSurfaceHost for SharedGuiHost {
         Ok(rx)
     }
 
-    fn owned_clipboard_selection(&self) -> Option<Option<String>> {
+    fn clipboard_request(
+        &self,
+        request: crate::application_ui::ClipboardRequest,
+    ) -> Result<String, String> {
+        let mut state = self
+            .gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned")?;
+        if state.locked {
+            return Err("clipboard unavailable while locked".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        state
+            .pending_clipboard_ops
+            .push(PendingClipboardOp::Ipc(request, tx));
+        kaze_ipc::defer_current_reply(rx);
+        Ok(String::new())
+    }
+
+    fn clipboard_history_texts(&self) -> Vec<(String, bool)> {
         self.gui
             .lock()
             .ok()
-            .and_then(|state| state.owned_clipboard_selection.clone())
+            .map(|state| {
+                state
+                    .clipboard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        !state
+                            .clipboard_meta
+                            .get(*idx)
+                            .is_some_and(|meta| meta.mime.starts_with("image/"))
+                    })
+                    .map(|(_, entry)| (entry.text.clone(), entry.pinned))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
@@ -134,11 +185,13 @@ impl UiSurfaceHost for SharedGuiHost {
         }
         .to_owned();
         Ok(crate::application_ui::UiStatusSnapshot {
-            bar_visible: state.bar_visible
-                && !state
-                    .focused_output
-                    .as_deref()
-                    .is_some_and(|out| state.hidden_bar_outputs.contains(out)),
+            bar_visible: !state
+                .matching_bars_for_output(
+                    state.focused_output.as_deref(),
+                    state.monitor_w,
+                    state.monitor_h,
+                )
+                .is_empty(),
             panel_open: active_panel_id.is_some(),
             active_panel_id,
             locked: state.locked || state.lock_confirmed,
@@ -185,7 +238,43 @@ impl UiSurfaceHost for SharedGuiHost {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LockPhase {
+    #[default]
+    Unlocked,
+    Requested,
+    Locked,
+    Unlocking,
+    Finished,
+}
+
+impl LockPhase {
+    fn next(requested: bool, confirmed: bool, finished: bool) -> Self {
+        match (requested, confirmed, finished) {
+            (_, _, true) => Self::Finished,
+            (true, true, _) => Self::Locked,
+            (false, true, _) => Self::Unlocking,
+            (true, false, _) => Self::Requested,
+            _ => Self::Unlocked,
+        }
+    }
+
+    fn sleep_ready(self, frames_ready: bool, deadline: &mut Option<Instant>, now: Instant) -> bool {
+        if self != Self::Locked {
+            *deadline = None;
+            return false;
+        }
+        frames_ready || now >= *deadline.get_or_insert(now + Duration::from_secs(3))
+    }
+}
+
 pub fn run_live_wayland_shell() -> Result<(), String> {
+    run_live_wayland_shell_with_ready(|| Ok(()))
+}
+
+pub fn run_live_wayland_shell_with_ready(
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     crate::shell_identity::shell_application_identity();
     SIGNAL_STOP.store(false, Ordering::Release);
     unsafe {
@@ -209,6 +298,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
 
     let mut initial_gui = ShellGuiState::new();
     initial_gui.live_mode = true;
+    initial_gui.load_persisted_wallpaper_browser_state(
+        crate::live_features::wallpaper_browser_state_path(),
+    );
+    initial_gui.lock_supported = presenter.supports_session_lock();
     initial_gui.click_on_release = true;
     initial_gui.use_focus_grab = presenter.supports_focus_grab();
     initial_gui.monitor_w = monitor_w;
@@ -230,28 +323,33 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         })
         .collect();
     let live_runtime = crate::live_runtime::LiveRuntime::new()?;
-    let mut live_backends = LiveBackends::new_with_runtime(&live_runtime);
+    let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
+    let mut live_backends = LiveBackends::new_with_runtime(
+        &live_runtime,
+        backends.borrow().config.config().notification.enable_daemon,
+    );
     initial_gui.init_from_live_backends(&mut live_backends);
     let mut compositor = LiveCompositor::new();
     initial_gui.sync_from_compositor(&compositor);
+    let mut lock_keys_service = kaze_system::lock_keys_service::LockKeysService::default();
+    lock_keys_service.refresh_now();
+    if lock_keys_service.has_cached_sysfs_leds() {
+        initial_gui.apply_lock_keys_state(lock_keys_service.state());
+    }
+    initial_gui.lock_keys_available =
+        lock_keys_service.has_cached_sysfs_leds() || presenter.keyboard_layout_count() > 0;
     let mut power_services = LivePowerServices::new_with_runtime(&live_runtime);
     let mut media_net = LiveMediaNet::new_with_runtime(&live_runtime);
     let mut live_features = LiveFeatures::new_headless();
     if let Err(err) = live_features.start_dmenu() {
         eprintln!("kaze-shell: failed to start dmenu ipc: {err}");
     }
-    let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
     {
         let mut services = backends.borrow_mut();
-        if services.has_encrypted_state() || !services.config.config().calendar.accounts.is_empty()
-        {
+        if services.needs_storage_key() {
             let provider = services.ensure_storage_key_provider();
             live_features.set_storage_key_provider(provider);
-            if let Some(snapshot) = services.load_encrypted_notification_history() {
-                initial_gui.load_notification_snapshot(&snapshot);
-                services.notifications =
-                    kaze_notification::NotificationManager::with_history(snapshot);
-            }
+            let _ = services.sync_encrypted_notification_history();
         }
         let wallpaper = Some(
             services
@@ -263,13 +361,19 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
         live_features.sync_theme(services.config.config(), wallpaper.as_deref());
         live_features.reload_calendar(services.config.config());
+        live_features.request_calendar_credentials(
+            services.config.config(),
+            services.calendar_credentials(),
+        );
         live_features.reload_weather(services.config.config(), false);
         live_features.reload_launcher_providers(services.config.config());
         let _ = live_features.reload_plugins(services.config.config());
         initial_gui.calendar.events = live_features.calendar_events().to_vec();
         initial_gui.settings_overridden_paths = services.config.overridden_paths();
+        initial_gui.settings_renameable_bars = services.config.override_only_bars();
         initial_gui.sync_wallpaper_favorites(services.config.wallpaper());
         initial_gui.apply_config(services.config.config().clone(), wallpaper);
+        initial_gui.sync_plugin_widgets(&live_features);
         if let Some(saved_preset) = load_layout_state_preset() {
             initial_gui.apply_layout_preset(&saved_preset, false, false);
         }
@@ -278,9 +382,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             &services.config.config().brightness,
         )));
         power_services.send_command(LivePowerCommand::SetLockBeforeSuspend(
-            services.config.config().lockscreen.lock_before_suspend,
+            services.config.config().lockscreen.enabled
+                && services.config.config().lockscreen.lock_before_suspend,
         ));
+        initial_gui.sync_notifications_from_config(&mut services);
         initial_gui.sync_notifications_from_backend(&services);
+        initial_gui.sync_notification_unread_from_backend(&services);
         if !initial_gui.setup_wizard_checked {
             initial_gui.setup_wizard_checked = true;
             if services.config.should_run_setup_wizard()
@@ -323,17 +430,21 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         Arc::clone(&shutdown),
     )?;
     let mut dbus_to_mgr: HashMap<u32, u32> = HashMap::new();
+    let mut notification_save_at: Option<Instant> = None;
 
     let mut active_ids: HashSet<String> = HashSet::new();
     let mut active_popups: HashSet<String> = HashSet::new();
     let mut cached_specs: HashMap<String, SurfaceSpec> = HashMap::new();
     let mut wallpaper_key: Option<WallpaperKey> = None;
     let mut session_lock_active = false;
-    let mut locked_hint_sent = false;
+    let mut sleep_deadline = None;
     let mut pending_sleep_cycle: Option<u64> = None;
+    let mut preparing_for_sleep = false;
     let mut lock_auth =
         live_session::AsyncLockAuth::new_with_runtime(live_runtime.handle().clone());
-    let mut monitor = SystemMonitorService::new(MonitorConfig::default());
+    let mut monitor = SystemMonitorService::new(monitor_config_from(
+        &backends.borrow().config.config().system.monitor,
+    ));
     monitor.retain_cpu_temp();
     monitor.retain_cpu_cores();
     monitor.retain_gpu_usage();
@@ -347,7 +458,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         .map(|state| state.needs_system_monitor())
         .unwrap_or(false);
     monitor.set_active(initial_need_mon);
-    let mut monitor_updated = Instant::now();
+
     let mut hook_manager = build_hook_manager(backends.borrow().config.config());
     hook_manager.fire(kaze_hooks::HookKind::Started);
     let img_pipe = create_wakeup_pipe();
@@ -391,12 +502,18 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let max_entries =
                         usize::try_from(cfg.shell.clipboard_history_max_entries.max(1))
                             .unwrap_or(100);
+                    shell.state.clipboard.set_history_limits_split(
+                        max_entries,
+                        CLIPBOARD_HISTORY_MAX_BYTES,
+                        CLIPBOARD_IMAGE_HISTORY_MAX_BYTES,
+                    );
                     shell
                         .state
                         .clipboard
-                        .set_history_limits(max_entries, CLIPBOARD_HISTORY_MAX_BYTES);
+                        .set_archive_capture_enabled(cfg.shell.clipboard_text_archive);
                     let persistence = backends.borrow_mut().encrypted_clipboard_persistence();
                     shell.state.clipboard.set_persistence(persistence);
+                    seed_clipboard_archive(&backends.borrow(), &shell.state.clipboard);
                 }
                 Some((core, shell, serial))
             } else {
@@ -406,6 +523,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             None
         }
     };
+    let screenshots_available = aux_wayland.as_ref().is_some_and(|(_, shell, _)| {
+        shell.state.screencopy.manager.is_some()
+            || shell.state.image_capture.copy_capture_manager.is_some()
+    });
+    if let Ok(mut state) = gui.lock() {
+        state.screenshots_available = screenshots_available;
+    }
     let mut clipboard_thumbnailer: Option<
         kaze_wayland::shell_wl::clipboard_thumbnailer::ClipboardThumbnailer,
     > = None;
@@ -429,6 +553,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut prev_wifi_hook: Option<bool> = None;
     let mut prev_bt_hook: Option<bool> = None;
     let mut prev_profile_hook: Option<String> = None;
+    let mut prev_kbd_backlight: Option<i32> = None;
     if let Ok(mut services) = backends.try_borrow_mut() {
         services.aux_wayland_idle = aux_wayland.is_some();
     }
@@ -447,6 +572,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             services.idle.reload(behaviors, fade, &mut notifier);
         }
     }
+    if let (Ok(mut state), Ok(services)) = (gui.lock(), backends.try_borrow()) {
+        state.sync_storage_status(
+            &services,
+            aux_wayland
+                .as_ref()
+                .map(|(_, shell, _)| &shell.state.clipboard),
+        );
+    }
     let mut prev_mod_bits: u32 = 0;
     let mut idle_trim_needed = true;
     reconcile_surfaces(
@@ -456,16 +589,86 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         &mut active_popups,
         &mut cached_specs,
         &mut wallpaper_key,
-        &mut session_lock_active,
-        &mut locked_hint_sent,
-        &mut pending_sleep_cycle,
-        &power_services,
         monitor_w,
         monitor_h,
     )?;
 
+    ready()?;
     while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         let loop_now = Instant::now();
+        let finished = presenter.take_lock_finished();
+        if let Ok(mut state) = gui.lock() {
+            state.lock_supported = presenter.supports_session_lock();
+            let phase = LockPhase::next(state.locked, presenter.is_session_locked(), finished);
+            if finished {
+                state.finish_unlock_cleanup();
+                state.lockscreen.reset_for_lock();
+                state.dirty = true;
+            }
+            let confirmed = phase == LockPhase::Locked;
+            if phase != LockPhase::Unlocking && confirmed != session_lock_active {
+                session_lock_active = confirmed;
+                state.lock_confirmed = confirmed;
+                state.sync_lock_dnd(confirmed, &mut backends.borrow_mut().notifications);
+                power_services.send_command(LivePowerCommand::SetLockedHint(confirmed));
+                hook_manager.fire(if confirmed {
+                    kaze_hooks::HookKind::SessionLocked
+                } else {
+                    kaze_hooks::HookKind::SessionUnlocked
+                });
+                if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    let mut services = backends.borrow_mut();
+                    services.aux_wayland_idle = true;
+                    let mut notifier = AuxIdleNotifier {
+                        core,
+                        shell,
+                        tags: &mut idle_tags,
+                        reverse: &mut idle_rev,
+                        next_tag: &mut next_idle_tag,
+                    };
+                    services.idle.set_locked(confirmed, &mut notifier);
+                }
+                lock_auth.bump_generation();
+                if confirmed && state.settings.config.lockscreen.fingerprint {
+                    lock_auth.start_fingerprint(preparing_for_sleep);
+                }
+            }
+            if confirmed {
+                state.resolve_lock_requests("ok\n");
+            } else if !state.locked || state.lock_reply_deadline.is_some_and(|at| at <= loop_now) {
+                state.resolve_lock_requests("error: lock was not confirmed\n");
+            }
+            if !state.locked {
+                pending_sleep_cycle = None;
+                state.pending_suspend_after_lock = false;
+                state.pending_suspend_action = None;
+            }
+            if pending_sleep_cycle.is_none() && !state.pending_suspend_after_lock {
+                sleep_deadline = None;
+            } else if phase.sleep_ready(
+                presenter.lock_ready_for_sleep(),
+                &mut sleep_deadline,
+                loop_now,
+            ) {
+                sleep_deadline = None;
+                if let Some(id) = pending_sleep_cycle.take() {
+                    power_services.send_command(LivePowerCommand::AckSleepPrepared(id));
+                }
+                if std::mem::take(&mut state.pending_suspend_after_lock) {
+                    let suspend = state.pending_suspend_action.take().map_or_else(
+                        || (state.session_runner)(SessionAction::Suspend),
+                        |action| (state.session_executor)(action),
+                    );
+                    if suspend.is_err()
+                        && !preparing_for_sleep
+                        && state.settings.config.lockscreen.fingerprint
+                    {
+                        lock_auth.start_fingerprint(false);
+                    }
+                }
+            }
+        }
+        ipc.flush_deferred();
         let mut poll_fds = vec![libc::pollfd {
             fd: presenter.wayland_fd(),
             events: libc::POLLIN,
@@ -492,15 +695,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
-        let comp_idx = compositor.event_fd().map(|fd| {
-            let index = poll_fds.len();
-            poll_fds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            index
-        });
+        let comp_start = poll_fds.len();
+        poll_fds.extend(compositor.poll_sources());
+        let comp_range = comp_start..poll_fds.len();
         let power_idx = power_services.wakeup_fd().map(|fd| {
             let index = poll_fds.len();
             poll_fds.push(libc::pollfd {
@@ -534,6 +731,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
+        if let Ok(mut state) = gui.lock() {
+            state.sync_spectrum(&mut live_backends);
+            live_backends.dispatch_notification_sound(&state.settings.config.audio, &live_runtime);
+        }
         let pw_plan = live_backends.prepare_pipewire(loop_now);
         let pw_start = poll_fds.len();
         let pw_count = pw_plan.fds.len();
@@ -571,6 +772,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
+        if let Some((_, shell, _)) = &aux_wayland {
+            compositor.flush_wayland(&shell.state.workspaces);
+        }
         let mut aux_wayland_broken = false;
         let (aux_wl_idx, clip_start, clip_count, clip_deadline) =
             if let Some((core, shell, _)) = aux_wayland.as_mut() {
@@ -602,6 +806,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             idle_rev.clear();
             if let Ok(mut state) = gui.lock() {
                 state.owned_clipboard_selection = None;
+                state.sync_clipboard_storage_status(None);
             }
             if let Ok(mut services) = backends.try_borrow_mut() {
                 services.aux_wayland_idle = false;
@@ -622,18 +827,49 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         let mut need_monitor = false;
         let mut animating = false;
         let mut timeout_ms = ms_until_next_minute();
+        if backends.borrow().notification_history_changed() {
+            notification_save_at.get_or_insert(loop_now + Duration::from_millis(150));
+        }
+        if let Some(at) = notification_save_at {
+            timeout_ms = timeout_ms.min(at.saturating_duration_since(loop_now).as_millis() as i32);
+        }
+        if let Some(deadline) = compositor.deadline() {
+            timeout_ms = timeout_ms.min(
+                deadline
+                    .saturating_duration_since(loop_now)
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32,
+            );
+        }
+        if let Some(deadline) = backends.borrow().notification_retention_deadline() {
+            let remaining = deadline.saturating_sub(notification_wall_ms());
+            timeout_ms = timeout_ms.min(remaining.clamp(0, i64::from(i32::MAX)) as i32);
+        }
         let has_osd_surface = has_active_osd_surface(&active_ids);
         if let Ok(mut state) = gui.lock() {
-            state.expire_notifications(loop_now);
-            need_monitor = state.needs_system_monitor();
-            if compositor.event_fd().is_none() {
-                timeout_ms = timeout_ms.min(5000);
+            for deadline in [state.lock_reply_deadline, sleep_deadline]
+                .into_iter()
+                .flatten()
+            {
+                timeout_ms = timeout_ms.min(
+                    deadline
+                        .saturating_duration_since(loop_now)
+                        .as_nanos()
+                        .div_ceil(1_000_000) as i32,
+                );
             }
-            if state.spectrum_listening {
-                timeout_ms = timeout_ms.min(33);
-            } else if (state.panel_manager.active() == Some(&PanelId::ControlCenter)
-                && state.control_center.active_tab == ControlCenterTab::Media
-                && state.media_playing)
+            state.expire_notifications(loop_now);
+            state.sync_toast_deadlines(&mut backends.borrow_mut(), loop_now);
+            if let Some(deadline) = backends.borrow().notifications.next_expiry() {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                timeout_ms = timeout_ms.min(rem.min(i32::MAX as u128) as i32);
+            }
+            need_monitor = state.needs_system_monitor();
+
+            if state.bar_media_progress_active()
+                || (state.panel_manager.active() == Some(&PanelId::ControlCenter)
+                    && state.control_center.active_tab == ControlCenterTab::Media
+                    && state.media_playing)
                 || state.bluetooth_scanning
                 || state.network_scanning
             {
@@ -643,7 +879,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if !state.pending_clipboard_ops.is_empty()
                 || state.pending_config_reload
                 || state.pending_theme_templates.is_some()
-                || state.pending_save_encrypted_notifications
+                || state.storage_action.is_some()
+                || !state.pending_notification_ops.is_empty()
+                || state.has_pending_live_backends()
                 || state.pending_eyedropper_capture
                 || state.pending_region_capture
                 || state.pending_annotation_capture
@@ -732,15 +970,18 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     timeout_ms = timeout_ms.min(rem.min(i32::MAX as u64) as i32);
                 }
             }
+            if state.bar_wants_second_ticks() {
+                timeout_ms = timeout_ms.min(ms_until_next_second());
+            }
             if state.bar_has_active_marquee()
                 || state.has_bar_auto_hide_slide_animating()
                 || state.has_dock_auto_hide_slide_animating()
             {
                 timeout_ms = timeout_ms.min(16);
             }
-            let hovered_toast = state.hovered_toast_id;
             for item in &state.notifications.items {
-                if Some(item.id) == hovered_toast
+                if state.managed_notifications.contains(&item.id)
+                    || state.is_toast_interaction_paused(item.id)
                     || state.toast_paused_remaining.contains_key(&item.id)
                 {
                     continue;
@@ -874,63 +1115,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     );
                 }
             }
-            if presenter.take_lock_finished() {
-                let was_locked = session_lock_active;
-                session_lock_active = false;
-                if locked_hint_sent {
-                    power_services.send_command(LivePowerCommand::SetLockedHint(false));
-                    locked_hint_sent = false;
-                }
-                pending_sleep_cycle = None;
-                lock_auth.bump_generation();
-                if let Ok(mut state) = gui.lock() {
-                    state.locked = false;
-                    state.lock_confirmed = false;
-                    state.pending_suspend_after_lock = false;
-                    state.lockscreen.reset_for_lock();
-                    state.dirty = true;
-                }
-                if was_locked {
-                    hook_manager.fire(kaze_hooks::HookKind::SessionUnlocked);
-                    if let Ok(mut services) = backends.try_borrow_mut() {
-                        services.aux_wayland_idle = aux_wayland.is_some();
-                    }
-                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                        if let Ok(mut services) = backends.try_borrow_mut() {
-                            let mut notifier = AuxIdleNotifier {
-                                core,
-                                shell,
-                                tags: &mut idle_tags,
-                                reverse: &mut idle_rev,
-                                next_tag: &mut next_idle_tag,
-                            };
-                            services.idle.set_locked(false, &mut notifier);
-                        }
-                    }
-                }
-            }
-            if presenter.is_session_locked() {
-                if !locked_hint_sent {
-                    power_services.send_command(LivePowerCommand::SetLockedHint(true));
-                    locked_hint_sent = true;
-                }
-                if let Some(cycle_id) = pending_sleep_cycle.take() {
-                    power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
-                }
-                let mut suspend_now = false;
-                if let Ok(mut state) = gui.lock() {
-                    state.lock_confirmed = true;
-                    if state.pending_suspend_after_lock {
-                        state.pending_suspend_after_lock = false;
-                        suspend_now = true;
-                    }
-                }
-                if suspend_now {
-                    if let Ok(state) = gui.lock() {
-                        let _ = (state.session_runner)(SessionAction::Suspend);
-                    }
-                }
-            }
             if presenter.outputs_changed() {
                 wallpaper_key = None;
                 let rects: Vec<(String, OutputRect)> = presenter
@@ -955,6 +1139,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
                 if let Ok(mut state) = gui.lock() {
                     state.all_output_rects = rects;
+                    state.sync_plugin_widgets(&live_features);
                     state.monitor_w = monitor_w;
                     state.monitor_h = monitor_h;
                     state.pending_monitor_refresh = true;
@@ -963,8 +1148,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if presenter.take_wallpaper_redraw_needed() {
-                wallpaper_key = None;
                 if let Ok(mut state) = gui.lock() {
+                    state.wallpaper_pending = true;
                     state.mark_dirty("kaze-wallpaper");
                     for (name, _) in state.all_output_rects.clone() {
                         state.mark_dirty(&format!("kaze-wallpaper:{name}"));
@@ -1008,7 +1193,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             let _ = presenter.poll_key_repeat();
             let events = presenter.drain_input_events_with_meta();
             let input_serial = presenter.last_input_serial();
-            let caps_lock = presenter.caps_lock();
             let mods = presenter.modifiers();
             let mod_bits = (u32::from(mods.control) << 1)
                 | (u32::from(mods.alt) << 2)
@@ -1033,11 +1217,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     }
                     let fast_tap_released =
                         state.switcher_shortcut.complete_release_check(mod_bits);
-                    if fast_tap_released
-                        || (dropped_mods != 0
-                            && (state.switcher_shortcut.modifiers() & dropped_mods != 0
-                                || state.switcher_shortcut.has_pending_focus_check()))
-                    {
+                    let matching_drop = dropped_mods != 0
+                        && (state.switcher_shortcut.modifiers() & dropped_mods != 0
+                            || (state.switcher_shortcut.modifiers() == 0
+                                && state.switcher_shortcut.has_pending_focus_check()));
+                    if fast_tap_released || matching_drop {
                         if let Some((win_id, _)) =
                             state.switcher.windows.get(state.switcher.selected).cloned()
                         {
@@ -1049,16 +1233,37 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         switcher_focus_after_reconcile = true;
                     }
                 }
-                if state.caps_lock != caps_lock || state.lockscreen.caps_lock != caps_lock {
-                    state.caps_lock = caps_lock;
-                    state.lockscreen.caps_lock = caps_lock;
-                    state.mark_bar_dirty();
-                    if state.locked {
-                        state.mark_lock_dirty();
+                if let Some((caps_lock, num_lock, scroll_lock)) = presenter.lock_keys() {
+                    if lock_keys_service.update_wayland(
+                        kaze_system::lock_keys_service::LockKeysState {
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                        },
+                    ) {
+                        state.apply_lock_keys_state(lock_keys_service.state());
                     }
                 }
-                if !kb_layout.is_empty() && state.keyboard_layout != kb_layout {
+                let lock_keys_available = lock_keys_service.has_cached_sysfs_leds()
+                    || presenter.keyboard_layout_count() > 0;
+                if state.lock_keys_available != lock_keys_available {
+                    state.lock_keys_available = lock_keys_available;
+                    state.mark_bar_dirty();
+                }
+                if compositor.active_layout().is_none()
+                    && !kb_layout.is_empty()
+                    && (state.keyboard_layout != kb_layout
+                        || state.layout_count != presenter.keyboard_layout_count())
+                {
+                    let show_layout = state.layout_initialized
+                        && state.keyboard_layout != kb_layout
+                        && !state.input_method.available();
+                    state.layout_initialized = true;
                     state.keyboard_layout = kb_layout;
+                    state.layout_count = presenter.keyboard_layout_count();
+                    if show_layout {
+                        state.show_osd(OsdKind::KeyboardLayout, 1.0, false);
+                    }
                     state.mark_bar_dirty();
                     if state.locked {
                         state.mark_lock_dirty();
@@ -1129,10 +1334,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &mut active_popups,
                         &mut cached_specs,
                         &mut wallpaper_key,
-                        &mut session_lock_active,
-                        &mut locked_hint_sent,
-                        &mut pending_sleep_cycle,
-                        &power_services,
                         monitor_w,
                         monitor_h,
                     );
@@ -1246,6 +1447,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if !aux_wayland_drop {
+                if (wl_dispatched || !shell.state.workspaces.events.is_empty())
+                    && compositor.sync_wayland(&mut shell.state)
+                {
+                    if let Ok(mut state) = gui.lock() {
+                        state.sync_from_compositor(&compositor);
+                    }
+                }
                 let clip_ready = clip_count > 0
                     && poll_fds
                         .get(clip_start..clip_start + clip_count)
@@ -1261,49 +1469,112 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
                 let clip_ops = gui
                     .lock()
-                    .map(|mut state| std::mem::take(&mut state.pending_clipboard_ops))
+                    .map(|mut state| {
+                        state.take_clipboard_ops(shell.state.clipboard.change_serial())
+                    })
                     .unwrap_or_default();
-                let mut do_auto_paste = false;
+                let mut pending_auto_paste: Option<(bool, bool)> = None;
                 if !clip_ops.is_empty() {
                     let qh = shell.queue_handle();
                     let globals = &shell.state.clipboard_globals;
                     for op in clip_ops {
                         match op {
-                            PendingClipboardOp::CopyIndex(idx) => {
-                                if let Some(entry) =
+                            PendingClipboardOp::Copy(id, paste) => {
+                                let entry = id.resolve(&shell.state.clipboard).and_then(|idx| {
                                     shell.state.clipboard.history().get(idx).cloned()
+                                });
+                                let is_image = entry
+                                    .as_ref()
+                                    .is_some_and(|e| e.mime_type.starts_with("image/"));
+                                if copy_for_auto_paste(entry, |entry| {
+                                    shell.state.clipboard.copy_entry(globals, entry, &qh)
+                                }) && paste
                                 {
-                                    let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
+                                    pending_auto_paste = Some((false, is_image));
+                                } else {
+                                    pending_auto_paste = None;
                                 }
                             }
-                            PendingClipboardOp::CopyIndexAndPaste(idx) => {
-                                if let Some(entry) =
-                                    shell.state.clipboard.history().get(idx).cloned()
-                                {
-                                    let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
-                                    do_auto_paste = true;
-                                }
+                            PendingClipboardOp::Ipc(request, reply) => {
+                                use crate::application_ui::ClipboardRequest;
+                                let result = if gui.lock().map_or(true, |s| s.locked) {
+                                    "error: clipboard unavailable while locked\n".into()
+                                } else {
+                                    match request {
+                                        ClipboardRequest::Copy(text) => {
+                                            pending_auto_paste = None;
+                                            clipboard_publication_reply(
+                                                shell.state.clipboard.copy_text(globals, text, &qh),
+                                            )
+                                        }
+                                        ClipboardRequest::Text => shell
+                                            .state
+                                            .clipboard
+                                            .clipboard_text()
+                                            .unwrap_or_default(),
+                                        ClipboardRequest::Clear => {
+                                            shell.state.clipboard.clear_unpinned_history();
+                                            "ok\n".into()
+                                        }
+                                    }
+                                };
+                                let _ = reply.send(result);
                             }
                             PendingClipboardOp::CopyText(text) => {
+                                pending_auto_paste = None;
                                 let _ = shell.state.clipboard.copy_text(globals, text, &qh);
                             }
+                            PendingClipboardOp::CopyLauncherText(text) => {
+                                let copied = shell.state.clipboard.copy_text(globals, text, &qh);
+                                pending_auto_paste = copied.then_some((true, false));
+                            }
                             PendingClipboardOp::CopyImagePng(png) => {
+                                pending_auto_paste = None;
                                 let _ = shell.state.clipboard.copy_image_png(globals, png, &qh);
                             }
-                            PendingClipboardOp::TogglePin(idx) => {
+                            PendingClipboardOp::RunImageAction(id, command) => {
+                                pending_auto_paste = None;
+                                let entry = id.resolve(&shell.state.clipboard).and_then(|idx| {
+                                    shell.state.clipboard.history().get(idx).cloned()
+                                });
+                                if let Some(entry) = entry {
+                                    match crate::live_features::export_clipboard_image_temp(
+                                        &entry.mime_type,
+                                        &entry.data,
+                                    ) {
+                                        Ok(exported) => {
+                                            let full_cmd = crate::live_features::build_clipboard_image_action_command(
+                                                &command,
+                                                &exported,
+                                            );
+                                            if !full_cmd.is_empty() {
+                                                let _ = crate::live_features::spawn_detached_shell_command(&full_cmd);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[kaze-shell] clipboard image action failed: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            PendingClipboardOp::TogglePin(id) => {
+                                let Some(idx) = id.resolve(&shell.state.clipboard) else {
+                                    continue;
+                                };
                                 let current = shell
                                     .state
                                     .clipboard
                                     .history()
                                     .get(idx)
                                     .is_some_and(|e| e.pinned);
-                                if shell.state.clipboard.set_entry_pinned(idx, !current) && !current
-                                {
-                                    let _ = shell.state.clipboard.promote_entry(idx);
-                                }
+                                shell.state.clipboard.set_entry_pinned(idx, !current);
                             }
-                            PendingClipboardOp::Delete(idx) => {
-                                let _ = shell.state.clipboard.remove_history_entry(idx);
+                            PendingClipboardOp::Delete(id) => {
+                                if let Some(idx) = id.resolve(&shell.state.clipboard) {
+                                    shell.state.clipboard.remove_history_entry(idx);
+                                }
                             }
                             PendingClipboardOp::ClearUnpinned => {
                                 shell.state.clipboard.clear_unpinned_history();
@@ -1319,6 +1590,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     if let Some(conn) = core.live_connection() {
                         let _ = conn.flush();
                     }
+                    flush_clipboard_archive(&backends, &mut shell.state.clipboard);
                     shell.state.clipboard.sync_persistence();
                 }
                 if let Ok(mut state) = gui.lock() {
@@ -1330,59 +1602,36 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             shell.state.clipboard.owned_clipboard_text();
                     }
                 }
-                if do_auto_paste {
-                    let _ = reconcile_surfaces(
-                        &mut presenter,
-                        &gui,
-                        &mut active_ids,
-                        &mut active_popups,
-                        &mut cached_specs,
-                        &mut wallpaper_key,
-                        &mut session_lock_active,
-                        &mut locked_hint_sent,
-                        &mut pending_sleep_cycle,
-                        &power_services,
-                        monitor_w,
-                        monitor_h,
-                    );
-                    let paste_shortcut = gui.lock().map_or(
-                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
-                    |mut s| {
+                if let Some((from_launcher, is_image)) = pending_auto_paste {
+                    let paste_shortcut = gui.lock().ok().and_then(|mut s| {
                         s.pending_clipboard_auto_paste = false;
-                        match s.settings.config.shell.clipboard_auto_paste {
-                            kaze_config::config_types::ClipboardAutoPasteMode::CtrlShiftV => {
-                                kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlShiftV
-                            }
-                            kaze_config::config_types::ClipboardAutoPasteMode::ShiftInsert => {
-                                kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::ShiftInsert
-                            }
-                            kaze_config::config_types::ClipboardAutoPasteMode::Auto => {
-                                let app = s
-                                    .cc_last_focused_app
-                                    .as_ref()
-                                    .map(|(a, _)| a.to_ascii_lowercase())
-                                    .unwrap_or_default();
-                                if matches!(
-                                    app.as_str(),
-                                    "foot" | "kitty" | "alacritty" | "wezterm" | "ghostty" | "konsole"
-                                ) {
-                                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlShiftV
-                                } else {
-                                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV
-                                }
-                            }
-                            _ => kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
-                        }
-                    },
-                );
-                    if let Some(conn) = core.live_connection() {
-                        let qh = shell.queue_handle();
-                        let _ = shell.state.virtual_keyboard.send_paste_shortcut(
-                            paste_shortcut,
-                            conn,
-                            &qh,
+                        let mode = if from_launcher {
+                            s.settings.config.shell.launcher.auto_paste
+                        } else {
+                            s.settings.config.shell.clipboard_auto_paste
+                        };
+                        resolve_virtual_paste_shortcut(mode, is_image)
+                    });
+                    if let Some(paste_shortcut) = paste_shortcut {
+                        let _ = reconcile_surfaces(
+                            &mut presenter,
+                            &gui,
+                            &mut active_ids,
+                            &mut active_popups,
+                            &mut cached_specs,
+                            &mut wallpaper_key,
+                            monitor_w,
+                            monitor_h,
                         );
-                        let _ = conn.flush();
+                        if let Some(conn) = core.live_connection() {
+                            let qh = shell.queue_handle();
+                            let _ = shell.state.virtual_keyboard.send_paste_shortcut(
+                                paste_shortcut,
+                                conn,
+                                &qh,
+                            );
+                            let _ = conn.flush();
+                        }
                     }
                 }
                 let serial = shell.state.clipboard.change_serial();
@@ -1393,7 +1642,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         .lock()
                         .map(|mut state| {
                             state.sync_clipboard_from_wayland(&shell.state.clipboard);
-                            state.panel_manager.active() == Some(&PanelId::Clipboard)
+                            shell.state.clipboard.history_retention()
+                                && state.panel_manager.active() == Some(&PanelId::Clipboard)
                         })
                         .unwrap_or(false);
                     if clipboard_open {
@@ -1411,6 +1661,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             }
                         }
                     }
+                    flush_clipboard_archive(&backends, &mut shell.state.clipboard);
                     shell.state.clipboard.sync_persistence();
                 }
                 let idle_events = shell.drain_idle_events();
@@ -1442,6 +1693,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             idle_rev.clear();
             if let Ok(mut state) = gui.lock() {
                 state.owned_clipboard_selection = None;
+                state.sync_clipboard_storage_status(None);
             }
             if let Ok(mut services) = backends.try_borrow_mut() {
                 services.aux_wayland_idle = false;
@@ -1450,37 +1702,21 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if storage_key_idx.is_some_and(|index| poll_fds[index].revents != 0) {
             if let Ok(mut services) = backends.try_borrow_mut() {
                 services.dispatch_storage_key_poll();
+                live_features.apply_calendar_credentials();
                 if let Some(provider) = services.storage_key_provider() {
                     live_features.set_storage_key_provider(provider);
                 }
-                if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
-                    if shell.state.clipboard.persistence_state()
-                        != kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                    {
-                        shell.state.clipboard.retry_persistence();
-                        if shell.state.clipboard.persistence_state()
-                            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
-                        {
-                            shell.state.clipboard.sync_persistence();
-                            *last_clip_serial = shell.state.clipboard.change_serial();
-                            if let Ok(mut state) = gui.lock() {
-                                state.sync_clipboard_from_wayland(&shell.state.clipboard);
-                            }
-                        }
+                let _ = services.sync_encrypted_notification_history();
+                if let Ok(mut state) = gui.lock() {
+                    state.sync_notifications_from_backend(&services);
+                    if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
+                        let clipboard = &mut shell.state.clipboard;
+                        clipboard.retry_persistence();
+                        clipboard.sync_persistence();
+                        seed_clipboard_archive(&services, clipboard);
+                        *last_clip_serial = clipboard.change_serial();
+                        state.sync_clipboard_from_wayland(clipboard);
                     }
-                }
-                let save_pending = gui
-                    .lock()
-                    .map(|mut state| {
-                        let pending = state.pending_save_encrypted_notifications;
-                        if pending {
-                            state.pending_save_encrypted_notifications = false;
-                        }
-                        pending
-                    })
-                    .unwrap_or(false);
-                if save_pending {
-                    let _ = services.save_encrypted_notification_history();
                 }
             }
         }
@@ -1494,13 +1730,22 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             };
             if unlocked_now {
                 lock_auth.bump_generation();
-            } else if restart_fp {
-                let sleeping = gui
-                    .lock()
-                    .map(|state| state.lock_grace_revoked)
-                    .unwrap_or(false)
-                    || pending_sleep_cycle.is_some();
-                lock_auth.start_fingerprint(sleeping);
+                retry_storage_key_if_needed(&backends);
+                let services = backends.borrow();
+                live_features.request_calendar_credentials(
+                    services.config.config(),
+                    services.calendar_credentials(),
+                );
+                if let Ok(mut state) = gui.lock() {
+                    state.sync_storage_status(
+                        &services,
+                        aux_wayland
+                            .as_ref()
+                            .map(|(_, shell, _)| &shell.state.clipboard),
+                    );
+                }
+            } else if restart_fp && presenter.is_session_locked() {
+                lock_auth.start_fingerprint(preparing_for_sleep);
             }
         }
         if img_idx.is_some_and(|index| poll_fds[index].revents != 0) {
@@ -1509,11 +1754,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 drain_wakeup_pipe(std::os::fd::AsRawFd::as_raw_fd(img_r));
             }
             if let Ok(mut state) = gui.lock() {
+                let mut had_non_opt = false;
                 let scanned = state
                     .wallpaper_scan_rx
                     .as_ref()
                     .and_then(|rx| rx.try_recv().ok());
                 if let Some(entries) = scanned {
+                    had_non_opt = true;
                     state.wallpaper_scan_rx = None;
                     state.apply_scanned_wallpapers(entries);
                 }
@@ -1522,6 +1769,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     .as_ref()
                     .and_then(|rx| rx.try_recv().ok())
                 {
+                    had_non_opt = true;
                     state.wallpaper_palette_rx = None;
                     if state.wallpaper_path.as_deref() == Some(wp_path.as_str()) {
                         state.style = style;
@@ -1556,8 +1804,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 let mut had_capture_jobs = false;
                 while let Ok(job) = state.capture_job_rx.try_recv() {
                     had_capture_jobs = true;
+                    had_non_opt = true;
                     state.apply_background_job(job);
                 }
+                let opt_changed = state.drain_optimizer_events();
                 if had_capture_jobs {
                     state.flush_live_backends(
                         &mut live_backends,
@@ -1566,12 +1816,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &power_services,
                     );
                 }
-                state.mark_panel_dirty();
-                state.mark_dock_dirty();
-                state.mark_toast_dirty();
-                state.mark_wallpaper_dirty();
-                if state.locked {
-                    state.mark_lock_dirty();
+                if !opt_changed || had_non_opt {
+                    state.mark_panel_dirty();
+                    state.mark_dock_dirty();
+                    state.mark_toast_dirty();
+                    state.mark_wallpaper_dirty();
+                    if state.locked {
+                        state.mark_lock_dirty();
+                    }
                 }
             }
         }
@@ -1591,7 +1843,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
             if let Ok(mut state) = gui.lock() {
                 if aux_wayland.is_none() {
-                    state.pending_clipboard_ops.clear();
+                    for op in state.pending_clipboard_ops.drain(..) {
+                        if let PendingClipboardOp::Ipc(_, reply) = op {
+                            let _ = reply.send("error: clipboard unavailable\n".into());
+                        }
+                    }
                     state.owned_clipboard_selection = None;
                 }
             }
@@ -1617,6 +1873,19 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if let Ok(mut state) = gui.lock() {
+            if state.storage_action.is_some() {
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
+                        state.apply_storage_action(&mut services, Some(&mut shell.state.clipboard));
+                        *last_clip_serial = shell.state.clipboard.change_serial();
+                    } else {
+                        state.apply_storage_action(&mut services, None);
+                    }
+                    if let Some(provider) = services.storage_key_provider() {
+                        live_features.set_storage_key_provider(provider);
+                    }
+                }
+            }
             if state.has_pending_backend_work() {
                 if let Ok(mut services) = backends.try_borrow_mut() {
                     state.flush_backend_services(
@@ -1631,6 +1900,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Some(index) = live_idx {
             if poll_fds[index].revents != 0 {
                 let events = live_backends.drain_events();
+                let secret_service_changed = events
+                    .iter()
+                    .any(|event| matches!(event, LiveBackendEvent::SecretServiceChanged));
                 if events.iter().any(|event| {
                     matches!(
                         event,
@@ -1644,16 +1916,38 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 if let Ok(mut state) = gui.lock() {
                     if let Ok(mut services) = backends.try_borrow_mut() {
                         state.apply_live_events(events, Some(&mut services), &mut dbus_to_mgr);
-                        let _ = services.notifications.take_events();
                     } else {
                         state.apply_live_events(events, None, &mut dbus_to_mgr);
                     }
                 }
+                if secret_service_changed {
+                    retry_storage_key_if_needed(&backends);
+                    let services = backends.borrow();
+                    live_features.request_calendar_credentials(
+                        services.config.config(),
+                        services.calendar_credentials(),
+                    );
+                    if let Ok(mut state) = gui.lock() {
+                        state.sync_storage_status(
+                            &services,
+                            aux_wayland
+                                .as_ref()
+                                .map(|(_, shell, _)| &shell.state.clipboard),
+                        );
+                    }
+                }
             }
         }
-        if let Some(index) = comp_idx {
-            if poll_fds[index].revents != 0 && compositor.dispatch_events() {
+        {
+            if compositor.dispatch_ready(&poll_fds[comp_range], Instant::now()) {
+                let lock_keys_changed = compositor.take_lock_keys_dirty();
+                if lock_keys_changed {
+                    lock_keys_service.rescan_and_refresh();
+                }
                 if let Ok(mut state) = gui.lock() {
+                    if lock_keys_changed {
+                        state.apply_lock_keys_state(lock_keys_service.state());
+                    }
                     state.sync_from_compositor(&compositor);
                     state.flush_compositor(&mut compositor);
                 }
@@ -1680,7 +1974,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 let mut cancel_dmenu_now = false;
                 if let Ok(mut state) = gui.lock() {
                     if displays_updated {
-                        state.monitor_displays = power_services.brightness.displays().to_vec();
+                        state.update_displays(power_services.brightness.displays());
                         state.mark_bar_dirty();
                         if state.panel_manager.active().is_some() {
                             state.mark_panel_dirty();
@@ -1693,7 +1987,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 sleeping: true,
                             } => {
                                 sleep_state_change = Some(true);
-                                state.lock_grace_revoked = true;
+                                state.revoke_lock_grace();
                                 if state.settings.config.lockscreen.enabled
                                     && state.settings.config.lockscreen.lock_before_suspend
                                 {
@@ -1719,8 +2013,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 sleeping: false, ..
                             } => {
                                 sleep_state_change = Some(false);
+                                sleep_cycle_to_lock = None;
                                 pending_sleep_cycle = None;
-                                state.lock_grace_revoked = false;
+                                state.revoke_lock_grace();
                                 state.refresh_clock();
                                 let cfg = state.settings.config.clone();
                                 let wp = state.wallpaper_path.clone();
@@ -1814,19 +2109,30 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 max,
                                 available,
                             } => {
+                                let show_kbd_osd = available
+                                    && max > 0
+                                    && prev_kbd_backlight.is_some_and(|prev| prev != level);
+                                prev_kbd_backlight = Some(level);
                                 state.keyboard_backlight_level = level;
                                 state.keyboard_backlight_max = max;
                                 state.keyboard_backlight_available = available;
+                                if show_kbd_osd {
+                                    state.show_osd(
+                                        OsdKind::KeyboardBacklight,
+                                        (level as f32 / max as f32).clamp(0.0, 1.0),
+                                        level <= 0,
+                                    );
+                                }
                                 state.mark_bar_dirty();
                                 if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
                                     state.mark_panel_dirty();
                                 }
                             }
                             LivePowerEvent::PowerProfileChanged(profile) => {
-                                if prev_profile_hook
+                                let profile_changed = prev_profile_hook
                                     .as_deref()
-                                    .is_some_and(|prev| prev != profile)
-                                {
+                                    .is_some_and(|prev| prev != profile);
+                                if profile_changed {
                                     state.pending_hooks.push((
                                         kaze_hooks::HookKind::PowerProfileChanged,
                                         vec![(
@@ -1839,16 +2145,16 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 state.power_profile = profile;
                                 state.control_center.power_profile =
                                     state.power_profile != "balanced";
+                                if profile_changed {
+                                    state.show_osd(OsdKind::PowerProfile, 1.0, false);
+                                }
                                 state.mark_bar_dirty();
                                 if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
                                     state.mark_panel_dirty();
                                 }
                             }
                             LivePowerEvent::BrightnessChanged(percent) => {
-                                state.brightness_percent = percent;
-                                if let Some(value) = percent {
-                                    state.control_center.brightness = f32::from(value) / 100.0;
-                                }
+                                state.passive_brightness(percent);
                                 state.mark_bar_dirty();
                                 state.mark_osd_dirty();
                                 if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
@@ -1894,6 +2200,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     }
                 }
                 if let Some(sleeping) = sleep_state_change {
+                    preparing_for_sleep = sleeping;
                     if let Ok(mut services) = backends.try_borrow_mut() {
                         services.aux_wayland_idle = aux_wayland.is_some();
                     }
@@ -1914,7 +2221,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     live_features.finish_dmenu(None);
                 }
                 if let Some(cycle_id) = sleep_cycle_to_lock {
-                    let was_locked_sleep = session_lock_active;
                     pending_sleep_cycle = Some(cycle_id);
                     let _ = reconcile_surfaces(
                         &mut presenter,
@@ -1923,39 +2229,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &mut active_popups,
                         &mut cached_specs,
                         &mut wallpaper_key,
-                        &mut session_lock_active,
-                        &mut locked_hint_sent,
-                        &mut pending_sleep_cycle,
-                        &power_services,
                         monitor_w,
                         monitor_h,
                     );
-                    if session_lock_active && !was_locked_sleep {
-                        hook_manager.fire(kaze_hooks::HookKind::SessionLocked);
-                        if let Ok(mut services) = backends.try_borrow_mut() {
-                            services.aux_wayland_idle = aux_wayland.is_some();
-                        }
-                        if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                            if let Ok(mut services) = backends.try_borrow_mut() {
-                                let mut notifier = AuxIdleNotifier {
-                                    core,
-                                    shell,
-                                    tags: &mut idle_tags,
-                                    reverse: &mut idle_rev,
-                                    next_tag: &mut next_idle_tag,
-                                };
-                                services.idle.set_locked(true, &mut notifier);
-                            }
-                        }
-                        lock_auth.bump_generation();
-                        let enable_fp = gui
-                            .lock()
-                            .map(|state| state.settings.config.lockscreen.fingerprint)
-                            .unwrap_or(false);
-                        if enable_fp {
-                            lock_auth.start_fingerprint(true);
-                        }
-                    }
                 }
             }
         }
@@ -2079,11 +2355,21 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     cancel_dmenu_now = true;
                                 }
                             }
-                            LiveMediaNetEvent::PolkitPrompt { cookie, prompt } => {
-                                if state.polkit_cookie.as_deref() == Some(cookie.as_str())
-                                    && !prompt.trim().is_empty()
-                                {
-                                    state.polkit_prompt = prompt;
+                            LiveMediaNetEvent::PolkitPrompt {
+                                cookie,
+                                prompt,
+                                echo,
+                            } => {
+                                if state.polkit_cookie.as_deref() == Some(cookie.as_str()) {
+                                    state.polkit_authenticating = false;
+                                    state.polkit.set_password("");
+                                    state.polkit.echo = echo;
+                                    state.polkit_challenge = if prompt.trim().is_empty() {
+                                        "Response:".into()
+                                    } else {
+                                        prompt
+                                    };
+                                    state.refresh_polkit_prompt();
                                     state.mark_panel_dirty();
                                 }
                             }
@@ -2092,6 +2378,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     state.polkit_authenticating = false;
                                     state.polkit.error_message = error;
                                     state.polkit.set_password("");
+                                    if !state.polkit_challenge.is_empty() {
+                                        state.begin_polkit_attempt();
+                                    }
                                     state.mark_panel_dirty();
                                 }
                             }
@@ -2101,11 +2390,17 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     state.polkit_authenticating = false;
                                     state.polkit.error_message.clear();
                                     state.polkit.set_password("");
+                                    let restore = state.polkit_return_panel.take();
                                     if matches!(
                                         state.panel_manager.active(),
                                         Some(PanelId::Custom(name)) if name == "polkit"
                                     ) {
-                                        state.close_panel_and_sync();
+                                        if let Some(prev_panel) = restore.filter(|_| !state.locked)
+                                        {
+                                            state.open_panel_and_sync(prev_panel);
+                                        } else {
+                                            state.close_panel_and_sync();
+                                        }
                                     }
                                     state.mark_panel_dirty();
                                 }
@@ -2386,43 +2681,33 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         let mut relax_panel_focus = false;
-        let mut expired_dbus_ids: Vec<u32> = Vec::new();
         if let Ok(mut state) = gui.lock() {
             let expired_ui = state.expire_notifications(now);
             if !expired_ui.is_empty() {
                 idle_trim_needed = true;
             }
             if let Ok(mut services) = backends.try_borrow_mut() {
-                for mgr_id in &expired_ui {
-                    let _ = services.notifications.close(*mgr_id, CloseReason::Expired);
-                }
+                state.sync_toast_deadlines(&mut services, now);
+                let count = services.notifications.all().len();
+                let serial = services.notifications.history().change_serial;
                 services.notifications.expire(now);
-                let _ = services.notifications.take_events();
-                if !dbus_to_mgr.is_empty() {
-                    let live_mgr_ids: HashSet<u32> =
-                        services.notifications.all().iter().map(|n| n.id).collect();
-                    let stale_dbus: Vec<u32> = dbus_to_mgr
-                        .iter()
-                        .filter_map(|(&dbus_id, &mgr_id)| {
-                            (!live_mgr_ids.contains(&mgr_id)).then_some(dbus_id)
-                        })
-                        .collect();
-                    for dbus_id in stale_dbus {
-                        dbus_to_mgr.remove(&dbus_id);
-                        expired_dbus_ids.push(dbus_id);
-                    }
+                services.prune_notification_history(notification_wall_ms());
+                if count != services.notifications.all().len()
+                    || serial != services.notifications.history().change_serial
+                {
+                    state.sync_notifications_from_backend(&services);
+                    idle_trim_needed = true;
                 }
-            } else {
-                for mgr_id in expired_ui {
-                    let matched: Vec<u32> = dbus_to_mgr
-                        .iter()
-                        .filter_map(|(&dbus_id, &m)| (m == mgr_id).then_some(dbus_id))
-                        .collect();
-                    for dbus_id in matched {
-                        dbus_to_mgr.remove(&dbus_id);
-                        expired_dbus_ids.push(dbus_id);
-                    }
+                if notification_save_at.is_some_and(|deadline| now >= deadline) {
+                    notification_save_at = None;
+                    let _ = services.sync_encrypted_notification_history();
+                    state.sync_notification_storage_status(&services);
                 }
+                ShellGuiState::forward_notification_events(
+                    &mut services,
+                    &mut dbus_to_mgr,
+                    &live_backends,
+                );
             }
             state.tick_tooltip(now);
             state.tick_session_countdown(now);
@@ -2463,17 +2748,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
             if let Some(slide_at) = state.wallpaper_next_slide_at {
                 if now >= slide_at {
-                    let paused = state
-                        .settings
-                        .config
-                        .wallpaper
-                        .automation
-                        .pause_on_fullscreen
-                        && (state.output_smart_auto_hide_keep(None)
-                            || state
-                                .output_sizes
-                                .keys()
-                                .any(|o| state.output_smart_auto_hide_keep(Some(o))));
+                    let paused = state.should_pause_wallpaper_automation();
                     if paused {
                         let secs = state.settings.config.wallpaper.automation.interval_seconds;
                         state.wallpaper_next_slide_at =
@@ -2488,12 +2763,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if let Some((ref panel_id, deadline)) = state.panel_keyboard_relax_at {
-                if state.panel_manager.active() != Some(panel_id) {
+                if !state.use_focus_grab || state.panel_manager.active() != Some(panel_id) {
                     state.panel_keyboard_relax_at = None;
                 } else if now >= deadline {
                     state.panel_keyboard_relax_at = None;
-                    state.panel_keyboard_relaxed = true;
-                    relax_panel_focus = true;
+                    state.panel_keyboard_relaxed = presenter.has_focus_grab();
+                    relax_panel_focus = state.panel_keyboard_relaxed;
                 }
             }
             let elapsed_ms = state.motion_elapsed_ms();
@@ -2529,15 +2804,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
         }
-        for dbus_id in expired_dbus_ids {
-            live_backends.close_notification(dbus_id);
-        }
         if relax_panel_focus
             && gui.lock().is_ok_and(|state| {
                 state
                     .panel_manager
                     .active()
-                    .is_some_and(|id| panel_keyboard_mode(id) == KeyboardMode::OnDemand)
+                    .is_some_and(|id| relaxed_keyboard_mode(id).is_some())
             })
         {
             presenter.set_layer_keyboard_mode("kaze-panel", KeyboardMode::OnDemand);
@@ -2566,16 +2838,15 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         services.config.dispatch_deadline(now);
                     }
                     let cfg_clone = services.config.config().clone();
+                    live_backends.set_notification_daemon(cfg_clone.notification.enable_daemon);
                     services.reconfigure_storage_key_provider();
-                    if services.storage_key_provider().is_none()
-                        && (services.has_encrypted_state()
-                            || !cfg_clone.calendar.accounts.is_empty())
-                    {
+                    if services.storage_key_provider().is_none() && services.needs_storage_key() {
                         let provider = services.ensure_storage_key_provider();
                         live_features.set_storage_key_provider(provider);
                     } else if let Some(provider) = services.storage_key_provider() {
                         live_features.set_storage_key_provider(provider);
                     }
+                    let _ = services.sync_encrypted_notification_history();
                     let wallpaper = Some(
                         services
                             .config
@@ -2586,12 +2857,15 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
                     live_features.sync_theme(&cfg_clone, wallpaper.as_deref());
                     live_features.reload_calendar(&cfg_clone);
+                    live_features
+                        .request_calendar_credentials(&cfg_clone, services.calendar_credentials());
                     live_features.reload_weather(&cfg_clone, false);
                     live_features.reload_launcher_providers(&cfg_clone);
                     let _ = live_features.reload_plugins(&cfg_clone);
                     hook_manager.reload(hooks_config_from(&cfg_clone.hooks));
+                    monitor.apply_config(monitor_config_from(&cfg_clone.system.monitor));
                     services.aux_wayland_idle = aux_wayland.is_some();
-                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    if let Some((core, shell, last_clip_serial)) = aux_wayland.as_mut() {
                         shell
                             .state
                             .clipboard
@@ -2602,10 +2876,25 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         let max_entries =
                             usize::try_from(cfg_clone.shell.clipboard_history_max_entries.max(1))
                                 .unwrap_or(100);
+                        shell.state.clipboard.set_history_limits_split(
+                            max_entries,
+                            CLIPBOARD_HISTORY_MAX_BYTES,
+                            CLIPBOARD_IMAGE_HISTORY_MAX_BYTES,
+                        );
                         shell
                             .state
                             .clipboard
-                            .set_history_limits(max_entries, CLIPBOARD_HISTORY_MAX_BYTES);
+                            .set_archive_capture_enabled(cfg_clone.shell.clipboard_text_archive);
+                        shell.state.clipboard.retry_persistence();
+                        shell.state.clipboard.sync_persistence();
+                        seed_clipboard_archive(&services, &shell.state.clipboard);
+                        *last_clip_serial = shell.state.clipboard.change_serial();
+                        if let Ok(mut state) = gui.lock() {
+                            state.sync_clipboard_from_wayland(&shell.state.clipboard);
+                        }
+                        if !cfg_clone.shell.clipboard_enabled {
+                            clipboard_thumbnailer = None;
+                        }
                         let behaviors = idle_behaviors_from_config(&cfg_clone.idle);
                         let fade = f64::from(cfg_clone.idle.pre_action_fade_seconds);
                         let mut notifier = AuxIdleNotifier {
@@ -2620,9 +2909,23 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     if let Ok(mut state) = gui.lock() {
                         state.pending_config_reload = false;
                         state.settings_overridden_paths = services.config.overridden_paths();
+                        state.settings_renameable_bars = services.config.override_only_bars();
                         state.calendar.events = live_features.calendar_events().to_vec();
                         state.sync_wallpaper_favorites(services.config.wallpaper());
+                        let brightness_or_loc_changed = cfg_clone.brightness
+                            != state.settings.config.brightness
+                            || cfg_clone.location != state.settings.config.location;
+                        let lock_dnd = state.lock_dnd_enabled();
                         state.apply_config(cfg_clone, wallpaper);
+                        if brightness_or_loc_changed {
+                            state.pending_monitor_refresh = true;
+                        }
+                        if state.lock_confirmed && lock_dnd != state.lock_dnd_enabled() {
+                            state.sync_lock_dnd(true, &mut services.notifications);
+                        }
+                        state.sync_plugin_widgets(&live_features);
+                        state.sync_notifications_from_config(&mut services);
+                        state.sync_notifications_from_backend(&services);
                         state.pending_gamma_sync = true;
                         let problem_text = services.config.problem().map(|p| p.to_string());
                         if problem_text != state.last_config_problem {
@@ -2635,9 +2938,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     summary,
                                 );
                             } else {
-                                state.dismiss_notification(9950);
-                                state.notification_history.retain(|item| item.id != 9950);
-                                state.save_persisted_notifications();
+                                state.remove_notification_from_history(9950);
                             }
                         }
                     }
@@ -2707,9 +3008,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             let b_now = Instant::now();
             let b_wall = SystemTime::now();
             if monitor_refresh {
-                let b_cfg = gui
+                let (b_cfg, loc_cfg) = gui
                     .lock()
-                    .map(|state| brightness_config_from(&state.settings.config.brightness))
+                    .map(|state| {
+                        (
+                            brightness_config_from(&state.settings.config.brightness),
+                            gamma_configs_from(&state.settings.config).1.schedule,
+                        )
+                    })
                     .unwrap_or_default();
                 let b_outputs: Vec<BrightnessOutput> = presenter
                     .outputs()
@@ -2731,7 +3037,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     .collect();
                 power_services
                     .brightness
-                    .reload(b_cfg, LocationConfig::default(), b_now, b_wall);
+                    .reload(b_cfg, loc_cfg, b_now, b_wall);
+                if let Ok(mut state) = gui.lock() {
+                    state.brightness_outputs.clone_from(&b_outputs);
+                }
                 power_services
                     .brightness
                     .on_outputs_changed(b_outputs, b_now, b_wall);
@@ -2744,12 +3053,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if let Some(job) = power_services.brightness.take_job(b_now) {
                 power_services.submit_brightness_job(job);
             }
-            let displays = power_services.brightness.displays().to_vec();
             if let Ok(mut state) = gui.lock() {
-                if state.monitor_displays != displays {
-                    state.monitor_displays = displays;
-                    state.dirty = true;
-                }
+                state.update_displays(power_services.brightness.displays());
             }
         }
         for (kind, pairs) in hooks_to_fire {
@@ -2769,7 +3074,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             let _ = hook_manager.fire_blocking(kind);
             if let Ok(mut state) = gui.lock() {
                 state.close_panel_and_sync();
-                let _ = (state.session_runner)(sa);
+                let _ = (state.session_executor)(sa);
             }
         }
         process_screen_captures(
@@ -2788,7 +3093,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             capture_region_post,
         )?;
         if let Ok(mut state) = gui.lock() {
-            if state.pending_screenshot.is_some() || state.pending_theme_templates.is_some() {
+            if state.has_pending_live_backends() {
                 state.flush_live_backends(
                     &mut live_backends,
                     &mut live_features,
@@ -2807,11 +3112,42 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     if core.roundtrip().is_err() || shell.dispatch_pending().is_err() {
                         aux_capture_broken = true;
                     } else {
-                        let windows: Vec<LiveWindow> = gui
+                        let (windows, selected, ui_scale) = gui
                             .lock()
-                            .map(|state| state.running_windows.clone())
-                            .unwrap_or_default();
-                        let thumbs = capture_switcher_thumbnails(core, &shell.state, &windows);
+                            .map(|state| {
+                                let filtered: Vec<LiveWindow> = if state.switcher.windows.is_empty()
+                                {
+                                    state.running_windows.clone()
+                                } else {
+                                    state
+                                        .switcher
+                                        .windows
+                                        .iter()
+                                        .filter_map(|(id, _)| {
+                                            state
+                                                .running_windows
+                                                .iter()
+                                                .find(|w| &w.id == id)
+                                                .cloned()
+                                        })
+                                        .collect()
+                                };
+                                (
+                                    filtered,
+                                    state.switcher.selected,
+                                    state.settings.config.accessibility.ui_scale,
+                                )
+                            })
+                            .unwrap_or_else(|_| (Vec::new(), 0, 1.0));
+                        let ordered = prioritize_switcher_capture_windows(&windows, selected);
+                        let target_w = (320.0 * ui_scale.clamp(0.75, 2.5)).round() as u32;
+                        let target_h = (200.0 * ui_scale.clamp(0.75, 2.5)).round() as u32;
+                        let thumbs = capture_switcher_thumbnails(
+                            core,
+                            &shell.state,
+                            &ordered,
+                            (target_w.max(160), target_h.max(100)),
+                        );
                         if core.flush_nonblocking().is_err() {
                             aux_capture_broken = true;
                         }
@@ -2839,6 +3175,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Ok(mut services) = backends.try_borrow_mut() {
             services.aux_wayland_idle = aux_wayland.is_some();
         }
+        presenter.set_idle_inhibited(caffeine_now);
         if let Some((core, shell, _)) = aux_wayland.as_mut() {
             if let Some(power_on) = dpms_req {
                 let _ = shell.set_output_power(core, power_on);
@@ -3006,8 +3343,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             })
             .collect();
         if let Some(snap) = live_backends.dispatch_pipewire_snapshot(now, &pw_revents) {
+            let captures = live_backends.privacy_captures();
             if let Ok(mut state) = gui.lock() {
                 state.apply_audio_snapshot(snap);
+                state.apply_privacy_captures(captures);
             }
         }
         if gui
@@ -3016,9 +3355,24 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             .unwrap_or(false)
         {
             let spec = live_backends.spectrum_values();
-            if !spec.is_empty() {
-                if let Ok(mut state) = gui.lock() {
+            if let Ok(mut state) = gui.lock() {
+                let changed = if spec.is_empty() {
+                    if !state.media_spectrum.is_empty() {
+                        state.media_spectrum.clear();
+                        true
+                    } else {
+                        false
+                    }
+                } else if state.media_spectrum != spec {
                     state.media_spectrum = spec;
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    if state.bar_has_audio_visualizer() {
+                        state.mark_bar_dirty();
+                    }
                     state.mark_panel_dirty();
                 }
             }
@@ -3038,22 +3392,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 apply_system_stats(&mut state, &monitor);
             }
         }
-        if now.duration_since(monitor_updated) >= Duration::from_secs(5) {
-            monitor_updated = now;
-            if compositor.event_fd().is_none() {
-                let _ = compositor.maybe_reconnect(now);
-                compositor.refresh();
-            }
-            if let Ok(mut state) = gui.lock() {
-                state.refresh_clock();
-                if compositor.event_fd().is_none() {
-                    state.sync_from_compositor(&compositor);
-                }
-            }
-        } else if ready == 0 {
-            if let Ok(mut state) = gui.lock() {
-                state.refresh_clock();
-            }
+        if let Ok(mut state) = gui.lock() {
+            state.refresh_clock();
         }
         let ready_frames = presenter.drain_ready_frames();
         let has_pending_frames = presenter.has_pending_frames();
@@ -3156,7 +3496,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         || state.locked
                         || state.wallpaper_pending
                         || state.last_panel_scene.is_some()
-                        || state.last_wallpaper_scene.is_some()
+                        || !state.last_wallpaper_scenes.is_empty()
                         || !state.clipboard_tex_cache.is_empty()
                         || !state.switcher_thumbnails.is_empty()
                         || state.motion.has_panel_animations()
@@ -3169,12 +3509,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if had_heavy_state {
                 idle_trim_needed = true;
             }
-            let was_locked = session_lock_active;
-            let fp_initially_sleeping = pending_sleep_cycle.is_some()
-                || gui
-                    .lock()
-                    .map(|state| state.lock_grace_revoked)
-                    .unwrap_or(false);
             reconcile_surfaces(
                 &mut presenter,
                 &gui,
@@ -3182,57 +3516,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 &mut active_popups,
                 &mut cached_specs,
                 &mut wallpaper_key,
-                &mut session_lock_active,
-                &mut locked_hint_sent,
-                &mut pending_sleep_cycle,
-                &power_services,
                 monitor_w,
                 monitor_h,
             )?;
-            if session_lock_active && !was_locked {
-                hook_manager.fire(kaze_hooks::HookKind::SessionLocked);
-                if let Ok(mut services) = backends.try_borrow_mut() {
-                    services.aux_wayland_idle = aux_wayland.is_some();
-                }
-                if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                    if let Ok(mut services) = backends.try_borrow_mut() {
-                        let mut notifier = AuxIdleNotifier {
-                            core,
-                            shell,
-                            tags: &mut idle_tags,
-                            reverse: &mut idle_rev,
-                            next_tag: &mut next_idle_tag,
-                        };
-                        services.idle.set_locked(true, &mut notifier);
-                    }
-                }
-                lock_auth.bump_generation();
-                let enable_fp = gui
-                    .lock()
-                    .map(|state| state.settings.config.lockscreen.fingerprint)
-                    .unwrap_or(false);
-                if enable_fp {
-                    lock_auth.start_fingerprint(fp_initially_sleeping);
-                }
-            } else if !session_lock_active && was_locked {
-                hook_manager.fire(kaze_hooks::HookKind::SessionUnlocked);
-                if let Ok(mut services) = backends.try_borrow_mut() {
-                    services.aux_wayland_idle = aux_wayland.is_some();
-                }
-                if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                    if let Ok(mut services) = backends.try_borrow_mut() {
-                        let mut notifier = AuxIdleNotifier {
-                            core,
-                            shell,
-                            tags: &mut idle_tags,
-                            reverse: &mut idle_rev,
-                            next_tag: &mut next_idle_tag,
-                        };
-                        services.idle.set_locked(false, &mut notifier);
-                    }
-                }
-                lock_auth.bump_generation();
-            }
             let still_animating = gui
                 .lock()
                 .map(|state| state.motion.has_active_animations())
@@ -3292,7 +3578,78 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     Ok(())
 }
 
-const CLIPBOARD_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const CLIPBOARD_HISTORY_MAX_BYTES: usize = 48 * 1024 * 1024;
+const CLIPBOARD_IMAGE_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn notification_wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn clipboard_publication_reply(published: bool) -> String {
+    if published {
+        "ok\n"
+    } else {
+        "error: clipboard publication failed\n"
+    }
+    .into()
+}
+
+fn seed_clipboard_archive(
+    services: &BackendServices,
+    clipboard: &kaze_wayland::shell_wl::clipboard_service::ClipboardService,
+) {
+    let cfg = &services.config.config().shell;
+    if cfg.clipboard_enabled
+        && cfg.clipboard_text_archive
+        && clipboard.history_retention()
+        && clipboard.persistence_state()
+            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+    {
+        let _ = services
+            .clipboard_archive()
+            .seed_from_entries_if_missing(clipboard.history());
+    }
+}
+
+fn flush_clipboard_archive(
+    backends: &Rc<RefCell<BackendServices>>,
+    clipboard: &mut kaze_wayland::shell_wl::clipboard_service::ClipboardService,
+) {
+    let recorded = clipboard.drain_archived_texts();
+    if recorded.is_empty() {
+        return;
+    }
+    let Ok(services) = backends.try_borrow() else {
+        return;
+    };
+    let cfg = &services.config.config().shell;
+    if !cfg.clipboard_enabled || !cfg.clipboard_text_archive || !clipboard.history_retention() {
+        return;
+    }
+    let archive = services.clipboard_archive();
+    for (captured_at, mime, text) in recorded {
+        let _ = archive.append_entry(captured_at, &mime, &text);
+    }
+}
+
+fn retry_storage_key_if_needed(backends: &Rc<RefCell<BackendServices>>) {
+    let Ok(services) = backends.try_borrow() else {
+        return;
+    };
+    if services.config.config().storage.key_source
+        != kaze_config::config_types::StorageKeySource::SecretService
+    {
+        return;
+    }
+    if let Some(provider) = services.storage_key_provider() {
+        if provider.state() != kaze_security::StorageKeyState::Ready {
+            provider.retry();
+        }
+    }
+}
 
 fn trim_process_heap() {
     #[cfg(target_env = "gnu")]
@@ -3427,7 +3784,13 @@ pub(super) fn apply_polkit_requested(
     state.polkit.set_password("");
     state.polkit.identities = identities.into_iter().map(resolve_uid_username).collect();
     state.polkit.select_identity(0);
+    if let Some(active) = state.panel_manager.active() {
+        if !matches!(active, PanelId::Custom(name) if name == "polkit") {
+            state.polkit_return_panel = Some(active.clone());
+        }
+    }
     state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+    state.begin_polkit_attempt();
     state.mark_panel_dirty();
     cancel_dmenu
 }
@@ -3563,6 +3926,14 @@ fn ms_until_next_minute() -> i32 {
     (rem_secs * 1000 + 50) as i32
 }
 
+fn ms_until_next_second() -> i32 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_millis() % 1000) as u64);
+    let rem = (1000 - ms).clamp(1, 1000);
+    (rem + 15) as i32
+}
+
 fn brightness_config_from(
     cfg: &kaze_config::config_types::BrightnessConfig,
 ) -> SysBrightnessConfig {
@@ -3686,6 +4057,20 @@ fn gamma_configs_from(
         address: cfg.location.address.clone(),
     };
     (nl, loc)
+}
+
+pub(super) fn monitor_config_from(
+    cfg: &kaze_config::config_types::SystemMonitorConfig,
+) -> MonitorConfig {
+    MonitorConfig {
+        enabled: true,
+        cpu_temp_sensor_path: cfg.cpu_temp_sensor_path.clone(),
+        cpu_poll_seconds: cfg.cpu_poll_seconds,
+        gpu_poll_seconds: cfg.gpu_poll_seconds,
+        memory_poll_seconds: cfg.memory_poll_seconds,
+        network_poll_seconds: cfg.network_poll_seconds,
+        disk_poll_seconds: cfg.disk_poll_seconds,
+    }
 }
 
 fn hooks_config_from(cfg: &kaze_config::config_types::HooksConfig) -> kaze_hooks::HooksConfig {
@@ -3961,10 +4346,61 @@ pub(super) fn capture_toplevel_frame_with_retry<
     None
 }
 
+pub(super) fn prioritize_switcher_capture_windows(
+    windows: &[LiveWindow],
+    selected: usize,
+) -> Vec<LiveWindow> {
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    let len = windows.len();
+    let mut queued = vec![false; len];
+    let mut ordered = Vec::with_capacity(len);
+    let mut push = |idx: usize| {
+        if idx < len && !queued[idx] {
+            queued[idx] = true;
+            ordered.push(windows[idx].clone());
+        }
+    };
+    let sel = selected.min(len - 1);
+    push(sel);
+    let visible_count = len.min(5);
+    let center_slot = visible_count / 2;
+    let start = (sel + len - center_slot) % len;
+    for slot in 0..visible_count {
+        push((start + slot) % len);
+    }
+    for idx in 0..len {
+        push(idx);
+    }
+    ordered
+}
+
+pub(super) fn match_switcher_capture_handle<'a>(
+    win: &LiveWindow,
+    ext_windows: &'a [(String, String, String)],
+    used_ids: &HashSet<String>,
+) -> Option<&'a str> {
+    ext_windows
+        .iter()
+        .find(|(ident, _, _)| ident == &win.id && !used_ids.contains(ident))
+        .or_else(|| {
+            (!win.title.is_empty()).then(|| {
+                ext_windows.iter().find(|(ident, app_id, title)| {
+                    !used_ids.contains(ident)
+                        && app_id.eq_ignore_ascii_case(&win.app_id)
+                        && title == &win.title
+                })
+            })?
+        })
+        .map(|(ident, _, _)| ident.as_str())
+}
+
 fn capture_switcher_thumbnails(
     core: &WaylandConnection,
     shell_state: &kaze_wayland::shell_wl::state::ShellState,
     windows: &[LiveWindow],
+    target_size: (u32, u32),
 ) -> HashMap<String, kaze_render::core::Texture> {
     use kaze_capture::screencopy_util::Transform;
     use kaze_capture::screenshot_capture::ProtocolBackend;
@@ -3994,29 +4430,14 @@ fn capture_switcher_thumbnails(
     }
     let batch_deadline = Instant::now() + SWITCHER_THUMBNAIL_BATCH_BUDGET;
     let mut used_ids: HashSet<String> = HashSet::new();
-    for win in windows.iter().take(8) {
+    for win in windows {
         if Instant::now() >= batch_deadline {
             break;
         }
-        let matched = ext_windows
-            .iter()
-            .find(|(ident, _, _)| ident == &win.id && !used_ids.contains(ident))
-            .or_else(|| {
-                ext_windows.iter().find(|(ident, app_id, title)| {
-                    !used_ids.contains(ident)
-                        && app_id.eq_ignore_ascii_case(&win.app_id)
-                        && title == &win.title
-                })
-            })
-            .or_else(|| {
-                ext_windows.iter().find(|(ident, app_id, _)| {
-                    !used_ids.contains(ident) && app_id.eq_ignore_ascii_case(&win.app_id)
-                })
-            });
-        let Some((handle, _, _)) = matched else {
+        let Some(handle) = match_switcher_capture_handle(win, &ext_windows, &used_ids) else {
             continue;
         };
-        used_ids.insert(handle.clone());
+        used_ids.insert(handle.to_owned());
         if let Some(frame) = capture_toplevel_frame_with_retry(
             &mut backend,
             handle,
@@ -4024,7 +4445,8 @@ fn capture_switcher_thumbnails(
             SWITCHER_THUMBNAIL_ATTEMPT_TIMEOUT,
             SWITCHER_THUMBNAIL_MAX_ATTEMPTS,
         ) {
-            if let Ok(thumb) = make_toplevel_thumbnail(frame, Transform::Normal, Some((320, 200))) {
+            if let Ok(thumb) = make_toplevel_thumbnail(frame, Transform::Normal, Some(target_size))
+            {
                 if let Some(tex) =
                     kaze_render::core::Texture::new(thumb.width(), thumb.height(), thumb.into_raw())
                 {
@@ -4254,10 +4676,6 @@ fn reconcile_surfaces(
     active_popups: &mut HashSet<String>,
     cached_specs: &mut HashMap<String, SurfaceSpec>,
     wallpaper_key: &mut Option<WallpaperKey>,
-    session_lock_active: &mut bool,
-    locked_hint_sent: &mut bool,
-    pending_sleep_cycle: &mut Option<u64>,
-    power_services: &LivePowerServices,
     monitor_w: u32,
     monitor_h: u32,
 ) -> Result<(), String> {
@@ -4277,15 +4695,14 @@ fn reconcile_surfaces(
     if let Ok(mut state) = gui.lock() {
         state.motion.set_gpu_transitions(gpu_transitions);
     }
-    if locked && !presenter.supports_session_lock() {
-        *pending_sleep_cycle = None;
+    if locked && !presenter.supports_session_lock() && !presenter.has_lock_state() {
         if let Ok(mut state) = gui.lock() {
             state.locked = false;
             state.lock_confirmed = false;
             state.pending_suspend_after_lock = false;
             state.dirty = true;
         }
-    } else if locked && presenter.supports_session_lock() {
+    } else if locked {
         let outputs: Vec<OutputInfo> = presenter.outputs();
         let configured_lock_sizes: HashMap<String, (u32, u32)> = presenter
             .lock_surface_sizes()
@@ -4322,50 +4739,22 @@ fn reconcile_surfaces(
                             },
                         ));
                         state.lock_output_sizes.insert(output.name.clone(), (w, h));
-                        (output.name.clone(), state.render_lock_scene_for(w, h))
+                        (
+                            output.name.clone(),
+                            state.render_lock_scene_for_output(Some(&output.name), w, h),
+                        )
                     })
                     .collect()
             }
         };
-        if !*session_lock_active {
-            if presenter.lock_session(&scenes)? {
-                *session_lock_active = presenter.has_lock_state();
-                let confirmed = presenter.is_session_locked();
-                let mut suspend_now = false;
+        if !presenter.has_lock_state() {
+            if !matches!(presenter.lock_session(&scenes), Ok(true)) {
                 if let Ok(mut state) = gui.lock() {
-                    state.lock_confirmed = confirmed;
-                    state.render_telemetry = presenter.render_telemetry();
-                    if confirmed && state.pending_suspend_after_lock {
-                        state.pending_suspend_after_lock = false;
-                        suspend_now = true;
-                    }
+                    state.resolve_lock_requests("error: compositor rejected lock\n");
+                    state.finish_unlock_cleanup();
                 }
-                if confirmed {
-                    if !*locked_hint_sent {
-                        power_services.send_command(LivePowerCommand::SetLockedHint(true));
-                        *locked_hint_sent = true;
-                    }
-                    if let Some(cycle_id) = pending_sleep_cycle.take() {
-                        power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
-                    }
-                    if suspend_now {
-                        if let Ok(state) = gui.lock() {
-                            let _ = (state.session_runner)(SessionAction::Suspend);
-                        }
-                    }
-                }
-                return Ok(());
-            } else {
-                *pending_sleep_cycle = None;
-                if let Ok(mut state) = gui.lock() {
-                    state.locked = false;
-                    state.lock_confirmed = false;
-                    state.pending_suspend_after_lock = false;
-                    state.dirty = true;
-                    state.render_telemetry = presenter.render_telemetry();
-                }
-                return Ok(());
             }
+            return Ok(());
         } else {
             let _ = presenter.ensure_lock_surfaces(|output| {
                 let w = if output.width > 0 {
@@ -4381,34 +4770,12 @@ fn reconcile_surfaces(
                 gui.lock()
                     .map(|mut state| {
                         state.lock_output_sizes.insert(output.name.clone(), (w, h));
-                        state.render_lock_scene_for(w, h)
+                        state.render_lock_scene_for_output(Some(&output.name), w, h)
                     })
                     .unwrap_or_else(|_| Scene::new(w, h))
             });
             for (name, scene) in &scenes {
                 let _ = presenter.update_lock_scene(name, scene);
-            }
-            if presenter.is_session_locked() {
-                let mut suspend_now = false;
-                if let Ok(mut state) = gui.lock() {
-                    state.lock_confirmed = true;
-                    if state.pending_suspend_after_lock {
-                        state.pending_suspend_after_lock = false;
-                        suspend_now = true;
-                    }
-                }
-                if !*locked_hint_sent {
-                    power_services.send_command(LivePowerCommand::SetLockedHint(true));
-                    *locked_hint_sent = true;
-                }
-                if let Some(cycle_id) = pending_sleep_cycle.take() {
-                    power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
-                }
-                if suspend_now {
-                    if let Ok(state) = gui.lock() {
-                        let _ = (state.session_runner)(SessionAction::Suspend);
-                    }
-                }
             }
             if let Ok(mut state) = gui.lock() {
                 state.render_telemetry = presenter.render_telemetry();
@@ -4416,16 +4783,11 @@ fn reconcile_surfaces(
             return Ok(());
         }
     }
-    if !locked && *session_lock_active {
+    if !locked && presenter.has_lock_state() {
         presenter.unlock_session()?;
-        *session_lock_active = false;
         if let Ok(mut state) = gui.lock() {
             state.lock_confirmed = false;
             state.dirty_all = true;
-        }
-        if *locked_hint_sent {
-            power_services.send_command(LivePowerCommand::SetLockedHint(false));
-            *locked_hint_sent = false;
         }
     }
     let mut live_outputs: Vec<OutputInfo> = presenter
@@ -4567,7 +4929,18 @@ fn reconcile_surfaces(
                 state.output_sizes.insert(name.clone(), (*w, *h));
             }
         }
-        let target_output: Option<String> = presenter_focused
+        state.prune_bar_instances();
+        let target_output: Option<String> = state
+            .panel_bar
+            .as_ref()
+            .map(|(o, _)| o.clone())
+            .or_else(|| {
+                state
+                    .native_overview
+                    .then(|| state.focused_output.clone())
+                    .flatten()
+            })
+            .or(presenter_focused)
             .filter(|name| output_rects.iter().any(|(n, _, _, _, _)| n == name))
             .or_else(|| {
                 state
@@ -4601,7 +4974,17 @@ fn reconcile_surfaces(
             || dirty_set
                 .iter()
                 .any(|id| id == "kaze-wallpaper" || id.starts_with("kaze-wallpaper:"));
-        let include_wallpaper = wallpaper_key.as_ref() != Some(&key)
+        let changed = wallpaper_key.as_ref() != Some(&key);
+        if changed {
+            state.motion.reset_wallpaper_batch(&output_rects);
+            state
+                .last_wallpaper_scenes
+                .retain(|out, _| output_rects.iter().any(|r| r.0 == *out));
+            state
+                .drawn_wallpaper_outputs
+                .retain(|out| output_rects.iter().any(|r| r.0 == *out));
+        }
+        let include_wallpaper = changed
             || state.motion.is_wallpaper_animating()
             || (state.wallpaper_pending && wallpaper_dirty);
         if include_wallpaper {
@@ -4644,17 +5027,108 @@ fn reconcile_surfaces(
                 }
             }
         }
+        let toast_ids = state.toast_hits.values().map(|(id, _)| *id).collect();
+        let mut exiting = Vec::new();
+        state
+            .motion
+            .collect_exiting_toasts(&toast_ids, &mut exiting);
+        for (spec, scene) in exiting {
+            let output = spec
+                .id
+                .split_once(':')
+                .map(|(_, name)| name.to_owned())
+                .or_else(|| target_output.clone());
+            if !desired.iter().any(|(other, _, _)| other.id == spec.id)
+                && output
+                    .as_ref()
+                    .is_none_or(|name| state.output_sizes.contains_key(name))
+            {
+                desired.push((spec, output, scene));
+            }
+        }
+        if state.osd_content.is_some() {
+            for (spec, _, scene) in &mut desired {
+                if spec.namespace == "kaze-osd" {
+                    state.present_osd_content(spec, scene);
+                }
+            }
+        }
         let bar_cfg =
             state.primary_bar_config_for_output(target_output.as_deref(), target_w, target_h);
-        let bar_blur = bar_cfg.compositor_blur
-            && bar_cfg.background_opacity > 0.01
-            && bar_cfg.background_opacity < 0.99;
-        let bar_radius = bar_cfg.radius.max(0) as f32;
-        let dock_blur = state.settings.config.dock.compositor_blur;
-        let dock_blur_rect = state.dock_blur_rect;
         let panel_blur = state.settings.config.shell.panel.transparency_mode
             != kaze_config::config_types::PanelTransparencyMode::Solid;
+        let settings_panel_active = matches!(
+            state.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "settings"
+        );
         let panel_blur_rect = state.panel_blur_rect;
+        type SurfaceBlurRect = (i32, i32, i32, i32, f32);
+        let mut surface_blur_map: HashMap<String, Option<SurfaceBlurRect>> = HashMap::new();
+        for (spec, out_opt, _) in &desired {
+            let (ow, oh) = out_opt
+                .as_deref()
+                .and_then(|o| state.output_sizes.get(o).copied())
+                .unwrap_or((target_w, target_h));
+            if spec.id == "kaze-bar" || spec.id.starts_with("kaze-bar:") {
+                let bar_idx = spec
+                    .id
+                    .strip_prefix("kaze-bar:")
+                    .and_then(|rest| rest.rsplit_once(':'))
+                    .and_then(|(_, idx)| idx.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let resolved_bar = state
+                    .matching_bars_for_output(out_opt.as_deref(), ow, oh)
+                    .into_iter()
+                    .find(|(idx, _)| *idx == bar_idx)
+                    .map(|(_, cfg)| cfg)
+                    .unwrap_or_else(|| {
+                        state.primary_bar_config_for_output(out_opt.as_deref(), ow, oh)
+                    });
+                let enabled = resolved_bar.compositor_blur
+                    && resolved_bar.background_opacity > 0.01
+                    && resolved_bar.background_opacity < 0.99;
+                let radius = resolved_bar.radius.max(0) as f32;
+                surface_blur_map.insert(
+                    spec.id.clone(),
+                    enabled.then_some((0, 0, spec.width as i32, spec.height as i32, radius)),
+                );
+            } else if spec.id == "kaze-dock" || spec.id.starts_with("kaze-dock:") {
+                let resolved_dock = match out_opt.as_deref() {
+                    Some(out) => ConfigService::resolve_dock_for_output(
+                        &state.settings.config.dock,
+                        &ShellGuiState::output_identity(out),
+                    ),
+                    None => state.settings.config.dock.clone(),
+                };
+                let enabled = resolved_dock.compositor_blur
+                    && resolved_dock.background_opacity > 0.01
+                    && resolved_dock.background_opacity < 0.99
+                    && spec.width > 2
+                    && spec.height > 2;
+                let radius = resolved_dock.radius.max(0) as f32;
+                surface_blur_map.insert(
+                    spec.id.clone(),
+                    enabled.then_some((0, 0, spec.width as i32, spec.height as i32, radius)),
+                );
+            } else if spec.id == "kaze-panel" {
+                let enable_blur = if settings_panel_active {
+                    state.settings.config.shell.settings_window_translucent
+                } else {
+                    panel_blur
+                };
+                surface_blur_map.insert(
+                    spec.id.clone(),
+                    if enable_blur {
+                        panel_blur_rect.or_else(|| {
+                            spec.input_rect
+                                .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
+                        })
+                    } else {
+                        None
+                    },
+                );
+            }
+        }
         let non_settings_panel = !state.locked
             && state
                 .panel_manager
@@ -4668,7 +5142,22 @@ fn reconcile_surfaces(
                 m.output.clone(),
                 m.local_anchor_rect,
                 m.serial,
-                bar_cfg.position.clone(),
+                state
+                    .tray_bar
+                    .as_ref()
+                    .and_then(|(out, index)| {
+                        let (width, height) = state
+                            .output_sizes
+                            .get(out)
+                            .copied()
+                            .unwrap_or((target_w, target_h));
+                        state
+                            .matching_bars_for_output(Some(out), width, height)
+                            .into_iter()
+                            .find(|(idx, _)| idx == index)
+                            .map(|(idx, bar)| (idx, bar.position))
+                    })
+                    .unwrap_or_else(|| (0, bar_cfg.position.clone())),
                 state.settings.config.dock.position,
                 state.tray_submenu_path.clone(),
             )
@@ -4706,31 +5195,20 @@ fn reconcile_surfaces(
             tooltip_meta,
             anim_flags,
             (
-                bar_blur,
-                bar_radius,
-                dock_blur,
-                dock_blur_rect,
+                surface_blur_map,
                 panel_blur,
-                panel_blur_rect,
                 need_grab,
                 ime_en,
                 ime_pw,
                 ime_r,
+                state
+                    .ime_surrounding()
+                    .map(|(s, c, a)| (s.to_owned(), c, a)),
             ),
         )
     };
-    let (
-        bar_blur,
-        bar_radius,
-        dock_blur,
-        dock_blur_rect,
-        panel_blur,
-        panel_blur_rect,
-        need_grab,
-        ime_enabled,
-        ime_password,
-        ime_rect,
-    ) = blur_meta;
+    let (surface_blur_map, panel_blur, need_grab, ime_enabled, ime_password, ime_rect, surrounding) =
+        blur_meta;
     let is_popup_surface = |id: &str| {
         id == "kaze-tray-menu" || id.starts_with("kaze-tray-submenu-") || id == "kaze-tooltip"
     };
@@ -4762,10 +5240,13 @@ fn reconcile_surfaces(
         let popup_id = spec.id.clone();
         let positioned_spec: Option<PopupSpec> = if popup_id == "kaze-tray-menu" {
             tray_menu_meta.as_ref().and_then(
-                |(from_dock, out_opt, local_rect, serial, bar_pos, dock_edge, _)| {
+                |(from_dock, out_opt, local_rect, serial, (bar_index, bar_pos), dock_edge, _)| {
                     let p_out = out_opt.as_deref().or(primary_output_name.as_deref());
                     let parent_prefix = if *from_dock { "kaze-dock" } else { "kaze-bar" };
                     let parent_id = match p_out {
+                        out if !from_dock && *bar_index > 0 => {
+                            format!("kaze-bar:{}:{bar_index}", out.unwrap_or_default())
+                        }
                         Some(o) if multi_output && !o.is_empty() => format!("{parent_prefix}:{o}"),
                         _ => parent_prefix.to_owned(),
                     };
@@ -4939,34 +5420,17 @@ fn reconcile_surfaces(
     }
     let dirty_empty = dirty_set.is_empty();
     let supports_blur = presenter.supports_blur();
+    let shield_holes = shield_exclusions(&layer_entries);
     for (spec, output_name, scene) in layer_entries {
         let surface_id = spec.id.clone();
         let is_dirty = force_all
             || dirty_empty
             || dirty_set.contains(&surface_id)
+            || (spec.namespace == "kaze-bar" && dirty_set.contains("kaze-bar"))
             || !active_ids.contains(&surface_id)
             || cached_specs.get(&surface_id) != Some(&spec);
         let blur_rect_for_surface = if supports_blur {
-            if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
-                Some(bar_blur.then_some((0, 0, spec.width as i32, spec.height as i32, bar_radius)))
-            } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
-                Some(if dock_blur {
-                    dock_blur_rect.or(Some((0, 0, spec.width as i32, spec.height as i32, 12.0)))
-                } else {
-                    None
-                })
-            } else if surface_id == "kaze-panel" {
-                Some(if panel_blur {
-                    panel_blur_rect.or_else(|| {
-                        spec.input_rect
-                            .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
-                    })
-                } else {
-                    None
-                })
-            } else {
-                None
-            }
+            surface_blur_map.get(&surface_id).copied()
         } else {
             None
         };
@@ -5023,6 +5487,9 @@ fn reconcile_surfaces(
                 wants_frame,
             )?;
             cached_specs.insert(surface_id.clone(), spec.clone());
+        }
+        if let Some(holes) = shield_holes.get(&surface_id) {
+            presenter.set_input_exclusions(&surface_id, holes);
         }
         if supports_blur && !blur_prepared_before_draw {
             if let Some(rect) = blur_rect_for_surface {
@@ -5081,7 +5548,12 @@ fn reconcile_surfaces(
             presenter.clear_focus_grab();
         }
     }
-    presenter.set_text_input_state(ime_enabled, ime_password, ime_rect);
+    presenter.set_text_input_state_with_surrounding(
+        ime_enabled,
+        ime_password,
+        ime_rect,
+        surrounding.as_ref().map(|(s, c, a)| (s.as_str(), *c, *a)),
+    );
     if let Ok(mut state) = gui.lock() {
         state.render_telemetry = presenter.render_telemetry();
     }
@@ -5091,12 +5563,244 @@ fn reconcile_surfaces(
     presenter.flush()
 }
 
+pub(super) fn shield_exclusions(
+    entries: &[(SurfaceSpec, Option<String>, Scene)],
+) -> HashMap<String, Vec<(i32, i32, i32, i32)>> {
+    entries
+        .iter()
+        .filter(|(shield, _, _)| shield.namespace == "kaze-panel-shield")
+        .map(|(shield, output, _)| {
+            let holes = entries
+                .iter()
+                .filter(|(spec, out, _)| {
+                    output == out && (spec.namespace == "kaze-bar" || spec.id == "kaze-panel")
+                })
+                .map(|(spec, _, _)| surface_input_bounds(spec, shield.width, shield.height))
+                .collect();
+            (shield.id.clone(), holes)
+        })
+        .collect()
+}
+
+pub(super) fn surface_input_bounds(spec: &SurfaceSpec, w: u32, h: u32) -> (i32, i32, i32, i32) {
+    let (top, right, bottom, left) = spec.margins;
+    let pos = |extent: i32, start: bool, end: bool, a: i32, b: i32| match (start, end) {
+        (true, false) => a,
+        (false, true) => extent - b,
+        _ => (extent + a - b) / 2,
+    };
+    let x = pos(
+        w as i32 - spec.width as i32,
+        spec.anchor.contains(Anchor::LEFT),
+        spec.anchor.contains(Anchor::RIGHT),
+        left,
+        right,
+    );
+    let y = pos(
+        h as i32 - spec.height as i32,
+        spec.anchor.contains(Anchor::TOP),
+        spec.anchor.contains(Anchor::BOTTOM),
+        top,
+        bottom,
+    );
+    let (dx, dy, width, height) =
+        spec.input_rect
+            .unwrap_or((0, 0, spec.width as i32, spec.height as i32));
+    (x + dx, y + dy, width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{has_active_osd_surface, osd_poll_timeout_ms};
     use kaze_shell_panels::osd::{Osd, OsdKind};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn requested_lock_and_unlock_never_ack_sleep_and_frame_fallback_is_bounded() {
+        use super::LockPhase;
+        let now = Instant::now();
+        let mut deadline = None;
+        assert_eq!(LockPhase::next(true, false, false), LockPhase::Requested);
+        assert_eq!(LockPhase::next(true, false, true), LockPhase::Finished);
+        assert!(!LockPhase::Requested.sleep_ready(true, &mut deadline, now));
+        assert!(!LockPhase::Locked.sleep_ready(false, &mut deadline, now));
+        assert!(LockPhase::Locked.sleep_ready(false, &mut deadline, now + Duration::from_secs(3)));
+        assert!(!LockPhase::Unlocking.sleep_ready(true, &mut deadline, now));
+        assert!(LockPhase::Locked.sleep_ready(true, &mut deadline, now));
+    }
+
+    #[test]
+    fn clipboard_reply_follows_publication() {
+        assert!(super::clipboard_publication_reply(false).starts_with("error:"));
+        assert_eq!(super::clipboard_publication_reply(true), "ok\n");
+    }
+
+    #[test]
+    fn lock_lifecycle_only_unlocks_after_confirmed_lock_and_rejects_unavailable_lock() {
+        use super::{LockPhase, ShellGuiState};
+
+        let mut active = false;
+        let mut locked_hooks = 0usize;
+        let mut unlocked_hooks = 0usize;
+        let mut step = |requested: bool, confirmed: bool, finished: bool| {
+            let phase = LockPhase::next(requested, confirmed, finished);
+            let is_locked = phase == LockPhase::Locked;
+            if phase != LockPhase::Unlocking && is_locked != active {
+                active = is_locked;
+                if is_locked {
+                    locked_hooks += 1;
+                } else {
+                    unlocked_hooks += 1;
+                }
+            }
+            (phase, locked_hooks, unlocked_hooks)
+        };
+
+        assert_eq!(step(true, false, false), (LockPhase::Requested, 0, 0));
+        assert_eq!(step(true, false, true), (LockPhase::Finished, 0, 0));
+
+        assert_eq!(step(true, true, false), (LockPhase::Locked, 1, 0));
+        assert_eq!(step(false, true, false), (LockPhase::Unlocking, 1, 0));
+        assert_eq!(step(false, false, false), (LockPhase::Unlocked, 1, 1));
+
+        assert_eq!(step(true, true, false), (LockPhase::Locked, 2, 1));
+        assert_eq!(step(true, true, true), (LockPhase::Finished, 2, 2));
+
+        let mut state = ShellGuiState::new();
+        state.live_mode = true;
+        state.lock_supported = false;
+        assert!(state.handle_action("session lock").is_err());
+        assert!(!state.locked);
+
+        state.lock_supported = true;
+        state.settings.config.lockscreen.enabled = false;
+        assert!(state.handle_action("session lock").is_err());
+        assert!(!state.locked);
+
+        state.settings.config.lockscreen.enabled = true;
+        assert!(state.begin_lock(true));
+        assert!(state.lock_grace_revoked);
+        assert!(state.locked);
+    }
+
+    #[test]
+    fn clipboard_deferred_copy_resolves_by_id_and_gates_auto_paste_on_publication() {
+        use super::{copy_for_auto_paste, ShellGuiState};
+        use kaze_wayland::shell_wl::clipboard_service::{
+            ClipboardEntry, ClipboardPersistence, ClipboardPersistenceState, ClipboardService,
+        };
+        use std::collections::VecDeque;
+        use std::time::SystemTime;
+
+        struct Seed;
+        impl ClipboardPersistence for Seed {
+            fn load(&mut self) -> Result<Vec<ClipboardEntry>, ClipboardPersistenceState> {
+                Ok(["second", "first"]
+                    .into_iter()
+                    .map(|text| ClipboardEntry {
+                        mime_type: "text/plain;charset=utf-8".into(),
+                        mime_types: vec!["text/plain;charset=utf-8".into()],
+                        data: text.as_bytes().into(),
+                        captured_at: SystemTime::now(),
+                        pinned: false,
+                    })
+                    .collect())
+            }
+            fn save(
+                &mut self,
+                _entries: &VecDeque<ClipboardEntry>,
+            ) -> Result<(), ClipboardPersistenceState> {
+                Ok(())
+            }
+        }
+
+        let mut service = ClipboardService::default();
+        service.set_history_retention(true);
+        service.set_persistence(Box::new(Seed));
+
+        let mut state = ShellGuiState::new();
+        state.sync_clipboard_from_wayland(&service);
+        let first_id = state.clipboard_id(1);
+        assert_eq!(first_id.resolve(&service), Some(1));
+
+        assert!(service.promote_entry(1));
+        assert_eq!(first_id.resolve(&service), Some(0));
+        let moved_entry = first_id
+            .resolve(&service)
+            .and_then(|idx| service.history().get(idx).cloned());
+        assert_eq!(
+            moved_entry.as_ref().and_then(|e| e.plain_text()).as_deref(),
+            Some("first")
+        );
+
+        assert!(!copy_for_auto_paste(moved_entry.clone(), |_| false));
+        assert!(!copy_for_auto_paste(None::<ClipboardEntry>, |_| true));
+        assert!(copy_for_auto_paste(moved_entry, |_| true));
+
+        service.remove_history_entry(0);
+        assert_eq!(first_id.resolve(&service), None);
+    }
+
+    #[test]
+    fn disabled_clipboard_neither_restores_nor_seeds_and_clears_gui_until_reenabled(
+    ) -> std::io::Result<()> {
+        use super::{BackendServices, ShellGuiState};
+        use kaze_wayland::shell_wl::clipboard_service::{ClipboardEntry, ClipboardService};
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let key = dir.path().join("custom.key");
+        std::fs::write(&key, "ab".repeat(32))?;
+        let configure = |enabled| {
+            std::fs::write(&config, format!("[storage]\nkey_source = 'file'\nkey_file = '{}'\n[shell]\nclipboard_enabled = {enabled}\nclipboard_text_archive = true\n", key.display()))
+        };
+        configure(true)?;
+        let mut services = BackendServices::new_headless(dir.path()).expect("services");
+        services.ensure_storage_key_provider();
+        let mut persistence = services.encrypted_clipboard_persistence();
+        persistence.load().expect("baseline");
+        persistence
+            .save(
+                &[ClipboardEntry {
+                    mime_type: "text/plain".into(),
+                    mime_types: Vec::new(),
+                    data: b"historical".as_slice().into(),
+                    captured_at: std::time::SystemTime::now(),
+                    pinned: false,
+                }]
+                .into(),
+            )
+            .expect("seed encrypted store");
+        let original = std::fs::read(services.clipboard_history_path())?;
+        configure(false)?;
+        let mut services = BackendServices::new_headless(dir.path()).expect("restart");
+        assert!(!services.needs_storage_key());
+        let mut clipboard = ClipboardService::default();
+        clipboard.set_history_retention(false);
+        clipboard.set_persistence(services.encrypted_clipboard_persistence());
+        assert!(services.storage_key_provider().is_none());
+        assert!(clipboard.history().is_empty());
+        super::seed_clipboard_archive(&services, &clipboard);
+        let mut state = ShellGuiState::new();
+        state.push_clipboard_text_entry("old".into());
+        state.sync_clipboard_from_wayland(&clipboard);
+        assert!(state.clipboard.entries.is_empty());
+        assert!(state.clipboard_meta.is_empty());
+        configure(true)?;
+        services.config.force_reload();
+        clipboard.set_history_retention(true);
+        state.sync_clipboard_from_wayland(&clipboard);
+        assert_eq!(state.clipboard.entries[0].text, "historical");
+        configure(false)?;
+        services.config.force_reload();
+        clipboard.set_history_retention(false);
+        clipboard.retry_persistence();
+        clipboard.sync_persistence();
+        super::seed_clipboard_archive(&services, &clipboard);
+        assert!(!services.clipboard_archive_path().exists());
+        assert_eq!(std::fs::read(services.clipboard_history_path())?, original);
+        Ok(())
+    }
 
     #[test]
     fn osd_poll_timeout_handles_hidden_unexpired_and_expired_states() {

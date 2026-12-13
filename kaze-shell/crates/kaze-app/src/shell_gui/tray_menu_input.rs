@@ -2,6 +2,7 @@ use super::*;
 
 impl ShellGuiState {
     pub(super) fn close_tray_menu(&mut self) {
+        self.tray_bar = None;
         if let Some(active) = self.active_tray_menu.take() {
             if !active.menu_path.is_empty() && !active.item_id.starts_with("__") {
                 self.pending_tray_commands.push(LiveTrayCommand::CloseMenu {
@@ -376,6 +377,7 @@ mod cycle5c_tests {
             ..DesktopEntry::default()
         }];
         state.running_windows = vec![LiveWindow {
+            urgent: false,
             id: "win-1".to_owned(),
             title: "Example".to_owned(),
             app_id: "org.example.app".to_owned(),

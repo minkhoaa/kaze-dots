@@ -114,11 +114,15 @@ pub fn compute_wallpaper_span_params(
     })
 }
 
-pub fn wallpaper_transition_duration_ms(config: &WallpaperConfig, animation_speed: f32) -> f32 {
+pub fn wallpaper_transition_duration_ms(config: &WallpaperConfig) -> f32 {
     if config.transitions.is_empty() {
         return 0.0;
     }
-    config.transition_duration_ms.max(0.0) / animation_speed.max(0.1)
+    if config.transition_duration_ms.is_finite() {
+        config.transition_duration_ms.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 pub fn resolve_fill_color(spec: Option<&ColorSpec>, style: &ThemeStyle) -> Color {

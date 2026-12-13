@@ -14,6 +14,11 @@ impl AgentSubject {
         if let Some(session) = std::env::var("XDG_SESSION_ID")
             .ok()
             .filter(|id| !id.is_empty())
+            .or_else(|| {
+                std::env::var("KAZE_SESSION_ID")
+                    .ok()
+                    .filter(|id| !id.is_empty())
+            })
         {
             return Ok(Self::Session(session));
         }
@@ -40,7 +45,9 @@ impl AgentSubject {
 }
 
 pub fn likely_supported(logind_on_bus: bool) -> bool {
-    logind_on_bus || std::env::var_os("XDG_SESSION_ID").is_some_and(|id| !id.is_empty())
+    logind_on_bus
+        || std::env::var_os("XDG_SESSION_ID").is_some_and(|id| !id.is_empty())
+        || std::env::var_os("KAZE_SESSION_ID").is_some_and(|id| !id.is_empty())
 }
 
 pub fn no_session_for_pid(error: &str) -> bool {

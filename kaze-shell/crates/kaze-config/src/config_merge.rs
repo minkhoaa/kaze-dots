@@ -257,7 +257,7 @@ fn canonical_key(path: &Path) -> PathBuf {
     lexically_normal(path)
 }
 
-pub(crate) fn expand_config_path(raw: &str) -> PathBuf {
+pub fn expand_config_path(raw: &str) -> PathBuf {
     let path = if raw.contains('$') {
         PathBuf::from(expand_env_vars(raw))
     } else {

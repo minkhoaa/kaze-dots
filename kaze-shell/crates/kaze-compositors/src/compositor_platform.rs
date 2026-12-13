@@ -214,7 +214,17 @@ impl Platform {
         let kind = detect();
         let mut platform = Self::new(kind);
         if let Some(endpoint) = Endpoint::from_env(kind) {
-            platform.connect(endpoint)?;
+            if let Err(err) = platform.connect(endpoint.clone()) {
+                platform.endpoint = Some(endpoint);
+                platform.last_error = Some(err);
+                platform.schedule_reconnect(Instant::now());
+                if platform.reconnect.is_none() {
+                    return Err(platform
+                        .last_error
+                        .take()
+                        .ok_or(io::ErrorKind::NotConnected)?);
+                }
+            }
         }
         Ok(platform)
     }
@@ -712,6 +722,59 @@ impl Platform {
         self.request(&command)
     }
 
+    pub fn focused_record(&self) -> Option<WorkspaceWindow> {
+        let id = self.focused_window();
+        match &self.backend {
+            Some(Backend::Mango(runtime)) => {
+                let monitor = runtime
+                    .state
+                    .monitors
+                    .get(runtime.state.focused_output()?)?;
+                let mut win = runtime
+                    .state
+                    .clients
+                    .iter()
+                    .find(|client| {
+                        let w = &client.window;
+                        id.map_or_else(
+                            || {
+                                w.output == runtime.state.focused_output().unwrap_or_default()
+                                    && (client.focused
+                                        || (!monitor.active_title.is_empty()
+                                            && w.title == monitor.active_title
+                                            && w.app_id == monitor.active_app))
+                            },
+                            |id| w.window_id == id,
+                        )
+                    })
+                    .map(|client| client.window.clone())
+                    .unwrap_or_default();
+                if let Some(id) = id {
+                    win.window_id = id.to_owned();
+                }
+                if win.window_id.is_empty()
+                    && monitor.active_title.is_empty()
+                    && monitor.active_app.is_empty()
+                {
+                    return None;
+                }
+                if !monitor.active_title.is_empty() {
+                    win.title.clone_from(&monitor.active_title);
+                }
+                if !monitor.active_app.is_empty() {
+                    win.app_id.clone_from(&monitor.active_app);
+                }
+                Some(win)
+            }
+            Some(Backend::Umbriel(runtime)) => runtime.state.windows.entries.get(id?).cloned(),
+            _ => id.and_then(|id| {
+                self.windows_for_output(None)
+                    .into_iter()
+                    .find(|w| w.window_id == id)
+            }),
+        }
+    }
+
     pub fn focused_window(&self) -> Option<&str> {
         match &self.backend {
             Some(Backend::Hyprland(runtime)) => {
@@ -809,5 +872,77 @@ impl Platform {
 
     pub fn request_path(&self) -> Option<&Path> {
         self.endpoint.as_ref().map(Endpoint::path)
+    }
+}
+
+#[cfg(test)]
+mod wave2b {
+    use super::*;
+    use crate::compositor_runtime::{LineProtocol, ReplyBoundary};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn secondary_poll_sources_distinguish_request_events_and_reconnect() -> io::Result<()> {
+        let (stream, peer) = UnixStream::pair()?;
+        let (query, _provider) = UnixStream::pair()?;
+        let mut platform = Platform::new(CompositorKind::Umbriel);
+        platform.backend = Some(Backend::Umbriel(umbriel::Runtime::from_stream(stream)?));
+        platform.inflight = Some((
+            Query::Keyboard,
+            Request::from_stream(query, b"test\n", ReplyBoundary::Line, false)?,
+        ));
+        let fds: Vec<_> = platform
+            .poll_sources()
+            .map(|(fd, events)| libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events,
+                revents: 0,
+            })
+            .collect();
+        assert_eq!(fds.len(), 2);
+        assert_ne!(fds[0].fd, fds[1].fd);
+        let now = Instant::now();
+        let expires = platform.deadline().expect("request timeout");
+        assert!(expires > now);
+        platform.dispatch(&fds, expires);
+        assert_eq!(platform.poll_sources().count(), 1);
+        assert!(platform.deadline().is_none());
+        drop(peer);
+        let mut ready = fds[0];
+        ready.revents = libc::POLLHUP;
+        platform.dispatch(&[ready], expires);
+        assert_eq!(platform.poll_sources().count(), 0);
+        assert_eq!(platform.deadline(), Some(expires + Duration::from_secs(2)));
+        platform.dispatch(&[], expires + Duration::from_secs(2));
+        assert_eq!(platform.deadline(), Some(expires + Duration::from_secs(6)));
+        Ok(())
+    }
+
+    #[test]
+    fn mango_and_umbriel_focus_uses_metadata_instead_of_identifier() -> io::Result<()> {
+        let (stream, _peer) = UnixStream::pair()?;
+        let mut mango = mango::Runtime::from_stream(stream)?;
+        mango.state.receive(r#"{"monitors":[{"active":true,"name":"DP","active_client":{"id":9,"title":"Notes","appid":"Writer"}}]}"#)?;
+        let mut p = Platform::new(CompositorKind::Mango);
+        p.backend = Some(Backend::Mango(mango));
+        let w = p.focused_record().expect("mango");
+        assert_eq!(
+            (w.window_id.as_str(), w.title.as_str(), w.app_id.as_str()),
+            ("9", "Notes", "Writer")
+        );
+        let (stream, _peer) = UnixStream::pair()?;
+        let mut umbriel = umbriel::Runtime::from_stream(stream)?;
+        umbriel.state.windows = crate::umbriel::umbriel_workspace_backend::Windows::load(
+            &json!([{"id":"abc","title":"Inbox","app_id":"Mail","active":true}]),
+        )
+        .expect("snapshot");
+        let mut p = Platform::new(CompositorKind::Umbriel);
+        p.backend = Some(Backend::Umbriel(umbriel));
+        let w = p.focused_record().expect("umbriel");
+        assert_eq!(
+            (w.window_id.as_str(), w.title.as_str(), w.app_id.as_str()),
+            ("abc", "Inbox", "Mail")
+        );
+        Ok(())
     }
 }

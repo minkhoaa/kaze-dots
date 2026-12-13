@@ -35,6 +35,7 @@ pub(super) const LOCKSCREEN: Field = Field::table(
         Field::bool("enabled"),
         Field::bool("lock_before_suspend"),
         Field::bool("dnd"),
+        Field::bool("auto_dnd"),
         Field::int("grace_period_seconds").ranged(Range::bounds(0.0, 60.0)),
         Field::bool("fingerprint"),
         Field::bool("allow_empty_password"),

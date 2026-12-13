@@ -127,7 +127,7 @@ fn ipc_state_changes_are_forwarded_to_ui() -> Result<(), Box<dyn Error>> {
     let ui = Arc::new(RecordingUi(Mutex::new(Vec::new())));
     let ipc = ApplicationIpc::new(
         &socket,
-        backends,
+        std::rc::Rc::clone(&backends),
         Some(ui.clone()),
         Arc::new(AtomicBool::new(false)),
     )
@@ -138,7 +138,7 @@ fn ipc_state_changes_are_forwarded_to_ui() -> Result<(), Box<dyn Error>> {
         let commands = [
             "theme-mode-set light",
             "wallpaper-set /tmp/test.png",
-            r#"notification-show {"summary":"Hello JSON","body":"Body JSON","appName":"Probe"}"#,
+            r#"notification-show {"summary":"Hello JSON","body":"Body JSON","app_name":"Probe","icon":"mail","category":"email","desktop_entry":"probe"}"#,
             "notification-dnd-toggle",
             "brightness-list-backlight-devices",
             "session unlock",
@@ -175,9 +175,21 @@ fn ipc_state_changes_are_forwarded_to_ui() -> Result<(), Box<dyn Error>> {
     assert!(actions
         .iter()
         .any(|action| action == "wallpaper-set /tmp/test.png"));
-    assert!(actions
+    assert!(!actions
         .iter()
-        .any(|action| action.contains("Hello JSON\tBody JSON")));
+        .any(|action| action.starts_with("notification-add ")));
+    {
+        let services = backends.borrow();
+        assert!(services.notifications.all().iter().any(|item| {
+            item.data.app_name == "Probe"
+                && item.data.summary == "Hello JSON"
+                && item.data.body == "Body JSON"
+                && item.data.icon.as_deref() == Some("mail")
+                && item.data.category.as_deref() == Some("email")
+                && item.data.desktop_entry.as_deref() == Some("probe")
+        }));
+        assert!(services.notifications.history().entries.is_empty());
+    }
     assert!(actions.iter().any(|action| action == "dnd true"));
     assert!(!actions.iter().any(|action| action == "session unlock"));
     Ok(())
@@ -259,7 +271,7 @@ fn ipc_enforces_lockscreen_guards_and_validates_wallpaper_palette_osd_and_notifi
     ));
     let ipc = ApplicationIpc::new(
         &socket,
-        backends,
+        std::rc::Rc::clone(&backends),
         Some(ui.clone()),
         Arc::new(AtomicBool::new(false)),
     )
@@ -916,7 +928,20 @@ fn ipc_lockscreen_parity_with_real_shell_gui_state() -> Result<(), Box<dyn Error
     let backends = std::rc::Rc::new(std::cell::RefCell::new(
         BackendServices::new_headless(config_root).map_err(std::io::Error::other)?,
     ));
-    let gui = Arc::new(Mutex::new(ShellGuiState::new()));
+    let mut initial_gui = ShellGuiState::new();
+    initial_gui.set_brightness_displays(
+        vec![kaze_system::brightness_service::BrightnessDisplay {
+            id: "eDP-1".into(),
+            label: "Built-in".into(),
+            brightness: 0.5,
+            controllable: true,
+            physical_size: (0, 0),
+            logical_size: (0, 0),
+            scale: 1,
+        }],
+        Some("eDP-1".into()),
+    );
+    let gui = Arc::new(Mutex::new(initial_gui));
     let host: Arc<dyn UiSurfaceHost> = Arc::new(RealShellGuiHost(Arc::clone(&gui)));
     let ipc = ApplicationIpc::new(
         &socket,
@@ -1046,5 +1071,146 @@ fn ipc_lockscreen_parity_with_real_shell_gui_state() -> Result<(), Box<dyn Error
         assert_eq!(state.bar_visible, bar_visible_before);
         assert_eq!(state.nightlight_active, nightlight_before);
     }
+    Ok(())
+}
+
+struct ClipboardProbeHost {
+    live_text: Mutex<String>,
+    fail_copy: AtomicBool,
+    clears: Mutex<usize>,
+}
+
+impl UiSurfaceHost for ClipboardProbeHost {
+    fn dispatch_action(&self, _action: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn status_snapshot(&self) -> Result<UiStatusSnapshot, String> {
+        Ok(UiStatusSnapshot::default())
+    }
+
+    fn clipboard_request(
+        &self,
+        request: kaze_app::application_ui::ClipboardRequest,
+    ) -> Result<String, String> {
+        match request {
+            kaze_app::application_ui::ClipboardRequest::Copy(text) => {
+                if self.fail_copy.load(std::sync::atomic::Ordering::Acquire) {
+                    Err("clipboard publication failed".into())
+                } else {
+                    if let Ok(mut guard) = self.live_text.lock() {
+                        *guard = text;
+                    }
+                    Ok(String::new())
+                }
+            }
+            kaze_app::application_ui::ClipboardRequest::Text => self
+                .live_text
+                .lock()
+                .map(|guard| guard.clone())
+                .map_err(|_| "lock poisoned".into()),
+            kaze_app::application_ui::ClipboardRequest::Clear => {
+                if let Ok(mut count) = self.clears.lock() {
+                    *count += 1;
+                }
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+#[test]
+fn ipc_enforces_clipboard_lock_and_notification_invoke_latest_contracts(
+) -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let config_root = directory.path().join("config");
+    std::fs::create_dir_all(&config_root)?;
+    std::fs::write(
+        config_root.join("config.toml"),
+        "[lockscreen]\nenabled = false\n",
+    )?;
+    let socket = directory.path().join("contracts.sock");
+    let backends = std::rc::Rc::new(std::cell::RefCell::new(
+        BackendServices::new_headless(config_root).map_err(std::io::Error::other)?,
+    ));
+    let host = Arc::new(ClipboardProbeHost {
+        live_text: Mutex::new("initial live selection".into()),
+        fail_copy: AtomicBool::new(true),
+        clears: Mutex::new(0),
+    });
+    let ipc = ApplicationIpc::new(
+        &socket,
+        std::rc::Rc::clone(&backends),
+        Some(Arc::clone(&host) as Arc<dyn UiSurfaceHost>),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .map_err(std::io::Error::other)?;
+
+    assert_eq!(
+        ipc.service().execute("session lock"),
+        "error: lockscreen disabled\n"
+    );
+
+    assert!(ipc
+        .service()
+        .execute("clipboard-copy")
+        .starts_with("error:"));
+    assert!(ipc
+        .service()
+        .execute("clipboard-copy hello")
+        .starts_with("error:"));
+    assert_eq!(
+        ipc.service().execute("clipboard-text"),
+        "initial live selection"
+    );
+
+    host.fail_copy
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(ipc.service().execute("clipboard-copy updated"), "ok\n");
+    assert_eq!(ipc.service().execute("clipboard-text"), "updated");
+    assert_eq!(ipc.service().execute("clipboard-clear"), "ok\n");
+    assert_eq!(*host.clears.lock().map_err(|_| "lock poisoned")?, 1);
+    assert_eq!(ipc.service().execute("clipboard-text"), "updated");
+
+    let now = std::time::Instant::now();
+    let older_id = backends.borrow_mut().notifications.add_or_replace(
+        kaze_notification::NotificationRequest {
+            app_name: "Mail".into(),
+            summary: "Older".into(),
+            actions: vec!["default".into(), "Open".into()],
+            ..Default::default()
+        },
+        now,
+        1,
+    );
+    let newer_id = backends.borrow_mut().notifications.add_or_replace(
+        kaze_notification::NotificationRequest {
+            app_name: "Chat".into(),
+            summary: "Newer".into(),
+            actions: vec!["reply".into(), "Reply".into()],
+            ..Default::default()
+        },
+        now,
+        2,
+    );
+    assert_eq!(ipc.service().execute("notification-invoke-latest"), "ok\n");
+    let events = backends.borrow_mut().notifications.take_events();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        kaze_notification::notifications::NotificationEvent::Action { id, key, .. }
+            if *id == older_id && key == "default"
+    )));
+    assert!(!events.iter().any(|ev| matches!(
+        ev,
+        kaze_notification::notifications::NotificationEvent::Action { id, .. }
+            if *id == newer_id
+    )));
+
+    assert_eq!(ipc.service().execute("notification-invoke-latest"), "ok\n");
+    let second_events = backends.borrow_mut().notifications.take_events();
+    assert!(!second_events.iter().any(|ev| matches!(
+        ev,
+        kaze_notification::notifications::NotificationEvent::Action { .. }
+    )));
     Ok(())
 }

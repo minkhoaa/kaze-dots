@@ -608,6 +608,8 @@ pub struct LockscreenParity<'a> {
     pub fingerprint_error: bool,
     pub compact: bool,
     pub show_session_buttons: bool,
+    pub blurred_desktop: bool,
+    pub blackout: bool,
     pub now_ms: u64,
     pub theme: ControlTheme,
 }
@@ -639,6 +641,8 @@ impl Default for LockscreenParity<'_> {
             fingerprint_error: false,
             compact: false,
             show_session_buttons: true,
+            blurred_desktop: true,
+            blackout: false,
             now_ms: 0,
             theme: ControlTheme::default(),
         }
@@ -788,6 +792,11 @@ pub fn render_lockscreen_parity_with_theme(
     use ColorRole::*;
     let (width, height) = (state.width.max(1), state.height.max(1));
     let screen = rect(0.0, 0.0, width as f32, height as f32);
+    if state.blackout {
+        return surface_with_theme((width, height), palette, theme, Vec::new(), |canvas| {
+            canvas.rect(screen, 0.0, ColorF::black());
+        });
+    }
     let m3 = is_m3_expressive(theme);
     let show_actions = state.show_session_buttons && screen.width >= 380.0;
     let has_error = state.pam_error.is_some_and(|text| !text.is_empty());
@@ -858,10 +867,12 @@ pub fn render_lockscreen_parity_with_theme(
         );
         if let Some(wallpaper) = state.wallpaper {
             image(canvas, screen, wallpaper, 0.0, ImageFitMode::Cover);
-            canvas.ops.push(PaintOp::BlurRegion {
-                rect: render_rect(screen),
-                radius: if m3 { 18.0 } else { 12.0 },
-            });
+            if state.blurred_desktop {
+                canvas.ops.push(PaintOp::BlurRegion {
+                    rect: render_rect(screen),
+                    radius: if m3 { 18.0 } else { 12.0 },
+                });
+            }
             canvas.rect(
                 screen,
                 0.0,
@@ -2251,6 +2262,7 @@ pub fn render_dialog_parity_with_theme(
                 theme,
                 *use_wallpaper_colors,
                 selected_palette,
+                "m3-tonal-spot",
             ),
         }
     })
@@ -3752,9 +3764,11 @@ pub struct SetupWizardParity<'a> {
     pub wallpaper: &'a str,
     pub theme: &'a str,
     pub use_wallpaper_colors: bool,
+    pub wallpaper_scheme: &'a str,
     pub selected_palette: &'a str,
     pub step: SetupStep,
     pub file_dialog_open: bool,
+    pub file_grid: bool,
     pub directory: &'a str,
     pub entries: &'a [FileEntry<'a>],
     pub selected_file: Option<usize>,
@@ -3768,9 +3782,11 @@ impl Default for SetupWizardParity<'_> {
             wallpaper: "",
             theme: "dark",
             use_wallpaper_colors: false,
+            wallpaper_scheme: "m3-tonal-spot",
             selected_palette: "Kanagawa",
             step: SetupStep::Welcome,
             file_dialog_open: false,
+            file_grid: true,
             directory: "/",
             entries: &[],
             selected_file: None,
@@ -3845,6 +3861,7 @@ pub fn render_setup_wizard_parity_with_theme(
             state.theme,
             state.use_wallpaper_colors,
             state.selected_palette,
+            state.wallpaper_scheme,
         );
         if state.file_dialog_open {
             let modal = rect(
@@ -3887,7 +3904,35 @@ pub fn render_setup_wizard_parity_with_theme(
                 700,
                 TextAlign::Start,
             )
-            .draw(canvas, rect(inner.x, inner.y, inner.width - 40.0, 28.0));
+            .draw(canvas, rect(inner.x, inner.y, inner.width - 116.0, 28.0));
+            for (btn_id, glyph, active, bx) in [
+                (
+                    "file-dialog:list",
+                    "list",
+                    !state.file_grid,
+                    inner.width - 104.0,
+                ),
+                (
+                    "file-dialog:grid",
+                    "grid-dots",
+                    state.file_grid,
+                    inner.width - 68.0,
+                ),
+            ] {
+                dialog_button(
+                    canvas,
+                    rect(inner.x + bx, inner.y, 30.0, 28.0),
+                    btn_id,
+                    "",
+                    Some(glyph),
+                    if active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Tonal
+                    },
+                    true,
+                );
+            }
             if m3 {
                 m3_tonal_pill_button(
                     canvas,
@@ -3911,40 +3956,101 @@ pub fn render_setup_wizard_parity_with_theme(
                 );
             }
             let list_bounds = rect(inner.x, inner.y + 40.0, inner.width, inner.height - 88.0);
-            let row_h = 34.0;
-            let extent = state.entries.len() as f32 * row_h;
+            let cols = if state.file_grid { 3 } else { 1 };
+            let row_h = if state.file_grid { 114.0 } else { 34.0 };
+            let extent = state.entries.len().div_ceil(cols) as f32 * row_h;
             let offset = state
                 .file_scroll
                 .clamp(0.0, (extent - list_bounds.height).max(0.0));
             canvas.clipped(list_bounds, 0.0, |canvas| {
+                let cell_w = (list_bounds.width - 10.0) / cols as f32;
                 for (index, entry) in state.entries.iter().enumerate() {
-                    let row = rect(
-                        list_bounds.x,
-                        list_bounds.y + index as f32 * row_h - offset,
-                        list_bounds.width - 10.0,
-                        row_h - 2.0,
-                    );
+                    let row = if state.file_grid {
+                        rect(
+                            list_bounds.x + (index % cols) as f32 * cell_w,
+                            list_bounds.y + (index / cols) as f32 * row_h - offset,
+                            (cell_w - 6.0).max(20.0),
+                            row_h - 6.0,
+                        )
+                    } else {
+                        rect(
+                            list_bounds.x,
+                            list_bounds.y + index as f32 * row_h - offset,
+                            list_bounds.width - 10.0,
+                            row_h - 2.0,
+                        )
+                    };
                     if row.y + row.height <= list_bounds.y
                         || row.y >= list_bounds.y + list_bounds.height
                     {
                         continue;
                     }
-                    Button {
-                        leading: Some(if entry.directory { "folder" } else { "photo" }),
-                        align: TextAlign::Start,
-                        radii: m3.then_some(Radii::uniform(16.0)),
-                        border: m3.then_some(false),
-                        ..Button::new(
-                            &format!("file:{index}"),
-                            entry.name,
-                            if state.selected_file == Some(index) {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Ghost
-                            },
-                        )
+                    let selected = state.selected_file == Some(index);
+                    if state.file_grid {
+                        let fill = if selected {
+                            canvas.color(ColorRole::PrimaryContainer)
+                        } else {
+                            canvas.color(ColorRole::SurfaceContainer)
+                        };
+                        let ink = if selected {
+                            canvas.color(ColorRole::OnPrimaryContainer)
+                        } else {
+                            canvas.color(ColorRole::OnSurface)
+                        };
+                        canvas.frame(
+                            row,
+                            Radii::uniform(if m3 { 14.0 } else { 8.0 }),
+                            fill,
+                            selected.then(|| (canvas.color(ColorRole::Primary), 1.5)),
+                        );
+                        let thumb_rect =
+                            rect(row.x + 6.0, row.y + 6.0, (row.width - 12.0).max(12.0), 72.0);
+                        if let Some(tex) = entry.thumbnail {
+                            image(
+                                canvas,
+                                thumb_rect,
+                                tex,
+                                if m3 { 10.0 } else { 6.0 },
+                                ImageFitMode::Cover,
+                            );
+                        } else {
+                            canvas.glyph(
+                                thumb_rect,
+                                if entry.directory { "folder" } else { "photo" },
+                                28.0,
+                                ink,
+                            );
+                        }
+                        let mut name_lbl = label(entry.name, 11.5, ink, 600, TextAlign::Center);
+                        name_lbl.ellipsis = true;
+                        name_lbl.draw(
+                            canvas,
+                            rect(
+                                row.x + 6.0,
+                                row.y + 82.0,
+                                (row.width - 12.0).max(12.0),
+                                22.0,
+                            ),
+                        );
+                        canvas.hit(&format!("file:{index}"), row, ControlState::default());
+                    } else {
+                        Button {
+                            leading: Some(if entry.directory { "folder" } else { "photo" }),
+                            align: TextAlign::Start,
+                            radii: m3.then_some(Radii::uniform(16.0)),
+                            border: m3.then_some(false),
+                            ..Button::new(
+                                &format!("file:{index}"),
+                                entry.name,
+                                if selected {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                            )
+                        }
+                        .draw(canvas, row);
                     }
-                    .draw(canvas, row);
                 }
             });
             overlay_scroll(canvas, list_bounds, extent, offset);
@@ -4003,6 +4109,7 @@ fn setup_wizard_with_palette(
     theme: &str,
     wallpaper_colors: bool,
     selected_palette: &str,
+    wallpaper_scheme: &str,
 ) {
     use ColorRole::*;
     let m3 = is_m3_expressive(canvas.theme);
@@ -4136,7 +4243,7 @@ fn setup_wizard_with_palette(
     let mut row_cursor_y = y + 64.0;
     for &index in visible_indices {
         let (title, description) = all_rows[index];
-        let row_h = if index == 2 {
+        let row_h = if index == 2 || (index == 3 && wallpaper_colors) {
             if m3 {
                 94.0
             } else {
@@ -4301,15 +4408,60 @@ fn setup_wizard_with_palette(
                     );
                 }
             }
-            _ => Toggle::new(ToggleSize::Md, wallpaper_colors).draw(
-                canvas,
-                "wallpaper-colors",
-                Point {
-                    x: right - 40.0,
-                    y: row.y + 23.0,
-                },
-                ControlState::default(),
-            ),
+            _ => {
+                Toggle::new(ToggleSize::Md, wallpaper_colors).draw(
+                    canvas,
+                    "wallpaper-colors",
+                    Point {
+                        x: right - 40.0,
+                        y: row.y + 23.0,
+                    },
+                    ControlState::default(),
+                );
+                if wallpaper_colors {
+                    let schemes = super::settings::WALLPAPER_SCHEMES;
+                    let mut chosen: Vec<(&str, &str)> = schemes.iter().copied().take(5).collect();
+                    if !wallpaper_scheme.is_empty()
+                        && !chosen
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case(wallpaper_scheme))
+                    {
+                        if let Some(found) = schemes
+                            .iter()
+                            .copied()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(wallpaper_scheme))
+                        {
+                            chosen[4] = found;
+                        }
+                    }
+                    let chip_w = 104.0;
+                    let gap = 6.0;
+                    let start_x = row.x + 16.0;
+                    let chip_y = row.y + 52.0;
+                    for (s_idx, (key, title)) in chosen.into_iter().enumerate() {
+                        let chip = rect(
+                            start_x + s_idx as f32 * (chip_w + gap),
+                            chip_y,
+                            chip_w,
+                            28.0,
+                        );
+                        let active = wallpaper_scheme.eq_ignore_ascii_case(key);
+                        dialog_button(
+                            canvas,
+                            chip,
+                            &format!("scheme:{key}"),
+                            title,
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Outline
+                            },
+                            true,
+                        );
+                    }
+                }
+            }
         }
     }
     footer(

@@ -76,6 +76,7 @@ pub struct ControlCenterRenderConfig {
     pub show_avatar_border: bool,
     pub shortcuts: Vec<HomeShortcutConfig>,
     pub calendar_show_week_numbers: bool,
+    pub calendar_show_events_card: bool,
     pub calendar_first_weekday: usize,
     pub media_show_visualizer: bool,
     pub wallpaper_path: Option<PathBuf>,
@@ -105,6 +106,7 @@ impl Default for ControlCenterRenderConfig {
             show_avatar_border: false,
             shortcuts: Vec::new(),
             calendar_show_week_numbers: false,
+            calendar_show_events_card: true,
             calendar_first_weekday: 0,
             media_show_visualizer: true,
             wallpaper_path: None,
@@ -346,6 +348,8 @@ pub struct ControlCenterRenderState<'a> {
     pub calendar_today: Option<u8>,
     pub calendar_selected_day: Option<u8>,
     pub calendar_event_days: &'a [u8],
+    pub calendar_hidden_past_count: usize,
+    pub calendar_show_hidden_past: bool,
     pub network_available: bool,
     pub network_details: &'a str,
     pub network_scanning: bool,
@@ -3657,6 +3661,7 @@ fn draw_progress(
     } else {
         ProgressBar {
             progress: Progress::Determinate(clamped),
+            fill: Some(canvas.color(fill_role)),
             ..ProgressBar::default()
         }
         .draw(canvas, track);
@@ -4796,20 +4801,26 @@ fn draw_sparkline(
     );
     let count = samples.len().min(32);
     let slice = &samples[samples.len() - count..];
-    let gap = 2.0;
-    let bar_w = ((bounds.width - gap * (count.saturating_sub(1) as f32)) / count as f32).max(1.5);
+    let gap = painter.px(2.0).round().max(1.0);
+    let step = (bounds.width + gap) / count as f32;
+    let bar_w = (step - gap).floor().max(1.5);
     let color = canvas.color(role);
     let bar_r = if painter.tonal_expressive() {
         bar_w * 0.5
     } else {
-        bar_w * 0.35
+        bar_w * 0.35 * canvas.theme.corner_radius_scale.clamp(0.0, 1.0)
     };
     for (idx, &val) in slice.iter().enumerate() {
         let frac = (val / 100.0).clamp(0.04, 1.0);
-        let h = (bounds.height * frac).max(2.0);
-        let x = bounds.x + idx as f32 * (bar_w + gap);
+        let h = (bounds.height * frac).round().max(2.0);
+        let x0 = bounds.x + (idx as f32 * step).round();
+        let x1 = if idx + 1 == count {
+            right(bounds)
+        } else {
+            (bounds.x + ((idx + 1) as f32 * step).round() - gap).max(x0 + 1.5)
+        };
         let y = bottom(bounds) - h;
-        canvas.rect(rect(x, y, bar_w, h), bar_r, color);
+        canvas.rect(rect(x0, y, (x1 - x0).max(1.5), h), bar_r, color);
     }
 }
 
@@ -4891,73 +4902,91 @@ fn extra_tab(
                 (true, false) => config.version.clone(),
                 (true, true) => String::new(),
             };
-            let line_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
-            let chip_h = painter.px(22.0);
+            let line_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS).round();
+            let chip_h = painter.px(22.0).round();
             let has_health = !state.service_health.is_empty();
             let overview_lines = usize::from(!overview_primary.is_empty())
                 + usize::from(!overview_secondary.is_empty());
-            let section_title_h = painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM);
+            let section_title_h = painter
+                .px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM)
+                .round();
+            let heading_h = painter
+                .px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM - Style::SPACE_XS * 0.5)
+                + painter.px(Style::SPACE_SM);
+            let half_gap = (gap * 0.5).round();
             let overview_h = (overview_lines > 0 || has_health).then_some(
-                2.0 * pad
-                    + section_title_h
-                    + gap
+                (2.0 * pad
+                    + heading_h
                     + overview_lines as f32 * line_h
-                    + if overview_lines > 1 { gap * 0.5 } else { 0.0 }
+                    + if overview_lines > 1 { half_gap } else { 0.0 }
                     + if has_health {
-                        chip_h + if overview_lines > 0 { gap * 0.75 } else { 0.0 }
+                        chip_h + if overview_lines > 0 { gap } else { 0.0 }
                     } else {
                         0.0
-                    },
+                    })
+                .round(),
             );
-            let spark_h = painter.px(28.0);
-            let core_h = if state.cpu_cores.is_empty() {
-                0.0
-            } else {
-                painter.px(20.0) + gap * 0.6
-            };
-            let stat_card_h = 2.0 * side
-                + pad
-                + if state.cpu_history.is_empty() && state.ram_history.is_empty() {
-                    0.0
+            let stat_label_h = painter
+                .px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS)
+                .round();
+            let spark_h = painter.px(28.0).round();
+            let bars_h = painter.px(18.0).round();
+            let has_stat_history = !state.cpu_history.is_empty() || !state.ram_history.is_empty();
+            let has_cores = !state.cpu_cores.is_empty();
+            let stat_card_h = (2.0 * pad
+                + heading_h
+                + track_h
+                + half_gap
+                + stat_label_h
+                + if has_stat_history {
+                    half_gap + spark_h
                 } else {
-                    spark_h + gap
+                    0.0
                 }
-                + core_h;
+                + if has_cores { half_gap + bars_h } else { 0.0 })
+            .round();
+            let gpu_label_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS).round();
             let gpu_h = (state.gpu_percent.is_some()
                 || !state.gpu_history.is_empty()
                 || !state.gpu_vram_detail.is_empty())
             .then_some(
-                2.0 * side
-                    + pad
+                (2.0 * pad
+                    + heading_h
+                    + track_h
+                    + half_gap
+                    + gpu_label_h
                     + if state.gpu_history.is_empty() {
                         0.0
                     } else {
-                        spark_h + gap
-                    },
+                        half_gap + spark_h
+                    })
+                .round(),
             );
             let net_load_h = (!state.net_rx_rate.is_empty()
                 || !state.net_tx_rate.is_empty()
                 || !state.load_avg.is_empty())
-            .then_some(2.0 * pad + section_title_h + gap + line_h);
-            let proc_row_h = painter.px(Style::CONTROL_HEIGHT_SM);
-            let proc_gap = painter.px(Style::SPACE_XS);
+            .then_some((2.0 * pad + heading_h + line_h).round());
+            let proc_row_h = painter.px(Style::CONTROL_HEIGHT_SM).round();
+            let proc_gap = painter.px(Style::SPACE_XS).round();
             let proc_count = state.top_processes.len().min(5);
             let proc_h = (proc_count > 0).then_some(
-                2.0 * pad
+                (2.0 * pad
                     + section_title_h
                     + gap
                     + proc_count as f32 * proc_row_h
-                    + proc_count.saturating_sub(1) as f32 * proc_gap,
+                    + proc_count.saturating_sub(1) as f32 * proc_gap)
+                    .round(),
             );
-            let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
+            let row_h = painter.px(Style::CONTROL_HEIGHT_SM).round();
             let disks_h = (!state.disks.is_empty()).then_some(
-                2.0 * pad
-                    + section_title_h
-                    + gap
-                    + state.disks.len() as f32 * (row_h + track_h + gap),
+                (2.0 * pad
+                    + heading_h
+                    + state.disks.len() as f32 * (row_h + track_h)
+                    + state.disks.len().saturating_sub(1) as f32 * gap)
+                    .round(),
             );
-            let tool_btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
-            let tools_h = 2.0 * pad + section_title_h + gap + tool_btn_h;
+            let tool_btn_h = painter.px(Style::CONTROL_HEIGHT_SM).round();
+            let tools_h = (2.0 * pad + heading_h + tool_btn_h).round();
             let total_h = overview_h.map_or(0.0, |h| h + pad)
                 + stat_card_h
                 + pad
@@ -4966,6 +4995,13 @@ fn extra_tab(
                 + proc_h.map_or(0.0, |h| h + pad)
                 + disks_h.map_or(0.0, |h| h + pad)
                 + tools_h;
+            let gutter = if total_h > body.height {
+                OverlayScrollbar::gutter(painter.style.scale()).ceil()
+            } else {
+                0.0
+            };
+            let content_x = body.x + if canvas.rtl { gutter } else { 0.0 };
+            let content_w = (body.width - gutter).max(1.0);
             painter.scroll(
                 canvas,
                 "system-scrollbar",
@@ -4973,9 +5009,9 @@ fn extra_tab(
                 total_h,
                 state.scroll_offset,
                 |canvas, offset| {
-                    let mut y = body.y - offset;
+                    let mut y = (body.y - offset).round();
                     if let Some(h) = overview_h {
-                        let area = rect(body.x, y, body.width, h);
+                        let area = rect(content_x, y, content_w, h);
                         let mut rest = section(canvas, painter, "System Status", area, h);
                         if !overview_primary.is_empty() {
                             line_label(
@@ -4985,7 +5021,12 @@ fn extra_tab(
                                 rect(rest.x, rest.y, rest.width, line_h),
                                 ColorRole::OnSurface,
                             );
-                            rest.y += line_h + gap * 0.5;
+                            rest.y += line_h
+                                + if !overview_secondary.is_empty() {
+                                    half_gap
+                                } else {
+                                    gap
+                                };
                         }
                         if !overview_secondary.is_empty() {
                             line_label(
@@ -4995,39 +5036,41 @@ fn extra_tab(
                                 rect(rest.x, rest.y, rest.width, line_h),
                                 ColorRole::OnSurfaceVariant,
                             );
-                            rest.y += line_h + gap * 0.75;
+                            rest.y += line_h + gap;
                         }
                         if has_health {
                             let count = state.service_health.len().min(4);
-                            let chip_gap = painter.px(Style::SPACE_XS);
-                            let chip_w = ((rest.width - chip_gap * count.saturating_sub(1) as f32)
-                                / count as f32)
-                                .max(1.0);
-                            let dot_sz = painter.px(6.0);
+                            let chip_gap = painter.px(Style::SPACE_XS).round();
+                            let chip_step = (rest.width + chip_gap) / count as f32;
+                            let dot_sz = painter.px(6.0).round();
                             let chip_r = if painter.tonal_expressive() {
                                 chip_h * 0.5
                             } else {
                                 canvas.theme.radius(Style::RADIUS_MD)
                             };
+                            let dot_r =
+                                dot_sz * 0.5 * canvas.theme.corner_radius_scale.clamp(0.0, 1.0);
                             for (idx, &(svc_name, ok)) in
                                 state.service_health.iter().take(count).enumerate()
                             {
-                                let chip = rect(
-                                    rest.x + idx as f32 * (chip_w + chip_gap),
-                                    rest.y,
-                                    chip_w,
-                                    chip_h,
-                                );
+                                let cx0 = rest.x + (idx as f32 * chip_step).round();
+                                let cx1 = if idx + 1 == count {
+                                    right(rest)
+                                } else {
+                                    (rest.x + ((idx + 1) as f32 * chip_step).round() - chip_gap)
+                                        .max(cx0 + 1.0)
+                                };
+                                let chip = rect(cx0, rest.y.round(), (cx1 - cx0).max(1.0), chip_h);
                                 canvas.rect(
                                     chip,
                                     chip_r,
                                     canvas.color(ColorRole::SurfaceContainerHigh),
                                 );
-                                let dot_x = chip.x + painter.px(7.0);
-                                let dot_y = chip.y + (chip.height - dot_sz) * 0.5;
+                                let dot_x = (chip.x + painter.px(7.0)).round();
+                                let dot_y = chip.y + ((chip.height - dot_sz) * 0.5).floor();
                                 canvas.rect(
                                     rect(dot_x, dot_y, dot_sz, dot_sz),
-                                    dot_sz * 0.5,
+                                    dot_r,
                                     canvas.color(if ok {
                                         ColorRole::Primary
                                     } else {
@@ -5049,9 +5092,11 @@ fn extra_tab(
                                     .draw(
                                         canvas,
                                         rect(
-                                            dot_x + dot_sz + painter.px(5.0),
+                                            dot_x + dot_sz + painter.px(5.0).round(),
                                             chip.y,
-                                            (chip.width - dot_sz - painter.px(16.0)).max(1.0),
+                                            (right(chip)
+                                                - (dot_x + dot_sz + painter.px(9.0).round()))
+                                            .max(1.0),
                                             chip.height,
                                         ),
                                     );
@@ -5059,7 +5104,8 @@ fn extra_tab(
                         }
                         y += h + pad;
                     }
-                    let w = ((body.width - pad) * 0.5).floor();
+                    let left_w = ((content_w - pad) * 0.5).floor();
+                    let right_w = (content_w - pad - left_w).max(1.0);
                     let cpu_sub = match (state.cpu_temp_c, state.cpu_freq_ghz) {
                         (Some(t), Some(f)) => {
                             format!("{:.0}% {t:.0}C {f:.2}GHz", state.model.cpu_percent)
@@ -5095,7 +5141,13 @@ fn extra_tab(
                     .into_iter()
                     .enumerate()
                     {
-                        let area = rect(body.x + index as f32 * (w + pad), y, w, stat_card_h);
+                        let card_x = if index == 0 {
+                            content_x
+                        } else {
+                            content_x + left_w + pad
+                        };
+                        let card_w = if index == 0 { left_w } else { right_w };
+                        let area = rect(card_x, y, card_w, stat_card_h);
                         let rest = section(canvas, painter, name, area, stat_card_h);
                         let frac = (value / 100.0).clamp(0.0, 1.0);
                         draw_progress(
@@ -5109,7 +5161,6 @@ fn extra_tab(
                                 ColorRole::Secondary
                             },
                         );
-                        let label_h = painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS);
                         painter
                             .label(
                                 canvas,
@@ -5120,28 +5171,35 @@ fn extra_tab(
                             )
                             .draw(
                                 canvas,
-                                rect(rest.x, rest.y + track_h + gap * 0.5, rest.width, label_h),
+                                rect(
+                                    rest.x,
+                                    rest.y + track_h + half_gap,
+                                    rest.width,
+                                    stat_label_h,
+                                ),
                             );
-                        let mut sub_y = rest.y + track_h + gap * 0.5 + label_h + gap * 0.5;
-                        if !history.is_empty() {
-                            draw_sparkline(
-                                canvas,
-                                painter,
-                                rect(rest.x, sub_y, rest.width, spark_h),
-                                history,
-                                if index == 0 {
-                                    ColorRole::Primary
-                                } else {
-                                    ColorRole::Secondary
-                                },
-                            );
-                            sub_y += spark_h + gap * 0.6;
+                        let mut sub_y = rest.y + track_h + half_gap + stat_label_h + half_gap;
+                        if has_stat_history {
+                            if !history.is_empty() {
+                                draw_sparkline(
+                                    canvas,
+                                    painter,
+                                    rect(rest.x, sub_y, rest.width, spark_h),
+                                    history,
+                                    if index == 0 {
+                                        ColorRole::Primary
+                                    } else {
+                                        ColorRole::Secondary
+                                    },
+                                );
+                            }
+                            sub_y += spark_h + half_gap;
                         }
-                        if index == 0 && !state.cpu_cores.is_empty() {
+                        if index == 0 && has_cores {
                             let cores = state.cpu_cores.len().min(32);
-                            let bars_h = painter.px(18.0);
-                            let slot_w = (rest.width / cores as f32).max(2.0);
-                            let bar_w = (slot_w - painter.px(2.0)).max(2.0);
+                            let core_gap = painter.px(2.0).round().max(1.0);
+                            let slot_step = (rest.width + core_gap) / cores as f32;
+                            let bar_w = (slot_step - core_gap).floor().max(2.0);
                             let bg = painter.tonal_fill(
                                 canvas,
                                 ColorRole::SurfaceContainer,
@@ -5153,43 +5211,41 @@ fn extra_tab(
                             let core_r = if painter.tonal_expressive() {
                                 bar_w * 0.5
                             } else {
-                                1.5
+                                1.5 * canvas.theme.corner_radius_scale.clamp(0.0, 1.0)
                             };
                             for (c_idx, &pct) in state.cpu_cores.iter().take(cores).enumerate() {
-                                let bx = rest.x + c_idx as f32 * slot_w;
-                                canvas.rect(rect(bx, sub_y, bar_w, bars_h), core_r, bg);
-                                let bh = (bars_h * (pct / 100.0).clamp(0.06, 1.0)).max(2.0);
+                                let bx0 = rest.x + (c_idx as f32 * slot_step).round();
+                                let bx1 = if c_idx + 1 == cores {
+                                    right(rest)
+                                } else {
+                                    (rest.x + ((c_idx + 1) as f32 * slot_step).round() - core_gap)
+                                        .max(bx0 + 2.0)
+                                };
+                                let bw = (bx1 - bx0).max(2.0);
+                                canvas.rect(rect(bx0, sub_y, bw, bars_h), core_r, bg);
+                                let bh = (bars_h * (pct / 100.0).clamp(0.06, 1.0)).round().max(2.0);
                                 canvas.rect(
-                                    rect(bx, sub_y + bars_h - bh, bar_w, bh),
+                                    rect(bx0, sub_y + bars_h - bh, bw, bh),
                                     core_r,
                                     if pct >= 85.0 { warn } else { fg },
                                 );
                             }
-                        } else if index == 1 && core_h > 0.0 {
-                            let cores_txt = if state.cpu_cores.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{} cores online", state.cpu_cores.len())
-                            };
-                            if !cores_txt.is_empty() {
-                                painter
-                                    .label(
-                                        canvas,
-                                        &cores_txt,
-                                        Style::FONT_SIZE_MINI,
-                                        500,
-                                        ColorRole::OnSurfaceVariant,
-                                    )
-                                    .draw(
-                                        canvas,
-                                        rect(rest.x, sub_y, rest.width, painter.px(18.0)),
-                                    );
-                            }
+                        } else if index == 1 && has_cores {
+                            let cores_txt = format!("{} cores online", state.cpu_cores.len());
+                            painter
+                                .label(
+                                    canvas,
+                                    &cores_txt,
+                                    Style::FONT_SIZE_MINI,
+                                    500,
+                                    ColorRole::OnSurfaceVariant,
+                                )
+                                .draw(canvas, rect(rest.x, sub_y, rest.width, bars_h));
                         }
                     }
                     y += stat_card_h + pad;
                     if let Some(h) = gpu_h {
-                        let area = rect(body.x, y, body.width, h);
+                        let area = rect(content_x, y, content_w, h);
                         let rest = section(canvas, painter, "GPU", area, h);
                         let val = state.gpu_percent.unwrap_or(0.0);
                         draw_progress(
@@ -5210,12 +5266,11 @@ fn extra_tab(
                             parts.push(format!("VRAM {}", state.gpu_vram_detail));
                         }
                         let sub = parts.join("  ");
-                        let label_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
                         line_label(
                             canvas,
                             painter,
                             &sub,
-                            rect(rest.x, rest.y + track_h + gap * 0.5, rest.width, label_h),
+                            rect(rest.x, rest.y + track_h + half_gap, rest.width, gpu_label_h),
                             ColorRole::OnSurfaceVariant,
                         );
                         if !state.gpu_history.is_empty() {
@@ -5224,7 +5279,7 @@ fn extra_tab(
                                 painter,
                                 rect(
                                     rest.x,
-                                    rest.y + track_h + gap * 0.5 + label_h + gap * 0.5,
+                                    rest.y + track_h + half_gap + gpu_label_h + half_gap,
                                     rest.width,
                                     spark_h,
                                 ),
@@ -5235,7 +5290,7 @@ fn extra_tab(
                         y += h + pad;
                     }
                     if let Some(h) = net_load_h {
-                        let area = rect(body.x, y, body.width, h);
+                        let area = rect(content_x, y, content_w, h);
                         let rest = section(canvas, painter, "Network & Load", area, h);
                         let net_line =
                             if !state.net_rx_rate.is_empty() || !state.net_tx_rate.is_empty() {
@@ -5262,11 +5317,11 @@ fn extra_tab(
                         y += h + pad;
                     }
                     if let Some(h) = proc_h {
-                        let area = rect(body.x, y, body.width, h);
+                        let area = rect(content_x, y, content_w, h);
                         painter.card(canvas, area);
                         let inner = inset(area, pad, pad);
-                        let sort_w = painter.px(44.0);
-                        let sort_gap = painter.px(Style::SPACE_XS);
+                        let sort_w = painter.px(44.0).round();
+                        let sort_gap = painter.px(Style::SPACE_XS).round();
                         painter
                             .label(
                                 canvas,
@@ -5284,7 +5339,7 @@ fn extra_tab(
                                     section_title_h,
                                 ),
                             );
-                        let ram_x = right(inner) - sort_w;
+                        let ram_x = (right(inner) - sort_w).round();
                         let cpu_x = ram_x - sort_gap - sort_w;
                         for (id, text, x, active) in [
                             ("sys-sort:cpu", "CPU", cpu_x, !state.process_sort_ram),
@@ -5310,13 +5365,15 @@ fn extra_tab(
                             );
                         }
                         let mut py = inner.y + section_title_h + gap;
-                        let kill_sz = painter.px(26.0);
-                        let stats_w = painter.px(116.0);
+                        let kill_sz = painter.px(26.0).round();
+                        let stats_w = painter.px(116.0).round();
                         for proc_item in state.top_processes.iter().take(5) {
                             let row = rect(inner.x, py, inner.width, proc_row_h);
                             painter.nested_row(canvas, row);
-                            let ri = inset(row, painter.px(8.0), 0.0);
-                            let name_w = (ri.width - stats_w - kill_sz - gap).max(1.0);
+                            let ri = inset(row, painter.px(8.0).round(), 0.0);
+                            let kill_x = (right(ri) - kill_sz).round();
+                            let stats_x = (kill_x - gap - stats_w).round();
+                            let name_w = (stats_x - gap - ri.x).max(1.0);
                             painter
                                 .label(
                                     canvas,
@@ -5326,8 +5383,12 @@ fn extra_tab(
                                     ColorRole::OnSurface,
                                 )
                                 .draw(canvas, rect(ri.x, ri.y, name_w, ri.height));
-                            let metric =
-                                format!("{:4.1}%  {:4}M", proc_item.cpu_percent, proc_item.ram_mb);
+                            let ram_txt = if proc_item.ram_mb >= 1024 {
+                                format!("{:.1}G", proc_item.ram_mb as f64 / 1024.0)
+                            } else {
+                                format!("{}M", proc_item.ram_mb)
+                            };
+                            let metric = format!("{:4.1}%  {:>5}", proc_item.cpu_percent, ram_txt);
                             let mut mlbl = painter.label(
                                 canvas,
                                 &metric,
@@ -5336,23 +5397,15 @@ fn extra_tab(
                                 ColorRole::OnSurfaceVariant,
                             );
                             mlbl.align = TextAlign::End;
-                            mlbl.draw(
-                                canvas,
-                                rect(
-                                    right(ri) - kill_sz - gap * 0.5 - stats_w,
-                                    ri.y,
-                                    stats_w,
-                                    ri.height,
-                                ),
-                            );
+                            mlbl.draw(canvas, rect(stats_x, ri.y, stats_w, ri.height));
                             let kill_id = format!("sys-kill:{}", proc_item.pid);
                             painter.icon_on(
                                 canvas,
                                 &kill_id,
                                 "x",
                                 rect(
-                                    right(ri) - kill_sz,
-                                    ri.y + (ri.height - kill_sz) * 0.5,
+                                    kill_x,
+                                    ri.y + ((ri.height - kill_sz) * 0.5).floor(),
                                     kill_sz,
                                     kill_sz,
                                 ),
@@ -5364,7 +5417,7 @@ fn extra_tab(
                         y += h + pad;
                     }
                     if let Some(h) = disks_h {
-                        let area = rect(body.x, y, body.width, h);
+                        let area = rect(content_x, y, content_w, h);
                         let mut rest = section(canvas, painter, "Storage", area, h);
                         for disk in state.disks {
                             let label = if disk.detail.is_empty() {
@@ -5393,9 +5446,9 @@ fn extra_tab(
                         }
                         y += h + pad;
                     }
-                    let tools_area = rect(body.x, y, body.width, tools_h);
+                    let tools_area = rect(content_x, y, content_w, tools_h);
                     let tools_rest = section(canvas, painter, "Quick Tools", tools_area, tools_h);
-                    let tool_gap = painter.px(Style::SPACE_XS);
+                    let tool_gap = painter.px(Style::SPACE_XS).round();
                     let tools = [
                         ("sys-tool:btop", "btop", "terminal"),
                         ("sys-tool:mirror", "Mirrors", "server"),
@@ -5403,10 +5456,16 @@ fn extra_tab(
                         ("sys-tool:theme-hub", "Themes", "palette"),
                         ("sys-tool:keybinds", "Keys", "keyboard"),
                     ];
-                    let tw = ((tools_rest.width - tool_gap * (tools.len() - 1) as f32)
-                        / tools.len() as f32)
-                        .max(1.0);
+                    let tool_count = tools.len();
+                    let tool_step = (tools_rest.width + tool_gap) / tool_count as f32;
                     for (idx, (id, label, glyph)) in tools.into_iter().enumerate() {
+                        let tx0 = tools_rest.x + (idx as f32 * tool_step).round();
+                        let tx1 = if idx + 1 == tool_count {
+                            right(tools_rest)
+                        } else {
+                            (tools_rest.x + ((idx + 1) as f32 * tool_step).round() - tool_gap)
+                                .max(tx0 + 1.0)
+                        };
                         let mut tool_btn = StyledButton::new(id, label, ButtonVariant::Tonal);
                         tool_btn.state = painter.interaction.state(id);
                         tool_btn.leading = Some(glyph);
@@ -5417,12 +5476,7 @@ fn extra_tab(
                         painter.draw_button(
                             canvas,
                             tool_btn,
-                            rect(
-                                tools_rest.x + idx as f32 * (tw + tool_gap),
-                                tools_rest.y,
-                                tw,
-                                tool_btn_h,
-                            ),
+                            rect(tx0, tools_rest.y.round(), (tx1 - tx0).max(1.0), tool_btn_h),
                         );
                     }
                 },
@@ -6276,49 +6330,83 @@ fn extra_tab(
                     }
                     canvas.hit(&id, cell, dstate);
                 }
-                let ev_y = bottom(grid_card) + pad;
-                let avail_h = (bottom(body) - ev_y).max(2.0 * side + pad);
-                let rest = section(
-                    canvas,
-                    painter,
-                    "Events",
-                    rect(body.x, ev_y, body.width, avail_h),
-                    avail_h,
-                );
-                if state.calendar_events.is_empty() {
-                    line_label(
+                if config.calendar_show_events_card {
+                    let ev_y = bottom(grid_card) + pad;
+                    let avail_h = (bottom(body) - ev_y).max(2.0 * side + pad);
+                    let mut rest = section(
                         canvas,
                         painter,
-                        "No upcoming events",
-                        rest,
-                        ColorRole::OnSurfaceVariant,
+                        "Events",
+                        rect(body.x, ev_y, body.width, avail_h),
+                        avail_h,
                     );
-                } else {
-                    let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
-                    let gap = painter.px(Style::SPACE_XS);
-                    painter.scroll(
-                        canvas,
-                        "calendar-events-scrollbar",
-                        rest,
-                        rows_extent(row_h, gap, state.calendar_events.len()),
-                        state.scroll_offset,
-                        |canvas, offset| {
-                            for (index, event_line) in state.calendar_events.iter().enumerate() {
-                                let Some(row) = visible_row(rest, row_h, gap, index, offset) else {
-                                    continue;
-                                };
-                                painter.nested_row(canvas, row);
-                                let inner = inset(row, pad * 0.75, 0.0);
-                                line_label(
-                                    canvas,
-                                    painter,
-                                    event_line,
-                                    inner,
-                                    ColorRole::OnSurface,
-                                );
-                            }
-                        },
-                    );
+                    if state.calendar_hidden_past_count > 0 {
+                        let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let toggle_gap = painter.px(Style::SPACE_XS);
+                        let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
+                        painter.nested_row(canvas, toggle_row);
+                        let toggle_label = if state.calendar_show_hidden_past {
+                            format!("Hide {} past events", state.calendar_hidden_past_count)
+                        } else {
+                            format!("Show {} past events", state.calendar_hidden_past_count)
+                        };
+                        line_label(
+                            canvas,
+                            painter,
+                            &toggle_label,
+                            inset(toggle_row, pad * 0.75, 0.0),
+                            ColorRole::Primary,
+                        );
+                        canvas.hit(
+                            "cc-cal-toggle-past",
+                            toggle_row,
+                            painter.interaction.state("cc-cal-toggle-past"),
+                        );
+                        let used = toggle_h + toggle_gap;
+                        rest = rect(
+                            rest.x,
+                            rest.y + used,
+                            rest.width,
+                            (rest.height - used).max(0.0),
+                        );
+                    }
+                    if state.calendar_events.is_empty() {
+                        line_label(
+                            canvas,
+                            painter,
+                            "No upcoming events",
+                            rest,
+                            ColorRole::OnSurfaceVariant,
+                        );
+                    } else {
+                        let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let gap = painter.px(Style::SPACE_XS);
+                        painter.scroll(
+                            canvas,
+                            "calendar-events-scrollbar",
+                            rest,
+                            rows_extent(row_h, gap, state.calendar_events.len()),
+                            state.scroll_offset,
+                            |canvas, offset| {
+                                for (index, event_line) in state.calendar_events.iter().enumerate()
+                                {
+                                    let Some(row) = visible_row(rest, row_h, gap, index, offset)
+                                    else {
+                                        continue;
+                                    };
+                                    painter.nested_row(canvas, row);
+                                    let inner = inset(row, pad * 0.75, 0.0);
+                                    line_label(
+                                        canvas,
+                                        painter,
+                                        event_line,
+                                        inner,
+                                        ColorRole::OnSurface,
+                                    );
+                                }
+                            },
+                        );
+                    }
                 }
             } else {
                 let rest = section(canvas, painter, "Today", body, 2.0 * side + pad);
@@ -6329,49 +6417,83 @@ fn extra_tab(
                     rest,
                     ColorRole::OnSurface,
                 );
-                let y = body.y + 2.0 * side + 2.0 * pad;
-                let avail_h = (bottom(body) - y).max(2.0 * side + pad);
-                let rest = section(
-                    canvas,
-                    painter,
-                    "Events",
-                    rect(body.x, y, body.width, avail_h),
-                    avail_h,
-                );
-                if state.calendar_events.is_empty() {
-                    line_label(
+                if config.calendar_show_events_card {
+                    let y = body.y + 2.0 * side + 2.0 * pad;
+                    let avail_h = (bottom(body) - y).max(2.0 * side + pad);
+                    let mut rest = section(
                         canvas,
                         painter,
-                        "No upcoming events",
-                        rest,
-                        ColorRole::OnSurfaceVariant,
+                        "Events",
+                        rect(body.x, y, body.width, avail_h),
+                        avail_h,
                     );
-                } else {
-                    let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
-                    let gap = painter.px(Style::SPACE_XS);
-                    painter.scroll(
-                        canvas,
-                        "calendar-events-scrollbar",
-                        rest,
-                        rows_extent(row_h, gap, state.calendar_events.len()),
-                        state.scroll_offset,
-                        |canvas, offset| {
-                            for (index, event_line) in state.calendar_events.iter().enumerate() {
-                                let Some(row) = visible_row(rest, row_h, gap, index, offset) else {
-                                    continue;
-                                };
-                                painter.nested_row(canvas, row);
-                                let inner = inset(row, pad * 0.75, 0.0);
-                                line_label(
-                                    canvas,
-                                    painter,
-                                    event_line,
-                                    inner,
-                                    ColorRole::OnSurface,
-                                );
-                            }
-                        },
-                    );
+                    if state.calendar_hidden_past_count > 0 {
+                        let toggle_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let toggle_gap = painter.px(Style::SPACE_XS);
+                        let toggle_row = rect(rest.x, rest.y, rest.width, toggle_h);
+                        painter.nested_row(canvas, toggle_row);
+                        let toggle_label = if state.calendar_show_hidden_past {
+                            format!("Hide {} past events", state.calendar_hidden_past_count)
+                        } else {
+                            format!("Show {} past events", state.calendar_hidden_past_count)
+                        };
+                        line_label(
+                            canvas,
+                            painter,
+                            &toggle_label,
+                            inset(toggle_row, pad * 0.75, 0.0),
+                            ColorRole::Primary,
+                        );
+                        canvas.hit(
+                            "cc-cal-toggle-past",
+                            toggle_row,
+                            painter.interaction.state("cc-cal-toggle-past"),
+                        );
+                        let used = toggle_h + toggle_gap;
+                        rest = rect(
+                            rest.x,
+                            rest.y + used,
+                            rest.width,
+                            (rest.height - used).max(0.0),
+                        );
+                    }
+                    if state.calendar_events.is_empty() {
+                        line_label(
+                            canvas,
+                            painter,
+                            "No upcoming events",
+                            rest,
+                            ColorRole::OnSurfaceVariant,
+                        );
+                    } else {
+                        let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
+                        let gap = painter.px(Style::SPACE_XS);
+                        painter.scroll(
+                            canvas,
+                            "calendar-events-scrollbar",
+                            rest,
+                            rows_extent(row_h, gap, state.calendar_events.len()),
+                            state.scroll_offset,
+                            |canvas, offset| {
+                                for (index, event_line) in state.calendar_events.iter().enumerate()
+                                {
+                                    let Some(row) = visible_row(rest, row_h, gap, index, offset)
+                                    else {
+                                        continue;
+                                    };
+                                    painter.nested_row(canvas, row);
+                                    let inner = inset(row, pad * 0.75, 0.0);
+                                    line_label(
+                                        canvas,
+                                        painter,
+                                        event_line,
+                                        inner,
+                                        ColorRole::OnSurface,
+                                    );
+                                }
+                            },
+                        );
+                    }
                 }
             }
         }

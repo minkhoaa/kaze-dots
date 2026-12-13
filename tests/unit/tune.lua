@@ -191,7 +191,31 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
         assert_true(tune.validate_sysctl_text(sysctl_f.content))
         assert_true(not tune.validate_sysctl_text("# comment\nnet.core.rmem_max = 16777216\n"))
         assert_true(not tune.validate_sysctl_text("net.core.rmem_max = 16777216; rm -rf /\n"))
+        assert_true(not tune.validate_sysctl_text("kernel.core_pattern = |/tmp/pwn\n"))
+        assert_true(not tune.validate_sysctl_text("net.core.rmem_max = 16777216\nnet.core.rmem_max = 33554432\n"))
         assert_true(not tune.validate_sysctl_text(""))
+
+        local p_low = tune.plan({
+            mem_total_bytes = 512 * MIB,
+            cpu_threads = 2,
+            nics = {
+                { name = "wlan0", operstate = "down", tx_bitrate_mbps = 800, is_wireless = true, is_default_route = true, route_metric = 600 },
+                { name = "enp3s0", operstate = "up", speed_mbps = 1000, is_wireless = false, is_default_route = true, route_metric = 100 },
+            },
+            available_cc = { "bbr" },
+            disks = {
+                { name = "nvme10n10", rotational = false, transport = "nvme", schedulers = { "none", "mq-deadline" } },
+                { name = "mmcblk0", rotational = false, transport = "mmc", schedulers = { "mq-deadline", "none" } },
+            },
+        })
+        assert_eq(p_low.summary.primary_iface, "enp3s0")
+        assert_eq(p_low.summary.detected_mbps, 1000)
+        assert_eq(p_low.summary.rtt_ms, 80)
+        assert_true(p_low.summary.dirty_bytes <= 32 * MIB, "low RAM scales dirty_bytes floor down")
+        local udev_low = find_file(p_low, tune.UDEV_IO_REL)
+        assert_true(udev_low ~= nil)
+        assert_contains(udev_low.content, 'KERNEL=="nvme[0-9]*n[0-9]*"')
+        assert_contains(udev_low.content, 'KERNEL=="mmcblk[0-9]*"')
 
         assert_true(tune.is_allowed_tune_path("/etc/sysctl.d/90-kaze-tune.conf", nil))
         assert_true(tune.is_allowed_tune_path("/tmp/root/etc/sysctl.d/90-kaze-tune.conf", "/tmp/root"))
@@ -244,7 +268,34 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
             local st = json.decode(st_json)
             assert_eq(st.action, "status")
             assert_eq(st.applied, false)
+            assert_true(type(st.plan) == "table" and type(st.plan.summary) == "table", "status emits plan.summary")
+            assert_true(type(st.plan.summary.effective_mbps) == "number", "plan.summary.effective_mbps is numeric")
+            assert_true(type(st.plan.summary.rmem_max) == "number", "plan.summary.rmem_max is numeric")
+            assert_true(type(st.plan.files) == "table", "plan.files is a table")
             assert_true(not fs.file_exists(tmp .. tune.SYSCTL_REL), "status writes zero files")
+
+            local tune_src = assert(fs.read_file(bin))
+            assert_contains(tune_src, "PKEXEC_UID")
+            assert_true(not tune_src:find("pkexec -- ", 1, true), "pkexec must not pass invalid -- option terminator")
+            assert_eq(exec_rc(q(bin) .. " --status --test-root / >/dev/null 2>&1"), 2, "must reject --test-root /")
+
+            local pk_stub = tmp .. "/pkbin"
+            fs.mkdir_p(pk_stub)
+            fs.write_atomic(pk_stub .. "/sudo", "#!/bin/sh\nexit 1\n")
+            fs.write_atomic(pk_stub .. "/pkexec", "#!/bin/sh\nprintf '%s\\n' \"$@\" > " .. q(tmp .. "/pkexec-argv.txt") .. "\necho 'Error executing command as another user: Request dismissed' >&2\nexit 126\n")
+            assert_eq(exec_rc("chmod +x -- " .. q(pk_stub .. "/sudo") .. " " .. q(pk_stub .. "/pkexec")), 0)
+            local pk_rc = exec_rc("PATH=" .. q(pk_stub) .. ":/usr/bin:/bin " .. q(bin) .. " --apply --wifi-powersave off --json </dev/null >" .. q(tmp .. "/pk-out.json") .. " 2>" .. q(tmp .. "/pk-err.txt"))
+            assert_eq(pk_rc, 126, "pkexec dismissal returns exit 126")
+            local pk_out = assert(fs.read_file(tmp .. "/pk-out.json"))
+            local pk_obj = assert(json.decode(pk_out))
+            assert_eq(pk_obj.ok, false)
+            assert_eq(pk_obj.cancelled, true)
+            assert_contains(pk_obj.error, "Request dismissed")
+            local pk_argv = assert(fs.read_file(tmp .. "/pkexec-argv.txt"))
+            local first_arg = pk_argv:match("^([^\n]+)")
+            assert_true(first_arg ~= "--", "pkexec argv[1] must be helper path, never --")
+            assert_contains(first_arg, "/kaze-tune")
+            assert_contains(pk_argv, "--commit-plan\n")
 
             local dr_json = assert(fs.capture(q(bin) .. " --dry-run --json --bandwidth-mbps 2500 --rtt-ms 50 --test-root " .. q(tmp)))
             local dr = json.decode(dr_json)
@@ -276,6 +327,12 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
             fs.mkdir_p(tmp .. "/etc/sysctl.d")
             assert_eq(exec_rc("ln -s /tmp/nonexistent-target " .. q(tmp .. tune.SYSCTL_REL)), 0)
             assert_true(exec_rc(q(bin) .. " --apply --test-root " .. q(tmp) .. " >/dev/null 2>&1") ~= 0, "refuses symlink drop-in")
+            os.remove(tmp .. tune.SYSCTL_REL)
+
+            fs.mkdir_p(tmp .. "/etc/NetworkManager/conf.d")
+            assert_eq(exec_rc("ln -s /tmp/nonexistent-target " .. q(tmp .. tune.NM_WIFI_REL)), 0)
+            assert_true(exec_rc(q(bin) .. " --apply --wifi-powersave off --test-root " .. q(tmp) .. " >/dev/null 2>&1") ~= 0, "refuses symlink wifi drop-in")
+            assert_true(not fs.file_exists(tmp .. tune.SYSCTL_REL), "transactional pre-check leaves zero partial sysctl writes on error")
         end)
         rm_rf(tmp)
         if not ok_all then error(err_all, 0) end
@@ -526,5 +583,30 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
         end)
         rm_rf(tmp)
         if not ok_sc then error(err_sc, 0) end
+    end)
+
+    test("kaze-tune & kaze-mirror: auth agent error is not misclassified as user cancel", function()
+        local tmp = make_tmp_dir()
+        local ok_a, err_a = pcall(function()
+            local stub_bin = tmp .. "/bin"
+            fs.mkdir_p(stub_bin)
+            fs.write_atomic(stub_bin .. "/sudo", "#!/bin/sh\nexit 1\n")
+            fs.write_atomic(stub_bin .. "/pkexec", "#!/bin/sh\necho 'Error executing command as another user: No authentication agent found.' >&2\nexit 127\n")
+            assert_eq(exec_rc("chmod 0755 " .. q(stub_bin .. "/sudo") .. " " .. q(stub_bin .. "/pkexec")), 0)
+            local out_file = tmp .. "/tune-auth.json"
+            local cmd = string.format(
+                "PATH=%s:/usr/bin:/bin %s --apply --json </dev/null >%s 2>/dev/null",
+                q(stub_bin),
+                q(repo_dir .. "/bin/kaze-tune"),
+                q(out_file)
+            )
+            local rc = exec_rc(cmd)
+            assert_true(rc ~= 0, "kaze-tune must fail when no polkit agent exists")
+            local parsed = json.decode(assert(fs.read_file(out_file)))
+            assert_eq(parsed.ok, false)
+            assert_eq(parsed.cancelled, false, "missing auth agent must surface as error, not cancelled=true")
+        end)
+        rm_rf(tmp)
+        if not ok_a then error(err_a, 0) end
     end)
 end

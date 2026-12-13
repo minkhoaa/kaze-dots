@@ -26,14 +26,15 @@
   The minimal font set includes the Noto CJK collection for on-demand native text rendering.
 - [bootstrap.sh](bootstrap.sh) defaults to branch `main`, derives its HTTPS connectivity probe from the target repo origin (or `KAZE_NET_CHECK_URL`), and hands off to [install.sh](install.sh).
   [install.sh](install.sh) defaults to `--profile full` and `--dm kaze` (native `kaze-shell greeter` via `greetd`
-  + `kaze-pam-helper` + minimal Hyprland config + public `greeter-sync` cache), builds `kaze-shell`, `kaze-dmenu`
+  + `kaze-pam-helper` + minimal Hyprland config + public `greeter-sync` cache + idempotent `pam_gnome_keyring.so`
+  lines in `/etc/pam.d/greetd` when installed), builds `kaze-shell`, `kaze-dmenu`
   and `kaze-pam-helper` automatically when missing or outdated (only requesting `rust` when `cargo`/`rustup`
   is absent), runs `kaze-tune --apply` dynamically when `--tune` is active (default when packages and system setup
-  run; opt-out via `--no-tune`, plus opt-in `--optimize-mirrors`), and records system-level greeter, tuning and
+  run; opt-out via `--no-tune`, plus opt-in `--optimize-mirrors`), and records system-level greeter, PAM, tuning and
   mirror artifacts in `system-changes.env` for `rollback.sh --system`.
   Pass `--fast` (alias `--quick`) to skip packages/`sudo`/system setup, preserve existing saved profile/style when omitted, incrementally rebuild `kaze-shell` when changed, apply dotfiles and refresh user `fc-cache`. By default (unless `--reboot` or `--no-reload` is passed), `install.sh` hot-reloads an active user `kaze-shell.service` and Hyprland session when a live user bus / `HYPRLAND_INSTANCE_SIGNATURE` is present.
   Keep install status and actionable errors on the terminal; do not create install log files.
-- [apply.sh](apply.sh) installs already-built release binaries (`kaze-shell`, `kaze-dmenu`, `kaze-pam-helper`) directly into `~/.local/bin` via atomic copy if present; it is not a Rust build step.
+- [apply.sh](apply.sh) installs already-built release binaries (`kaze-shell`, `kaze-dmenu`, `kaze-pam-helper`) directly into `~/.local/bin` via atomic copy if present; it is not a Rust build step. When `gnome-keyring-daemon` is installed, it also deploys [org.freedesktop.secrets.service](../config/dbus-1/services/org.freedesktop.secrets.service) into `$XDG_DATA_HOME/dbus-1/services/` so D-Bus activates `gnome-keyring-daemon.service` cleanly without duplicate daemon races.
 - Put session dependencies in [kaze-session.target](../config/systemd/user/kaze-session.target).
   Preserve `DefaultDependencies=no`: wanted services start **after** the target, not before it.
 - Follow [kaze-shell.service](../config/systemd/user/kaze-shell.service) for session-bound services:

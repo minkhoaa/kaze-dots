@@ -100,6 +100,7 @@ pub struct WallpaperPanel {
     pub items: Vec<WallpaperEntry>,
     pub query: String,
     pub preedit: String,
+    pub preedit_range: Option<(i32, i32)>,
     pub selected: usize,
     pub scroll_offset: usize,
     pub fill_mode: String,
@@ -133,6 +134,7 @@ impl WallpaperPanel {
             items: Vec::new(),
             query: String::new(),
             preedit: String::new(),
+            preedit_range: None,
             selected: 0,
             scroll_offset: 0,
             fill_mode: FILL_MODES[0].into(),
@@ -301,7 +303,17 @@ impl WallpaperPanel {
 
     pub fn handle_input(&mut self, event: InputEvent) -> Option<WallpaperPanelAction> {
         match event {
+            InputEvent::TextInput(TextEvent::PreeditRange {
+                text,
+                cursor_begin,
+                cursor_end,
+            }) => {
+                self.preedit = text;
+                self.preedit_range = Some((cursor_begin, cursor_end));
+                None
+            }
             InputEvent::TextInput(TextEvent::Preedit(text)) => {
+                self.preedit_range = None;
                 self.preedit = text;
                 None
             }

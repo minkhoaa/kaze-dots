@@ -840,6 +840,24 @@ function M.build(cfg)
             repeating = true,
         },
         {
+            chord = "XF86KbdBrightnessUp",
+            display = "XF86KbdBrightnessUp",
+            desc = "Raise keyboard backlight",
+            kind = "exec",
+            cmd = "kaze-shell msg keyboard-backlight-up",
+            locked = true,
+            repeating = true,
+        },
+        {
+            chord = "XF86KbdBrightnessDown",
+            display = "XF86KbdBrightnessDown",
+            desc = "Lower keyboard backlight",
+            kind = "exec",
+            cmd = "kaze-shell msg keyboard-backlight-down",
+            locked = true,
+            repeating = true,
+        },
+        {
             chord = "XF86AudioPlay",
             display = "XF86AudioPlay / Ctrl + Super + Space",
             desc = "Play or pause media",
@@ -916,11 +934,11 @@ function M.build(cfg)
         item.group = "Media"
         entries[#entries + 1] = item
     end
-    for _, chord in ipairs({ "Caps_Lock", "Num_Lock" }) do
+    for _, chord in ipairs({ "Caps_Lock", "Num_Lock", "Scroll_Lock" }) do
         entries[#entries + 1] = {
             group = "Desktop", chord = chord, display = false, desc = "Update lock-key state",
             kind = "event", args = { event = "kaze-lock-keys" },
-            release = true, non_consuming = true, ignore_mods = true,
+            release = true, non_consuming = true, ignore_mods = true, locked = true,
         }
     end
 

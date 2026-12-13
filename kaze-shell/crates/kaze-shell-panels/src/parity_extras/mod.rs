@@ -8,7 +8,10 @@ mod theme_hub;
 mod vm_hub;
 mod wallpaper;
 
-pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardFilter, ClipboardState};
+pub use clipboard::{
+    render_clipboard_measured, render_clipboard_parity, ClipboardEntry, ClipboardFilter,
+    ClipboardMetrics, ClipboardPane, ClipboardState,
+};
 pub use keybinds::{
     keybinds_content_extent, keybinds_filtered_indices, keybinds_groups, render_keybinds_parity,
     KeybindItem, KeybindsState,
@@ -52,6 +55,7 @@ pub struct ExtraStyle {
     pub runtime: RuntimeStyle,
     pub font_family: String,
     pub ui_scale: f32,
+    pub font_scale: f32,
     pub buffer_scale: f32,
     pub panel_opacity: f32,
     pub card_opacity: f32,
@@ -64,6 +68,7 @@ impl Default for ExtraStyle {
             runtime: RuntimeStyle::default(),
             font_family: String::new(),
             ui_scale: 1.0,
+            font_scale: 1.0,
             buffer_scale: 1.0,
             panel_opacity: 1.0,
             card_opacity: 1.0,
@@ -644,10 +649,12 @@ fn render_surface(
         popup_borders: style.runtime.popup_borders,
         corner_radius_scale: style.runtime.corner_radius_scale(),
         content_scale: positive(style.ui_scale),
+        font_scale: positive(style.font_scale),
     };
     with_exact_text(|engine| {
         let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
         canvas.text_scale = scale;
+        canvas.font_family.clone_from(&style.font_family);
         canvas.rtl = style.runtime.rtl;
         draw(&mut canvas);
     });

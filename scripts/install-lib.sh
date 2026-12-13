@@ -28,6 +28,8 @@ KAZE_ENABLED_DM_UNIT=""
 KAZE_DISABLED_GETTY=false
 KAZE_GREETD_CONFIG_PATH=""
 KAZE_GREETD_BACKUP=""
+KAZE_GREETD_PAM_PATH=""
+KAZE_GREETD_PAM_BACKUP=""
 KAZE_GREETD_HYPR_CONFIG_INSTALLED=""
 KAZE_GREETER_BIN_INSTALLED=""
 KAZE_PAM_HELPER_BIN_INSTALLED=""
@@ -503,6 +505,61 @@ kaze_build_shell() {
     [[ -x "$repo_dir/kaze-shell/target/release/kaze-shell" && -x "$repo_dir/kaze-shell/target/release/kaze-dmenu" && -x "$repo_dir/kaze-shell/target/release/kaze-pam-helper" ]]
 }
 
+kaze_configure_greetd_pam_keyring() {
+    local pam_so="${KAZE_PAM_GNOME_KEYRING_SO:-/usr/lib/security/pam_gnome_keyring.so}"
+    if [[ ! -f "$pam_so" ]]; then
+        return 0
+    fi
+    local pam_file="${KAZE_GREETD_PAM_FILE:-}"
+    if [[ -z "$pam_file" ]]; then
+        if [[ -n "${KAZE_GREETD_CONFIG:-}" ]]; then
+            return 0
+        fi
+        pam_file="/etc/pam.d/greetd"
+    fi
+    if [[ ! -f "$pam_file" ]]; then
+        return 0
+    fi
+
+    local has_auth=false
+    local has_session=false
+    if grep -Eq '^[[:space:]]*-?auth[[:space:]].*pam_gnome_keyring\.so([[:space:]]|$)' "$pam_file"; then
+        has_auth=true
+    fi
+    if grep -Eq '^[[:space:]]*-?session[[:space:]].*pam_gnome_keyring\.so([[:space:]]|$)' "$pam_file"; then
+        has_session=true
+    fi
+    if [[ "$has_auth" == true && "$has_session" == true ]]; then
+        return 0
+    fi
+
+    local bak_path
+    bak_path="${pam_file}.kaze-bak-$(date +%Y%m%d-%H%M%S)"
+    sudo cp -a -- "$pam_file" "$bak_path"
+    KAZE_GREETD_PAM_PATH="$pam_file"
+    KAZE_GREETD_PAM_BACKUP="$bak_path"
+    _kaze_msg_info "Backed up existing $pam_file -> $bak_path"
+
+    local tmp_pam
+    tmp_pam="$(mktemp "${TMPDIR:-/tmp}/kaze-greetd-pam.XXXXXX")"
+    cat -- "$pam_file" > "$tmp_pam"
+    if [[ -s "$tmp_pam" ]] && [[ "$(tail -c 1 "$tmp_pam" | wc -l)" -eq 0 ]]; then
+        printf '\n' >> "$tmp_pam"
+    fi
+    if [[ "$has_auth" == false ]]; then
+        printf '%s\n' '-auth      optional     pam_gnome_keyring.so' >> "$tmp_pam"
+    fi
+    if [[ "$has_session" == false ]]; then
+        printf '%s\n' '-session   optional     pam_gnome_keyring.so auto_start' >> "$tmp_pam"
+    fi
+    if ! sudo install -m 0644 -- "$tmp_pam" "$pam_file"; then
+        rm -f -- "$tmp_pam"
+        return 1
+    fi
+    rm -f -- "$tmp_pam"
+    _kaze_msg_ok "Configured $pam_file for gnome-keyring auto-unlock"
+}
+
 kaze_setup_display_manager() {
     local dm_choice="${1:-none}"
     local target_user="${2:-${USER:-}}"
@@ -524,6 +581,7 @@ kaze_setup_display_manager() {
         fi
         if [[ ("$dm_choice" == "greetd" || "$dm_choice" == "kaze") && "$EXISTING_DM" == "greetd.service" ]]; then
             _kaze_msg_ok "Display Manager 'greetd.service' is already enabled; preserving existing config"
+            kaze_configure_greetd_pam_keyring
             return 0
         fi
         if [[ "$dm_choice" == "kaze" ]]; then
@@ -665,6 +723,7 @@ EOF
                 sudo systemctl enable greetd.service
                 KAZE_ENABLED_DM_UNIT="greetd.service"
             fi
+            kaze_configure_greetd_pam_keyring
             _kaze_msg_ok "Configured $greetd_cfg and enabled greetd.service (kaze-greeter, Kanagawa)"
             ;;
         ly)
@@ -715,6 +774,7 @@ EOF
                 sudo systemctl enable greetd.service
                 KAZE_ENABLED_DM_UNIT="greetd.service"
             fi
+            kaze_configure_greetd_pam_keyring
             _kaze_msg_ok "Configured $greetd_cfg and enabled greetd.service (tuigreet)"
             ;;
         *)
@@ -947,6 +1007,8 @@ kaze_write_system_changes_manifest() {
     local cur_disabled_getty="$KAZE_DISABLED_GETTY"
     local cur_greetd_config="$KAZE_GREETD_CONFIG_PATH"
     local cur_greetd_backup="$KAZE_GREETD_BACKUP"
+    local cur_greetd_pam_file="$KAZE_GREETD_PAM_PATH"
+    local cur_greetd_pam_backup="$KAZE_GREETD_PAM_BACKUP"
     local cur_greetd_hypr="$KAZE_GREETD_HYPR_CONFIG_INSTALLED"
     local cur_greeter_bin="$KAZE_GREETER_BIN_INSTALLED"
     local cur_pam_helper="$KAZE_PAM_HELPER_BIN_INSTALLED"
@@ -961,7 +1023,7 @@ kaze_write_system_changes_manifest() {
 
     local TARGET_USER="" SNAPPER_CONFIG="" SNAPSHOT_PRE="" SNAPSHOT_POST=""
     local PREV_SHELL="" ENABLED_SYS_UNITS="" ENABLED_DM_UNIT="" DISABLED_GETTY=false
-    local GREETD_CONFIG="" GREETD_BACKUP="" GREETD_HYPR_CONFIG=""
+    local GREETD_CONFIG="" GREETD_BACKUP="" GREETD_PAM_FILE="" GREETD_PAM_BACKUP="" GREETD_HYPR_CONFIG=""
     local GREETER_BIN="" PAM_HELPER_BIN="" GREETER_CACHE=""
     local TUNE_APPLIED=false TUNE_BIN="" TUNE_TEST_ROOT=""
     local MIRROR_OPTIMIZED=false MIRROR_BIN="" MIRROR_TEST_ROOT=""
@@ -977,7 +1039,7 @@ kaze_write_system_changes_manifest() {
     local has_changes=false
     if [[ "$has_prior_env" == true || "$has_added_pkgs" == true || -n "$cur_snapshot_pre" || -n "$cur_prev_shell" ||
           -n "$cur_dm_unit" || "$cur_disabled_getty" == true || -n "$cur_greetd_backup" ||
-          -n "$cur_greetd_hypr" || -n "$cur_greeter_bin" ||
+          -n "$cur_greetd_pam_backup" || -n "$cur_greetd_hypr" || -n "$cur_greeter_bin" ||
           -n "$cur_pam_helper" || -n "$cur_greeter_cache" ||
           "$cur_tune_applied" == true || "$cur_mirror_opt" == true ||
           "$cur_video_group" == true || -n "$cur_sys_units" ]]; then
@@ -998,6 +1060,8 @@ kaze_write_system_changes_manifest() {
     [[ "$cur_disabled_getty" == true ]] && DISABLED_GETTY=true
     [[ -n "$cur_greetd_config" ]] && GREETD_CONFIG="$cur_greetd_config"
     [[ -n "$cur_greetd_backup" ]] && GREETD_BACKUP="$cur_greetd_backup"
+    [[ -n "$cur_greetd_pam_file" ]] && GREETD_PAM_FILE="$cur_greetd_pam_file"
+    [[ -z "$GREETD_PAM_BACKUP" && -n "$cur_greetd_pam_backup" ]] && GREETD_PAM_BACKUP="$cur_greetd_pam_backup"
     [[ -n "$cur_greetd_hypr" ]] && GREETD_HYPR_CONFIG="$cur_greetd_hypr"
     [[ -n "$cur_greeter_bin" ]] && GREETER_BIN="$cur_greeter_bin"
     [[ -n "$cur_pam_helper" ]] && PAM_HELPER_BIN="$cur_pam_helper"
@@ -1043,6 +1107,8 @@ kaze_write_system_changes_manifest() {
         printf 'DISABLED_GETTY=%q\n' "$DISABLED_GETTY"
         printf 'GREETD_CONFIG=%q\n' "$GREETD_CONFIG"
         printf 'GREETD_BACKUP=%q\n' "$GREETD_BACKUP"
+        printf 'GREETD_PAM_FILE=%q\n' "$GREETD_PAM_FILE"
+        printf 'GREETD_PAM_BACKUP=%q\n' "$GREETD_PAM_BACKUP"
         printf 'GREETD_HYPR_CONFIG=%q\n' "$GREETD_HYPR_CONFIG"
         printf 'GREETER_BIN=%q\n' "$GREETER_BIN"
         printf 'PAM_HELPER_BIN=%q\n' "$PAM_HELPER_BIN"

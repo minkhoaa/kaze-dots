@@ -5,7 +5,8 @@ use kaze_render::core::styles::{ImageFitMode, Radii};
 use kaze_render::scene::graph::TextWrap;
 use kaze_render::{load_icon_texture_async, load_scaled_image_texture, with_exact_text, Scene};
 use kaze_ui::kit_controls::{
-    ButtonVariant, ControlCanvas, ControlState, Image, TextInput, TextInputStyle,
+    AppIconColorization, ButtonVariant, ControlCanvas, ControlState, Image, TextInput,
+    TextInputStyle,
 };
 use kaze_ui::kit_layout::{OverlayScrollbar, Style};
 use kaze_ui::{ColorRole, HitRegion, Palette, Rect};
@@ -76,8 +77,11 @@ pub struct LauncherRenderConfig {
     pub show_session_button: bool,
     pub show_settings_button: bool,
     pub show_sort_button: bool,
+    pub show_icons: bool,
+    pub show_navigation_labels: bool,
     pub categories: Vec<String>,
     pub avatar_path: Option<PathBuf>,
+    pub app_icon_colorization: Option<AppIconColorization>,
     pub style: PanelRenderStyle,
 }
 
@@ -94,8 +98,11 @@ impl Default for LauncherRenderConfig {
             show_session_button: false,
             show_settings_button: false,
             show_sort_button: true,
+            show_icons: true,
+            show_navigation_labels: true,
             categories: Vec::new(),
             avatar_path: None,
+            app_icon_colorization: None,
             style: PanelRenderStyle::default(),
         }
     }
@@ -274,6 +281,7 @@ pub fn launcher_layout_metrics(
         let mut hits = Vec::new();
         let mut canvas = ControlCanvas::new(&mut ops, &mut hits, &palette, theme, text);
         canvas.text_scale = scale;
+        canvas.font_family.clone_from(&config.style.font_family);
         compute_row_metrics(&mut canvas, painter, config)
     });
     let rows = result_count.div_ceil(cols);
@@ -474,6 +482,11 @@ fn navigation(
         }
     }
     if browser {
+        let seg_labels: &[&str] = if config.show_navigation_labels {
+            &["All", "Categories", "Providers"]
+        } else {
+            &["*", "#", "/"]
+        };
         painter.segments(
             canvas,
             "seg",
@@ -483,7 +496,7 @@ fn navigation(
                 x - area.x - painter.px(Style::SPACE_XS),
                 size,
             ),
-            &["All", "Categories", "Providers"],
+            seg_labels,
             state.section,
             true,
         );
@@ -942,15 +955,7 @@ fn results(
                             if grid {
                                 let art =
                                     rect(centered(tile, icon, icon).x, tile.y + gap, icon, icon);
-                                draw_icon(
-                                    canvas,
-                                    painter,
-                                    item,
-                                    art,
-                                    role,
-                                    selected,
-                                    config.compact,
-                                );
+                                draw_icon(canvas, painter, item, art, role, selected, config);
                                 if item.pinned {
                                     let pin_s = painter.px(Style::FONT_SIZE_MINI);
                                     let pin_x = if canvas.rtl {
@@ -1007,21 +1012,18 @@ fn results(
                                 } else {
                                     painter.px(Style::SPACE_MD)
                                 };
-                                let x = if canvas.rtl {
-                                    right(inner) - icon
+                                let icon_reserved = if config.show_icons {
+                                    let x = if canvas.rtl {
+                                        right(inner) - icon
+                                    } else {
+                                        inner.x
+                                    };
+                                    let art = rect(x, centered(inner, icon, icon).y, icon, icon);
+                                    draw_icon(canvas, painter, item, art, role, selected, config);
+                                    icon + icon_gap
                                 } else {
-                                    inner.x
+                                    0.0
                                 };
-                                let art = rect(x, centered(inner, icon, icon).y, icon, icon);
-                                draw_icon(
-                                    canvas,
-                                    painter,
-                                    item,
-                                    art,
-                                    role,
-                                    selected,
-                                    config.compact,
-                                );
                                 let has_subtitle = !config.compact && !item.subtitle.is_empty();
                                 let stack = centered(
                                     inner,
@@ -1072,11 +1074,11 @@ fn results(
                                     + if pin_s > 0.0 { space } else { 0.0 }
                                     + badge_w
                                     + if badge_w > 0.0 { space } else { 0.0 };
-                                let width = (inner.width - icon - icon_gap - trailing).max(0.0);
+                                let width = (inner.width - icon_reserved - trailing).max(0.0);
                                 let x = if canvas.rtl {
                                     inner.x + trailing
                                 } else {
-                                    right(art) + icon_gap
+                                    inner.x + icon_reserved
                                 };
                                 let mut title = painter.label(
                                     canvas,
@@ -1638,8 +1640,9 @@ fn draw_icon(
     art: Rect,
     role: ColorRole,
     selected: bool,
-    compact: bool,
+    config: &LauncherRenderConfig,
 ) {
+    let compact = config.compact;
     let size = (art.width * canvas.text_scale).round().max(1.0) as u32;
     let image = item
         .icon_path
@@ -1647,7 +1650,11 @@ fn draw_icon(
         .filter(|path| !path.is_empty())
         .and_then(|path| load_icon_texture_async(path, size, size));
     if let Some(texture) = image {
-        Image::new(&texture, ImageFitMode::Contain).draw(canvas, art);
+        let mut img = Image::new(&texture, ImageFitMode::Contain);
+        if item.app_icon {
+            img.app_icon_colorization = config.app_icon_colorization;
+        }
+        img.draw(canvas, art);
     } else {
         let glyph = if item.glyph_name.is_empty() {
             "app-window"

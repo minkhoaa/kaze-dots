@@ -1,17 +1,57 @@
 use std::collections::BTreeMap;
 
-use kaze_config::config_types::{BarConfig, WidgetConfig};
+use kaze_config::{
+    config_types::{BarConfig, WidgetConfig},
+    widget_setting_value::WidgetSettings,
+};
 
 use crate::bar_layout::ConfiguredBar;
 use crate::widget::BarWidget;
-use crate::widgets_rich::create_rich_widget;
+use crate::widgets_rich::{create_plugin_widget, create_rich_widget};
 use crate::widgets_shell::create_shell_widget;
 use crate::widgets_system::create_system_widget;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginWidgetSpec {
+    pub full_id: String,
+    pub short_id: String,
+    pub hover_highlight: bool,
+    pub default_actions: Vec<(String, String)>,
+    pub seeded_settings: WidgetSettings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetFactoryContext {
+    pub clipboard_enabled: bool,
+    pub screenshots_available: bool,
+    pub lock_keys_available: bool,
+    pub plugin_widgets: BTreeMap<String, PluginWidgetSpec>,
+}
+
+impl Default for WidgetFactoryContext {
+    fn default() -> Self {
+        Self {
+            clipboard_enabled: true,
+            screenshots_available: true,
+            lock_keys_available: true,
+            plugin_widgets: BTreeMap::new(),
+        }
+    }
+}
 
 pub fn create_widget(
     name: &str,
     bar: &BarConfig,
     widgets: &BTreeMap<String, WidgetConfig>,
+) -> Option<Box<dyn BarWidget>> {
+    create_widget_with_context(name, bar, widgets, &WidgetFactoryContext::default())
+}
+
+pub fn create_widget_with_context(
+    name: &str,
+    bar: &BarConfig,
+    widgets: &BTreeMap<String, WidgetConfig>,
+    context: &WidgetFactoryContext,
 ) -> Option<Box<dyn BarWidget>> {
     let config = widgets.get(name);
     let dynamic_status = matches!(name, "record" | "present" | "live_activity" | "timer");
@@ -36,12 +76,25 @@ pub fn create_widget(
             "display" | "record" | "present" | "mirror" | "vm" | "theme" => "custom_button",
             other => other,
         });
+    match widget_type {
+        "clipboard" if !context.clipboard_enabled => return None,
+        "color_picker" | "screenshot" if !context.screenshots_available => return None,
+        "lock_keys" if !context.lock_keys_available => return None,
+        _ => {}
+    }
     create_shell_widget(name, widget_type, bar, config)
         .or_else(|| create_system_widget(name, widget_type, bar, config))
         .or_else(|| create_rich_widget(name, widget_type, bar, config))
+        .or_else(|| {
+            let spec = context
+                .plugin_widgets
+                .get(widget_type)
+                .or_else(|| context.plugin_widgets.get(name))?;
+            Some(create_plugin_widget(name, spec, bar, config))
+        })
 }
 
-fn expand_lane_tokens(names: &[String], bar: &BarConfig) -> Vec<String> {
+pub fn expand_lane_tokens(names: &[String], bar: &BarConfig) -> Vec<String> {
     let mut expanded = Vec::new();
     for name in names {
         if let Some(group_id) = name.strip_prefix("group:") {
@@ -65,10 +118,26 @@ pub fn build_configured_bar(
     width: u32,
     height: u32,
 ) -> ConfiguredBar {
+    build_configured_bar_with_context(
+        bar,
+        widgets,
+        width,
+        height,
+        &WidgetFactoryContext::default(),
+    )
+}
+
+pub fn build_configured_bar_with_context(
+    bar: &BarConfig,
+    widgets: &BTreeMap<String, WidgetConfig>,
+    width: u32,
+    height: u32,
+    context: &WidgetFactoryContext,
+) -> ConfiguredBar {
     let build_lane = |names: &[String]| -> Vec<Box<dyn BarWidget>> {
         expand_lane_tokens(names, bar)
             .into_iter()
-            .filter_map(|name| create_widget(&name, bar, widgets))
+            .filter_map(|name| create_widget_with_context(&name, bar, widgets, context))
             .collect()
     };
     ConfiguredBar::new(

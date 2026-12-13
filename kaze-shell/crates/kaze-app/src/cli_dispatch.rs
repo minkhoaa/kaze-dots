@@ -37,6 +37,9 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
+            if shell == "--provider" && args.len() == 3 {
+                return complete_plugins(&args[2]);
+            }
             if shell.starts_with('-') {
                 return completions_error(&format!("unknown argument: {shell}"));
             }
@@ -85,6 +88,7 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
             Err(message) => error(&message),
         },
         "greeter-sync" => run_greeter_sync(&args[1..]),
+        "storage-key-init" => run_storage_key_init(&args[1..]),
         "theme" => run_theme(&args[1..]),
         "firefox-theme" => run_firefox(&args[1..]),
         "firefox-native-host" => run_firefox_native_host(),
@@ -366,7 +370,7 @@ fn run_doctor_with_paths(
 ) -> (ExitCode, String, String) {
     let config_dir = paths.config_dir.to_string_lossy().into_owned();
     let config_exists = paths.config_dir.join("config.toml").is_file();
-    match kaze_config::ConfigService::with_watch(paths, false) {
+    match kaze_config::ConfigService::new_readonly(paths) {
         Ok(service) => {
             if let Some(problem) = service.problem() {
                 if json_out {
@@ -423,6 +427,126 @@ fn run_doctor_with_paths(
             (ExitCode::from(2), String::new(), format!("error: {msg}\n"))
         }
     }
+}
+
+fn run_storage_key_init(args: &[String]) -> ExitCode {
+    let mut custom_path: Option<PathBuf> = None;
+    let mut from_keyring = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--path" || arg == "-p" {
+            let Some(val) = args.get(idx + 1).filter(|v| !v.trim().is_empty()) else {
+                return error("storage-key-init requires a path after --path");
+            };
+            custom_path = Some(kaze_config::expand_config_path(val.trim()));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--path=") {
+            if val.trim().is_empty() {
+                return error("storage-key-init requires a path after --path=");
+            }
+            custom_path = Some(kaze_config::expand_config_path(val.trim()));
+            idx += 1;
+        } else if arg == "--from-keyring" {
+            from_keyring = true;
+            idx += 1;
+        } else if arg == "-h" || arg == "--help" {
+            println!("Usage: kaze-shell storage-key-init [--path <file>] [--from-keyring]");
+            return ExitCode::SUCCESS;
+        } else {
+            return error(&format!("unknown storage-key-init argument: {arg}"));
+        }
+    }
+    let paths = kaze_config::ConfigPaths::from_environment();
+    let state_dir = paths
+        .state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| paths.config_dir.join("state"), PathBuf::from);
+    let target = custom_path.unwrap_or_else(|| state_dir.join("storage.key"));
+    match init_storage_key_file_at(&target, &state_dir, from_keyring) {
+        Ok(created) => {
+            if created {
+                println!(
+                    "[OK] storage-key-init: wrote {} (mode 0600)",
+                    target.display()
+                );
+            } else {
+                println!(
+                    "[OK] storage-key-init: existing key at {} ({})",
+                    target.display(),
+                    if from_keyring {
+                        "matches keyring"
+                    } else {
+                        "format validated only; encrypted state not verified"
+                    }
+                );
+            }
+            println!("[storage]");
+            println!("key_source = \"file\"");
+            println!("key_file = \"{}\"", target.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => error(&message),
+    }
+}
+
+pub fn init_storage_key_file_at(
+    target: &std::path::Path,
+    state_dir: &std::path::Path,
+    from_keyring: bool,
+) -> Result<bool, String> {
+    init_storage_key_with_lookup(target, state_dir, from_keyring, || {
+        kaze_security::lookup_master_key_sync(&kaze_security::SecretToolBackend::default())
+    })
+}
+
+fn init_storage_key_with_lookup(
+    target: &std::path::Path,
+    state_dir: &std::path::Path,
+    from_keyring: bool,
+    lookup: impl FnOnce() -> Result<kaze_security::SecureKey, kaze_security::StorageKeyState>,
+) -> Result<bool, String> {
+    if !target.is_absolute() {
+        return Err("storage key path must be absolute".to_owned());
+    }
+    if !kaze_security::initialize_security_primitives() {
+        return Err("failed to initialize cryptographic primitives".to_owned());
+    }
+    let lookup = || {
+        lookup().map_err(|state| format!("could not read existing storage master key from Secret Service ({state:?}); unlock your keyring first"))
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink at storage key path {}",
+                target.display()
+            ));
+        }
+        let target_str = target.to_str().ok_or("invalid storage key path")?;
+        let existing = kaze_security::storage_key_provider::read_key_file(target_str).map_err(|state| format!(
+            "existing file at {} is not a valid 64-char hex storage key ({state:?}); refusing to overwrite",
+            target.display()
+        ))?;
+        if from_keyring && !kaze_security::constant_time_eq(existing.bytes(), lookup()?.bytes()) {
+            return Err(
+                "existing storage key does not match the keyring; refusing to overwrite".to_owned(),
+            );
+        }
+        return Ok(false);
+    }
+    let has_encrypted_state = state_dir.join("clipboard-history.enc").is_file()
+        || state_dir.join("notification-history.enc").is_file()
+        || state_dir.join("calendar-cache.enc").is_file();
+    let key = if from_keyring || has_encrypted_state {
+        lookup()?
+    } else {
+        kaze_security::SecureKey::generate()
+            .ok_or_else(|| "failed to generate storage key".to_owned())?
+    };
+    kaze_security::write_key_file(target, &key)
+        .map_err(|err| format!("failed to write storage key {}: {err}", target.display()))?;
+    Ok(true)
 }
 
 fn run_greeter_sync(args: &[String]) -> ExitCode {
@@ -487,7 +611,7 @@ pub fn sync_greeter_to_with_paths(
         input_borders,
         popup_borders,
         panel_borders,
-    ) = if let Ok(service) = kaze_config::ConfigService::with_watch(paths.clone(), false) {
+    ) = if let Ok(service) = kaze_config::ConfigService::new_readonly(paths.clone()) {
         let cfg = service.config();
         let mode = match cfg.theme.mode {
             kaze_config::config_types::ThemeMode::Light => "light",
@@ -697,7 +821,7 @@ fn write_public_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Re
 
 fn run_config(args: &[String]) -> ExitCode {
     let paths = kaze_config::config_service::ConfigPaths::from_environment();
-    let mut backend = match kaze_config::ConfigService::new(paths) {
+    let mut backend = match kaze_config::ConfigService::new_readonly(paths) {
         Ok(service) => ConfigCliBackend { service },
         Err(message) => return error(&message.to_string()),
     };
@@ -710,6 +834,55 @@ fn run_config(args: &[String]) -> ExitCode {
 
 struct ConfigCliBackend {
     service: kaze_config::ConfigService,
+}
+
+fn plugin_credentials(
+    registry: &kaze_scripting::plugin_registry::PluginRegistry,
+    id: &str,
+) -> Result<kaze_config::config_credentials::PluginCredentials, String> {
+    use kaze_config::config_credentials::{
+        CredentialEntryKind, EntryCredentials, PluginCredentials,
+    };
+    use kaze_scripting::plugin_manifest::{parse_manifest, ManifestField, PluginEntryKind};
+    let invalid =
+        || format!("cannot redact credentials: missing or invalid plugin manifest for {id}");
+    let plugin = registry.find_plugin(id).ok_or_else(invalid)?;
+    let text = kaze_scripting::plugin_source_paths::read_bounded_text(
+        &plugin.dir.join("plugin.toml"),
+        1024 * 1024,
+    )
+    .map_err(|_| invalid())?;
+    let (manifest, issues) = parse_manifest(&text).map_err(|_| invalid())?;
+    if manifest.id != id || !issues.is_empty() {
+        return Err(invalid());
+    }
+    let secrets = |fields: Vec<ManifestField>| {
+        fields
+            .into_iter()
+            .filter(|field| field.secret)
+            .map(|field| field.key)
+            .collect()
+    };
+    let mut credentials = PluginCredentials {
+        secret_keys: secrets(manifest.settings),
+        ..Default::default()
+    };
+    for entry in manifest.entries {
+        let kind = match entry.kind {
+            PluginEntryKind::Panel => CredentialEntryKind::Panel,
+            PluginEntryKind::Widget => CredentialEntryKind::Widget,
+            PluginEntryKind::DesktopWidget => CredentialEntryKind::DesktopWidget,
+            _ => continue,
+        };
+        credentials.entries.insert(
+            entry.id,
+            EntryCredentials {
+                kind,
+                secret_keys: secrets(entry.settings),
+            },
+        );
+    }
+    Ok(credentials)
 }
 
 impl kaze_config::cli::CliBackend for ConfigCliBackend {
@@ -742,28 +915,11 @@ impl kaze_config::cli::CliBackend for ConfigCliBackend {
                 kaze_config::config_validate::validate_config_file(path)
             }
             kaze_config::cli::ValidationTarget::Directory(path) => {
-                let mut diagnostics = kaze_config::schema::Diagnostics::default();
-                let mut files = match std::fs::read_dir(path) {
-                    Ok(files) => files
-                        .filter_map(Result::ok)
-                        .map(|entry| entry.path())
-                        .filter(|path| {
-                            path.extension()
-                                .is_some_and(|extension| extension == "toml")
-                        })
-                        .collect::<Vec<_>>(),
-                    Err(error) => {
-                        diagnostics.fatal("config.directory", error.to_string());
-                        return diagnostics;
-                    }
-                };
-                files.sort();
-                for file in files {
-                    diagnostics
-                        .entries
-                        .extend(kaze_config::config_validate::validate_config_file(&file).entries);
-                }
-                diagnostics
+                kaze_config::config_validate::validate_config_sources(
+                    path,
+                    &[],
+                    std::path::Path::new(""),
+                )
             }
         }
     }
@@ -773,45 +929,49 @@ impl kaze_config::cli::CliBackend for ConfigCliBackend {
         mode: kaze_config::cli::ExportMode,
         credentials: kaze_config::config_credentials::CredentialExportMode,
     ) -> Result<toml::Table, String> {
-        let content = kaze_config::config_service::build_config_from_sources(
+        let mut table = kaze_config::config_service::load_config_table_from_sources(
             self.service.paths(),
             mode == kaze_config::cli::ExportMode::Full,
-            credentials,
-            &kaze_config::config_credentials::CredentialManifests::default(),
         )
         .map_err(|error| error.to_string())?;
-        toml::from_str(&content).map_err(|error| error.to_string())
+        let paths = kaze_scripting::plugin_source_paths::PluginPaths::default();
+        let mut registry = kaze_scripting::plugin_registry::PluginRegistry::default();
+        registry.set_sources(
+            self.service
+                .config()
+                .plugins
+                .sources
+                .iter()
+                .filter(|source| source.enabled)
+                .filter_map(|source| paths.registry_root(source))
+                .chain(std::iter::once(paths.local.clone()))
+                .collect(),
+        );
+        kaze_config::config_credentials::redact_configured_credentials(
+            &mut table,
+            credentials,
+            |id| {
+                registry.ensure_scanned();
+                plugin_credentials(&registry, id)
+            },
+        )?;
+        Ok(table)
     }
 
     fn settings_sections(&mut self) -> Result<Vec<kaze_config::cli::SettingsSection>, String> {
-        use kaze_config::cli::{SettingControl, SettingsSection};
-        use kaze_shell_session::parity_session;
-
-        let mut sections: Vec<(String, Vec<SettingControl>)> = Vec::new();
-        for index in 0..512 {
-            let path = parity_session::setting_path(index);
-            let title = parity_session::setting_action_title(index);
-            if path.is_none() && title.is_none() {
-                break;
-            }
-            let Some(path) = path else {
-                continue;
-            };
-            let section_id = path.split('.').next().unwrap_or("general").to_owned();
-            let control = SettingControl {
-                advanced: path.contains("advanced") || path.contains("custom"),
-                passes_visibility: true,
-            };
-            if let Some((_, controls)) = sections.iter_mut().find(|(id, _)| id == &section_id) {
-                controls.push(control);
-            } else {
-                sections.push((section_id, vec![control]));
-            }
+        use kaze_config::cli::SettingsSection;
+        use kaze_shell_session::parity_session::{setting_controls, SETTINGS_TABS};
+        let mut sections: Vec<_> = SETTINGS_TABS
+            .iter()
+            .map(|(name, _)| SettingsSection {
+                id: (*name).to_owned(),
+                controls: Vec::new(),
+            })
+            .collect();
+        for (tab, control) in setting_controls(self.service.config()) {
+            sections[tab].controls.push(control);
         }
-        Ok(sections
-            .into_iter()
-            .map(|(id, controls)| SettingsSection { id, controls })
-            .collect())
+        Ok(sections)
     }
     fn current_dir(&mut self) -> Result<PathBuf, String> {
         std::env::current_dir().map_err(|error| error.to_string())
@@ -850,8 +1010,7 @@ fn run_theme(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cfg_service =
-        kaze_config::ConfigService::with_watch(kaze_config::ConfigPaths::from_environment(), false)
-            .ok();
+        kaze_config::ConfigService::new_readonly(kaze_config::ConfigPaths::from_environment()).ok();
     let config_table = cfg_service
         .as_ref()
         .and_then(|s| toml::Value::try_from(s.config()).ok())
@@ -1014,6 +1173,27 @@ fn run_plugins(args: &[String]) -> ExitCode {
     ExitCode::from(u8::from(failed))
 }
 
+fn complete_plugins(provider: &str) -> ExitCode {
+    use kaze_scripting::{plugin_catalog::CatalogAccess, plugin_manager::PluginManager};
+    let (enabled, suffix) = match provider {
+        "plugins_disabled" => (false, ""),
+        "plugins_enabled" => (true, ""),
+        "plugin_prefix" => (true, ":"),
+        _ => return completions_error("unknown plugin provider"),
+    };
+    let paths = kaze_config::ConfigPaths::from_environment();
+    let Ok(service) = kaze_config::ConfigService::new_readonly(paths) else {
+        return ExitCode::FAILURE;
+    };
+    let manager = PluginManager::new(Default::default(), service.config().plugins.clone());
+    for plugin in manager.list(CatalogAccess::LocalOnly).0 {
+        if plugin.enabled == enabled && kaze_config::config_types::is_valid_plugin_id(&plugin.id) {
+            println!("{}{suffix}", plugin.id);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn completions_error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     eprintln!("Run 'kaze-shell completions --help' for usage.");
@@ -1033,6 +1213,31 @@ fn error(message: &str) -> ExitCode {
 mod tests {
     use super::{map_capture_args, map_msg_alias, run_cli_args, run_doctor_with_paths};
     use std::process::ExitCode;
+
+    #[test]
+    fn settings_count_uses_registry_visibility_and_advanced_metadata(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use kaze_config::{cli::CliBackend, config_service::ConfigPaths, ConfigService};
+        let dir = tempfile::tempdir()?;
+        let mut paths = ConfigPaths::new(dir.path(), dir.path().join("state"));
+        paths.system_dirs.clear();
+        let mut backend = super::ConfigCliBackend {
+            service: ConfigService::new_readonly(paths)?,
+        };
+        let builtin = backend.settings_sections()?;
+        let controls = &builtin[0].controls;
+        assert!(controls.iter().any(|control| control.advanced));
+        assert!(controls.iter().any(|control| !control.passes_visibility));
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[theme]\nsource = 'wallpaper'\n",
+        )?;
+        backend.service.force_reload();
+        let wallpaper = backend.settings_sections()?;
+        assert_ne!(controls, &wallpaper[0].controls);
+        assert_eq!(controls.len(), wallpaper[0].controls.len());
+        Ok(())
+    }
 
     #[test]
     fn maps_panel_and_session_compat_aliases() {
@@ -1116,6 +1321,31 @@ mod tests {
     }
 
     #[test]
+    fn directory_validation_merges_overrides_without_sidecar() -> std::io::Result<()> {
+        use kaze_config::cli::{CliBackend, ValidationTarget};
+        let root = tempfile::tempdir()?;
+        let paths = kaze_config::config_service::ConfigPaths::new(
+            root.path().join("active"),
+            root.path().join("state"),
+        );
+        let service = kaze_config::ConfigService::new_readonly(paths).expect("readonly");
+        let mut backend = super::ConfigCliBackend { service };
+        std::fs::write(root.path().join("a.toml"), "[osd]\nenabled = 'bad'")?;
+        let validate = |b: &mut super::ConfigCliBackend| {
+            b.validate(ValidationTarget::Directory(root.path())).entries
+        };
+        assert!(validate(&mut backend)
+            .iter()
+            .any(|d| d.path == "osd.enabled"));
+        std::fs::write(root.path().join("b.toml"), "[osd]\nenabled = true")?;
+        assert!(!validate(&mut backend)
+            .iter()
+            .any(|d| d.path == "osd.enabled"));
+        assert!(!root.path().join("state").exists());
+        Ok(())
+    }
+
+    #[test]
     fn doctor_json_reports_valid_and_malformed_configs_isolated() {
         let base = std::env::temp_dir().join(format!(
             "kaze-doctor-json-test-{}-{}",
@@ -1170,5 +1400,72 @@ mod tests {
         assert!(val_bad["problem"].as_str().is_some_and(|s| !s.is_empty()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keyring_import_verifies_an_existing_file_without_overwriting_it() -> std::io::Result<()> {
+        assert!(kaze_security::initialize_security_primitives());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("existing.key");
+        let original = kaze_security::SecureKey::generate().expect("key");
+        kaze_security::write_key_file(&path, &original)?;
+        let bytes = std::fs::read(&path)?;
+        assert_eq!(
+            super::init_storage_key_with_lookup(&path, dir.path(), true, || Ok(original)),
+            Ok(false)
+        );
+        let mismatch = super::init_storage_key_with_lookup(&path, dir.path(), true, || {
+            Ok(kaze_security::SecureKey::generate().expect("other key"))
+        });
+        assert!(mismatch.expect_err("mismatch").contains("does not match"));
+        assert_eq!(std::fs::read(&path)?, bytes);
+        std::fs::write(dir.path().join("notification-history.enc"), b"existing")?;
+        let missing = dir.path().join("missing.key");
+        assert!(
+            super::init_storage_key_with_lookup(&missing, dir.path(), false, || Err(
+                kaze_security::StorageKeyState::MissingKey
+            ))
+            .is_err()
+        );
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn storage_key_init_creates_private_key_and_refuses_overwrite_or_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let key_path = state_dir.join("storage.key");
+
+        let created =
+            super::init_storage_key_file_at(&key_path, &state_dir, false).expect("create key");
+        assert!(created);
+        let mode = std::fs::metadata(&key_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let original = std::fs::read(&key_path).expect("read key");
+
+        let second =
+            super::init_storage_key_file_at(&key_path, &state_dir, false).expect("reuse key");
+        assert!(!second);
+        assert_eq!(std::fs::read(&key_path).expect("re-read key"), original);
+
+        let corrupt_path = state_dir.join("corrupt.key");
+        std::fs::write(&corrupt_path, "not-a-hex-key").expect("write corrupt");
+        assert!(super::init_storage_key_file_at(&corrupt_path, &state_dir, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_path).expect("corrupt untouched"),
+            "not-a-hex-key"
+        );
+
+        let symlink_path = state_dir.join("link.key");
+        std::os::unix::fs::symlink(&corrupt_path, &symlink_path).expect("symlink");
+        assert!(super::init_storage_key_file_at(&symlink_path, &state_dir, false).is_err());
     }
 }

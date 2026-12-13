@@ -1,14 +1,5 @@
 use super::*;
 
-pub(super) fn notification_history_store_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("kaze-shell/notification-history.json"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/state/kaze-shell/notification-history.json"))
-}
-
 fn duration_ceil_secs(d: Duration) -> u64 {
     d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
 }
@@ -62,7 +53,11 @@ impl ShellGuiState {
         let mut apps = Vec::new();
         for filter in &self.settings.config.notification.filters {
             let token = filter.r#match.trim();
-            if filter.enabled && !filter.show_toast && !token.is_empty() {
+            if filter.enabled
+                && !filter.show_toast
+                && filter.match_content.is_empty()
+                && !token.is_empty()
+            {
                 let lower = token.to_ascii_lowercase();
                 if !apps.contains(&lower) {
                     apps.push(lower);
@@ -72,6 +67,7 @@ impl ShellGuiState {
         apps
     }
 
+    #[cfg(test)]
     pub(super) fn is_notification_app_muted(&self, app: &str) -> bool {
         let app_norm = app.trim();
         if app_norm.is_empty() {
@@ -80,6 +76,7 @@ impl ShellGuiState {
         self.settings.config.notification.filters.iter().any(|f| {
             f.enabled
                 && !f.show_toast
+                && f.match_content.is_empty()
                 && !f.r#match.trim().is_empty()
                 && f.r#match.trim().eq_ignore_ascii_case(app_norm)
         })
@@ -97,7 +94,10 @@ impl ShellGuiState {
             .filters
             .iter()
             .filter(|f| {
-                f.enabled && !f.show_toast && f.r#match.trim().eq_ignore_ascii_case(&app_norm)
+                f.enabled
+                    && !f.show_toast
+                    && f.match_content.is_empty()
+                    && f.r#match.trim().eq_ignore_ascii_case(&app_norm)
             })
             .map(|f| (f.name.clone(), f.name.starts_with("mute-")))
             .collect();
@@ -188,29 +188,18 @@ impl ShellGuiState {
             !muted
         });
         if !removed_ids.is_empty() {
-            self.toast_paused_remaining
-                .retain(|id, _| !removed_ids.contains(id));
-            if self
-                .hovered_toast_id
-                .is_some_and(|id| removed_ids.contains(&id))
-            {
-                self.hovered_toast_id = None;
-            }
-            if self
-                .toast_reply_state
-                .as_ref()
-                .is_some_and(|(id, _, _)| removed_ids.contains(id))
-            {
-                self.toast_reply_state = None;
+            for id in &removed_ids {
+                self.clear_toast_interaction_for(*id);
             }
         }
+        self.toast_expanded_groups.remove(&app_norm);
         self.mark_toast_dirty();
         self.mark_bar_dirty();
         self.mark_panel_dirty();
         true
     }
 
-    pub(super) fn sync_notifications_from_config(&self, services: &mut BackendServices) {
+    pub(super) fn sync_notifications_from_config(&self, services: &mut BackendServices) -> bool {
         let rules = self
             .settings
             .config
@@ -241,30 +230,116 @@ impl ShellGuiState {
             })
             .collect();
         services.notifications.set_filters(rules);
+        services.notifications.keep_dismissed =
+            self.settings.config.notification.keep_dismissed_in_history;
+        services.deliver_migration_reminder()
+    }
+
+    pub(super) fn connected_focus(&self) -> Option<&str> {
+        self.focused_output
+            .as_deref()
+            .filter(|name| self.output_sizes.contains_key(*name))
+    }
+
+    pub(super) fn sync_toast_outputs(&mut self, primary: Option<&str>) {
+        if !self.settings.config.notification.follow_focused_output {
+            self.toast_outputs.clear();
+            return;
+        }
+        self.toast_outputs.retain(|id, name| {
+            self.output_sizes.contains_key(name)
+                && self.notifications.items.iter().any(|item| item.id == *id)
+        });
+        let Some(target) = self.connected_focus().or(primary).map(str::to_owned) else {
+            return;
+        };
+        for item in &self.notifications.items {
+            self.toast_outputs
+                .entry(item.id)
+                .or_insert_with(|| target.clone());
+        }
+    }
+
+    pub(super) fn toast_visible(item: &Notification, dnd: bool) -> bool {
+        !dnd || item.data.urgency == kaze_notification::Urgency::Critical
+            || item.data.dnd_policy != kaze_notification::DndPolicy::Respect
+    }
+
+    pub(super) fn sync_toast_deadlines(&mut self, services: &mut BackendServices, now: Instant) {
+        use kaze_notification::notification_manager::PauseReasons;
+        let visible: HashSet<_> = self.toast_hits.values().map(|(id, _)| *id).collect();
+        let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
+        let dragging = self.toast_drag.as_ref().map(|drag| drag.notif_id);
+        for item in &mut self.notifications.items {
+            if !self.managed_notifications.contains(&item.id) {
+                continue;
+            }
+            let reasons = PauseReasons {
+                hovered: self.hovered_toast_id == Some(item.id) || dragging == Some(item.id),
+                replying: replying == Some(item.id),
+                queued: !visible.is_empty()
+                    && !visible.contains(&item.id)
+                    && Self::toast_visible(item, self.notifications.dnd),
+            };
+            if services
+                .notifications
+                .set_pause_reasons(item.id, reasons, now)
+                && reasons == PauseReasons::default()
+            {
+                item.expiry_time = services
+                    .notifications
+                    .all()
+                    .iter()
+                    .find(|n| n.id == item.id)
+                    .and_then(|n| n.expiry_time);
+                self.toast_paused_remaining.remove(&item.id);
+            }
+        }
+    }
+
+    pub(super) fn forward_notification_events(
+        services: &mut BackendServices,
+        map: &mut HashMap<u32, u32>,
+        live: &LiveBackends,
+    ) {
+        use kaze_notification::notifications::NotificationEvent;
+        for event in services.notifications.take_events() {
+            match event {
+                NotificationEvent::PlaySound if services.is_live() => {
+                    live.request_notification_sound()
+                }
+                NotificationEvent::ExternalClose { id, reason, .. }
+                    if map.remove(&id).is_some() =>
+                {
+                    live.close_notification(id, reason)
+                }
+                NotificationEvent::Action { id, key, token, .. } if map.contains_key(&id) => {
+                    live.invoke_notification_action_full(id, key, String::new(), token)
+                }
+                NotificationEvent::Reply {
+                    id, text, token, ..
+                } if map.contains_key(&id) => {
+                    live.invoke_notification_action_full(id, "inline-reply".into(), text, token)
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn sync_notifications_from_backend(&mut self, services: &BackendServices) {
-        let items: Vec<Notification> = services.notifications.all().iter().cloned().collect();
+        let items: Vec<Notification> = services.notifications.toast_candidates().cloned().collect();
+        self.managed_notifications = items.iter().map(|item| item.id).collect();
         let now = Instant::now();
         let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
-        for item in &items {
-            if let Some(existing) = self
-                .notification_history
-                .iter_mut()
-                .find(|entry| entry.id == item.id)
-            {
-                *existing = item.clone();
-            } else {
-                self.notification_history.push(item.clone());
-            }
-        }
-        self.prune_notification_history();
+        let dragging = self.toast_drag.as_ref().map(|d| d.notif_id);
+        self.load_notification_snapshot(services.notifications.history());
         self.notifications.items = items
             .into_iter()
             .filter(|item| {
-                !self.is_notification_app_muted(&item.data.app_name)
-                    && (Some(item.id) == self.hovered_toast_id
+                self.live_mode
+                    || (Some(item.id) == self.hovered_toast_id
                         || Some(item.id) == replying
+                        || Some(item.id) == dragging
                         || self.toast_paused_remaining.contains_key(&item.id)
                         || item.expiry_time.is_none_or(|deadline| deadline > now))
             })
@@ -282,13 +357,39 @@ impl ShellGuiState {
             }
         }
         let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
+        let active_apps: HashSet<String> = self
+            .notifications
+            .items
+            .iter()
+            .map(|i| i.data.app_name.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
         self.toast_paused_remaining
             .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_ids.retain(|id| active_ids.contains(id));
+        self.toast_scroll_accum
+            .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_groups
+            .retain(|app| active_apps.contains(app));
         if self
             .hovered_toast_id
             .is_some_and(|id| !active_ids.contains(&id))
         {
             self.hovered_toast_id = None;
+        }
+        if self
+            .toast_hover_hit
+            .as_ref()
+            .is_some_and(|(id, _)| !active_ids.contains(id))
+        {
+            self.toast_hover_hit = None;
+        }
+        if self
+            .toast_drag
+            .as_ref()
+            .is_some_and(|d| !active_ids.contains(&d.notif_id))
+        {
+            self.toast_drag = None;
         }
         if self
             .toast_reply_state
@@ -297,6 +398,8 @@ impl ShellGuiState {
         {
             self.toast_reply_state = None;
         }
+        self.sync_toast_outputs(None);
+        self.sync_notification_storage_status(services);
         self.notifications.dnd = services.notifications.dnd();
         self.control_center.dnd = self.notifications.dnd;
         self.mark_toast_dirty();
@@ -309,17 +412,6 @@ impl ShellGuiState {
     }
 
     pub(super) fn prune_notification_history(&mut self) {
-        let retention_hours = self.settings.config.notification.history_retention_hours;
-        if retention_hours > 0 {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64);
-            let max_age_ms = i64::from(retention_hours).saturating_mul(3_600_000);
-            self.notification_history.retain(|item| {
-                item.received_wall_ms <= 0
-                    || now_ms.saturating_sub(item.received_wall_ms) <= max_age_ms
-            });
-        }
         if self.notification_history.len() > 100 {
             let excess = self.notification_history.len() - 100;
             self.notification_history.drain(..excess);
@@ -348,47 +440,6 @@ impl ShellGuiState {
             .map(|entry| entry.notification.clone())
             .collect();
         self.prune_notification_history();
-    }
-
-    pub(super) fn save_persisted_notifications(&mut self) {
-        if self.live_mode {
-            self.pending_save_encrypted_notifications = true;
-            return;
-        }
-        if cfg!(test) {
-            return;
-        }
-        let Some(path) = notification_history_store_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let items: Vec<PersistedNotificationItem> = self
-            .notification_history
-            .iter()
-            .map(|item| {
-                let urgency = match item.data.urgency {
-                    kaze_notification::Urgency::Low => 0,
-                    kaze_notification::Urgency::Critical => 2,
-                    kaze_notification::Urgency::Normal => 1,
-                };
-                PersistedNotificationItem {
-                    id: item.id,
-                    app_name: item.data.app_name.clone(),
-                    summary: item.data.summary.clone(),
-                    body: item.data.body.clone(),
-                    urgency,
-                    received_wall_ms: item.received_wall_ms,
-                }
-            })
-            .collect();
-        if let Ok(json) = serde_json::to_string(&items) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
-        }
     }
 
     pub(super) fn push_transient_notification(
@@ -432,12 +483,7 @@ impl ShellGuiState {
             ..Notification::default()
         };
         self.notifications.push(item);
-        if let Some(pushed) = self.notifications.items.last().cloned() {
-            self.notification_history.retain(|entry| entry.id != id);
-            self.notification_history.push(pushed);
-            self.prune_notification_history();
-            self.save_persisted_notifications();
-        }
+        self.sync_toast_outputs(None);
         self.mark_toast_dirty();
         self.mark_bar_dirty();
         if matches!(
@@ -485,12 +531,16 @@ impl ShellGuiState {
             received_wall_ms,
             ..Notification::default()
         };
+        if self.live_mode {
+            self.pending_notification_ops
+                .push(NotificationSyncOp::AddLocal(Box::new(item.clone())));
+        }
         self.notifications.push(item);
+        self.sync_toast_outputs(None);
         if let Some(pushed) = self.notifications.items.last().cloned() {
             self.notification_history.retain(|entry| entry.id != id);
             self.notification_history.push(pushed);
             self.prune_notification_history();
-            self.save_persisted_notifications();
         }
         self.mark_toast_dirty();
         self.mark_bar_dirty();
@@ -502,13 +552,175 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn is_toast_interaction_paused(&self, notif_id: u32) -> bool {
+        self.hovered_toast_id == Some(notif_id)
+            || self
+                .toast_reply_state
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == notif_id)
+            || self
+                .toast_drag
+                .as_ref()
+                .is_some_and(|d| d.notif_id == notif_id)
+    }
+
+    pub(super) fn pause_toast_expiry(&mut self, notif_id: u32, now: Instant) {
+        if self.toast_paused_remaining.contains_key(&notif_id) {
+            return;
+        }
+        if let Some(item) = self
+            .notifications
+            .items
+            .iter()
+            .find(|item| item.id == notif_id)
+        {
+            if let Some(deadline) = item.expiry_time {
+                let rem = deadline.saturating_duration_since(now);
+                self.toast_paused_remaining.insert(notif_id, rem);
+            }
+        }
+    }
+
+    pub(super) fn resume_toast_expiry(&mut self, notif_id: u32, now: Instant, min_grace: Duration) {
+        if self.is_toast_interaction_paused(notif_id) {
+            return;
+        }
+        let Some(rem) = self.toast_paused_remaining.remove(&notif_id) else {
+            return;
+        };
+        let effective = rem.max(min_grace);
+        if let Some(item) = self
+            .notifications
+            .items
+            .iter_mut()
+            .find(|item| item.id == notif_id)
+        {
+            if let Some(old_deadline) = item.expiry_time {
+                let new_deadline = now + effective;
+                if let Some(old_received) = item.received_time {
+                    let total = old_deadline.saturating_duration_since(old_received);
+                    item.received_time = new_deadline.checked_sub(total).or(Some(now));
+                }
+                item.expiry_time = Some(new_deadline);
+            }
+        }
+    }
+
+    pub(super) fn clear_toast_interaction_for(&mut self, notif_id: u32) {
+        self.toast_paused_remaining.remove(&notif_id);
+        self.toast_expanded_ids.remove(&notif_id);
+        self.toast_scroll_accum.remove(&notif_id);
+        if self.hovered_toast_id == Some(notif_id) {
+            self.hovered_toast_id = None;
+        }
+        if self
+            .toast_hover_hit
+            .as_ref()
+            .is_some_and(|(id, _)| *id == notif_id)
+        {
+            self.toast_hover_hit = None;
+        }
+        if self
+            .toast_drag
+            .as_ref()
+            .is_some_and(|d| d.notif_id == notif_id)
+        {
+            self.toast_drag = None;
+        }
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == notif_id)
+        {
+            self.toast_reply_state = None;
+        }
+    }
+
+    pub(super) fn clear_all_toast_interactions(&mut self) {
+        self.toast_paused_remaining.clear();
+        self.hovered_toast_id = None;
+        self.toast_hover_hit = None;
+        self.toast_drag = None;
+        self.toast_reply_state = None;
+        self.toast_expanded_ids.clear();
+        self.toast_expanded_groups.clear();
+        self.toast_scroll_accum.clear();
+    }
+
+    pub(super) fn find_window_for_notification(&self, notif: &Notification) -> Option<String> {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(entry) = notif.data.desktop_entry.as_deref() {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_ascii_lowercase());
+            }
+            let stripped = trimmed
+                .strip_suffix(".desktop")
+                .or_else(|| trimmed.strip_suffix(".DESKTOP"))
+                .unwrap_or(trimmed);
+            if !stripped.is_empty() {
+                let stripped_lower = stripped.to_ascii_lowercase();
+                if !keys.contains(&stripped_lower) {
+                    keys.push(stripped_lower);
+                }
+                if let Some(last) = stripped.rsplit('.').next() {
+                    if !last.is_empty() && last.len() < stripped.len() {
+                        let last_lower = last.to_ascii_lowercase();
+                        if !keys.contains(&last_lower) {
+                            keys.push(last_lower);
+                        }
+                    }
+                }
+            }
+        }
+        let app = notif.data.app_name.trim();
+        if !app.is_empty() {
+            let app_lower = app.to_ascii_lowercase();
+            if !keys.contains(&app_lower) {
+                keys.push(app_lower);
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        for key in &keys {
+            if let Some(win) = self
+                .running_windows
+                .iter()
+                .find(|w| w.app_id.trim().eq_ignore_ascii_case(key))
+            {
+                return Some(win.id.clone());
+            }
+        }
+        for key in &keys {
+            if let Some(win) = self.running_windows.iter().find(|w| {
+                let app_id = w.app_id.trim();
+                let app_base = app_id
+                    .strip_suffix(".desktop")
+                    .or_else(|| app_id.strip_suffix(".DESKTOP"))
+                    .unwrap_or(app_id);
+                app_base.eq_ignore_ascii_case(key)
+                    || app_base
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|seg| seg.eq_ignore_ascii_case(key))
+            }) {
+                return Some(win.id.clone());
+            }
+        }
+        None
+    }
+
     pub(super) fn expire_notifications(&mut self, now: Instant) -> Vec<u32> {
         let hovered = self.hovered_toast_id;
         let replying = self.toast_reply_state.as_ref().map(|(id, _, _)| *id);
+        let dragging = self.toast_drag.as_ref().map(|d| d.notif_id);
         let mut expired = Vec::new();
         self.notifications.items.retain(|item| {
-            if Some(item.id) == hovered
+            if self.managed_notifications.contains(&item.id)
+                || Some(item.id) == hovered
                 || Some(item.id) == replying
+                || Some(item.id) == dragging
                 || self.toast_paused_remaining.contains_key(&item.id)
             {
                 return true;
@@ -520,14 +732,42 @@ impl ShellGuiState {
             keep
         });
         let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
+        let active_apps: HashSet<String> = self
+            .notifications
+            .items
+            .iter()
+            .map(|i| i.data.app_name.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
         self.toast_paused_remaining
             .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_ids.retain(|id| active_ids.contains(id));
+        self.toast_scroll_accum
+            .retain(|id, _| active_ids.contains(id));
+        self.toast_expanded_groups
+            .retain(|app| active_apps.contains(app));
         let mut state_cleared = false;
         if self
             .hovered_toast_id
             .is_some_and(|id| !active_ids.contains(&id))
         {
             self.hovered_toast_id = None;
+            state_cleared = true;
+        }
+        if self
+            .toast_hover_hit
+            .as_ref()
+            .is_some_and(|(id, _)| !active_ids.contains(id))
+        {
+            self.toast_hover_hit = None;
+            state_cleared = true;
+        }
+        if self
+            .toast_drag
+            .as_ref()
+            .is_some_and(|d| !active_ids.contains(&d.notif_id))
+        {
+            self.toast_drag = None;
             state_cleared = true;
         }
         if self
@@ -861,6 +1101,37 @@ mod cycle5c_tests {
     use super::*;
 
     #[test]
+    fn lock_dnd_only_restores_its_own_change() -> Result<(), String> {
+        let mut state = ShellGuiState::default();
+        let mut manager = kaze_notification::NotificationManager::default();
+        state.settings.config.lockscreen.auto_dnd = true;
+        state.sync_lock_dnd(true, &mut manager);
+        assert!(manager.dnd() && state.notifications.dnd && state.lock_owns_dnd);
+        state.settings.config.lockscreen.auto_dnd = false;
+        state.sync_lock_dnd(true, &mut manager);
+        assert!(!manager.dnd() && !state.lock_owns_dnd);
+        state.settings.config.lockscreen.dnd = true;
+        state.sync_lock_dnd(true, &mut manager);
+        assert!(manager.dnd() && state.lock_owns_dnd);
+        state.sync_lock_dnd(false, &mut manager);
+        assert!(!manager.dnd() && !state.notifications.dnd);
+        manager.set_dnd(true);
+        state.sync_lock_dnd(true, &mut manager);
+        state.sync_lock_dnd(false, &mut manager);
+        assert!(manager.dnd());
+        manager.set_dnd(false);
+        state.sync_lock_dnd(true, &mut manager);
+        state.locked = true;
+        for enabled in [false, true] {
+            manager.set_dnd(enabled);
+            state.handle_action(&format!("dnd {enabled}"))?;
+        }
+        state.sync_lock_dnd(false, &mut manager);
+        assert!(manager.dnd() && !state.lock_owns_dnd);
+        Ok(())
+    }
+
+    #[test]
     fn focus_timer_submillisecond_avoids_busy_spin_and_premature_zero() {
         let mut state = ShellGuiState::new();
         let base = Instant::now();
@@ -1042,6 +1313,45 @@ mod cycle5c_tests {
     }
 
     #[test]
+    fn manager_filters_history_and_toasts_independently_and_bypasses_dnd() {
+        let root = tempfile::tempdir().expect("temp");
+        let mut services = BackendServices::new_headless(root.path()).expect("services");
+        let mut state = ShellGuiState::new();
+        services.notifications.set_filters(vec![
+            kaze_notification::notification_filter::FilterRule {
+                enabled: true,
+                match_token: "chat".into(),
+                match_content: "silent".into(),
+                show_toast: false,
+                save_history: true,
+                ..Default::default()
+            },
+        ]);
+        services.notifications.set_dnd(true);
+        for (summary, transient) in [("silent", false), ("urgent", true)] {
+            services.notifications.add_or_replace(
+                NotificationRequest {
+                    app_name: "chat".into(),
+                    summary: summary.into(),
+                    transient,
+                    dnd_policy: kaze_notification::DndPolicy::Bypass,
+                    timeout: 5000,
+                    ..Default::default()
+                },
+                Instant::now(),
+                1,
+            );
+        }
+        state.sync_notifications_from_backend(&services);
+        assert_eq!(state.notifications.items.len(), 1);
+        assert_eq!(state.notifications.items[0].data.summary, "urgent");
+        assert_eq!(state.notification_history.len(), 1);
+        assert_eq!(state.notification_history[0].data.summary, "silent");
+        state.render_surface_specs(1280, 720);
+        assert!(!state.toast_hits.is_empty());
+    }
+
+    #[test]
     fn toggle_mute_notification_app_clears_removed_toast_state() {
         let mut state = ShellGuiState::new();
         state.push_notification(
@@ -1061,5 +1371,128 @@ mod cycle5c_tests {
         assert!(state.hovered_toast_id.is_none());
         assert!(!state.toast_paused_remaining.contains_key(&77));
         assert!(state.toast_reply_state.is_none());
+    }
+
+    #[test]
+    fn external_notification_mutations_schedule_persistence_and_overflow_toasts_stay_paused(
+    ) -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("active.key"), "cd".repeat(32))?;
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!(
+                "[storage]\nkey_source = 'file'\nkey_file = '{}'\n[notification]\nmax_visible = 1\n",
+                root.path().join("active.key").display()
+            ),
+        )?;
+        let mut services =
+            BackendServices::new_headless(root.path()).map_err(std::io::Error::other)?;
+        services.ensure_storage_key_provider();
+        let mut state = ShellGuiState::new();
+        state.settings.config.notification.max_visible = 1;
+        let mut dbus_to_mgr = HashMap::new();
+
+        state.apply_live_events(
+            vec![crate::live_backends::LiveBackendEvent::NotificationAdded {
+                id: 10,
+                reply: None,
+                app_name: "Mail".into(),
+                summary: "First".into(),
+                body: "One".into(),
+                icon: String::new(),
+                icon_is_app_icon: false,
+                image: None,
+                image_bytes: None,
+                actions: vec![("default".into(), "Open".into())],
+                urgency: 1,
+                transient: false,
+                resident: false,
+                category: String::new(),
+                desktop_entry: String::new(),
+                sender: ":1.10".into(),
+                timeout_ms: 5000,
+            }],
+            Some(&mut services),
+            &mut dbus_to_mgr,
+        );
+        assert!(services.notification_history_changed());
+        assert!(services.sync_encrypted_notification_history()?);
+        assert!(!services.notification_history_changed());
+
+        services.notifications.mark_seen();
+        assert!(services.notification_history_changed());
+        assert!(services.sync_encrypted_notification_history()?);
+
+        let now = Instant::now();
+        let first_id = dbus_to_mgr[&10];
+        let second_id = services.notifications.add_or_replace(
+            NotificationRequest {
+                app_name: "Mail".into(),
+                summary: "Second".into(),
+                body: "Queued".into(),
+                timeout: 5000,
+                ..Default::default()
+            },
+            now,
+            2,
+        );
+        state.sync_notifications_from_backend(&services);
+        state.render_surface_specs(1280, 720);
+        assert_eq!(state.toast_hits.len(), 1);
+        let visible_id = state.toast_hits.values().next().expect("visible").0;
+        let queued_id = if visible_id == first_id {
+            second_id
+        } else {
+            first_id
+        };
+
+        state.sync_toast_deadlines(&mut services, now + Duration::from_secs(1));
+        assert!(services
+            .notifications
+            .all()
+            .iter()
+            .find(|n| n.id == queued_id)
+            .and_then(|n| n.expiry_time)
+            .is_none());
+
+        services.notifications.expire(now + Duration::from_secs(10));
+        assert!(services
+            .notifications
+            .all()
+            .iter()
+            .any(|n| n.id == queued_id));
+
+        state.sync_notifications_from_backend(&services);
+        state.render_surface_specs(1280, 720);
+        state.sync_toast_deadlines(&mut services, now + Duration::from_secs(10));
+        assert!(services
+            .notifications
+            .all()
+            .iter()
+            .find(|n| n.id == queued_id)
+            .and_then(|n| n.expiry_time)
+            .is_some());
+
+        if visible_id == first_id {
+            let expired_events = services.notifications.take_events();
+            assert!(!expired_events.iter().any(|ev| matches!(
+                ev,
+                kaze_notification::notifications::NotificationEvent::ExternalClose { id, .. }
+                    if *id == first_id
+            )));
+            assert!(services
+                .notifications
+                .invoke_action(first_id, "default", "", true));
+            let invoked_events = services.notifications.take_events();
+            assert!(invoked_events.iter().any(|ev| matches!(
+                ev,
+                kaze_notification::notifications::NotificationEvent::ExternalClose {
+                    id,
+                    reason: CloseReason::Expired,
+                    ..
+                } if *id == first_id
+            )));
+        }
+        Ok(())
     }
 }

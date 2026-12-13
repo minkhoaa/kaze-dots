@@ -123,7 +123,18 @@ impl ConfiguredBar {
     }
 
     pub fn dispatch_gesture(&self, x: f32, y: f32, gesture: Gesture) -> Option<BarEvent> {
-        if let Some(hit) = self.hits.iter().rev().find(|hit| contains(hit.rect, x, y)) {
+        let hit = self.hits.iter().rev().find(|hit| contains(hit.rect, x, y));
+        self.dispatch_hit(hit, x, y, gesture)
+    }
+
+    pub fn dispatch_hit(
+        &self,
+        hit: Option<&ParityBarHit>,
+        x: f32,
+        y: f32,
+        gesture: Gesture,
+    ) -> Option<BarEvent> {
+        if let Some(hit) = hit {
             let widgets = self.widgets();
             let widget = widgets.get(hit.widget)?;
             let cx = hit.rect.x + hit.rect.width * 0.5;
@@ -215,6 +226,7 @@ impl ConfiguredBar {
                         Some(WidgetSubItemKind::Workspace { .. }) => 28.0,
                         Some(WidgetSubItemKind::Tray { .. }) => 24.0,
                         Some(WidgetSubItemKind::ProgressBar { .. }) => 48.0,
+                        Some(WidgetSubItemKind::LockKey { .. }) => 38.0,
                         None => 24.0,
                     };
                     (view.sub_items.len() as f32 * item_step + 8.0).max(24.0)
@@ -618,6 +630,17 @@ impl ConfiguredBar {
                             radius: track_h * 0.5,
                         });
                     }
+                }
+                WidgetSubItemKind::LockKey { active } => {
+                    draw_pill_item(
+                        list,
+                        palette,
+                        subrect,
+                        &item.label,
+                        *active,
+                        false,
+                        !*active,
+                    );
                 }
             }
             if let Some(hits) = hits.as_deref_mut() {

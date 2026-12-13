@@ -188,6 +188,7 @@ fn compositor_parsers_and_backlight_edge_cases() {
         id: 4,
         name: "4:web".to_owned(),
         active: false,
+        ..Default::default()
     };
     assert_eq!(
         relative_workspace_selector(&CompositorKind::Sway, &sway_ws),
@@ -459,7 +460,7 @@ fn settings_polkit_session_menu_bar_and_notification_metadata_regressions() {
     assert!(gui.handle_input(
         "kaze-panel",
         InputEvent::KeyPress {
-            key: "p".into(),
+            key: "5".into(),
             modifiers: Modifiers::default(),
         },
     ));
@@ -505,6 +506,7 @@ fn settings_polkit_session_menu_bar_and_notification_metadata_regressions() {
     gui.apply_live_events(
         vec![LiveBackendEvent::NotificationAdded {
             id: 7,
+            reply: None,
             app_name: "Mail".into(),
             summary: "Urgent".into(),
             body: "Check inbox".into(),
