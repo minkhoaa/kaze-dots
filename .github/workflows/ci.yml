@@ -58,7 +58,7 @@ jobs:
 
   rust-shell:
     name: Rust shell (fmt, clippy, test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     defaults:
       run:
         working-directory: kaze-shell
@@ -85,7 +85,7 @@ jobs:
             libglib2.0-dev \
             libxml2-dev \
             libpcre2-dev \
-            libcurl4-openssl-dev \
+            libcurl4-gnutls-dev \
             libsndfile1-dev
 
       - name: Read Rust toolchain channel
