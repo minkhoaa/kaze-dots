@@ -1277,9 +1277,12 @@ pub struct ShellGuiState {
     active_workspace_by_output: HashMap<String, i32>,
     sys_disks: Vec<(String, f32, String)>,
     top_processes: Vec<(u32, String, f32, u64)>,
+    top_processes_all: Vec<(u32, String, f32, u64)>,
     process_sort_ram: bool,
     proc_prev_ticks: HashMap<u32, u64>,
     proc_prev_total_ticks: u64,
+    proc_last_sampled_at: Option<Instant>,
+    last_sysmon_history_at: Option<Instant>,
     capture_recording_active: bool,
     capture_recording_label: String,
     capture_sharing_active: bool,
@@ -1951,9 +1954,12 @@ impl ShellGuiState {
             active_workspace_by_output: HashMap::new(),
             sys_disks: Vec::new(),
             top_processes: Vec::new(),
+            top_processes_all: Vec::new(),
             process_sort_ram: false,
             proc_prev_ticks: HashMap::new(),
             proc_prev_total_ticks: 0,
+            proc_last_sampled_at: None,
+            last_sysmon_history_at: None,
             capture_recording_active: false,
             capture_recording_label: "Idle".to_owned(),
             capture_sharing_active: false,
@@ -3089,6 +3095,8 @@ impl ShellGuiState {
         if tab != ControlCenterTab::System {
             self.proc_prev_ticks.clear();
             self.proc_prev_total_ticks = 0;
+            self.proc_last_sampled_at = None;
+            self.last_sysmon_history_at = None;
         }
         match tab {
             ControlCenterTab::Audio => {
@@ -3099,6 +3107,7 @@ impl ShellGuiState {
                 self.pending_monitor_refresh = true;
             }
             ControlCenterTab::System => {
+                self.proc_last_sampled_at = None;
                 self.sample_top_processes();
             }
             ControlCenterTab::Capture => {
@@ -3131,12 +3140,23 @@ impl ShellGuiState {
     }
 
     fn sample_top_processes(&mut self) {
+        let now = Instant::now();
+        if !self.top_processes.is_empty()
+            && self
+                .proc_last_sampled_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200))
+        {
+            return;
+        }
         let total_ticks = read_proc_total_cpu_ticks();
         let delta_total = if self.proc_prev_total_ticks > 0 {
             total_ticks.saturating_sub(self.proc_prev_total_ticks)
         } else {
             0
         };
+        if !self.top_processes.is_empty() && self.proc_prev_total_ticks > 0 && delta_total == 0 {
+            return;
+        }
         let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
         let mut next_ticks = HashMap::new();
         let mut rows: Vec<(u32, String, f32, u64)> = Vec::new();
@@ -3172,9 +3192,10 @@ impl ShellGuiState {
         }
         self.proc_prev_ticks = next_ticks;
         self.proc_prev_total_ticks = total_ticks;
+        self.proc_last_sampled_at = Some(now);
         self.sort_top_processes(&mut rows);
-        rows.truncate(5);
-        self.top_processes = rows;
+        self.top_processes_all = rows;
+        self.top_processes = self.top_processes_all.iter().take(5).cloned().collect();
     }
 
     fn refresh_capture_status(&mut self) {

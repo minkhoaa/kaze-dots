@@ -860,8 +860,9 @@ impl<'a> Painter<'a> {
                         ColorSpec::SCROLLBAR_THUMB.resolve(canvas.palette.0),
                     )
                 };
-                canvas.rect(bar.track, bar.radius, track_color);
-                canvas.rect(bar.thumb, bar.radius, thumb_color);
+                let bar_r = bar.radius * canvas.theme.corner_radius_scale.clamp(0.0, 1.0);
+                canvas.rect(bar.track, bar_r, track_color);
+                canvas.rect(bar.thumb, bar_r, thumb_color);
                 let clamp_to_view = |r: Rect| {
                     let x0 = r.x.max(view.x);
                     let x1 = right(r).min(right(view));
@@ -2816,5 +2817,187 @@ mod tests {
                     if payload.text == "Sa" && color_delta(payload.color, tertiary) < 0.02
             )
         }));
+    }
+
+    #[test]
+    fn dashboard_system_tab_sharp_layout_scrollbar_gutter_and_hover_alignment() {
+        let pal = Palette::dark_default();
+        let cfg = ControlCenterRenderConfig {
+            width: 595.0,
+            height: 520.0,
+            sidebar: SidebarMode::Compact,
+            sidebar_section_mode: Some(SidebarMode::Compact),
+            shadow_enabled: false,
+            border_width: 2.0,
+            username: "khoa".into(),
+            host: "arch".into(),
+            uptime: "up 2h".into(),
+            version: "kaze-shell".into(),
+            compositor_label: "Hyprland".into(),
+            style: sharp_style(),
+            ..ControlCenterRenderConfig::default()
+        };
+        let cpu_hist = [12.0, 24.0, 35.0, 42.0, 30.0, 22.0];
+        let ram_hist = [44.0, 45.0, 46.0, 47.0, 46.0, 48.0];
+        let cores = [10.0, 35.0, 62.0, 18.0, 90.0, 25.0, 40.0, 12.0];
+        let gpu_hist = [18.0, 22.0, 25.0];
+        let procs = [
+            DashboardProcess {
+                pid: 1001,
+                name: "firefox",
+                cpu_percent: 18.4,
+                ram_mb: 2450,
+            },
+            DashboardProcess {
+                pid: 1002,
+                name: "rust-analyzer",
+                cpu_percent: 12.2,
+                ram_mb: 1820,
+            },
+            DashboardProcess {
+                pid: 1003,
+                name: "kaze-shell",
+                cpu_percent: 1.5,
+                ram_mb: 64,
+            },
+            DashboardProcess {
+                pid: 1004,
+                name: "pipewire",
+                cpu_percent: 0.8,
+                ram_mb: 32,
+            },
+            DashboardProcess {
+                pid: 1005,
+                name: "foot",
+                cpu_percent: 0.4,
+                ram_mb: 28,
+            },
+        ];
+        let disks = [
+            SystemDisk {
+                mount: "/",
+                used_percent: 42.0,
+                detail: "120.5 / 280.0 GB",
+            },
+            SystemDisk {
+                mount: "/home",
+                used_percent: 61.0,
+                detail: "305.0 / 500.0 GB",
+            },
+        ];
+        let health = [
+            ("PipeWire", true),
+            ("Network", true),
+            ("Bluetooth", true),
+            ("Hyprland", true),
+        ];
+        let make_state =
+            |hovered: Option<&'static str>, scroll_offset: f32| ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::System,
+                    cpu_percent: 34.0,
+                    ram_percent: 48.0,
+                    ..ControlCenter::default()
+                },
+                interaction: PanelInteraction {
+                    hovered,
+                    ..PanelInteraction::default()
+                },
+                scroll_offset,
+                cpu_history: &cpu_hist,
+                cpu_cores: &cores,
+                ram_history: &ram_hist,
+                gpu_percent: Some(25.0),
+                gpu_history: &gpu_hist,
+                gpu_temp_c: Some(54.0),
+                gpu_vram_detail: "2.1/8.0 GB",
+                cpu_temp_c: Some(58.0),
+                cpu_freq_ghz: Some(3.85),
+                ram_detail: "15.4/32.0 GB",
+                swap_percent: Some(4.0),
+                load_avg: "1.20  0.95  0.80",
+                net_rx_rate: "1.4 MB/s",
+                net_tx_rate: "240 KB/s",
+                disks: &disks,
+                top_processes: &procs,
+                service_health: &health,
+                ..ControlCenterRenderState::default()
+            };
+
+        let (idle_scene, idle_hits) = render_control_center(&cfg, &make_state(None, 220.0), &pal);
+        let (hover_kill_scene, hover_kill_hits) =
+            render_control_center(&cfg, &make_state(Some("sys-kill:1001"), 220.0), &pal);
+        let (hover_ram_scene, hover_ram_hits) =
+            render_control_center(&cfg, &make_state(Some("sys-sort:ram"), 220.0), &pal);
+        let (hover_scroll_scene, hover_scroll_hits) =
+            render_control_center(&cfg, &make_state(Some("system-scrollbar"), 220.0), &pal);
+
+        let sb_track = hit(&hover_scroll_hits, "system-scrollbar:track").rect;
+        let sort_ram = hit(&idle_hits, "sys-sort:ram").rect;
+        let kill_1001 = hit(&idle_hits, "sys-kill:1001").rect;
+        assert!(
+            sort_ram.x + sort_ram.width <= sb_track.x,
+            "sys-sort:ram ({sort_ram:?}) must not overlap hovered scrollbar ({sb_track:?})"
+        );
+        assert!(
+            kill_1001.x + kill_1001.width <= sb_track.x,
+            "sys-kill:1001 ({kill_1001:?}) must not overlap hovered scrollbar ({sb_track:?})"
+        );
+        assert_eq!(hit(&hover_kill_hits, "sys-kill:1001").rect, kill_1001);
+        assert_eq!(hit(&hover_ram_hits, "sys-sort:ram").rect, sort_ram);
+
+        let find_kill_glyph = |scene: &Scene| -> Rect {
+            let ops = &scene.paint_scene.as_ref().expect("paint scene").ops;
+            ops.iter()
+                .find_map(|op| match op {
+                    PaintOp::Glyph {
+                        rect: r, payload, ..
+                    } if payload.name == "x"
+                        && r.x >= kill_1001.x - 0.5
+                        && r.x + r.width <= kill_1001.x + kill_1001.width + 0.5
+                        && r.y >= kill_1001.y - 0.5
+                        && r.y + r.height <= kill_1001.y + kill_1001.height + 0.5 =>
+                    {
+                        Some(Rect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            height: r.height,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("kill glyph inside sys-kill:1001")
+        };
+        let idle_glyph = find_kill_glyph(&idle_scene);
+        let hover_glyph = find_kill_glyph(&hover_kill_scene);
+        assert_eq!(idle_glyph, hover_glyph);
+        let kill_cx = kill_1001.x + kill_1001.width * 0.5;
+        let glyph_cx = idle_glyph.x + idle_glyph.width * 0.5;
+        assert!(
+            (glyph_cx - kill_cx).abs() <= 0.5,
+            "kill glyph must be centered inside 26px button: glyph={idle_glyph:?} btn={kill_1001:?}"
+        );
+
+        for scene in [
+            &idle_scene,
+            &hover_kill_scene,
+            &hover_ram_scene,
+            &hover_scroll_scene,
+        ] {
+            let ops = &scene.paint_scene.as_ref().expect("scene").ops;
+            for op in ops {
+                if let PaintOp::Rect { style, .. } = op {
+                    assert!(
+                        style.radii.tl == 0.0
+                            && style.radii.tr == 0.0
+                            && style.radii.br == 0.0
+                            && style.radii.bl == 0.0,
+                        "sharp omarchy-rail Dashboard rect had non-zero radii: {:?}",
+                        style.radii
+                    );
+                }
+            }
+        }
     }
 }

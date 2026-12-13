@@ -10461,4 +10461,103 @@ mod wave3b {
         assert!(ShellGuiState::is_scrollbar_hit_id("content-scroll"));
         assert!(ShellGuiState::is_scrollbar_hit_id("sidebar-scroll"));
     }
+
+    #[test]
+    fn dashboard_system_monitor_samples_when_config_monitor_disabled_and_resorts_full_process_list()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let procfs = dir.path().join("proc");
+        let sysfs = dir.path().join("sys");
+        std::fs::create_dir_all(procfs.join("net")).expect("proc net");
+        std::fs::create_dir_all(sysfs.join("devices/system/cpu")).expect("sys cpu");
+        std::fs::write(
+            procfs.join("stat"),
+            "cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0 0 0\ncpu1 50 0 25 425 0 0 0 0 0 0\n",
+        )
+        .expect("write stat 1");
+        std::fs::write(
+            procfs.join("meminfo"),
+            "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n",
+        )
+        .expect("write meminfo");
+        std::fs::write(procfs.join("loadavg"), "0.50 0.40 0.30 1/100 999\n").expect("loadavg");
+        std::fs::write(procfs.join("net/dev"), "eth0: 1000 0 0 0 0 0 0 0 2000\n").expect("net 1");
+
+        let mut state = ShellGuiState::new();
+        state.settings.config.system.monitor.enabled = false;
+        assert!(!state.needs_system_monitor());
+
+        state.open_panel_and_sync(PanelId::ControlCenter);
+        state.control_center.active_tab = ControlCenterTab::System;
+        assert!(state.needs_system_monitor());
+
+        let mon_cfg =
+            super::super::wayland_loop::monitor_config_from(&state.settings.config.system.monitor);
+        assert!(
+            mon_cfg.enabled,
+            "monitor_config_from must keep service enabled so Dashboard works when idle monitor is disabled"
+        );
+        let mut monitor = kaze_system::system_monitor_service::SystemMonitorService::with_paths(
+            mon_cfg,
+            kaze_system::system_monitor_service::MonitorPaths {
+                procfs: procfs.clone(),
+                sysfs,
+            },
+        );
+        monitor.retain_cpu_cores();
+        monitor.set_active(state.needs_system_monitor());
+        assert!(monitor.is_running());
+
+        let t0 = Instant::now();
+        assert_eq!(monitor.deadline(t0), Some(t0));
+        assert!(monitor.sample(t0, std::time::SystemTime::UNIX_EPOCH));
+        super::super::system_helpers::apply_system_stats(&mut state, &monitor);
+        assert_eq!(state.ram_percent, 50.0);
+        assert!(!state.ram_detail.is_empty());
+        assert!(
+            state.cpu_history.is_empty(),
+            "initial baseline sample must not push a fake 0% CPU history point"
+        );
+        let warmup_deadline = monitor.deadline(t0).expect("warmup deadline");
+        assert!(
+            warmup_deadline <= t0 + Duration::from_millis(250),
+            "baseline capture must schedule fast <=250ms warmup sample"
+        );
+
+        std::fs::write(
+            procfs.join("stat"),
+            "cpu  160 0 70 870 0 0 0 0 0 0\ncpu0 90 0 35 425 0 0 0 0 0 0\ncpu1 70 0 35 445 0 0 0 0 0 0\n",
+        )
+        .expect("write stat 2");
+        std::fs::write(procfs.join("net/dev"), "eth0: 5000 0 0 0 0 0 0 0 4000\n").expect("net 2");
+        let t1 = t0 + Duration::from_millis(250);
+        assert!(monitor.sample(t1, std::time::SystemTime::UNIX_EPOCH));
+        super::super::system_helpers::apply_system_stats(&mut state, &monitor);
+        assert!(
+            state.cpu_percent > 70.0,
+            "second sample must populate real CPU usage, got {}",
+            state.cpu_percent
+        );
+        assert_eq!(state.cpu_cores.len(), 2);
+        assert_eq!(state.cpu_history.len(), 1);
+        assert!(state.net_rx_bps.unwrap_or(0.0) > 0.0);
+
+        state.top_processes_all = vec![
+            (10, "cpu-hog-1".into(), 40.0, 20),
+            (11, "cpu-hog-2".into(), 30.0, 20),
+            (12, "cpu-hog-3".into(), 20.0, 20),
+            (13, "cpu-hog-4".into(), 10.0, 20),
+            (14, "cpu-hog-5".into(), 5.0, 20),
+            (15, "ram-giant".into(), 0.1, 8192),
+        ];
+        state.top_processes = state.top_processes_all.iter().take(5).cloned().collect();
+        state.process_sort_ram = false;
+        assert!(state.parity_control_action("sys-sort:ram").is_none());
+        assert_eq!(
+            state.top_processes[0].1, "ram-giant",
+            "switching to RAM sort must re-sort full process list, not only truncated top 5"
+        );
+        assert!(state.parity_control_action("sys-sort:cpu").is_none());
+        assert_eq!(state.top_processes[0].1, "cpu-hog-1");
+    }
 }

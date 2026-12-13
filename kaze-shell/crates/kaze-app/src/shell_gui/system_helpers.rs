@@ -499,6 +499,7 @@ pub(super) fn read_proc_total_cpu_ticks() -> u64 {
     first
         .split_whitespace()
         .skip(1)
+        .take(8)
         .filter_map(|part| part.parse::<u64>().ok())
         .sum()
 }
@@ -522,6 +523,11 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
     let stats = monitor.latest();
     let cpu = stats.cpu_usage_percent.round() as f32;
     let ram = stats.ram_usage_percent.round() as f32;
+    let history_advanced =
+        stats.sampled_at.is_none() || stats.sampled_at != state.last_sysmon_history_at;
+    if stats.sampled_at.is_some() {
+        state.last_sysmon_history_at = stats.sampled_at;
+    }
     state.cpu_percent = cpu;
     state.ram_percent = ram;
     state.cpu_cores = stats
@@ -529,19 +535,25 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
         .iter()
         .map(|v| *v as f32)
         .collect();
-    state.cpu_history.push_back(cpu);
-    while state.cpu_history.len() > 32 {
-        state.cpu_history.pop_front();
+    if monitor.has_cpu_usage() && (history_advanced || state.cpu_history.is_empty()) {
+        state.cpu_history.push_back(cpu);
+        while state.cpu_history.len() > 32 {
+            state.cpu_history.pop_front();
+        }
     }
-    state.ram_history.push_back(ram);
-    while state.ram_history.len() > 32 {
-        state.ram_history.pop_front();
+    if stats.ram_total_mb > 0 && (history_advanced || state.ram_history.is_empty()) {
+        state.ram_history.push_back(ram);
+        while state.ram_history.len() > 32 {
+            state.ram_history.pop_front();
+        }
     }
     state.gpu_percent = stats.gpu_usage_percent.map(|v| v as f32);
     if let Some(gpu) = state.gpu_percent {
-        state.gpu_history.push_back(gpu);
-        while state.gpu_history.len() > 32 {
-            state.gpu_history.pop_front();
+        if history_advanced || state.gpu_history.is_empty() {
+            state.gpu_history.push_back(gpu);
+            while state.gpu_history.len() > 32 {
+                state.gpu_history.pop_front();
+            }
         }
     }
     state.gpu_temp_c = stats.gpu_temp_c.map(|v| v as f32);
@@ -553,7 +565,10 @@ pub(super) fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMoni
         ),
         _ => String::new(),
     };
-    state.cpu_temp_c = stats.cpu_temp_c.map(|v| v as f32);
+    state.cpu_temp_c = stats
+        .cpu_temp_available
+        .then(|| stats.cpu_temp_c.map(|v| v as f32))
+        .flatten();
     state.cpu_freq_ghz = (stats.cpu_freq_mhz > 0.0).then(|| (stats.cpu_freq_mhz / 1000.0) as f32);
     state.ram_detail = if stats.ram_total_mb > 0 {
         format!(

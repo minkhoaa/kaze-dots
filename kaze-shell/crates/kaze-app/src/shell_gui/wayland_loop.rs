@@ -4059,9 +4059,11 @@ fn gamma_configs_from(
     (nl, loc)
 }
 
-fn monitor_config_from(cfg: &kaze_config::config_types::SystemMonitorConfig) -> MonitorConfig {
+pub(super) fn monitor_config_from(
+    cfg: &kaze_config::config_types::SystemMonitorConfig,
+) -> MonitorConfig {
     MonitorConfig {
-        enabled: cfg.enabled,
+        enabled: true,
         cpu_temp_sensor_path: cfg.cpu_temp_sensor_path.clone(),
         cpu_poll_seconds: cfg.cpu_poll_seconds,
         gpu_poll_seconds: cfg.gpu_poll_seconds,

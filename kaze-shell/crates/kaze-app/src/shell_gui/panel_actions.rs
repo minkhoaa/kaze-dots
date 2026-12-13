@@ -1325,9 +1325,16 @@ impl ShellGuiState {
                 }
                 if let Some(sort_key) = id.strip_prefix("sys-sort:") {
                     self.process_sort_ram = sort_key == "ram";
-                    let mut rows = std::mem::take(&mut self.top_processes);
-                    self.sort_top_processes(&mut rows);
-                    self.top_processes = rows;
+                    if !self.top_processes_all.is_empty() {
+                        let mut rows = std::mem::take(&mut self.top_processes_all);
+                        self.sort_top_processes(&mut rows);
+                        self.top_processes = rows.iter().take(5).cloned().collect();
+                        self.top_processes_all = rows;
+                    } else {
+                        let mut rows = std::mem::take(&mut self.top_processes);
+                        self.sort_top_processes(&mut rows);
+                        self.top_processes = rows;
+                    }
                     self.dirty = true;
                     return None;
                 }
@@ -1342,6 +1349,7 @@ impl ShellGuiState {
                         {
                             let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
                             self.top_processes.retain(|(p, _, _, _)| *p != pid);
+                            self.top_processes_all.retain(|(p, _, _, _)| *p != pid);
                             self.dirty = true;
                         }
                     }
