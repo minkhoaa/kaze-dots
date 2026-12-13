@@ -686,6 +686,66 @@ mod tests {
 
     #[test]
     fn failed_bind_and_teardown_preserve_native_window_lifetime() {
+        unsafe extern "C" fn stub_create_window(_: *mut c_void, _: c_int, _: c_int) -> *mut c_void {
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn stub_resize(_: *mut c_void, _: c_int, _: c_int, _: c_int, _: c_int) {}
+        unsafe extern "C" fn stub_proc_address(_: *const c_char) -> EglProc {
+            None
+        }
+        unsafe extern "C" fn stub_get_display(_: *mut c_void) -> EGLDisplay {
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn stub_initialize(
+            _: EGLDisplay,
+            _: *mut EGLint,
+            _: *mut EGLint,
+        ) -> EGLBoolean {
+            EGL_FALSE
+        }
+        unsafe extern "C" fn stub_terminate(_: EGLDisplay) -> EGLBoolean {
+            EGL_TRUE
+        }
+        unsafe extern "C" fn stub_query_string(_: EGLDisplay, _: EGLint) -> *const c_char {
+            ptr::null()
+        }
+        unsafe extern "C" fn stub_bind_api(_: EGLenum) -> EGLBoolean {
+            EGL_FALSE
+        }
+        unsafe extern "C" fn stub_choose_config(
+            _: EGLDisplay,
+            _: *const EGLint,
+            _: *mut EGLConfig,
+            _: EGLint,
+            _: *mut EGLint,
+        ) -> EGLBoolean {
+            EGL_FALSE
+        }
+        unsafe extern "C" fn stub_create_context(
+            _: EGLDisplay,
+            _: EGLConfig,
+            _: EGLContext,
+            _: *const EGLint,
+        ) -> EGLContext {
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn stub_destroy_context(_: EGLDisplay, _: EGLContext) -> EGLBoolean {
+            EGL_TRUE
+        }
+        unsafe extern "C" fn stub_create_surface(
+            _: EGLDisplay,
+            _: EGLConfig,
+            _: *mut c_void,
+            _: *const EGLint,
+        ) -> EGLSurface {
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn stub_swap_interval(_: EGLDisplay, _: EGLint) -> EGLBoolean {
+            EGL_FALSE
+        }
+        unsafe extern "C" fn stub_swap_buffers(_: EGLDisplay, _: EGLSurface) -> EGLBoolean {
+            EGL_FALSE
+        }
         unsafe extern "C" fn fail_bind(
             _: EGLDisplay,
             _: EGLSurface,
@@ -705,11 +765,30 @@ mod tests {
             0x300D
         }
 
-        let mut api = EglApi::load().expect("EGL entry points");
-        api.egl_make_current = fail_bind;
-        api.egl_destroy_surface = fail_destroy;
-        api.wl_egl_window_destroy = destroy_native;
-        api.egl_get_error = get_error;
+        let api = EglApi {
+            lib_wlegl: ptr::null_mut(),
+            lib_egl: ptr::null_mut(),
+            wl_egl_window_create: stub_create_window,
+            wl_egl_window_destroy: destroy_native,
+            wl_egl_window_resize: stub_resize,
+            egl_get_proc_address: stub_proc_address,
+            egl_get_display: stub_get_display,
+            egl_get_platform_display: None,
+            egl_initialize: stub_initialize,
+            egl_terminate: stub_terminate,
+            egl_query_string: stub_query_string,
+            egl_bind_api: stub_bind_api,
+            egl_choose_config: stub_choose_config,
+            egl_create_context: stub_create_context,
+            egl_destroy_context: stub_destroy_context,
+            egl_create_window_surface: stub_create_surface,
+            egl_destroy_surface: fail_destroy,
+            egl_make_current: fail_bind,
+            egl_swap_interval: stub_swap_interval,
+            egl_swap_buffers: stub_swap_buffers,
+            egl_swap_buffers_with_damage: None,
+            egl_get_error: get_error,
+        };
         let mut destroy_attempted = false;
         let mut native_destroyed = false;
         let surface = ptr::from_mut(&mut destroy_attempted).cast();
