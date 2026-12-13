@@ -86,7 +86,9 @@ jobs:
             libxml2-dev \
             libpcre2-dev \
             libcurl4-gnutls-dev \
-            libsndfile1-dev
+            libsndfile1-dev \
+            fonts-dejavu \
+            fonts-noto-core
 
       - name: Read Rust toolchain channel
         id: toolchain
