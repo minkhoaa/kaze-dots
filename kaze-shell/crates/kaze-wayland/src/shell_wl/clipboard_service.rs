@@ -1749,6 +1749,11 @@ mod tests {
             let mut flood = Vec::new();
             push_s(&mut flood, &format!("application/x-dummy-{idx}"));
             send_ev(&mut peer, offer_id, 0, &flood);
+            conn2
+                .prepare_read()
+                .expect("prep")
+                .read()
+                .expect("read MIME");
         }
         let mut secret_mime = Vec::new();
         push_s(&mut secret_mime, "x-kde-passwordManagerHint");
