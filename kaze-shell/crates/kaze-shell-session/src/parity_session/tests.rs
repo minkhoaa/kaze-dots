@@ -1974,3 +1974,241 @@ fn settings_optimizer_tab_renders_mirror_tune_progress_and_hits() {
         "non-cancellable commit must not show Cancel button"
     );
 }
+
+#[test]
+fn sharp_settings_active_tab_focus_ring_and_optimizer_stay_square() {
+    use kaze_render::core::styles::FillStyle;
+
+    let pal = palette();
+    let sharp = sharp_config();
+    let primary = ColorF::rgba(pal.primary.r, pal.primary.g, pal.primary.b, pal.primary.a);
+
+    let active_tab_state = SettingsParity {
+        tab: 0,
+        active_subtab: 0,
+        focused_hit: Some("tab:0"),
+        ..SettingsParity::default()
+    };
+    let (active_scene, active_hits) = render_settings_parity_with_extras(
+        &sharp,
+        &active_tab_state,
+        &SettingsParityExtras::default(),
+        &pal,
+        1080,
+        918,
+    );
+    let tab0_rect = hit(&active_hits, "tab:0").rect;
+    let active_ops = &active_scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp active tab paint scene")
+        .ops;
+    let tab0_ops: Vec<_> = active_ops
+        .iter()
+        .filter_map(|op| match op {
+            PaintOp::Rect { rect: r, style, .. }
+                if (r.x - tab0_rect.x).abs() < 0.5
+                    && (r.y - tab0_rect.y).abs() < 0.5
+                    && (r.width - tab0_rect.width).abs() < 0.5
+                    && (r.height - tab0_rect.height).abs() < 0.5 =>
+            {
+                Some(style)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tab0_ops.iter().any(|style| {
+            matches!(style.fill, FillStyle::Solid(c)
+                if (c.r - primary.r).abs() < 0.01
+                    && (c.g - primary.g).abs() < 0.01
+                    && (c.b - primary.b).abs() < 0.01)
+                && style.radii.tl == 0.0
+                && style.radii.tr == 0.0
+                && style.radii.br == 0.0
+                && style.radii.bl == 0.0
+        }),
+        "active focused sidebar tab must keep sharp Primary fill"
+    );
+    assert!(
+        tab0_ops.iter().all(|style| {
+            style.border_width == 0.0
+                && style.radii.tl == 0.0
+                && style.radii.tr == 0.0
+                && style.radii.br == 0.0
+                && style.radii.bl == 0.0
+        }),
+        "active focused sidebar tab must not draw a rounded ring: {tab0_ops:?}"
+    );
+
+    let inactive_focus_state = SettingsParity {
+        tab: 0,
+        focused_hit: Some("tab:1"),
+        ..SettingsParity::default()
+    };
+    let (inactive_scene, inactive_hits) = render_settings_parity_with_extras(
+        &sharp,
+        &inactive_focus_state,
+        &SettingsParityExtras::default(),
+        &pal,
+        1080,
+        918,
+    );
+    let tab1_rect = hit(&inactive_hits, "tab:1").rect;
+    let inactive_ops = &inactive_scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp inactive focus paint scene")
+        .ops;
+    assert!(
+        inactive_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.x - tab1_rect.x).abs() < 0.5
+                        && (r.y - tab1_rect.y).abs() < 0.5
+                        && (r.width - tab1_rect.width).abs() < 0.5
+                        && (r.height - tab1_rect.height).abs() < 0.5
+                        && (style.border_width - 2.0).abs() < 0.01
+                        && style.radii.tl == 0.0
+                        && style.radii.tr == 0.0
+                        && style.radii.br == 0.0
+                        && style.radii.bl == 0.0
+            )
+        }),
+        "keyboard-focused inactive sidebar tab must draw a sharp 0px focus ring"
+    );
+
+    let subtab_state = SettingsParity {
+        tab: 0,
+        active_subtab: 0,
+        focused_hit: Some("subtab:0"),
+        ..SettingsParity::default()
+    };
+    let (subtab_scene, subtab_hits) = render_settings_parity_with_extras(
+        &sharp,
+        &subtab_state,
+        &SettingsParityExtras::default(),
+        &pal,
+        1080,
+        918,
+    );
+    let sub0_rect = hit(&subtab_hits, "subtab:0").rect;
+    let subtab_ops = &subtab_scene
+        .paint_scene
+        .as_ref()
+        .expect("sharp subtab paint scene")
+        .ops;
+    assert!(
+        subtab_ops.iter().all(|op| {
+            if let PaintOp::Rect { rect: r, style, .. } = op {
+                if (r.x - sub0_rect.x).abs() < 0.5
+                    && (r.y - sub0_rect.y).abs() < 0.5
+                    && (r.width - sub0_rect.width).abs() < 0.5
+                    && (r.height - sub0_rect.height).abs() < 0.5
+                {
+                    return style.radii.tl == 0.0
+                        && style.radii.tr == 0.0
+                        && style.radii.br == 0.0
+                        && style.radii.bl == 0.0
+                        && style.border_width == 0.0;
+                }
+            }
+            true
+        }),
+        "active focused subtab must stay sharp without a rounded focus ring"
+    );
+
+    let mut opt = OptimizerView::default();
+    opt.mirror.loaded = true;
+    opt.mirror.parallel_downloads = 5;
+    opt.mirror.backup_count = 2;
+    opt.mirror.bench_summary = "Pre 200 Mbps | Post 400 Mbps".to_owned();
+    opt.mirror.groups.push(MirrorGroupView {
+        basename: "mirrorlist".to_owned(),
+        repos_summary: "core".to_owned(),
+        primary_host: "mirror.example".to_owned(),
+        server_count: 5,
+        changed: true,
+        gain_pct: Some(25.0),
+        ..MirrorGroupView::default()
+    });
+    opt.tune.loaded = true;
+    opt.tune.applied = true;
+    opt.tune.wifi_powersave = "auto".to_owned();
+    for running in [false, true] {
+        opt.mirror.running = running;
+        opt.mirror.cancellable = running;
+        opt.mirror.progress_pct = if running { 55 } else { 0 };
+        opt.mirror.leaders = if running {
+            vec![MirrorLeaderView {
+                host: "fast.example".to_owned(),
+                mbps: 380.0,
+                ttfb_ms: 19.0,
+            }]
+        } else {
+            Vec::new()
+        };
+        let opt_state = SettingsParity {
+            tab: SETTINGS_OPTIMIZER_TAB,
+            focused_hit: Some("opt:tune:wifi:auto"),
+            ..SettingsParity::default()
+        };
+        let opt_extras = SettingsParityExtras {
+            optimizer: Some(&opt),
+            ..SettingsParityExtras::default()
+        };
+        let (opt_scene, _) =
+            render_settings_parity_with_extras(&sharp, &opt_state, &opt_extras, &pal, 1080, 918);
+        let opt_ops = &opt_scene
+            .paint_scene
+            .as_ref()
+            .expect("sharp optimizer paint scene")
+            .ops;
+        for op in opt_ops {
+            if let PaintOp::Rect { rect: r, style, .. } = op {
+                if r.y >= 60.0 {
+                    assert!(
+                        style.radii.tl == 0.0
+                            && style.radii.tr == 0.0
+                            && style.radii.br == 0.0
+                            && style.radii.bl == 0.0,
+                        "sharp Optimizer/Settings rect below header had non-zero radii: rect={r:?} radii={:?}",
+                        style.radii
+                    );
+                }
+            }
+        }
+    }
+
+    let m3_cfg = caelestia_config();
+    let (m3_scene, m3_hits) = render_settings_parity_with_extras(
+        &m3_cfg,
+        &inactive_focus_state,
+        &SettingsParityExtras::default(),
+        &caelestia_palette(),
+        1080,
+        918,
+    );
+    let m3_tab1 = hit(&m3_hits, "tab:1").rect;
+    let m3_ops = &m3_scene
+        .paint_scene
+        .as_ref()
+        .expect("m3 inactive focus paint scene")
+        .ops;
+    assert!(
+        m3_ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if (r.x - m3_tab1.x).abs() < 0.5
+                        && (r.y - m3_tab1.y).abs() < 0.5
+                        && (r.width - m3_tab1.width).abs() < 0.5
+                        && (r.height - m3_tab1.height).abs() < 0.5
+                        && (style.border_width - 2.0).abs() < 0.01
+                        && style.radii.tl >= 17.5
+            )
+        }),
+        "M3 keyboard-focused sidebar tab must use pill focus ring radius"
+    );
+}

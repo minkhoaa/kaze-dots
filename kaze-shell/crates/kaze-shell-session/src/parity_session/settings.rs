@@ -15,8 +15,8 @@ use kaze_render::PaintOp;
 use kaze_theme::builtin_palettes::{builtin_palettes, find_builtin_palette};
 use kaze_ui::kit_controls::{
     Button, ButtonVariant, ColorSwatchPreview, ControlCanvas, ControlPalette, ControlState,
-    Separator, Slider as SliderControl, SliderMetrics, Stepper as StepperControl, TextInput,
-    TextInputStyle, Toggle as ToggleControl, ToggleSize, ValueRange,
+    ControlTheme, Separator, Slider as SliderControl, SliderMetrics, Stepper as StepperControl,
+    TextInput, TextInputStyle, Toggle as ToggleControl, ToggleSize, ValueRange,
 };
 use kaze_ui::kit_layout::{OverlayScrollbar, ScrollbarGeometry, Style};
 use kaze_ui::{Axis, ColorRole, Palette, Point, Rect};
@@ -3308,16 +3308,17 @@ fn scrollbar(
     else {
         return;
     };
+    let bar_radius = geom.radius * canvas.theme.corner_radius_scale.clamp(0.0, 1.0);
     canvas.rect(
         geom.track,
-        geom.radius,
+        bar_radius,
         canvas
             .color(ColorRole::OutlineVariant)
             .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
     );
     canvas.rect(
         geom.thumb,
-        geom.radius,
+        bar_radius,
         canvas
             .color(ColorRole::OnSurfaceVariant)
             .multiply_alpha(if hovered { 0.85 } else { 0.55 }),
@@ -4516,8 +4517,11 @@ pub fn render_settings_parity_with_extras(
             .iter()
             .find(|hit| Some(hit.id.as_str()) == state.focused_hit)
         {
-            let area = hit.rect;
-            canvas.border(area, 6.0, canvas.color(ColorRole::Primary), 2.0);
+            if !suppress_focus_ring(hit.id.as_str(), &layout) {
+                let area = hit.rect;
+                let ring_r = focus_ring_radius(hit.id.as_str(), area, config, canvas.theme);
+                canvas.border(area, ring_r, canvas.color(ColorRole::Primary), 2.0);
+            }
         }
         let menu_p = extras
             .menu_progress
@@ -4537,6 +4541,61 @@ pub fn render_settings_parity_with_extras(
             }
         }
     })
+}
+
+fn suppress_focus_ring(id: &str, layout: &SettingsLayout<'_>) -> bool {
+    if id == "search" {
+        return true;
+    }
+    if layout.query.is_empty() {
+        if id
+            .strip_prefix("tab:")
+            .and_then(|s| s.parse::<usize>().ok())
+            == Some(layout.tab)
+        {
+            return true;
+        }
+        if layout.subtabs
+            && id
+                .strip_prefix("subtab:")
+                .and_then(|s| s.parse::<usize>().ok())
+                == Some(layout.active_subtab)
+        {
+            return true;
+        }
+        if layout.tab == SETTINGS_BAR_TAB && id.strip_prefix("bar:select:") == Some(layout.bar_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn focus_ring_radius(id: &str, area: Rect, config: &Config, theme: ControlTheme) -> f32 {
+    if is_m3_expressive(theme) {
+        if id.starts_with("tab:") {
+            RAIL_ITEM_HEIGHT * 0.5
+        } else if id.starts_with("menu:") {
+            12.0
+        } else if id.starts_with("group:") {
+            scaled_r(config, 14.0).min(24.0)
+        } else if id.starts_with("palette-token:") {
+            16.0
+        } else {
+            pill_radius(theme, area.height, 6.0)
+        }
+    } else if id.starts_with("tab:")
+        || id.starts_with("subtab:")
+        || id.starts_with("bar:select:")
+        || id.starts_with("opt:")
+        || (id.starts_with("hook:") && id.ends_with(":kind"))
+    {
+        scaled_r(config, 8.0)
+    } else if id.starts_with("group:") || id.starts_with("palette-token:") {
+        scaled_r(config, 10.0)
+    } else {
+        scaled_r(config, 6.0)
+    }
 }
 
 fn draw_header_menu_popup(
@@ -5434,6 +5493,7 @@ fn draw_tune_stepper_row(
     canvas: &mut ControlCanvas<'_>,
     state: &SettingsParity<'_>,
     m3: bool,
+    step_r: f32,
     cx: f32,
     cy: f32,
     inner_w: f32,
@@ -5482,7 +5542,7 @@ fn draw_tune_stepper_row(
         Button {
             leading: Some("minus"),
             glyph_size: Some(13.0),
-            radii: Some(Radii::uniform(15.0)),
+            radii: Some(Radii::uniform(step_r)),
             border: m3.then_some(false),
             state: state.control_state(dec_id),
             ..Button::new(dec_id, "", ButtonVariant::Tonal)
@@ -5511,7 +5571,7 @@ fn draw_tune_stepper_row(
         Button {
             leading: Some("plus"),
             glyph_size: Some(13.0),
-            radii: Some(Radii::uniform(15.0)),
+            radii: Some(Radii::uniform(step_r)),
             border: m3.then_some(false),
             state: state.control_state(inc_id),
             ..Button::new(inc_id, "", ButtonVariant::Tonal)
@@ -5521,7 +5581,7 @@ fn draw_tune_stepper_row(
         canvas,
         rect(ctrl_x + ctrl_w - auto_w, ctrl_y, auto_w, 30.0),
         Button {
-            radii: Some(Radii::uniform(15.0)),
+            radii: Some(Radii::uniform(step_r)),
             border: m3.then_some(false),
             state: state.control_state(auto_id),
             ..Button::new(
@@ -5555,6 +5615,10 @@ fn draw_optimizer_tab(
     let m3 = is_m3_expressive(canvas.theme);
     let pill_r = if m3 { 14.0 } else { scaled_r(config, 8.0) };
     let btn_r = if m3 { 17.0 } else { scaled_r(config, 8.0) };
+    let step_r = if m3 { 15.0 } else { scaled_r(config, 8.0) };
+    let badge_r = if m3 { 12.0 } else { scaled_r(config, 6.0) };
+    let small_badge_r = if m3 { 11.0 } else { scaled_r(config, 6.0) };
+    let prog_r = if m3 { 5.0 } else { scaled_r(config, 5.0) };
     let inner_w = (viewport.width - 32.0).max(200.0);
 
     let mut y = viewport.y + 8.0 - offset;
@@ -5606,7 +5670,7 @@ fn draw_optimizer_tab(
             &badge_text,
             bg_role,
             fg_role,
-            12.0,
+            badge_r,
         );
         button(
             canvas,
@@ -5650,7 +5714,7 @@ fn draw_optimizer_tab(
                 text,
                 ColorRole::SurfaceContainerHigh,
                 ColorRole::OnSurfaceVariant,
-                12.0,
+                badge_r,
             );
             px += pw + 6.0;
         }
@@ -5660,7 +5724,7 @@ fn draw_optimizer_tab(
             let banner = rect(cx, cy, inner_w, 26.0);
             canvas.frame(
                 banner,
-                Radii::uniform(12.0),
+                Radii::uniform(pill_r),
                 canvas.color(ColorRole::PrimaryContainer),
                 None,
             );
@@ -5774,7 +5838,7 @@ fn draw_optimizer_tab(
                     "Commit active",
                     ColorRole::TertiaryContainer,
                     ColorRole::OnTertiaryContainer,
-                    12.0,
+                    badge_r,
                 );
                 cx + pill_w + 10.0
             };
@@ -5842,7 +5906,7 @@ fn draw_optimizer_tab(
             let track = rect(cx + 12.0, cy + 32.0, box_inner_w, 10.0);
             canvas.frame(
                 track,
-                Radii::uniform(5.0),
+                Radii::uniform(prog_r),
                 canvas.color(ColorRole::SurfaceContainerHighest),
                 None,
             );
@@ -5850,7 +5914,7 @@ fn draw_optimizer_tab(
             if fill_w > 0.0 {
                 canvas.frame(
                     rect(track.x, track.y, fill_w.min(box_inner_w), track.height),
-                    Radii::uniform(5.0),
+                    Radii::uniform(prog_r),
                     canvas.color(ColorRole::Primary),
                     None,
                 );
@@ -5871,7 +5935,7 @@ fn draw_optimizer_tab(
                         lt,
                         ColorRole::PrimaryContainer,
                         ColorRole::OnPrimaryContainer,
-                        12.0,
+                        badge_r,
                     );
                     lx += lw + 6.0;
                 }
@@ -6023,7 +6087,7 @@ fn draw_optimizer_tab(
                     &status_pill.0,
                     status_pill.1,
                     status_pill.2,
-                    11.0,
+                    small_badge_r,
                 );
                 cy += 32.0;
 
@@ -6135,7 +6199,7 @@ fn draw_optimizer_tab(
             &t_badge,
             tbg,
             tfg,
-            12.0,
+            badge_r,
         );
         button(
             canvas,
@@ -6216,6 +6280,7 @@ fn draw_optimizer_tab(
             canvas,
             state,
             m3,
+            step_r,
             cx,
             cy,
             inner_w,
@@ -6238,6 +6303,7 @@ fn draw_optimizer_tab(
             canvas,
             state,
             m3,
+            step_r,
             cx,
             cy,
             inner_w,
@@ -6294,7 +6360,7 @@ fn draw_optimizer_tab(
                 canvas,
                 rect(wx0 + idx as f32 * (seg_w + 6.0), wy0, seg_w, 30.0),
                 Button {
-                    radii: Some(Radii::uniform(15.0)),
+                    radii: Some(Radii::uniform(step_r)),
                     border: m3.then_some(false),
                     state: state.control_state(&hit_id),
                     ..Button::new(

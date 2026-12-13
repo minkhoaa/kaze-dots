@@ -84,7 +84,7 @@ impl ButtonVariant {
                 Self::Danger => (c(Error), c(Error), c(OnError)),
                 _ => (c(Primary), c(Primary), c(OnPrimary)),
             }
-        } else if state.focused && matches!(self, Self::Ghost | Self::Tab | Self::TabActive) {
+        } else if state.focused && matches!(self, Self::Ghost | Self::Tab) {
             (c(Secondary), clear, c(OnSecondary))
         } else if self == Self::TabActive {
             (base_fill, outlined, base_content)
