@@ -181,6 +181,54 @@ fn focus_grab_keyboard_plan_starts_exclusive_and_relaxes() {
 }
 
 #[test]
+fn wallpaper_resize_mid_fade_preserves_both_layers_and_finishes_at_new_size() {
+    use kaze_config::config_types::WallpaperTransition;
+    use kaze_render::SoftwareRenderer;
+
+    for gpu in [false, true] {
+        let mut state = ShellGuiState::new();
+        state.motion.enable_live(1.0);
+        state.motion.set_gpu_transitions(gpu);
+        let config = &mut state.settings.config.wallpaper;
+        config.enabled = true;
+        config.transition_on_startup = false;
+        config.transitions = vec![WallpaperTransition::Fade];
+        config.transition_duration_ms = 100_000.0;
+        let surface = |state: &mut ShellGuiState, w, h| {
+            state
+                .motion
+                .reset_wallpaper_batch(&[("DP".into(), 0, 0, w, h)]);
+            state
+                .render_surfaces(w, h, true, Some("DP"))
+                .into_iter()
+                .find(|(spec, _)| spec.id == "kaze-wallpaper")
+                .expect("wallpaper")
+                .1
+        };
+        state.wallpaper_path = Some("color:#ff0000".into());
+        assert!(surface(&mut state, 640, 480).transition.is_none());
+        state.wallpaper_path = Some("color:#0000ff".into());
+        assert!(surface(&mut state, 640, 480).transition.is_some());
+        let mut frame = surface(&mut state, 800, 500);
+        let tr = frame.transition.as_mut().expect("ongoing fade");
+        tr.opacity = 0.5;
+        let renderer = SoftwareRenderer::new(1.0);
+        let image = renderer.render(&frame, None).expect("resized frame");
+        assert_eq!((image.width(), image.height()), (800, 500));
+        assert!(image.data().as_chunks::<4>().0.iter().all(|p| p[3] != 0));
+        for p in [801, 800 * 250 + 400, 800 * 499 - 2] {
+            let pixel = &image.data()[p * 4..p * 4 + 4];
+            assert_eq!(pixel[3], 255, "transparent at {p} in gpu mode {gpu}");
+            assert!(pixel[0].abs_diff(128) <= 1 && pixel[2].abs_diff(128) <= 1);
+        }
+        state.motion.tick(Instant::now() + Duration::from_secs(101));
+        let settled = surface(&mut state, 800, 500);
+        assert!(settled.transition.is_none());
+        assert_eq!((settled.width, settled.height), (800, 500));
+    }
+}
+
+#[test]
 fn wallpaper_span_fill_mode_resolves_across_outputs() {
     let mut state = ShellGuiState::new();
     state.wallpaper_panel.fill_mode = "span".to_owned();
@@ -1248,6 +1296,138 @@ fn notification_release_ignores_nested_controls_but_allows_reentry() {
         };
         assert_eq!(gesture(group, mute, group, false), expected);
     }
+}
+
+fn animated_cc_state() -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.settings.config = Default::default();
+    state.settings.config.shell.panel.shadow = true;
+    state.settings.config.osd.hide_delay_ms = 10_000;
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(true, 1.0, false);
+    state
+}
+
+#[test]
+fn animated_cc_sidebar_tracks_the_same_tab_when_bluetooth_reflows() {
+    for available in [true, false] {
+        let mut state = animated_cc_state();
+        state.settings.config.control_center.sidebar_order = vec![
+            "audio".into(),
+            "bluetooth".into(),
+            "notifications".into(),
+            "capture".into(),
+        ];
+        state.bluetooth_available = available;
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.control_center.active_tab = ControlCenterTab::Audio;
+        let _ = state.render_surface_specs(1920, 1080);
+        let opened = Instant::now();
+        for i in 1..=60 {
+            state.motion.tick(opened + Duration::from_millis(i * 16));
+        }
+        state.control_center.active_tab = ControlCenterTab::Notifications;
+        let _ = state.render_surface_specs(1920, 1080);
+        let row = |s: &ShellGuiState| {
+            s.last_panel_hits
+                .iter()
+                .find(|h| h.id == "tab:notifications")
+                .expect("visible tab")
+                .rect
+        };
+        let before = row(&state);
+        let start = Instant::now();
+        for i in 1..=6 {
+            state.motion.tick(start + Duration::from_millis(i * 16));
+        }
+        state.bluetooth_available = !available;
+        let _ = state.render_surface_specs(1920, 1080);
+        let after = row(&state);
+        assert_ne!(before.y, after.y);
+        for i in 7..=15 {
+            state.motion.tick(start + Duration::from_millis(i * 16));
+        }
+        let (_, scene) = state
+            .render_surface_specs(1920, 1080)
+            .into_iter()
+            .find(|(s, _)| s.id == "kaze-panel")
+            .expect("control center");
+        let paint = scene.paint_scene.expect("control center paint");
+        let indicator = paint
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                kaze_render::PaintOp::Rect { rect, .. }
+                    if rect.x == after.x
+                        && rect.width == after.width
+                        && rect.height == after.height =>
+                {
+                    Some(rect.y)
+                }
+                _ => None,
+            })
+            .expect("selection");
+        assert!(
+            (indicator - after.y).abs() < 1.0,
+            "bluetooth={available}: indicator={indicator}, selected={}, previous={}",
+            after.y,
+            before.y
+        );
+    }
+}
+
+#[test]
+fn animated_cc_output_and_primary_osd_preserve_overdrive() {
+    let mut state = animated_cc_state();
+    state.audio_output_device = Some("Speakers".into());
+    state.panel_manager.open(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Audio;
+    let draw = |state: &mut ShellGuiState| {
+        let surfaces = state.render_surface_specs(1920, 1080);
+        ["kaze-panel", "kaze-osd"].map(|id| {
+            let (_, scene) = surfaces.iter().find(|(s, _)| s.id == id).expect("surface");
+            let paint = scene.paint_scene.as_ref().expect("paint");
+            paint
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    kaze_render::PaintOp::Text { payload, .. } => {
+                        payload.text.strip_suffix('%')?.parse::<u32>().ok()
+                    }
+                    _ => None,
+                })
+                .expect("level")
+        })
+    };
+    for (overdrive, volume, expected) in [(true, 125, 125), (true, 150, 150), (false, 125, 100)] {
+        state.settings.config.audio.enable_overdrive = overdrive;
+        state.set_volume_live(volume);
+        state.handle_action("osd-show volume").expect("output OSD");
+        let _ = state.render_surface_specs(1920, 1080);
+        let start = Instant::now();
+        for i in 1..=60 {
+            state.motion.tick(start + Duration::from_millis(i * 16));
+        }
+        assert_eq!(draw(&mut state), [expected, expected]);
+    }
+}
+
+#[test]
+fn changing_osd_source_does_not_carry_speaker_overdrive_into_mic() {
+    let mut state = animated_cc_state();
+    state.settings.config.audio.enable_overdrive = true;
+    state.set_volume_live(150);
+    let _ = state.render_surface_specs(1920, 1080);
+    state.handle_action("mic-volume-set 50").expect("input OSD");
+    let (_, mic) = state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(s, _)| s.id == "kaze-osd")
+        .expect("mic OSD");
+    let paint = mic.paint_scene.expect("mic paint");
+    assert!(paint.ops.iter().any(
+        |op| matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "50%")
+    ));
 }
 
 #[test]

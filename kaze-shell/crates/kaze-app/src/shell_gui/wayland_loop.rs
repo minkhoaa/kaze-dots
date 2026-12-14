@@ -335,6 +335,36 @@ impl LockPhase {
     }
 }
 
+#[derive(Default)]
+struct FrameFallback {
+    deadline: Option<Instant>,
+}
+
+impl FrameFallback {
+    fn timeout_ms(&mut self, now: Instant, interval: Option<Duration>) -> Option<i32> {
+        let Some(interval) = interval else {
+            self.deadline = None;
+            return None;
+        };
+        let next = now + interval;
+        let due = self.deadline.map_or(next, |deadline| deadline.min(next));
+        self.deadline = Some(due);
+        Some(
+            due.saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000) as i32,
+        )
+    }
+
+    fn frame_due(&mut self, now: Instant, ready: bool) -> bool {
+        if ready || self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            return true;
+        }
+        false
+    }
+}
+
 pub fn run_live_wayland_shell() -> Result<(), String> {
     run_live_wayland_shell_with_ready(|| Ok(()))
 }
@@ -650,6 +680,7 @@ pub fn run_live_wayland_shell_with_ready(
     )?;
 
     let mut deferred_calls = DeferredCallPollSource::new();
+    let mut frame_fallback = FrameFallback::default();
     ready()?;
     while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         let loop_now = Instant::now();
@@ -882,6 +913,7 @@ pub fn run_live_wayland_shell_with_ready(
         let thumb_count = poll_fds.len().saturating_sub(thumb_start);
         let mut need_monitor = false;
         let mut animating = false;
+        let mut frame_interval = None;
         let mut timeout_ms = ms_until_next_minute();
         if backends.borrow().notification_history_changed() {
             notification_save_at.get_or_insert(loop_now + Duration::from_millis(150));
@@ -1033,7 +1065,7 @@ pub fn run_live_wayland_shell_with_ready(
                 || state.has_bar_auto_hide_slide_animating()
                 || state.has_dock_auto_hide_slide_animating()
             {
-                timeout_ms = timeout_ms.min(16);
+                frame_interval = Some(Duration::from_millis(16));
             }
             for item in &state.notifications.items {
                 if state.managed_notifications.contains(&item.id)
@@ -1067,7 +1099,7 @@ pub fn run_live_wayland_shell_with_ready(
             if !presenter.has_pending_frames() {
                 presenter.request_frame();
             }
-            timeout_ms = timeout_ms.min(50);
+            frame_interval.get_or_insert(Duration::from_millis(50));
         } else if presenter.has_pending_frame_for("kaze-panel") {
             let region_dirty = gui.lock().is_ok_and(|state| {
                 state.region_overlay.is_some() && (state.dirty || !state.dirty_surfaces.is_empty())
@@ -1119,6 +1151,9 @@ pub fn run_live_wayland_shell_with_ready(
                 .as_millis()
                 .max(1)
                 .min(i32::MAX as u128) as i32;
+            timeout_ms = timeout_ms.min(ms);
+        }
+        if let Some(ms) = frame_fallback.timeout_ms(Instant::now(), frame_interval) {
             timeout_ms = timeout_ms.min(ms);
         }
         if presenter.dispatch_pending()? > 0 {
@@ -3469,7 +3504,10 @@ pub fn run_live_wayland_shell_with_ready(
         }
         let ready_frames = presenter.drain_ready_frames();
         let has_pending_frames = presenter.has_pending_frames();
-        let frame_due = ready == 0 || !ready_frames.is_empty() || !has_pending_frames;
+        let frame_due = frame_fallback.frame_due(
+            now,
+            ready == 0 || !ready_frames.is_empty() || !has_pending_frames,
+        );
         if let Ok(mut state) = gui.lock() {
             state.tick_hot_corners(now);
             if frame_due
@@ -5023,7 +5061,7 @@ fn reconcile_surfaces(
             .lock()
             .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
         let force_all = std::mem::take(&mut state.dirty_all);
-        let dirty_set = std::mem::take(&mut state.dirty_surfaces);
+        let mut dirty_set = std::mem::take(&mut state.dirty_surfaces);
         state.output_sizes.clear();
         for (name, _, _, w, h) in &output_rects {
             if !name.is_empty() {
@@ -5100,6 +5138,7 @@ fn reconcile_surfaces(
             include_wallpaper,
             target_output.as_deref(),
         );
+        dirty_set.extend(state.dirty_surfaces.drain());
         let mut desired: Vec<(SurfaceSpec, Option<String>, Scene)> = Vec::new();
         let mut persistent_wp_ids = Vec::new();
         if !multi_output {
@@ -5850,6 +5889,30 @@ mod tests {
         );
         source.dispatch(&fds, start);
         assert_eq!(receive.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn frame_deadline_survives_busy_fds_and_clears_when_idle() {
+        let mut fallback = super::FrameFallback::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let interval = Some(Duration::from_millis(50));
+        for ms in [0, 7, 14, 21, 28, 35, 42, 49] {
+            assert_eq!(fallback.timeout_ms(at(ms), interval), Some(50 - ms as i32));
+            assert!(!fallback.frame_due(at(ms), false));
+        }
+        assert!(fallback.frame_due(at(50), false));
+        assert_eq!(fallback.timeout_ms(at(51), interval), Some(50));
+        assert!(fallback.frame_due(at(60), true));
+        assert_eq!(fallback.timeout_ms(at(61), interval), Some(50));
+        assert_eq!(
+            fallback.timeout_ms(at(62), Some(Duration::from_millis(16))),
+            Some(16)
+        );
+        assert_eq!(fallback.timeout_ms(at(63), interval), Some(15));
+        assert_eq!(fallback.timeout_ms(at(64), None), None);
+        assert!(!fallback.frame_due(at(161), false));
+        assert_eq!(fallback.timeout_ms(at(162), interval), Some(50));
     }
 
     #[test]

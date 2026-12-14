@@ -6410,8 +6410,11 @@ impl ShellGuiState {
             self.osd_layout_label = self.keyboard_osd_label();
         }
         self.osd_content = content;
-        self.osd.kind = kind;
         self.osd.value = value.clamp(0.0, 1.5);
+        if self.osd.kind != kind {
+            self.motion.snap_osd_level(self.osd.value);
+        }
+        self.osd.kind = kind;
         self.osd.set_muted(muted);
         self.osd.show_for_ms(delay);
         let absorbed = if self.output_sizes.is_empty() {

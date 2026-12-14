@@ -637,6 +637,45 @@ mod cycle5c_tests {
     }
 
     #[test]
+    fn dock_menu_exit_keeps_its_opening_edge_across_repaints() {
+        use kaze_config::config_types::{BarConfig, DockEdge};
+        for edge in [
+            DockEdge::Top,
+            DockEdge::Left,
+            DockEdge::Bottom,
+            DockEdge::Right,
+        ] {
+            let mut state = dock_menu_state(DockMenuEntryId::TogglePin);
+            state.settings.config.dock.position = edge;
+            state.settings.config.bars = vec![BarConfig {
+                position: "top".into(),
+                ..Default::default()
+            }];
+            state.motion.enable_live(1.0);
+            state.motion.set_gpu_transitions(true);
+            let draw = |state: &mut ShellGuiState, id: &str| {
+                state
+                    .render_surface_specs(1920, 1080)
+                    .into_iter()
+                    .find(|(spec, _)| spec.id == id)
+                    .expect("menu")
+                    .1
+                    .transition
+                    .expect("transition")
+            };
+            let open = draw(&mut state, "kaze-tray-menu");
+            state
+                .motion
+                .tick(Instant::now() + Duration::from_millis(50));
+            state.close_tray_menu();
+            for _ in 0..2 {
+                let exit = draw(&mut state, "kaze-tray-menu-closing");
+                assert_eq!((open.pivot_x, open.pivot_y), (exit.pivot_x, exit.pivot_y));
+            }
+        }
+    }
+
+    #[test]
     fn dock_context_menu_return_executes_action_and_closes() {
         let mut state = dock_menu_state(DockMenuEntryId::CloseAllWindows);
         let handled = state.handle_tray_menu_input(

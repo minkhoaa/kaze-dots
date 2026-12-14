@@ -2336,6 +2336,10 @@ impl ShellGuiState {
                         })
                     })
                     .flatten();
+                let theme = parity_session::control_theme_from_config(&self.settings.config);
+                let now_ms = self.motion.sync_polkit_spinner(
+                    self.polkit_authenticating && parity_session::is_m3_expressive(theme),
+                );
                 parity_bridge::render_polkit_panel_parity(
                     &self.style,
                     &PolkitParity {
@@ -2349,7 +2353,8 @@ impl ShellGuiState {
                         identity: self.polkit.selected_identity(),
                         identity_switchable: self.polkit.identities.len() > 1,
                         password_chars: self.polkit.password_mask().chars().count(),
-                        theme: parity_session::control_theme_from_config(&self.settings.config),
+                        now_ms,
+                        theme,
                         ..PolkitParity::default()
                     },
                 )
@@ -3482,24 +3487,28 @@ impl ShellGuiState {
             .filter(|_| wp_cfg.enabled)
             .map(str::to_owned);
         if include_wallpaper {
+            let load = |path: Option<&str>| {
+                wallpaper_scene_status(monitor_w, monitor_h, path, fill_mode, bg_color, span)
+            };
+            let mut pending = self.motion.wallpaper_resize_pending(
+                output,
+                resolved_wp.as_deref(),
+                (monitor_w, monitor_h),
+                |path| {
+                    let (scene, loading) = load(Some(path));
+                    (!loading).then_some(scene)
+                },
+            );
             let animated = self.motion.wallpaper_transition_scene(
                 output,
                 resolved_wp.as_deref(),
                 monitor_w,
                 monitor_h,
             );
-            let mut pending = false;
             let wallpaper = if let Some(scene) = animated {
                 scene
-            } else if wp_cfg.enabled {
-                let (scene, wp_pending) = wallpaper_scene_status(
-                    monitor_w,
-                    monitor_h,
-                    resolved_wp.as_deref(),
-                    fill_mode,
-                    bg_color,
-                    span,
-                );
+            } else if wp_cfg.enabled && !pending {
+                let (scene, wp_pending) = load(resolved_wp.as_deref());
                 pending = wp_pending;
                 scene
             } else {
@@ -4126,17 +4135,18 @@ impl ShellGuiState {
         }
     }
 
-    fn append_dock_for_output(
-        &mut self,
+    fn resolve_dock_output_state(
+        &self,
         output_name: Option<&str>,
-        is_primary: bool,
-        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
-    ) {
+    ) -> Option<(
+        kaze_config::config_types::DockConfig,
+        String,
+        bool,
+        bool,
+        f32,
+    )> {
         if self.locked {
-            if is_primary {
-                self.dock_blur_rect = None;
-            }
-            return;
+            return None;
         }
         let mut base_dock = self.settings.config.dock.clone();
         if !self.live_mode && base_dock.monitor_overrides.is_empty() {
@@ -4156,20 +4166,18 @@ impl ShellGuiState {
                         .is_some_and(|focused| focused != out)
                 }))
         {
-            if is_primary {
-                self.dock_blur_rect = None;
-            }
-            return;
+            return None;
         }
         let out_key = output_name
             .filter(|n| !n.is_empty())
-            .unwrap_or("__primary__");
+            .unwrap_or("__primary__")
+            .to_owned();
         let dock_auto = dock_cfg.auto_hide || dock_cfg.smart_auto_hide;
         let dock_smart_keep =
             dock_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(output_name);
-        let popup_open = self.dock_has_open_popup(out_key);
+        let popup_open = self.dock_has_open_popup(&out_key);
         let now_ms = self.motion_elapsed_ms();
-        let dock_ctrl = self.dock_auto_hide_by_output.get(out_key);
+        let dock_ctrl = self.dock_auto_hide_by_output.get(&out_key);
         let dock_target_visible = dock_ctrl
             .map_or(!dock_auto || dock_smart_keep || popup_open, |c| {
                 c.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open)
@@ -4185,13 +4193,56 @@ impl ShellGuiState {
             dock_auto && dock_ctrl.is_some_and(|c| c.is_slide_animating(dock_target_visible));
         let dock_hidden =
             dock_auto && !dock_target_visible && dock_progress <= 0.001 && !dock_animating;
+        Some((dock_cfg, out_key, dock_auto, dock_hidden, dock_progress))
+    }
+
+    fn sync_secondary_dock_tooltip(&mut self, primary_out: Option<&str>) {
+        if !self.tooltip_from_dock
+            || self.locked
+            || (self.tooltip_candidate.is_none() && self.tooltip_shown.is_none())
+            || self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+        {
+            return;
+        }
+        let tip_out = Self::dock_motion_output(self.tooltip_output.as_deref(), &self.output_sizes)
+            .map(str::to_owned);
+        if tip_out.as_deref() == primary_out {
+            return;
+        }
+        let Some(out_name) = tip_out.as_deref().filter(|n| !n.is_empty()) else {
+            return;
+        };
+        if let Some((_, out_key, _, false, _)) = self.resolve_dock_output_state(Some(out_name)) {
+            let dock = self.build_dock_for_output(Some(&out_key));
+            self.sync_rendered_dock_tooltip(Some(out_name), &dock);
+        }
+    }
+
+    fn append_dock_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        let Some((dock_cfg, out_key, dock_auto, dock_hidden, dock_progress)) =
+            self.resolve_dock_output_state(output_name)
+        else {
+            if is_primary {
+                self.dock_blur_rect = None;
+            }
+            return;
+        };
         let dock_layer = if dock_cfg.layer == "overlay" {
             LayerRole::Overlay
         } else {
             LayerRole::Top
         };
         let margin = dock_cfg.margin_edge.max(6);
-        let mut dock = self.build_dock_for_output(Some(out_key));
+        let mut dock = self.build_dock_for_output(Some(&out_key));
+        if is_primary && !dock_hidden {
+            self.sync_rendered_dock_tooltip(output_name, &dock);
+        }
         let full_w = dock.size.0.max(36);
         let full_h = dock.size.1.max(36);
         let dock_cross = match dock_cfg.position {
@@ -5086,6 +5137,7 @@ impl ShellGuiState {
         {
             self.clear_tooltip();
         }
+        self.sync_secondary_dock_tooltip(primary_out.as_deref());
         let raw_tip = (!self.locked
             && self.panel_manager.active().is_none()
             && self.active_tray_menu.is_none())
@@ -5430,6 +5482,70 @@ fn configured_layer(token: &str) -> LayerRole {
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    fn m3_polkit() -> ShellGuiState {
+        let mut state = ShellGuiState::new();
+        let shell = &mut state.settings.config.shell;
+        shell.corner_radius_scale = 1.45;
+        shell.button_borders = false;
+        shell.card_borders = false;
+        shell.popup_borders = false;
+        shell.input_borders = false;
+        shell.panel.borders = false;
+        state.motion.enable_live(1.0);
+        state.motion.sync_config(true, 1.0, false);
+        state.panel_manager.open(PanelId::Custom("polkit".into()));
+        state.polkit.action_message = "Test authorization".into();
+        let _ = state.render_surfaces(1920, 1080, false, None);
+        state.motion.snap_all();
+        state
+    }
+
+    #[test]
+    fn polkit_spinner_advances_only_while_visible_and_authenticating() {
+        let mut state = m3_polkit();
+        let draw = |s: &mut ShellGuiState| {
+            let (_, panel) = s
+                .render_surfaces(1920, 1080, false, None)
+                .into_iter()
+                .find(|(spec, _)| spec.id == "kaze-panel")
+                .expect("polkit");
+            panel
+                .paint_scene
+                .as_ref()
+                .expect("paint")
+                .ops
+                .iter()
+                .find_map(|op| {
+                    if let kaze_render::PaintOp::Spinner { transform, .. } = op {
+                        Some(*transform)
+                    } else {
+                        None
+                    }
+                })
+        };
+        assert!(draw(&mut state).is_none());
+        assert!(!state.motion.has_panel_animations());
+        state.polkit_authenticating = true;
+        let start = draw(&mut state).expect("spinner");
+        let now = Instant::now();
+        state.motion.tick(now + Duration::from_millis(300));
+        let quarter = draw(&mut state).expect("spinner after tick");
+        assert_ne!(start, quarter);
+        assert!(state.motion.prepare_animation_frame());
+        assert!(state.motion.has_panel_animations());
+        state.polkit_authenticating = false;
+        assert!(draw(&mut state).is_none());
+        assert!(!state.motion.has_panel_animations());
+        state.polkit_authenticating = true;
+        state.motion.sync_config(false, 1.0, true);
+        assert_eq!(draw(&mut state), Some(start));
+        assert!(!state.motion.has_panel_animations());
+        state.motion.sync_config(true, 1.0, false);
+        state.settings.config.shell.card_borders = true;
+        assert!(draw(&mut state).is_none());
+        assert!(!state.motion.has_panel_animations());
+    }
 
     #[test]
     fn opening_panel_resize_refreshes_geometry_and_hits_without_restarting() {

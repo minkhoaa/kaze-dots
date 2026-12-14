@@ -782,10 +782,26 @@ struct WallpaperAnimation {
     softness: f32,
     thresholds: Option<kaze_render::core::Texture>,
     previous: Option<CachedTransitionSource>,
+    previous_path: Option<String>,
     next: CachedTransitionSource,
 }
 
+impl CachedTransitionSource {
+    fn size(&self) -> (u32, u32) {
+        let (Self::Pixmap(_, scene) | Self::Scene(scene)) = self;
+        (scene.width, scene.height)
+    }
+}
+
 impl WallpaperAnimation {
+    fn matches_size(&self, size: (u32, u32)) -> bool {
+        self.next.size() == size
+            && self
+                .previous
+                .as_ref()
+                .is_none_or(|prev| prev.size() == size)
+    }
+
     fn handoff(self, width: u32, height: u32) -> Option<CachedTransitionSource> {
         let CachedTransitionSource::Pixmap(_, source) = self.next else {
             return None;
@@ -821,6 +837,7 @@ pub struct ShellMotion {
     frame_origin: Option<Instant>,
 
     panel_id: Option<PanelId>,
+    polkit_spinner_started: Option<Instant>,
     panel_phase: PanelPhase,
     panel_presence: SpringAnimation,
     panel_anchor_xy: (Option<f32>, Option<f32>),
@@ -994,6 +1011,7 @@ impl ShellMotion {
             last_tick: now,
             frame_origin: None,
             panel_id: None,
+            polkit_spinner_started: None,
             panel_phase: PanelPhase::Idle,
             panel_presence: SpringAnimation::new(1.0, 280.0, 1.94 * 280.0_f32.sqrt()),
             panel_anchor_xy: (None, None),
@@ -1327,6 +1345,7 @@ impl ShellMotion {
 
     pub fn snap_all(&mut self) {
         self.frame_origin = None;
+        self.polkit_spinner_started = None;
         self.panel_phase = if self.panel_id.is_some() {
             PanelPhase::Open
         } else {
@@ -1532,6 +1551,18 @@ impl ShellMotion {
         self.panel_cached
             .as_ref()
             .and_then(|(id, w, h, _)| (id == panel_id).then_some((*w, *h)))
+    }
+
+    pub(crate) fn sync_polkit_spinner(&mut self, visible: bool) -> u64 {
+        if !visible || !self.is_active_mode() {
+            self.polkit_spinner_started = None;
+            return 0;
+        }
+        let started = *self.polkit_spinner_started.get_or_insert_with(Instant::now);
+        self.frame_origin
+            .unwrap_or(started)
+            .saturating_duration_since(started)
+            .as_millis() as u64
     }
 
     pub fn sync_toast_countdown(&mut self, active: bool) {
@@ -1939,9 +1970,9 @@ impl ShellMotion {
             }
             return;
         }
-        self.tray_edge = edge.to_owned();
         match active_key {
             Some(key) => {
+                edge.clone_into(&mut self.tray_edge);
                 let changed = self.tray_active_key.as_deref() != Some(key);
                 if self.tray_exiting || self.tray_active_key.is_none() {
                     self.tray_presence.snap(0.0);
@@ -2248,6 +2279,7 @@ impl ShellMotion {
             return;
         }
         self.panel_pose = None;
+        self.polkit_spinner_started = None;
         let now = Instant::now();
         let scale_k = self.speed;
         let open_k = 280.0 * scale_k;
@@ -2299,7 +2331,9 @@ impl ShellMotion {
                 } else {
                     (0.0, 0.0)
                 };
-                if let (Some(prev), Some(spec)) = (prev_id.filter(|p| p != next), last_open_spec) {
+                if let Some(spec) = last_open_spec
+                    .filter(|_| prev_id.is_some() && self.panel_presence.value() > 0.015)
+                {
                     let cached_source = self
                         .panel_cached
                         .take()
@@ -2314,10 +2348,9 @@ impl ShellMotion {
                             input_rect: Some((0, 0, 0, 0)),
                             ..spec
                         };
-                        let start_val = self.panel_presence.value().clamp(0.15, 1.0);
+                        let start_val = self.panel_presence.value().min(1.0);
                         let mut handoff_spring = SpringAnimation::new(start_val, close_k, close_c);
                         handoff_spring.set_target(0.0);
-                        let _ = prev;
                         self.handoff_closing = Some(HandoffClosingPanel {
                             snapshot: ClosingPanelSnapshot {
                                 spec: handoff_spec,
@@ -2339,17 +2372,14 @@ impl ShellMotion {
                             input_rect: Some((0, 0, 0, 0)),
                             ..prev_closing.spec
                         };
-                        let start_val = self.panel_presence.value().clamp(0.05, 1.0);
-                        let mut handoff_spring = SpringAnimation::new(start_val, close_k, close_c);
-                        handoff_spring.set_target(0.0);
                         self.handoff_closing = Some(HandoffClosingPanel {
                             snapshot: ClosingPanelSnapshot {
                                 spec: handoff_spec,
                                 ..prev_closing
                             },
-                            spring: handoff_spring,
+                            spring: self.panel_presence,
                             anchor_xy: self.closing_anchor_xy,
-                            handoff_offset: (dx * 0.65, dy * 0.65),
+                            handoff_offset: (0.0, 0.0),
                             bar_edge: self.closing_bar_edge.clone(),
                         });
                     }
@@ -2639,6 +2669,7 @@ impl ShellMotion {
 
     pub fn clear_transient_surfaces_for_capture(&mut self) {
         self.panel_id = None;
+        self.polkit_spinner_started = None;
         self.panel_phase = PanelPhase::Idle;
         self.panel_center_xy = None;
         self.panel_enter_offset = (0.0, 0.0);
@@ -2673,6 +2704,10 @@ impl ShellMotion {
         }
     }
 
+    pub(crate) fn snap_osd_level(&mut self, level: f32) {
+        self.osd_level.snap(level);
+    }
+
     pub fn sync_osd(&mut self, active: bool, target_value: f32) -> (bool, f32) {
         if !self.is_active_mode() {
             self.osd_active_last = active;
@@ -2702,7 +2737,7 @@ impl ShellMotion {
             self.osd_last_frame = None;
             self.osd_last_spec = None;
         }
-        (visible, self.osd_level.value().clamp(0.0, 1.0))
+        (visible, self.osd_level.value().clamp(0.0, 1.5))
     }
 
     pub fn apply_osd_transition(
@@ -3533,7 +3568,9 @@ impl ShellMotion {
             self.cc_bright.snap(brightness);
             return (None, 0.0, 0.0, volume, mic_volume, brightness);
         }
-        if !self.cc_tab_init {
+        let row_moved = self.cc_tab == Some(active_tab)
+            && tab_index.is_some_and(|index| self.cc_tab_index.target() != index as f32);
+        if !self.cc_tab_init || row_moved {
             self.cc_tab = Some(active_tab);
             if let Some(index) = tab_index {
                 self.cc_tab_index.snap(index as f32);
@@ -3602,7 +3639,7 @@ impl ShellMotion {
             sidebar_indicator,
             tab_offset_y,
             tab_fade,
-            self.cc_vol.value().clamp(0.0, 1.0),
+            self.cc_vol.value().clamp(0.0, 1.5),
             self.cc_mic.value().clamp(0.0, 1.0),
             self.cc_bright.value().clamp(0.0, 1.0),
         )
@@ -3615,13 +3652,11 @@ impl ShellMotion {
         };
         self.wp_paths.retain(|name, _| connected(name));
         self.wp_tracks.retain(|name, track| {
-            if let CachedTransitionSource::Pixmap(_, source) = &track.next {
-                if outputs
-                    .iter()
-                    .any(|out| out.0 == *name && (out.3, out.4) != (source.width, source.height))
-                {
-                    track.last_shm = None;
-                }
+            if outputs
+                .iter()
+                .any(|out| out.0 == *name && !track.matches_size((out.3, out.4)))
+            {
+                track.last_shm = None;
             }
             connected(name)
         });
@@ -3644,10 +3679,8 @@ impl ShellMotion {
         if self.wp_paths.get(output).is_some_and(|last| last == path) {
             return;
         }
-        let had_previous = self
-            .wp_paths
-            .insert(output.to_owned(), path.to_owned())
-            .is_some();
+        let previous_path = self.wp_paths.insert(output.to_owned(), path.to_owned());
+        let had_previous = previous_path.is_some();
         let interrupted = self.wp_tracks.remove(output);
         let duration_ms = kaze_shell_bar::wallpaper::wallpaper_transition_duration_ms(config);
         if !self.live || (!had_previous && !config.transition_on_startup) || duration_ms <= 0.0 {
@@ -3674,11 +3707,57 @@ impl ShellMotion {
                 pick,
                 duration_ms,
                 softness: config.edge_smoothness,
+                previous_path: previous_path.filter(|_| previous.is_some()),
                 previous,
                 next,
                 thresholds: pick.thresholds(next_scene.width, next_scene.height),
             },
         );
+    }
+
+    pub(crate) fn wallpaper_resize_pending(
+        &mut self,
+        output: &str,
+        path: Option<&str>,
+        size: (u32, u32),
+        load: impl Fn(&str) -> Option<Scene>,
+    ) -> bool {
+        let Some(track) = self.wp_tracks.get(output).filter(|t| !t.matches_size(size)) else {
+            return false;
+        };
+        let Some(path) = path.filter(|p| self.wp_paths.get(output).is_some_and(|s| s == p)) else {
+            return false;
+        };
+        if let Some(previous_path) = track.previous_path.as_deref().filter(|_| {
+            track
+                .previous
+                .as_ref()
+                .is_some_and(|prev| prev.size() != size)
+        }) {
+            let Some(scene) = load(previous_path) else {
+                return true;
+            };
+            let Some(previous) = self.capture_source(&scene) else {
+                self.wp_tracks.remove(output);
+                return false;
+            };
+            if let Some(track) = self.wp_tracks.get_mut(output) {
+                track.previous = Some(previous);
+            }
+        }
+        let Some(scene) = load(path) else {
+            return true;
+        };
+        let Some(next) = self.capture_source(&scene) else {
+            self.wp_tracks.remove(output);
+            return false;
+        };
+        if let Some(track) = self.wp_tracks.get_mut(output) {
+            track.next = next;
+            track.last_shm = (!self.gpu_transitions).then(Arc::default);
+            track.thresholds = track.pick.thresholds(size.0, size.1);
+        }
+        false
     }
 
     pub fn wallpaper_transition_scene(
@@ -3692,6 +3771,9 @@ impl ShellMotion {
             return None;
         }
         let track = self.wp_tracks.get(output)?;
+        if !track.matches_size((width, height)) {
+            return None;
+        }
         let progress = track.progress(Instant::now());
         let scale = if track.pick.kind == WallpaperTransition::Zoom {
             1.0 + 0.25 * (1.0 - progress).powi(2)
@@ -3802,6 +3884,7 @@ impl ShellMotion {
     pub fn has_panel_animations(&self) -> bool {
         self.is_active_mode()
             && (matches!(self.panel_phase, PanelPhase::Opening | PanelPhase::Closing)
+                || self.polkit_spinner_started.is_some()
                 || self.handoff_closing.is_some()
                 || !self.panel_presence.is_idle()
                 || !self.panel_hover_x.is_idle()
@@ -3938,6 +4021,9 @@ impl ShellMotion {
             .as_secs_f32()
             .clamp(0.001, 0.05);
         self.last_tick = now;
+        if self.polkit_spinner_started.is_some() {
+            self.invalidate_panel_cache();
+        }
 
         self.panel_presence.advance(dt);
         match self.panel_phase {
@@ -4539,6 +4625,56 @@ mod tests {
         let tr_panel = cc_scene.transition.as_ref().expect("panel transition");
         assert!(tr_panel.cached_frame.is_none());
         assert!(tr_panel.scale_x <= 1.0 && tr_panel.scale_y <= 1.0);
+    }
+
+    #[test]
+    fn panel_switch_never_resurrects_an_unpainted_panel() {
+        for gpu in [false, true] {
+            let mut m = ShellMotion::new();
+            m.enable_live(1.0);
+            m.set_gpu_transitions(gpu);
+            let mut spec = dummy_spec("kaze-panel", Anchor::TOP, 180, 96);
+            let mut scene = dummy_scene(180, 96);
+            m.notify_panel_change(Some(&PanelId::Calendar), None, None);
+            m.apply_panel_transition(&PanelId::Calendar, &mut spec, &mut scene);
+            assert!(scene.transition.as_ref().expect("start").opacity < 0.001);
+            m.notify_panel_change(Some(&PanelId::Launcher), Some(spec), Some(&scene));
+            assert!(m.handoff_closing_panel_surface().is_none());
+            assert!(m.is_panel_opening());
+        }
+    }
+
+    #[test]
+    fn panel_handoff_preserves_low_progress_and_closing_velocity() {
+        for gpu in [false, true] {
+            for closing in [true, false] {
+                let mut m = ShellMotion::new();
+                m.enable_live(1.0);
+                m.set_gpu_transitions(gpu);
+                let spec = dummy_spec("kaze-panel", Anchor::TOP, 180, 96);
+                let scene = dummy_scene(180, 96);
+                m.notify_panel_change(Some(&PanelId::Calendar), None, None);
+                if closing {
+                    m.panel_presence.snap(1.0);
+                    m.notify_panel_change(None, Some(spec.clone()), Some(&scene));
+                    for _ in 0..40 {
+                        m.tick(m.last_tick + Duration::from_millis(16));
+                        if m.panel_presence.value() < 0.05 {
+                            break;
+                        }
+                    }
+                } else {
+                    m.tick(m.last_tick + Duration::from_millis(16));
+                }
+                let previous = m.panel_presence;
+                assert!((0.015..0.05).contains(&previous.value()));
+                m.notify_panel_change(Some(&PanelId::Launcher), Some(spec), Some(&scene));
+                let handoff = &m.handoff_closing.as_ref().expect("handoff").spring;
+                assert_eq!(handoff.value(), previous.value());
+                assert_eq!(handoff.velocity(), previous.velocity().min(0.0));
+                assert_eq!(handoff.target(), 0.0);
+            }
+        }
     }
 
     #[test]
@@ -5263,6 +5399,45 @@ mod tests {
         }
         assert!(!motion.has_active_animations());
         assert!(motion.closing_panel_surface().is_none());
+    }
+
+    #[test]
+    fn wallpaper_resize_preserves_the_clock_while_layers_load_in_turn() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        let config = WallpaperConfig {
+            enabled: true,
+            transition_on_startup: false,
+            transitions: vec![WallpaperTransition::Wipe],
+            transition_duration_ms: 1000.0,
+            ..Default::default()
+        };
+        let original = dummy_scene(40, 24);
+        motion.begin_wallpaper_transition("A", Some("old"), None, &original, &config);
+        motion.begin_wallpaper_transition("A", Some("new"), Some(&original), &original, &config);
+        let pick = motion.wp_tracks["A"].pick;
+        motion.reset_wallpaper_batch(&[("A".into(), 0, 0, 72, 36)]);
+        let refresh = |motion: &mut ShellMotion, ready: &str| {
+            motion.wallpaper_resize_pending("A", Some("new"), (72, 36), |path| {
+                (path == ready).then(|| dummy_scene(72, 36))
+            })
+        };
+        assert!(refresh(&mut motion, "old"));
+        assert!(motion
+            .wallpaper_transition_scene("A", Some("new"), 72, 36)
+            .is_none());
+        assert!(!refresh(&mut motion, "new"));
+        assert_eq!(motion.wp_tracks["A"].pick, pick);
+        let tr = motion
+            .wallpaper_transition_scene("A", Some("new"), 72, 36)
+            .expect("resized transition")
+            .transition
+            .expect("wipe");
+        let mask = tr.reveal.expect("retained wipe").thresholds;
+        assert_eq!((mask.width, mask.height), (72, 36));
+        assert!(tr.shm_handoff.upgrade().is_some());
+        motion.tick(pick.start + Duration::from_millis(1000));
+        assert!(!motion.has_wallpaper_animations());
     }
 
     #[test]

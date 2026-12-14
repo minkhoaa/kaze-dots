@@ -73,7 +73,7 @@ fn safe_radius_scale(theme: ControlTheme) -> f32 {
     }
 }
 
-fn is_m3_expressive(theme: ControlTheme) -> bool {
+pub fn is_m3_expressive(theme: ControlTheme) -> bool {
     safe_radius_scale(theme) > 1.0
         && !theme.card_borders
         && !theme.button_borders

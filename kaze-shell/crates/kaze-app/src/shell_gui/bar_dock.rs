@@ -1220,6 +1220,33 @@ impl ShellGuiState {
         });
     }
 
+    pub(super) fn sync_rendered_dock_tooltip(&mut self, output: Option<&str>, dock: &Dock) {
+        if !self.tooltip_from_dock
+            || (self.tooltip_candidate.is_none() && self.tooltip_shown.is_none())
+            || self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+            || Self::dock_motion_output(self.tooltip_output.as_deref(), &self.output_sizes)
+                != output
+        {
+            return;
+        }
+        let Some((title, (_, rect))) = dock.hovered_title().zip(dock.hovered_hit_rect()) else {
+            self.update_tooltip_candidate(None, true);
+            return;
+        };
+        if let Some((text, anchor, _)) = self.tooltip_candidate.as_mut() {
+            if text == title && *anchor == rect {
+                return;
+            }
+            if self.tooltip_shown.is_none() {
+                title.clone_into(text);
+                *anchor = rect;
+                return;
+            }
+        }
+        self.update_tooltip_candidate(Some((title.to_owned(), rect)), true);
+    }
+
     pub(super) fn build_dock(&self) -> Dock {
         self.build_dock_for_output(None)
     }
@@ -1375,7 +1402,17 @@ impl ShellGuiState {
         let (rec_w, rec_h) = dock.recommended_size();
         dock.size = (rec_w.max(36), rec_h.max(36));
         let hover_key = output_key.unwrap_or("__primary__");
-        let hover_pos = self.dock_hover_by_output.get(hover_key).copied();
+        let hover_pos = self
+            .dock_hover_by_output
+            .get(hover_key)
+            .copied()
+            .or_else(|| {
+                if self.output_sizes.len() == 1 && self.output_sizes.contains_key(hover_key) {
+                    self.dock_hover_by_output.get("__primary__").copied()
+                } else {
+                    None
+                }
+            });
         if let Some(drag) = self
             .dock_drag_press
             .as_ref()
@@ -1511,6 +1548,143 @@ mod cycle5c_tests {
         state.apply_config(state.settings.config.clone(), None);
         assert!(!state.motion.has_bar_animations());
         assert!(state.bar_caches.is_empty());
+    }
+
+    #[test]
+    fn dock_tooltip_tracks_the_magnified_hit_without_another_pointer_move() {
+        use kaze_config::config_types::{DockConfig, DockEdge, DockLauncherPosition};
+        for (surface, out, count) in [
+            ("kaze-dock", "__primary__", 0),
+            ("kaze-dock", "__primary__", 1),
+            ("kaze-dock:A", "A", 2),
+        ] {
+            let mut state = ShellGuiState::new();
+            state.settings.config.dock = DockConfig {
+                enabled: true,
+                position: DockEdge::Bottom,
+                launcher_position: DockLauncherPosition::None,
+                magnification: true,
+                magnification_scale: 1.45,
+                ..Default::default()
+            };
+            state.dock_visible = true;
+            state.motion.enable_live(1.0);
+            state.motion.sync_config(true, 1.0, false);
+            for name in ["A", "B"].into_iter().take(count) {
+                state.output_sizes.insert(name.into(), (1920, 1080));
+            }
+            state.desktop_entries.clear();
+            state.pinned_apps.clear();
+            state.running_windows = ["alpha", "beta", "gamma"]
+                .into_iter()
+                .map(|app| LiveWindow {
+                    id: app.into(),
+                    app_id: app.into(),
+                    title: app.into(),
+                    urgent: false,
+                    focused: false,
+                    workspace: "1".into(),
+                })
+                .collect();
+            let settle = |s: &mut ShellGuiState| {
+                let start = Instant::now();
+                for i in 1..=90 {
+                    s.motion.tick(start + Duration::from_millis(i * 16));
+                }
+                s.mark_dock_dirty();
+                let _ = s.render_surfaces(1920, 1080, false, None);
+            };
+            for shown in [false, true] {
+                state.handle_input(surface, InputEvent::Move(Point { x: 123.0, y: 58.0 }));
+                settle(&mut state);
+                state.handle_input(surface, InputEvent::Move(Point { x: 83.0, y: 58.0 }));
+                let (title, _, due) = state.tooltip_candidate.clone().expect("hovering beta");
+                assert_eq!(title, "beta");
+                settle(&mut state);
+                let dock = state.build_dock_for_output(Some(out));
+                let (_, anchor) = dock.hovered_hit_rect().expect("new hit");
+                if count == 1 {
+                    assert_eq!(
+                        state.build_dock_for_output(Some("A")).hovered_hit_rect(),
+                        dock.hovered_hit_rect()
+                    );
+                }
+                assert_eq!(dock.hovered_title(), Some("alpha"));
+                if !shown {
+                    assert!(state.tick_tooltip(due));
+                }
+                assert_eq!(state.tooltip_shown, Some(("alpha".to_owned(), anchor)));
+                let _ = state.render_surfaces(1920, 1080, false, None);
+                let tip = state.motion.active_tooltip_snapshot().expect("visible tip");
+                assert_eq!(tip.text, "alpha");
+            }
+            state.handle_input(surface, InputEvent::Leave);
+            settle(&mut state);
+            assert!(state.tooltip_candidate.is_none() && state.tooltip_shown.is_none());
+        }
+    }
+
+    #[test]
+    fn secondary_output_dock_tooltip_syncs_in_primary_render_without_stranding_dirty() {
+        use kaze_config::config_types::{DockConfig, DockEdge, DockLauncherPosition};
+        let mut state = ShellGuiState::new();
+        state.settings.config.dock = DockConfig {
+            enabled: true,
+            position: DockEdge::Bottom,
+            launcher_position: DockLauncherPosition::None,
+            magnification: true,
+            magnification_scale: 1.45,
+            ..Default::default()
+        };
+        state.dock_visible = true;
+        state.motion.enable_live(1.0);
+        state.motion.sync_config(true, 1.0, false);
+        state.output_sizes.insert("A".into(), (1920, 1080));
+        state.output_sizes.insert("B".into(), (1920, 1080));
+        state.desktop_entries.clear();
+        state.pinned_apps.clear();
+        state.running_windows = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(|app| LiveWindow {
+                id: app.into(),
+                app_id: app.into(),
+                title: app.into(),
+                urgent: false,
+                focused: false,
+                workspace: "1".into(),
+            })
+            .collect();
+        let tick_settle = |s: &mut ShellGuiState| {
+            let start = Instant::now();
+            for i in 1..=90 {
+                s.motion.tick(start + Duration::from_millis(i * 16));
+            }
+        };
+        state.handle_input("kaze-dock:B", InputEvent::Move(Point { x: 123.0, y: 58.0 }));
+        tick_settle(&mut state);
+        let _ = state.render_surfaces(1920, 1080, false, Some("A"));
+        let (_, _, due) = state.tooltip_candidate.clone().expect("initial candidate");
+        assert!(state.tick_tooltip(due));
+        let _ = state.render_surfaces(1920, 1080, false, Some("A"));
+
+        state.handle_input("kaze-dock:B", InputEvent::Move(Point { x: 83.0, y: 58.0 }));
+        assert_eq!(
+            state.tooltip_shown.as_ref().map(|(text, _)| text.as_str()),
+            Some("beta")
+        );
+        tick_settle(&mut state);
+        state.dirty_surfaces.clear();
+        let _ = state.render_surfaces(1920, 1080, false, Some("A"));
+        let tip = state
+            .motion
+            .active_tooltip_snapshot()
+            .expect("updated secondary tip");
+        assert_eq!(tip.text, "alpha");
+        let drained = std::mem::take(&mut state.dirty_surfaces);
+        assert!(drained.contains("kaze-tooltip"));
+        let _ = state.render_secondary_output_surfaces("B", 1920, 1080, false);
+        assert!(!state.dirty);
+        assert!(state.dirty_surfaces.is_empty());
     }
 
     #[test]
