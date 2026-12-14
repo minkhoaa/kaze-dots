@@ -32,6 +32,7 @@ use image::Rgba;
 use kaze_wayland::core_wl::wayland_connection::OutputId;
 use std::{
     fs::File,
+    io::Write,
     os::unix::fs::FileExt,
     path::Path,
     time::{Duration, Instant},
@@ -141,6 +142,20 @@ impl SessionTransport for FbTransport {
     fn capture_frame(&mut self, buffer: &ShmBuffer) -> Result<()> {
         self.copy(buffer)
     }
+}
+
+#[test]
+fn shm_decode_reads_from_offset_zero_and_owns_each_frame() -> Result<()> {
+    let buffer = ShmBuffer::allocate(spec(1, 1, 4, 0))?;
+    let mut writer = File::from(buffer.fd().try_clone_to_owned()?);
+    writer.write_all(&[1, 2, 3, 255])?;
+    let first = buffer.decode(false, false)?;
+    writer.write_all_at(&[4, 5, 6, 255], 0)?;
+    let second = buffer.decode(false, false)?;
+    assert_eq!(first.get_pixel(0, 0).0, [3, 2, 1, 255]);
+    assert_eq!(second.get_pixel(0, 0).0, [6, 5, 4, 255]);
+    assert!(writer.set_len(0).is_err());
+    Ok(())
 }
 
 #[test]

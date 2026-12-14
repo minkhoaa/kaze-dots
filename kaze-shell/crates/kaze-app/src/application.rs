@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use kaze_core::core::poll_source::{PollFd, PollSource};
@@ -12,7 +11,7 @@ use crate::application_events::trigger_shell_action;
 use crate::application_ipc::ApplicationIpc;
 use crate::application_poll_sources::collect_poll_sources;
 use crate::application_ui::UiSurfaceHost;
-use crate::main_loop::MainLoop;
+use crate::main_loop::{MainLoop, ShutdownTrigger};
 use crate::shell_library::configure_shared_library;
 
 pub trait ApplicationUi: UiSurfaceHost {}
@@ -93,10 +92,12 @@ impl Application {
         }
     }
 
+    pub fn shutdown_trigger(&self) -> ShutdownTrigger {
+        self.event_loop.shutdown_trigger()
+    }
+
     pub fn request_shutdown(&self) {
-        self.event_loop
-            .shutdown_handle()
-            .store(true, Ordering::Release);
+        self.event_loop.request_shutdown();
     }
 }
 

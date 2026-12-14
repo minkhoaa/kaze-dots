@@ -50,7 +50,6 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
-memmap2 = "0.9"
 mlua = { version = "0.11.6", default-features = false, features = ["luau"] }
 resvg = { version = "0.50", default-features = false }
 serde = { version = "1", features = ["derive"] }

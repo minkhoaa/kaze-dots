@@ -39,6 +39,10 @@ impl ShellGuiState {
                 }
             });
         match self.panel_manager.active()? {
+            PanelId::Launcher if base_id == LauncherContextMenu::SCROLLBAR => {
+                let scroll = &self.launcher_context_scroll;
+                Some((track_rect, scroll.content_extent(), scroll.offset()))
+            }
             PanelId::Launcher => {
                 let cats = self.launcher_categories();
                 let max_body =
@@ -68,7 +72,7 @@ impl ShellGuiState {
                     Some((track_rect, track_rect.height + 2000.0, self.cc_scroll))
                 }
             }
-            PanelId::Custom(name) if name == "settings" => {
+            PanelId::Custom(name) if name == "settings" && base_id != "vm-hub-scrollbar" => {
                 if base_id == "sidebar-scrollbar" {
                     let (_, h) = self.settings_window_dims();
                     let vp = parity_session::settings_sidebar_viewport(h);
@@ -94,9 +98,20 @@ impl ShellGuiState {
             }
             PanelId::Calendar => Some((
                 track_rect,
-                track_rect.height + 1200.0,
+                track_rect.height + self.calendar_agenda_max,
                 self.calendar_agenda_scroll,
             )),
+            PanelId::Custom(name)
+                if name == "setup-wizard"
+                    && self.setup_file_dialog_open
+                    && base_id == "scrollbar" =>
+            {
+                let (viewport, extent) = self.setup_file_scroll_geometry();
+                let offset = self
+                    .setup_file_dialog_scroll
+                    .clamp(0.0, (extent - viewport.height).max(0.0));
+                Some((viewport, extent, offset))
+            }
             PanelId::Custom(name) if name == "wallpaper" => {
                 let rows = self
                     .wallpaper_filtered_indices()
@@ -120,7 +135,7 @@ impl ShellGuiState {
                 track_rect.height + self.keybinds_max_scroll(),
                 self.keybinds_scroll,
             )),
-            PanelId::Custom(name) if name == "vm" => Some((
+            PanelId::Custom(name) if name == "vm" || self.vm_settings_visible() => Some((
                 track_rect,
                 track_rect.height + self.vm_hub_max_scroll(),
                 self.vm_hub_scroll,
@@ -137,6 +152,13 @@ impl ShellGuiState {
     ) -> bool {
         let next = next_offset.max(0.0);
         match self.panel_manager.active().cloned() {
+            Some(PanelId::Launcher) if base_id == LauncherContextMenu::SCROLLBAR => {
+                let changed = self.launcher_context_scroll.set_offset(next);
+                if changed {
+                    self.mark_panel_dirty();
+                }
+                changed
+            }
             Some(PanelId::Launcher) => {
                 let cats = self.launcher_categories();
                 let max_body =
@@ -176,7 +198,7 @@ impl ShellGuiState {
                     changed
                 }
             }
-            Some(PanelId::Custom(name)) if name == "settings" => {
+            Some(PanelId::Custom(name)) if name == "settings" && base_id != "vm-hub-scrollbar" => {
                 if base_id == "sidebar-scrollbar" {
                     let clamped = next.clamp(0.0, self.settings_sidebar_max_scroll());
                     let changed = (clamped - self.settings_sidebar_scroll).abs() > 0.05;
@@ -215,10 +237,24 @@ impl ShellGuiState {
                 changed
             }
             Some(PanelId::Calendar) => {
-                let clamped = next.clamp(0.0, 1200.0);
+                let clamped = next.min(self.calendar_agenda_max);
                 let changed = (clamped - self.calendar_agenda_scroll).abs() > 0.05;
                 self.calendar_agenda_scroll = clamped;
                 if changed {
+                    self.mark_panel_dirty();
+                }
+                changed
+            }
+            Some(PanelId::Custom(name))
+                if name == "setup-wizard"
+                    && self.setup_file_dialog_open
+                    && base_id == "scrollbar" =>
+            {
+                let (viewport, extent) = self.setup_file_scroll_geometry();
+                let clamped = next.min((extent - viewport.height).max(0.0));
+                let changed = self.setup_file_dialog_scroll != clamped;
+                if changed {
+                    self.setup_file_dialog_scroll = clamped;
                     self.mark_panel_dirty();
                 }
                 changed
@@ -255,7 +291,7 @@ impl ShellGuiState {
                 }
                 changed
             }
-            Some(PanelId::Custom(name)) if name == "vm" => {
+            Some(PanelId::Custom(name)) if name == "vm" || self.vm_settings_visible() => {
                 let clamped = next.clamp(0.0, self.vm_hub_max_scroll());
                 let changed = (clamped - self.vm_hub_scroll).abs() > 0.05;
                 self.vm_hub_scroll = clamped;
@@ -269,10 +305,18 @@ impl ShellGuiState {
     }
 
     pub(super) fn try_press_scrollbar(&mut self, hit: &HitRegion, position: Point) -> bool {
-        if !Self::is_scrollbar_hit_id(&hit.id) {
+        let id = match (hit.id.as_str(), self.panel_manager.active()) {
+            ("scroll", Some(PanelId::Custom(name)))
+                if name == "setup-wizard" && self.setup_file_dialog_open =>
+            {
+                "scrollbar:track"
+            }
+            (id, _) => id,
+        };
+        if !Self::is_scrollbar_hit_id(id) {
             return false;
         }
-        let Some((viewport, extent, current_offset)) = self.scrollbar_params_for(&hit.id, hit.rect)
+        let Some((viewport, extent, current_offset)) = self.scrollbar_params_for(id, hit.rect)
         else {
             return false;
         };
@@ -280,7 +324,7 @@ impl ShellGuiState {
             self.clipboard_metrics.scale
         } else if matches!(
             self.panel_manager.active(),
-            Some(PanelId::Custom(name)) if name == "settings"
+            Some(PanelId::Custom(name)) if name == "settings" || name == "setup-wizard"
         ) {
             1.0
         } else {
@@ -300,7 +344,7 @@ impl ShellGuiState {
             return false;
         };
         let max_offset = (extent - viewport.height).max(0.0);
-        let track_base = match hit.id.as_str() {
+        let track_base = match id {
             "content-scroll" => Some("settings-scrollbar"),
             "sidebar-scroll" => Some("sidebar-scrollbar"),
             other => other.strip_suffix(":track"),
@@ -334,7 +378,51 @@ impl ShellGuiState {
         continuous_scroll_delta(dy, dy * 15.0, continuous, step_px)
     }
 
+    fn scroll_item_pointer(&self, event: &InputEvent) -> Option<PanelScrollHover> {
+        let panel = self.rendered_panel.as_ref()?;
+        let viewport = match panel {
+            PanelId::Clipboard => "history",
+            PanelId::Custom(name) if name == "wallpaper" => "wallpaper-grid",
+            _ => return None,
+        };
+        if self.locked
+            || self.panel_manager.active() != Some(panel)
+            || self.active_scrollbar.is_some()
+            || self.pressed_target.is_some()
+        {
+            return None;
+        }
+        let position = match *event {
+            InputEvent::Scroll { position, .. } if self.panel_hover.is_some() => {
+                self.motion.panel_source_point(panel, position)?
+            }
+            InputEvent::Move(position) if self.panel_scroll_hover.is_some() => position,
+            _ => return None,
+        };
+        let hit = self.panel_hit(position)?;
+        if hit.id != viewport
+            && !hit.id.starts_with("entry:")
+            && !hit.id.starts_with("wallpaper:")
+            && !hit.id.starts_with("favorite:")
+        {
+            return None;
+        }
+        let view = self
+            .last_panel_hits
+            .iter()
+            .find(|hit| hit.id == viewport)?
+            .rect;
+        view.contains(position).then_some(PanelScrollHover {
+            position,
+            in_view: Point {
+                x: position.x - view.x,
+                y: position.y - view.y,
+            },
+        })
+    }
+
     pub(super) fn handle_panel_input(&mut self, event: &InputEvent) -> Option<bool> {
+        self.panel_scroll_hover = self.scroll_item_pointer(event);
         if self.locked {
             return Some(false);
         }
@@ -380,6 +468,12 @@ impl ShellGuiState {
             _ => return None,
         };
         if let (Some(drag), Some(position)) = (self.active_scrollbar.as_ref(), position) {
+            let position = match self.panel_manager.active() {
+                Some(panel @ PanelId::Custom(name)) if name == "setup-wizard" => {
+                    self.motion.panel_drag_point(panel, position)
+                }
+                _ => position,
+            };
             if let Some(next_offset) =
                 drag.scrollbar
                     .drag_thumb_to(position.y, drag.max_offset, drag.geometry)
@@ -1342,16 +1436,17 @@ impl ShellGuiState {
                     .strip_prefix("sys-kill:")
                     .and_then(|s| s.parse::<u32>().ok())
                 {
-                    if let Ok(pid_t) = libc::pid_t::try_from(pid) {
-                        if pid_t > 1
-                            && pid != std::process::id()
-                            && self.top_processes.iter().any(|(p, _, _, _)| *p == pid)
-                        {
-                            let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
-                            self.top_processes.retain(|(p, _, _, _)| *p != pid);
-                            self.top_processes_all.retain(|(p, _, _, _)| *p != pid);
-                            self.dirty = true;
-                        }
+                    if !self.top_processes.iter().any(|(p, _, _, _)| *p == pid) {
+                        return None;
+                    }
+                    let expected_starttime = self.top_process_starttimes.get(&pid).copied()?;
+                    if crate::live_features::verify_and_kill_pid(pid, expected_starttime).is_ok()
+                        || matches!(Path::new(&format!("/proc/{pid}")).try_exists(), Ok(false))
+                    {
+                        self.top_processes.retain(|(p, _, _, _)| *p != pid);
+                        self.top_processes_all.retain(|(p, _, _, _)| *p != pid);
+                        self.top_process_starttimes.remove(&pid);
+                        self.dirty = true;
                     }
                     return None;
                 }
@@ -1690,18 +1785,25 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn set_launcher_context_menu(&mut self, index: Option<usize>) {
+        self.launcher_context_menu_index = index;
+        self.launcher_context_scroll = ScrollState::default();
+        self.active_scrollbar
+            .take_if(|drag| drag.thumb_id == LauncherContextMenu::SCROLLBAR);
+    }
+
     pub(super) fn parity_launcher_action(&mut self, id: &str) -> Option<LauncherAction> {
         if self.locked {
             return None;
         }
         if id == "ctx:close" {
-            self.launcher_context_menu_index = None;
+            self.set_launcher_context_menu(None);
             self.dirty = true;
             return None;
         }
         if let Some(ctx_idx) = self.launcher_context_menu_index {
             if id == "ctx:launch" {
-                self.launcher_context_menu_index = None;
+                self.set_launcher_context_menu(None);
                 let res_id = self.launcher.results().get(ctx_idx)?.id.clone();
                 return Some(LauncherAction::Activate(res_id));
             }
@@ -1721,7 +1823,7 @@ impl ShellGuiState {
                                 {
                                     self.queue_launcher_usage("Applications", &res_id);
                                 }
-                                self.launcher_context_menu_index = None;
+                                self.set_launcher_context_menu(None);
                                 self.close_active_panel_with_cleanup();
                                 return None;
                             }
@@ -1778,7 +1880,7 @@ impl ShellGuiState {
                         ),
                     });
                     self.persist_settings_patches();
-                    self.launcher_context_menu_index = None;
+                    self.set_launcher_context_menu(None);
                     self.sync_launcher_from_config();
                     self.dirty = true;
                 }
@@ -1817,7 +1919,7 @@ impl ShellGuiState {
             "power" => self.apply_control_center_action(ControlCenterAction::OpenSession),
             "search:clear" | "search/clear" => {
                 self.launcher.search("");
-                self.launcher_context_menu_index = None;
+                self.set_launcher_context_menu(None);
                 self.update_launcher_extras();
                 self.dirty = true;
             }
@@ -1847,7 +1949,7 @@ impl ShellGuiState {
                 if let Some(idx) = hit_index(id, "pinned-drag:") {
                     self.launcher_drag_source = Some(idx);
                     self.launcher_reorder_target = Some(idx);
-                    self.launcher_context_menu_index = None;
+                    self.set_launcher_context_menu(None);
                     self.mark_panel_dirty();
                     return None;
                 }
@@ -1860,7 +1962,7 @@ impl ShellGuiState {
                 }
                 if let Some(seg) = hit_index(id, "seg:") {
                     self.launcher_section = seg.min(2);
-                    self.launcher_context_menu_index = None;
+                    self.set_launcher_context_menu(None);
                     if self.launcher_section != 1 {
                         self.launcher.set_category(None);
                     }
@@ -2321,9 +2423,14 @@ impl ShellGuiState {
                     alt: modifiers.alt,
                     logo: modifiers.super_key,
                 };
-                match key.as_str() {
+                let key = match key.as_str() {
+                    "Prior" => "PageUp",
+                    "Next" => "PageDown",
+                    other => other,
+                };
+                match key {
                     "Left" | "ArrowLeft" | "Right" | "ArrowRight" | "Home" | "End" => {
-                        let tkey = match key.as_str() {
+                        let tkey = match key {
                             "Left" | "ArrowLeft" => TextKey::Left,
                             "Right" | "ArrowRight" => TextKey::Right,
                             "Home" => TextKey::Home,
@@ -2341,9 +2448,11 @@ impl ShellGuiState {
                     "PageUp" | "Page_Up" | "PageDown" | "Page_Down" if modifiers.shift => {
                         let pane = self.clipboard_metrics.preview;
                         let sign = if key.ends_with("Up") { -1.0 } else { 1.0 };
-                        self.clipboard_preview_scroll = (self.clipboard_preview_scroll
-                            + sign * pane.viewport.height)
-                            .clamp(0.0, pane.max_offset());
+                        self.apply_scrollbar_offset(
+                            "preview-scrollbar",
+                            pane.viewport.x,
+                            self.clipboard_preview_scroll + sign * pane.viewport.height,
+                        );
                     }
                     "ArrowDown" | "Down" | "ArrowUp" | "Up" | "PageUp" | "Page_Up" | "PageDown"
                     | "Page_Down" => {
@@ -3129,7 +3238,7 @@ impl ShellGuiState {
         }
     }
 
-    fn active_settings_page_index(&self) -> usize {
+    pub(super) fn active_settings_page_index(&self) -> usize {
         let active_tab = self.settings.active_tab();
         self.settings_page
             .filter(|(tab, _)| *tab == active_tab)
@@ -3167,7 +3276,13 @@ impl ShellGuiState {
         }
     }
 
-    fn select_settings_page(&mut self, index: usize) {
+    pub(super) fn select_settings_page(&mut self, index: usize) {
+        if self.vm_settings_selected() {
+            self.clear_vm_hub();
+            if index == 0 {
+                self.settings_sidebar_scroll = 0.0;
+            }
+        }
         self.pending_settings_reset = None;
         self.storage_confirm = None;
         self.optimizer.disarm_confirmations();
@@ -3192,6 +3307,10 @@ impl ShellGuiState {
         self.settings_scroll = 0.0;
         if clamped == parity_session::SETTINGS_OPTIMIZER_TAB {
             self.optimizer.ensure_loaded(&self.wallpaper_scan_wakeup);
+        } else if clamped == parity_session::SETTINGS_VM_TAB {
+            self.settings_sidebar_scroll = self.settings_sidebar_max_scroll();
+            self.vm_hub_tab = extras::VmHubTab::Instances;
+            self.populate_vm_hub();
         }
     }
 
@@ -4541,9 +4660,12 @@ mod cycle5c_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probe = dir.path().join("probe.sh");
         let argv_out = dir.path().join("argv.txt");
+        let argv_tmp = dir.path().join("argv.txt.tmp");
         let pwned = dir.path().join("pwned");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}' && mv '{}' '{}'\n",
+            argv_tmp.display(),
+            argv_tmp.display(),
             argv_out.display()
         );
         fs::write(&probe, script).expect("write probe");
@@ -4583,6 +4705,34 @@ mod cycle5c_tests {
         let recorded = fs::read_to_string(&argv_out).expect("read argv");
         assert!(recorded.contains("$(touch"));
         assert!(!recorded.contains("%U"));
+    }
+
+    #[test]
+    fn sys_kill_requires_visible_sample_and_matching_starttime() -> std::io::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut state = ShellGuiState::new();
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn()?;
+        let pid = child.id();
+        let action = format!("sys-kill:{pid}");
+        state.sample_top_processes();
+        let starttime = state.top_process_starttimes[&pid];
+        state.top_processes.clear();
+        state.parity_control_action(&action);
+        state.top_processes = vec![(pid, "sleep".to_owned(), 0.0, 1)];
+        state.top_process_starttimes.remove(&pid);
+        state.parity_control_action(&action);
+        state.top_process_starttimes.insert(pid, starttime + 1);
+        state.parity_control_action(&action);
+        assert!(child.try_wait()?.is_none());
+        assert_eq!(state.top_processes.len(), 1);
+        state.top_process_starttimes.insert(pid, starttime);
+        state.parity_control_action(&action);
+        assert_eq!(child.wait()?.signal(), Some(libc::SIGTERM));
+        assert!(state.top_processes.is_empty());
+        assert!(state.top_processes_all.iter().all(|row| row.0 != pid));
+        assert!(!state.top_process_starttimes.contains_key(&pid));
+        Ok(())
     }
 
     #[test]

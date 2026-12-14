@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, OsStr};
 use std::io;
 use std::os::fd::RawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use super::log::Logger;
@@ -76,14 +74,32 @@ impl Directory {
             .ok_or_else(io::Error::last_os_error)
     }
 
-    fn each_fd(&mut self, mut visit: impl FnMut(RawFd)) {
+    fn each_fd(&mut self, mut visit: impl FnMut(RawFd)) -> io::Result<()> {
         let own_fd = unsafe { libc::dirfd(self.0.as_ptr()) };
         loop {
-            let entry = unsafe { libc::readdir(self.0.as_ptr()) };
+            let entry = unsafe {
+                *libc::__errno_location() = 0;
+                libc::readdir(self.0.as_ptr())
+            };
             if entry.is_null() {
+                let err = unsafe { *libc::__errno_location() };
+                if err != 0 {
+                    return Err(io::Error::from_raw_os_error(err));
+                }
                 break;
             }
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            let name_offset = std::mem::offset_of!(libc::dirent, d_name);
+            let reclen = usize::from(unsafe { std::ptr::addr_of!((*entry).d_reclen).read() });
+            if reclen <= name_offset {
+                continue;
+            }
+            let max_len = reclen - name_offset;
+            let name_ptr = unsafe { std::ptr::addr_of!((*entry).d_name).cast::<u8>() };
+            let len = unsafe { libc::strnlen(name_ptr.cast::<libc::c_char>(), max_len) };
+            if len == max_len {
+                continue;
+            }
+            let name = unsafe { std::slice::from_raw_parts(name_ptr, len) };
             if name.is_empty() || !name.iter().all(u8::is_ascii_digit) {
                 continue;
             }
@@ -96,6 +112,7 @@ impl Directory {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -132,27 +149,11 @@ fn bucket_target(target: &str) -> String {
 }
 
 fn read_fd_target(fd: RawFd) -> String {
-    let path = format!("/proc/self/fd/{fd}\0");
-    let mut buffer = vec![0u8; 512];
-    while buffer.len() <= 8192 {
-        let count = unsafe {
-            libc::readlink(
-                path.as_ptr().cast(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len() - 1,
-            )
-        };
-        if count < 0 {
-            return format!("readlink failed: {}", io::Error::last_os_error());
-        }
-        if (count as usize) < buffer.len() - 1 {
-            return OsStr::from_bytes(&buffer[..count as usize])
-                .to_string_lossy()
-                .into_owned();
-        }
-        buffer.resize(buffer.len() * 2, 0);
+    match fd_target(fd) {
+        Ok(path) if path.as_os_str().len() >= 8191 => "<fd target too long>".into(),
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => format!("readlink failed: {error}"),
     }
-    "<fd target too long>".into()
 }
 
 pub fn describe_open_file_descriptors(max_targets: usize) -> String {
@@ -165,12 +166,14 @@ pub fn describe_open_file_descriptors(max_targets: usize) -> String {
     };
     let mut count = 0;
     let mut targets = HashMap::new();
-    dir.each_fd(|fd| {
+    if let Err(error) = dir.each_fd(|fd| {
         count += 1;
         *targets
             .entry(bucket_target(&read_fd_target(fd)))
             .or_insert(0usize) += 1;
-    });
+    }) {
+        return format!("open_fds=unavailable (readdir /proc/self/fd failed: {error}), {limit}");
+    }
     drop(dir);
     let mut out = format!("open_fds={count}, {limit}");
     if max_targets > 0 && !targets.is_empty() {
@@ -212,7 +215,7 @@ pub fn close_on_exec_from(first: u32) -> io::Result<()> {
                 result = Err(error);
             }
         }
-    });
+    })?;
     result
 }
 
@@ -229,8 +232,7 @@ pub unsafe fn close_unowned_fds_from(first: u32) -> io::Result<()> {
         if fd as u32 >= first {
             unsafe { libc::close(fd) };
         }
-    });
-    Ok(())
+    })
 }
 
 pub fn fd_target(fd: RawFd) -> io::Result<std::path::PathBuf> {
@@ -240,6 +242,38 @@ pub fn fd_target(fd: RawFd) -> io::Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn enumerates_live_file_descriptors() -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let file = tempfile::tempfile()?;
+        let mut dir = Directory::open_fd_dir()?;
+        let own_fd = unsafe { libc::dirfd(dir.0.as_ptr()) };
+        let mut fds = Vec::new();
+        dir.each_fd(|fd| {
+            fds.push(fd);
+            unsafe { *libc::__errno_location() = libc::EIO };
+        })?;
+        assert!(fds.contains(&file.as_raw_fd()));
+        assert!(!fds.contains(&own_fd));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_short_dirent_name_records() {
+        for (raw, expected) in [
+            (b"0\0".as_slice(), b"0".as_slice()),
+            (b"123\0padding".as_slice(), b"123".as_slice()),
+            (b"\0".as_slice(), b"".as_slice()),
+        ] {
+            let name = CStr::from_bytes_until_nul(raw).expect("NUL-terminated record");
+            assert_eq!(name.to_bytes(), expected);
+        }
+        assert!(CStr::from_bytes_until_nul(b"123").is_err());
+        assert!(CStr::from_bytes_until_nul(b"").is_err());
+    }
 
     #[test]
     fn groups_targets_and_reports_limits_and_counts() -> io::Result<()> {

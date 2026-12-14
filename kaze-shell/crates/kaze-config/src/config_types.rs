@@ -776,7 +776,7 @@ config_struct! {
         concave_edge_corners: bool = true,
         margin_ends: i32,
         margin_edge: i32,
-        shadow: bool = true,
+        shadow: bool,
         show_running: bool = true,
         auto_hide: bool,
         smart_auto_hide: bool,

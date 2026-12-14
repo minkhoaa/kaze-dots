@@ -4,6 +4,7 @@ use crate::pipewire_poll_source::Backoff;
 use crate::pipewire_spectrum::{PipeWireSpectrum, SpectrumConfig};
 use std::cell::RefCell;
 use std::ffi::CString;
+use std::mem::MaybeUninit;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ impl StreamData for Capture {
         }
     }
 
-    fn play(&mut self, _: &mut [f32]) -> usize {
+    fn play(&mut self, _: &mut [MaybeUninit<f32>]) -> usize {
         0
     }
 

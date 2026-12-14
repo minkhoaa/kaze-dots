@@ -108,7 +108,7 @@ impl Default for DockLayoutConfig {
             background_opacity: 0.94,
             border_width: 1.0,
             radius: kaze_ui::style::RADIUS_XL,
-            shadow: true,
+            shadow: false,
             magnification: false,
             magnification_scale: 1.45,
             active_scale: 1.0,
@@ -1408,6 +1408,23 @@ mod tests {
             typography_scale: 1.0,
             resolved_palette: None,
         }
+    }
+
+    #[test]
+    fn dock_shadow_requires_opt_in() {
+        let has_shadow = |mut dock: Dock| {
+            dock.draw_list(&style())
+                .commands
+                .iter()
+                .any(|command| matches!(command, DrawCommand::Shadow { .. }))
+        };
+        let make_dock = || Dock::new(200, 56, DockState::default(), &style());
+        assert!(!has_shadow(make_dock()));
+        assert!(!has_shadow(make_dock().with_config(&DockConfig::default())));
+        assert!(has_shadow(make_dock().with_config(&DockConfig {
+            shadow: true,
+            ..Default::default()
+        })));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -394,7 +394,7 @@ pub fn decode_vcp_reply(packet: &[u8], expected_vcp: u8) -> io::Result<DdcVcpRep
     })
 }
 
-fn i2c_write(fd: RawFd, packet: &mut [u8]) -> io::Result<()> {
+fn i2c_write(file: &mut fs::File, packet: &mut [u8]) -> io::Result<()> {
     let mut msg = I2cMsg {
         addr: DDC_I2C_ADDR,
         flags: 0,
@@ -405,25 +405,30 @@ fn i2c_write(fd: RawFd, packet: &mut [u8]) -> io::Result<()> {
         msgs: &mut msg,
         nmsgs: 1,
     };
-    let rc = unsafe { libc::ioctl(fd, I2C_RDWR, &mut rdwr) };
-    if rc >= 0 {
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), I2C_RDWR, &mut rdwr) };
+    if rc == 1 {
         return Ok(());
     }
-    let slave_rc = unsafe { libc::ioctl(fd, I2C_SLAVE, libc::c_ulong::from(DDC_I2C_ADDR)) };
+    if rc >= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "incomplete I2C_RDWR write",
+        ));
+    }
+    let slave_rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            I2C_SLAVE,
+            libc::c_ulong::from(DDC_I2C_ADDR),
+        )
+    };
     if slave_rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    let written = unsafe { libc::write(fd, packet.as_ptr().cast(), packet.len()) };
-    if written == packet.len() as isize {
-        Ok(())
-    } else if written < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Err(io::Error::new(io::ErrorKind::WriteZero, "short I2C write"))
-    }
+    file.write_all(packet)
 }
 
-fn i2c_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+fn i2c_read(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
     let mut msg = I2cMsg {
         addr: DDC_I2C_ADDR,
         flags: I2C_M_RD,
@@ -434,30 +439,34 @@ fn i2c_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         msgs: &mut msg,
         nmsgs: 1,
     };
-    let rc = unsafe { libc::ioctl(fd, I2C_RDWR, &mut rdwr) };
-    if rc >= 0 {
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), I2C_RDWR, &mut rdwr) };
+    if rc == 1 {
         return Ok(buf.len());
     }
-    let slave_rc = unsafe { libc::ioctl(fd, I2C_SLAVE, libc::c_ulong::from(DDC_I2C_ADDR)) };
+    if rc >= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete I2C_RDWR read",
+        ));
+    }
+    let slave_rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            I2C_SLAVE,
+            libc::c_ulong::from(DDC_I2C_ADDR),
+        )
+    };
     if slave_rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-    if read >= 0 {
-        Ok(read as usize)
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    file.read(buf)
 }
 
-fn open_i2c(bus: u32) -> io::Result<OwnedFd> {
-    let path = CString::new(format!("/dev/i2c-{bus}")).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+fn open_i2c(bus: u32) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/i2c-{bus}"))
 }
 
 fn i2c_sleep(cancel: Option<&Cancellation>, duration: Duration) -> io::Result<()> {
@@ -472,12 +481,12 @@ fn i2c_sleep(cancel: Option<&Cancellation>, duration: Duration) -> io::Result<()
 }
 
 fn i2c_get_vcp(bus: u32, vcp: u8, cancel: Option<&Cancellation>) -> io::Result<DdcLevel> {
-    let fd = open_i2c(bus)?;
+    let mut file = open_i2c(bus)?;
     let mut request = encode_vcp_get(vcp);
-    i2c_write(fd.as_raw_fd(), &mut request)?;
+    i2c_write(&mut file, &mut request)?;
     i2c_sleep(cancel, Duration::from_millis(45))?;
     let mut reply = [0u8; 16];
-    let n = i2c_read(fd.as_raw_fd(), &mut reply)?;
+    let n = i2c_read(&mut file, &mut reply)?;
     let decoded = decode_vcp_reply(&reply[..n], vcp)?;
     Ok(DdcLevel {
         current: u32::from(decoded.current),
@@ -486,9 +495,9 @@ fn i2c_get_vcp(bus: u32, vcp: u8, cancel: Option<&Cancellation>) -> io::Result<D
 }
 
 fn i2c_set_vcp(bus: u32, vcp: u8, value: u16, cancel: Option<&Cancellation>) -> io::Result<()> {
-    let fd = open_i2c(bus)?;
+    let mut file = open_i2c(bus)?;
     let mut request = encode_vcp_set(vcp, value);
-    i2c_write(fd.as_raw_fd(), &mut request)?;
+    i2c_write(&mut file, &mut request)?;
     i2c_sleep(cancel, Duration::from_millis(45))
 }
 
@@ -609,8 +618,6 @@ impl DdcTransport for SystemDdcTransport {
         .map(|_| ())
     }
 }
-
-use std::os::fd::RawFd;
 
 pub struct BrightnessJob {
     serial: u64,

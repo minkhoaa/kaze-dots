@@ -49,6 +49,21 @@ pub struct AuthenticationRequest {
     pub closed: oneshot::Receiver<bool>,
 }
 
+fn accept_answer(
+    awaiting_response: &mut bool,
+    answer: &SecureBuffer,
+    events: &mpsc::Sender<ConversationEvent>,
+) -> bool {
+    if answer.bytes().contains(&0) {
+        let _ = events.try_send(ConversationEvent::Message {
+            text: "Authentication answer cannot contain a NUL byte".into(),
+            error: true,
+        });
+        return false;
+    }
+    std::mem::take(awaiting_response)
+}
+
 type Pending = Arc<Mutex<Option<(String, watch::Sender<bool>)>>>;
 
 struct PendingGuard(Pending);
@@ -131,7 +146,7 @@ impl Interface {
                     },
                     answer = answers.recv() => {
                         let Some(answer) = answer else { break false };
-                        if !std::mem::take(&mut awaiting_response) || !conversation.respond(answer) {
+                        if !accept_answer(&mut awaiting_response, &answer, &events) || !conversation.respond(answer) {
                             break false;
                         }
                     }
@@ -352,5 +367,27 @@ impl PolkitAgent {
             .remove::<Interface, _>(PATH)
             .await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_answer_is_rejected_before_consuming_prompt() {
+        let (events, mut receiver) = mpsc::channel(1);
+        let mut awaiting_response = true;
+        let invalid = SecureBuffer::from_bytes(b"bad\0answer");
+        assert!(!accept_answer(&mut awaiting_response, &invalid, &events));
+        assert!(awaiting_response);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ConversationEvent::Message { error: true, .. })
+        ));
+
+        let valid = SecureBuffer::from_bytes(b"valid");
+        assert!(accept_answer(&mut awaiting_response, &valid, &events));
+        assert!(!awaiting_response);
     }
 }

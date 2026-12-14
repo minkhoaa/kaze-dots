@@ -20,7 +20,7 @@ use kaze_shell_panels::parity_extras::{
     OsdState, ParitySurface, SwitcherState, ThemeHubState, ToastState, VmHubState, WallpaperState,
 };
 use kaze_shell_panels::parity_panels::{
-    launcher_layout_metrics, render_control_center as render_control_center_parity,
+    launcher_layout_metrics, render_control_center_measured,
     render_launcher as render_launcher_parity, ControlCenterRenderConfig, ControlCenterRenderState,
     LauncherLayout, LauncherLayoutMetrics, LauncherRenderConfig, LauncherRenderState,
     PanelRenderStyle, SearchPosition, SidebarMode,
@@ -127,7 +127,7 @@ fn panel_style(config: &Config) -> PanelRenderStyle {
     }
 }
 
-fn detached_panel_style(config: &Config) -> PanelRenderStyle {
+pub(crate) fn detached_panel_style(config: &Config) -> PanelRenderStyle {
     let mut style = panel_style(config);
     style.runtime.popup_shadows = config.shell.panel.shadow;
     style
@@ -190,7 +190,7 @@ fn detached_panel(
     panel
 }
 
-fn extra_style(style: PanelRenderStyle) -> ExtraStyle {
+pub(crate) fn extra_style(style: PanelRenderStyle) -> ExtraStyle {
     ExtraStyle {
         runtime: style.runtime,
         font_family: style.font_family,
@@ -355,6 +355,17 @@ pub fn render_control_center_panel_parity_sized(
     metadata: ControlCenterMetadata<'_>,
     max_body_size: Option<(f32, f32)>,
 ) -> RenderedPanel {
+    render_control_center_panel_measured(config, style, bar, state, metadata, max_body_size).0
+}
+
+pub(crate) fn render_control_center_panel_measured(
+    config: &Config,
+    style: &ThemeStyle,
+    bar: BarGeometry,
+    state: &ControlCenterRenderState<'_>,
+    metadata: ControlCenterMetadata<'_>,
+    max_body_size: Option<(f32, f32)>,
+) -> (RenderedPanel, Option<kaze_ui::Rect>) {
     let control_center = &config.control_center;
     let (sidebar, width_factor) = match control_center.sidebar_mode {
         ControlCenterSidebarMode::Compact => (SidebarMode::Compact, 0.85),
@@ -411,11 +422,12 @@ pub fn render_control_center_panel_parity_sized(
         style: panel_style,
         ..ControlCenterRenderConfig::default()
     };
-    let surface =
-        render_control_center_parity(&render_config, state, &Palette::from_theme_style(style));
-    detached_panel(surface, config, render_config.style.shadow, |_| {
+    let (scene, hits, rail) =
+        render_control_center_measured(&render_config, state, &Palette::from_theme_style(style));
+    let panel = detached_panel((scene, hits), config, render_config.style.shadow, |_| {
         bar.body_top_y(config)
-    })
+    });
+    (panel, rail)
 }
 
 pub fn render_clipboard_panel_parity(
@@ -583,15 +595,25 @@ pub fn render_calendar_panel_parity(
     bar: BarGeometry,
     state: &CalendarState<'_>,
 ) -> RenderedPanel {
+    render_calendar_panel_measured(config, style, bar, state).0
+}
+
+pub(crate) fn render_calendar_panel_measured(
+    config: &Config,
+    style: &ThemeStyle,
+    bar: BarGeometry,
+    state: &CalendarState<'_>,
+) -> (RenderedPanel, f32) {
     let render_style = detached_panel_style(config);
-    let surface = parity_extras::render_calendar_parity(
+    let (surface, agenda_max) = parity_extras::render_calendar_measured(
         &Palette::from_theme_style(style),
         &extra_style(render_style.clone()),
         state,
     );
-    detached_panel(surface, config, render_style.shadow, |_| {
+    let panel = detached_panel(surface, config, render_style.shadow, |_| {
         bar.body_top_y(config)
-    })
+    });
+    (panel, agenda_max)
 }
 
 pub fn render_switcher_panel_parity(

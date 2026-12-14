@@ -15,6 +15,7 @@ pub enum InputEvent {
     Release { position: Point, button: u32 },
     Scroll { position: Point, dx: f32, dy: f32 },
     Leave,
+    TouchCancel,
     KeyPress { key: String, modifiers: Modifiers },
     KeyRelease { key: String, modifiers: Modifiers },
     TextInput(TextEvent),

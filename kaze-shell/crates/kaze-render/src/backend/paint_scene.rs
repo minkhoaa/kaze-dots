@@ -54,10 +54,11 @@ fn scale_clip_to_buffer(clip: Rect, scale: f32, width: u32, height: u32) -> Rect
     if !rect_finite(clip) || clip.is_empty() || !scale.is_finite() || scale <= 0.0 {
         return Rect::new(0.0, 0.0, 0.0, 0.0);
     }
-    let x0 = (clip.x * scale).clamp(0.0, width as f32);
-    let y0 = (clip.y * scale).clamp(0.0, height as f32);
-    let x1 = (clip.right() * scale).clamp(0.0, width as f32);
-    let y1 = (clip.bottom() * scale).clamp(0.0, height as f32);
+    let sample_edge = |edge: f32, limit: u32| (edge * scale - 0.5).ceil().clamp(0.0, limit as f32);
+    let x0 = sample_edge(clip.x, width);
+    let y0 = sample_edge(clip.y, height);
+    let x1 = sample_edge(clip.right(), width);
+    let y1 = sample_edge(clip.bottom(), height);
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
@@ -957,6 +958,34 @@ mod tests {
     use super::*;
     use crate::core::styles::{FillStyle, Radii, RectStyle};
     use crate::scene::graph::{NodeKind, SceneGraph};
+
+    #[test]
+    fn fractional_text_and_icon_clips_follow_pixel_centers() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for left in [1.0, 2.0, 3.0] {
+                let rect = Rect::new(left, 2.0, 7.0, 8.0);
+                let clip = Some(scale_clip_to_buffer(rect, scale, 20, 20));
+                let mut mask = [0; 1600];
+                let mut rgba = [0; 1600];
+                draw_glyph_mask(&mut mask, 20, 20, 0, 0, 20, 20, &[255; 400], [1.0; 4], clip);
+                draw_rgba_blit(&mut rgba, 20, 20, 0, 0, 20, 20, &[255; 1600], 1.0, clip);
+                assert_eq!(mask, rgba);
+                for (i, pixel) in mask.as_chunks::<4>().0.iter().enumerate() {
+                    let x = (i % 20) as f32 + 0.5;
+                    let y = (i / 20) as f32 + 0.5;
+                    let inside = x >= rect.x * scale
+                        && x < rect.right() * scale
+                        && y >= rect.y * scale
+                        && y < rect.bottom() * scale;
+                    assert_eq!(
+                        pixel[3] != 0,
+                        inside,
+                        "scale {scale}, rect {rect:?}, sample {x},{y}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn renders_scene_graph_with_rounded_rect_and_text() {

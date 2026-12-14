@@ -5,7 +5,7 @@ use crate::{
         hyprland_focus_grab_v1::{self, HyprlandFocusGrabV1},
     },
     layer_spec::{Anchor, KeyboardMode, LayerRole, SurfaceSpec},
-    shm_pool::ShmSlot,
+    shm_pool::{ShmSlot, MAX_SLOTS_PER_SURFACE, MAX_TOTAL_SHM_BYTES},
 };
 use kaze_core::core::{
     input::shortcut_keysym::{latin_shortcut_keysym, Keymap as ShortcutKeymap},
@@ -18,8 +18,11 @@ use kaze_ui::{
     ThemeStyle, UiRoot,
 };
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
+    fs::File,
     os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::unix::fs::FileExt,
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
@@ -135,6 +138,21 @@ pub struct ScrollMeta {
     pub stop: (bool, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMeta {
+    Scroll(ScrollMeta),
+    Touch,
+}
+
+impl InputMeta {
+    pub fn scroll(self) -> Option<ScrollMeta> {
+        match self {
+            Self::Scroll(meta) => Some(meta),
+            Self::Touch => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PopupSpec {
     pub id: String,
@@ -216,6 +234,7 @@ struct LockSurface {
     configured: bool,
     scene: Scene,
     buffers: Vec<BufferSlot>,
+    pending_redraw: bool,
     #[cfg(feature = "gpu-gles")]
     egl_window: Option<crate::egl_surface::EglWindow>,
     using_gpu: bool,
@@ -283,9 +302,10 @@ fn teardown_lock_surface(state: &mut WaylandState, surface: LockSurface) {
     drop(surface.frame_callback);
     #[cfg(feature = "gpu-gles")]
     if let Some(win) = surface.egl_window {
-        if let Some(egl) = state.egl.as_mut() {
-            egl.destroy_window(win);
-        }
+        state.destroy_egl_window(win);
+    }
+    if !surface.buffers.is_empty() {
+        state.queue_deferred_redraws();
     }
     for slot in surface.buffers {
         slot.buffer.destroy();
@@ -305,12 +325,20 @@ struct BufferSlot {
     in_use: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ShmTarget<'a> {
+    Surface(&'a str),
+    Lock(u32),
+}
+
 fn prune_stale_buffers(buffers: &mut Vec<BufferSlot>, keep_size: Option<(u32, u32)>) {
+    let mut idle = 0;
     buffers.retain(|slot| {
         if slot.in_use {
             return true;
         }
-        if keep_size == Some((slot.storage.width, slot.storage.height)) {
+        if idle < 2 && keep_size == Some((slot.storage.width, slot.storage.height)) {
+            idle += 1;
             return true;
         }
         slot.buffer.destroy();
@@ -521,12 +549,11 @@ impl ShortcutKeymap for XkbShortcutKeymap<'_> {
         self.0.num_layouts_for_key(xkb::Keycode::new(keycode))
     }
 
-    fn keysyms_by_level(&self, keycode: u32, layout: u32, level: u32) -> &[u32] {
-        let syms = self
-            .0
-            .key_get_syms_by_level(xkb::Keycode::new(keycode), layout, level);
-        let ptr = syms.as_ptr().cast::<u32>();
-        unsafe { std::slice::from_raw_parts(ptr, syms.len()) }
+    fn first_keysym_by_level(&self, keycode: u32, layout: u32, level: u32) -> Option<u32> {
+        self.0
+            .key_get_syms_by_level(xkb::Keycode::new(keycode), layout, level)
+            .first()
+            .map(|sym| sym.raw())
     }
 }
 
@@ -694,6 +721,7 @@ struct LiveSurface {
     entered_outputs: Vec<u32>,
     spec: SurfaceSpec,
     buffers: Vec<BufferSlot>,
+    pending_redraw: bool,
     #[cfg(feature = "gpu-gles")]
     egl_window: Option<crate::egl_surface::EglWindow>,
     using_gpu: bool,
@@ -706,8 +734,15 @@ struct LiveSurface {
     wants_frame: bool,
 }
 
+struct TrayFrame {
+    root: ObjectId,
+    output: ObjectId,
+    committed: bool,
+}
+
 #[derive(Default)]
 struct WaylandState {
+    tray_frame: Option<TrayFrame>,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
@@ -764,7 +799,7 @@ struct WaylandState {
     cursor_shape: Option<CursorShape>,
     pending_scroll: PendingScroll,
     keyboard_focus: Option<String>,
-    input_events: Vec<(String, InputEvent, Option<ScrollMeta>)>,
+    input_events: Vec<(String, InputEvent, Option<InputMeta>)>,
     xkb_context: Option<xkb::Context>,
     xkb_keymap: Option<xkb::Keymap>,
     xkb_state: Option<xkb::State>,
@@ -800,6 +835,121 @@ struct WaylandState {
 }
 
 impl WaylandState {
+    fn cancel_active_touch(&mut self) {
+        if let Some((_, surface_id, _)) = self.active_touch.take() {
+            self.input_events
+                .push((surface_id, InputEvent::TouchCancel, Some(InputMeta::Touch)));
+        }
+    }
+
+    fn queue_deferred_redraws(&mut self) {
+        for (id, live) in &self.surfaces {
+            if live.pending_redraw && !live.pending_configure && !self.pending_redraws.contains(id)
+            {
+                self.pending_redraws.push(id.clone());
+            }
+        }
+        if let Some(lock) = &self.lock_state {
+            for (&global, live) in &lock.surfaces {
+                if live.pending_redraw && !self.pending_lock_redraws.contains(&global) {
+                    self.pending_lock_redraws.push(global);
+                }
+            }
+        }
+    }
+
+    fn buffers_mut(&mut self, target: ShmTarget<'_>) -> Result<&mut Vec<BufferSlot>, String> {
+        match target {
+            ShmTarget::Surface(id) => self.surfaces.get_mut(id).map(|live| &mut live.buffers),
+            ShmTarget::Lock(global) => self
+                .lock_state
+                .as_mut()
+                .and_then(|lock| lock.surfaces.get_mut(&global))
+                .map(|live| &mut live.buffers),
+        }
+        .ok_or_else(|| "missing SHM surface".to_owned())
+    }
+
+    fn all_buffers_mut(&mut self) -> impl Iterator<Item = &mut Vec<BufferSlot>> {
+        self.surfaces
+            .values_mut()
+            .map(|live| &mut live.buffers)
+            .chain(
+                self.lock_state
+                    .iter_mut()
+                    .flat_map(|lock| lock.surfaces.values_mut())
+                    .map(|live| &mut live.buffers),
+            )
+    }
+
+    fn acquire_shm_slot(
+        &mut self,
+        target: ShmTarget<'_>,
+        width: u32,
+        height: u32,
+        queue: &QueueHandle<Self>,
+    ) -> Result<Option<usize>, String> {
+        let buffers = self.buffers_mut(target)?;
+        if let Some(index) = buffers.iter().position(|slot| {
+            !slot.in_use && slot.storage.width == width && slot.storage.height == height
+        }) {
+            return Ok(Some(index));
+        }
+        let (_, needed) = ShmSlot::layout(width, height).map_err(|error| error.to_string())?;
+        prune_stale_buffers(buffers, None);
+        if buffers.len() >= MAX_SLOTS_PER_SURFACE {
+            return Ok(None);
+        }
+        let mut total: usize = self
+            .all_buffers_mut()
+            .flatten()
+            .map(|slot| slot.storage.byte_len())
+            .sum();
+        if total + needed > MAX_TOTAL_SHM_BYTES {
+            for buffers in self.all_buffers_mut() {
+                buffers.retain(|slot| {
+                    if slot.in_use || total + needed <= MAX_TOTAL_SHM_BYTES {
+                        return true;
+                    }
+                    total -= slot.storage.byte_len();
+                    slot.buffer.destroy();
+                    false
+                });
+                if total + needed <= MAX_TOTAL_SHM_BYTES {
+                    break;
+                }
+            }
+            if total + needed > MAX_TOTAL_SHM_BYTES {
+                return Ok(None);
+            }
+        }
+        let shm = self
+            .shm
+            .as_ref()
+            .ok_or_else(|| "wl_shm unavailable".to_owned())?;
+        let storage = ShmSlot::new(width, height).map_err(|error| error.to_string())?;
+        let pool_size =
+            i32::try_from(storage.byte_len()).map_err(|_| "shm pool size overflow".to_owned())?;
+        let pool = shm.create_pool(storage.borrowed_fd(), pool_size, queue, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            storage.stride,
+            Format::Argb8888,
+            queue,
+            (),
+        );
+        pool.destroy();
+        let buffers = self.buffers_mut(target)?;
+        buffers.push(BufferSlot {
+            buffer,
+            storage,
+            in_use: false,
+        });
+        Ok(Some(buffers.len() - 1))
+    }
+
     fn effective_render_backend(&self) -> RenderBackendMode {
         self.render_backend_env_override
             .unwrap_or(self.render_backend_mode)
@@ -832,6 +982,36 @@ impl WaylandState {
         }
     }
 
+    fn bind_tray_root(&mut self, id: &str, surface: &WlSurface, output_id: Option<u32>) {
+        if id == "kaze-tray-menu" {
+            self.tray_frame = output_id
+                .and_then(|id| self.outputs.get(&id))
+                .map(|out| TrayFrame {
+                    root: surface.id(),
+                    output: out.proxy.id(),
+                    committed: false,
+                });
+        }
+    }
+
+    fn record_tray_commit(&mut self, id: &str) {
+        if id == "kaze-tray-menu" {
+            if let Some(frame) = &mut self.tray_frame {
+                frame.committed = self
+                    .surfaces
+                    .get(id)
+                    .is_some_and(|s| s.surface.id() == frame.root);
+            }
+        }
+    }
+
+    fn committed_tray_output(&self) -> Option<u32> {
+        let frame = self.tray_frame.as_ref().filter(|f| f.committed)?;
+        let id = frame.output.protocol_id();
+        let output = self.outputs.get(&id)?;
+        (output.proxy.id() == frame.output).then_some(id)
+    }
+
     fn record_frame_time(&mut self, duration: Duration) {
         let us = duration.as_micros().min(u128::from(u64::MAX)) as u64;
         self.last_frame_us = us;
@@ -854,6 +1034,8 @@ impl WaylandState {
 
 pub struct WaylandPresenter {
     connection: Connection,
+    flush_pending: Cell<bool>,
+    disconnected: bool,
     queue: EventQueue<WaylandState>,
     state: WaylandState,
 }
@@ -878,7 +1060,7 @@ impl Drop for WaylandPresenter {
             }
             lock.lock.destroy();
         }
-        let _ = self.connection.flush();
+        let _ = self.flush_connection();
         #[cfg(feature = "gpu-gles")]
         if let Some(mut egl) = self.state.egl.take() {
             egl.shutdown();
@@ -913,6 +1095,8 @@ impl WaylandPresenter {
         }
         Ok(Self {
             connection,
+            flush_pending: Cell::new(false),
+            disconnected: false,
             queue,
             state,
         })
@@ -929,12 +1113,15 @@ impl WaylandPresenter {
             gpu_surface_filter: GpuSurfaceFilter::from_env(),
             ..WaylandState::default()
         };
-        let _ = connection.flush();
-        Ok(Self {
+        let presenter = Self {
             connection,
+            flush_pending: Cell::new(false),
+            disconnected: false,
             queue,
             state,
-        })
+        };
+        presenter.flush_connection()?;
+        Ok(presenter)
     }
     pub fn set_render_backend_config(&mut self, mode: RenderBackendMode) {
         let prev = self.state.effective_render_backend();
@@ -982,7 +1169,7 @@ impl WaylandPresenter {
                 self.state.queue_lock_redraw(global_name);
             }
             self.flush_pending_redraws();
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn prefers_gpu_transitions(&self) -> bool {
@@ -1051,7 +1238,7 @@ impl WaylandPresenter {
                     .state
                     .surfaces
                     .get(&id)
-                    .filter(|live| live.configured)
+                    .filter(|live| live.configured && !live.pending_configure)
                     .and_then(|live| live.scene.clone());
                 if let Some(scene) = scene {
                     let _ = render_surface_with_damage_state(
@@ -1081,7 +1268,7 @@ impl WaylandPresenter {
             .queue
             .dispatch_pending(&mut self.state)
             .map_err(|error| error.to_string())?;
-        self.flush_pending_redraws();
+        self.flush()?;
         Ok(dispatched)
     }
     pub fn read_and_dispatch(&mut self) -> Result<usize, String> {
@@ -1108,19 +1295,37 @@ impl WaylandPresenter {
             .queue
             .dispatch_pending(&mut self.state)
             .map_err(|error| error.to_string())?;
-        self.flush_pending_redraws();
         self.flush_nonblocking()?;
         Ok(dispatched)
     }
+    pub fn needs_flush(&self) -> bool {
+        self.flush_pending.get()
+    }
+    pub fn poll_events(&self) -> i16 {
+        if self.needs_flush() {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        }
+    }
+    fn flush_connection(&self) -> Result<(), String> {
+        if self.disconnected {
+            return Err("Wayland display disconnected".to_owned());
+        }
+        let pending = match self.connection.flush() {
+            Ok(()) => false,
+            Err(error) if is_transient_wayland_error(&error) => true,
+            Err(error) => return Err(error.to_string()),
+        };
+        self.flush_pending.set(pending);
+        Ok(())
+    }
     pub fn flush(&mut self) -> Result<(), String> {
-        self.connection.flush().map_err(|error| error.to_string())
+        self.flush_pending_redraws();
+        self.flush_connection()
     }
     pub fn flush_nonblocking(&mut self) -> Result<(), String> {
-        match self.connection.flush() {
-            Ok(()) => Ok(()),
-            Err(error) if is_transient_wayland_error(&error) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
+        self.flush()
     }
     pub fn outputs_changed(&mut self) -> bool {
         std::mem::take(&mut self.state.outputs_changed)
@@ -1138,24 +1343,39 @@ impl WaylandPresenter {
                 .all(|s| s.configured && !s.pending_configure)
     }
     pub fn trim_idle_caches(&mut self) {
+        #[cfg(feature = "gpu-gles")]
+        if let Some(egl) = self.state.egl.as_mut() {
+            let win = self
+                .state
+                .surfaces
+                .values_mut()
+                .find_map(|s| s.egl_window.as_mut())
+                .or_else(|| {
+                    self.state
+                        .lock_state
+                        .as_mut()?
+                        .surfaces
+                        .values_mut()
+                        .find_map(|s| s.egl_window.as_mut())
+                });
+            if let Some(win) = win {
+                if let Err(err) = egl.trim_idle_caches(win).and_then(|_| egl.clear_current()) {
+                    if err.is_fatal() {
+                        self.state.handle_egl_error(err, None, None);
+                        self.flush_pending_redraws();
+                    }
+                }
+            }
+        }
         for (id, live) in &mut self.state.surfaces {
             if is_wallpaper_surface_id(id)
                 && live.configured
                 && !live.pending_configure
                 && !live.frame_pending
+                && !live.pending_redraw
+                && !self.state.pending_redraws.contains(id)
             {
                 live.scene = None;
-            }
-        }
-        #[cfg(feature = "gpu-gles")]
-        if let Some(egl) = self.state.egl.as_mut() {
-            if let Some(win) = self
-                .state
-                .surfaces
-                .values_mut()
-                .find_map(|s| s.egl_window.as_mut())
-            {
-                let _ = egl.trim_idle_caches(win);
             }
         }
     }
@@ -1248,7 +1468,7 @@ impl WaylandPresenter {
         if let Some(device) = self.state.cursor_shape_device.as_ref() {
             device.set_shape(self.state.pointer_enter_serial, shape.to_wp());
             self.state.cursor_shape = Some(shape);
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn start_toplevel_move(&self, id: &str) {
@@ -1260,7 +1480,7 @@ impl WaylandPresenter {
         };
         if let SurfaceRole::Toplevel { xdg_toplevel, .. } = &live.role {
             xdg_toplevel._move(seat, self.state.last_pointer_press_serial);
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn caps_lock(&self) -> bool {
@@ -1293,6 +1513,9 @@ impl WaylandPresenter {
     }
     pub fn keyboard_focus_surface(&self) -> Option<&str> {
         self.state.keyboard_focus.as_deref()
+    }
+    pub fn has_committed_tray_frame(&self) -> bool {
+        self.state.committed_tray_output().is_some()
     }
     pub fn focused_output_name(&self) -> Option<String> {
         let focus_id = self
@@ -1381,13 +1604,13 @@ impl WaylandPresenter {
             if let Some(live) = lock
                 .surfaces
                 .values_mut()
-                .find(|s| s.configured && !s.frame_pending)
+                .find(|s| s.configured && !s.frame_pending && !s.pending_redraw)
             {
                 let cb = live.surface.frame(&self.queue.handle(), live.surface.id());
                 live.surface.commit();
                 live.frame_callback = Some(cb);
                 live.frame_pending = true;
-                let _ = self.connection.flush();
+                let _ = self.flush_connection();
             }
         }
     }
@@ -1401,21 +1624,19 @@ impl WaylandPresenter {
             live.surface.commit();
             live.frame_callback = Some(cb);
             live.frame_pending = true;
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
             return;
         }
         if id.starts_with("kaze-lockscreen") {
             if let Some(lock) = self.state.lock_state.as_mut() {
-                if let Some(live) = lock
-                    .surfaces
-                    .values_mut()
-                    .find(|s| s.lock_id == id && s.configured && !s.frame_pending)
-                {
+                if let Some(live) = lock.surfaces.values_mut().find(|s| {
+                    s.lock_id == id && s.configured && !s.frame_pending && !s.pending_redraw
+                }) {
                     let cb = live.surface.frame(&qh, live.surface.id());
                     live.surface.commit();
                     live.frame_callback = Some(cb);
                     live.frame_pending = true;
-                    let _ = self.connection.flush();
+                    let _ = self.flush_connection();
                 }
             }
         }
@@ -1509,6 +1730,12 @@ impl WaylandPresenter {
             }
         }
     }
+    pub fn is_surface_mapped(&self, id: &str) -> bool {
+        self.state
+            .surfaces
+            .get(id)
+            .is_some_and(|live| live.configured && live.last_buffer_size.is_some())
+    }
     pub fn has_focus_grab(&self) -> bool {
         self.state.focus_grab.is_some()
     }
@@ -1559,7 +1786,7 @@ impl WaylandPresenter {
         self.state.focus_grab_ids = desired_ids;
         self.state.focus_grab_objects = desired_objects;
         self.state.focus_grab_cleared = false;
-        let _ = self.connection.flush();
+        let _ = self.flush_connection();
     }
     pub fn set_layer_keyboard_mode(&mut self, id: &str, mode: KeyboardMode) {
         let Some(live) = self.state.surfaces.get_mut(id) else {
@@ -1572,7 +1799,7 @@ impl WaylandPresenter {
             layer.set_keyboard_interactivity(to_wp_keyboard_mode(mode, layer.version()));
             live.spec.keyboard_mode = mode;
             live.surface.commit();
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn recommit_focus_grab(&mut self) {
@@ -1625,14 +1852,14 @@ impl WaylandPresenter {
         self.state.focus_grab_ids = ordered;
         self.state.focus_grab_objects = ordered_objects;
         self.state.focus_grab_cleared = false;
-        let _ = self.connection.flush();
+        let _ = self.flush_connection();
     }
     pub fn clear_focus_grab(&mut self) {
         if let Some(grab) = self.state.focus_grab.take() {
             if grab.is_alive() {
                 grab.destroy();
             }
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
         self.state.focus_grab_ids.clear();
         self.state.focus_grab_objects.clear();
@@ -1666,7 +1893,7 @@ impl WaylandPresenter {
         let qh = self.queue.handle();
         if apply_surface_blur_region(live, manager, compositor, &qh) {
             live.surface.commit();
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn set_surface_blur_rect(&mut self, id: &str, blur: Option<(i32, i32, i32, i32, f32)>) {
@@ -1684,7 +1911,7 @@ impl WaylandPresenter {
             }
             if had_effect {
                 live.surface.commit();
-                let _ = self.connection.flush();
+                let _ = self.flush_connection();
             }
             return;
         };
@@ -1702,7 +1929,7 @@ impl WaylandPresenter {
         let qh = self.queue.handle();
         if apply_surface_blur_region(live, manager, compositor, &qh) {
             live.surface.commit();
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn prepare_surface_blur_rect(
@@ -1725,7 +1952,7 @@ impl WaylandPresenter {
             }
             if had_effect && commit_if_changed {
                 live.surface.commit();
-                let _ = self.connection.flush();
+                let _ = self.flush_connection();
             }
             return;
         };
@@ -1743,7 +1970,7 @@ impl WaylandPresenter {
         let qh = self.queue.handle();
         if apply_surface_blur_region(live, manager, compositor, &qh) && commit_if_changed {
             live.surface.commit();
-            let _ = self.connection.flush();
+            let _ = self.flush_connection();
         }
     }
     pub fn set_text_input_state(
@@ -1784,8 +2011,23 @@ impl WaylandPresenter {
         self.state.ime_surrounding_text = next_text;
         self.state.ime_surrounding_cursor = next_cursor;
         self.state.ime_surrounding_anchor = next_anchor;
+        if !enabled || password {
+            if self.state.ime_active_preedit {
+                if let Some(id) = self.state.ime_surface.clone() {
+                    self.state.input_events.push((
+                        id,
+                        InputEvent::TextInput(TextEvent::Preedit(String::new())),
+                        None,
+                    ));
+                }
+                self.state.ime_active_preedit = false;
+            }
+            self.state.ime_pending_preedit = None;
+            self.state.ime_pending_commit = None;
+            self.state.ime_pending_delete = None;
+        }
         sync_text_input(&self.state);
-        let _ = self.connection.flush();
+        let _ = self.flush_connection();
     }
     pub fn upsert_surface(&mut self, spec: SurfaceSpec, scene: &Scene) -> Result<(), String> {
         self.upsert_surface_on_output(spec, None, scene)
@@ -1828,12 +2070,23 @@ impl WaylandPresenter {
         spec.validate()
             .map_err(|error| format!("invalid layer surface: {error:?}"))?;
         let use_toplevel = spec.role == LayerRole::Toplevel && self.state.xdg_wm_base.is_some();
-        let target_output_id = output_name
-            .and_then(|name| {
-                self.state
-                    .outputs
-                    .iter()
-                    .find_map(|(&id, out)| (out.info.name == name).then_some(id))
+        let tray_output = if spec.id == "kaze-tray-menu-closing" {
+            let Some(owner) = self.state.committed_tray_output() else {
+                self.remove_surface(&spec.id);
+                return Ok(());
+            };
+            Some(owner)
+        } else {
+            None
+        };
+        let target_output_id = tray_output
+            .or_else(|| {
+                output_name.and_then(|name| {
+                    self.state
+                        .outputs
+                        .iter()
+                        .find_map(|(&id, out)| (out.info.name == name).then_some(id))
+                })
             })
             .or_else(|| self.state.outputs.keys().next().copied());
         let recreate = self.state.surfaces.get(&spec.id).is_some_and(|surface| {
@@ -1842,7 +2095,8 @@ impl WaylandPresenter {
                 (SurfaceRole::Layer(layer), false) => {
                     let role_layer_changed =
                         to_layer_shell_layer(surface.spec.role) != to_layer_shell_layer(spec.role);
-                    (output_name.is_some() && surface.output_id != target_output_id)
+                    ((tray_output.is_some() || output_name.is_some())
+                        && surface.output_id != target_output_id)
                         || surface.spec.namespace != spec.namespace
                         || (role_layer_changed && layer.version() < 2)
                 }
@@ -1863,6 +2117,7 @@ impl WaylandPresenter {
                 && !spec_changed
                 && empty_scene
                 && surface.rendered_empty
+                && !surface.pending_redraw
                 && !surface.wants_frame
             {
                 return Ok(());
@@ -1943,7 +2198,7 @@ impl WaylandPresenter {
                     &qh,
                 )?;
             }
-            self.connection.flush().map_err(|error| error.to_string())?;
+            self.flush_connection()?;
             return Ok(());
         }
         let compositor = self
@@ -1959,9 +2214,13 @@ impl WaylandPresenter {
             .map(|output| output.info.clone())
             .collect();
         let selected = output_name.and_then(|name| output_index_by_name(&output_infos, name));
-        let target_output = selected
-            .and_then(|index| self.state.outputs.values().nth(index))
-            .or_else(|| self.state.outputs.values().next());
+        let target_output = if let Some(id) = tray_output {
+            self.state.outputs.get(&id)
+        } else {
+            selected
+                .and_then(|index| self.state.outputs.values().nth(index))
+                .or_else(|| self.state.outputs.values().next())
+        };
         let scale = target_output.map_or(1, |output| output.info.scale.max(1));
         let viewport = self
             .state
@@ -2037,6 +2296,7 @@ impl WaylandPresenter {
             .surface_ids_by_object
             .insert(surface.id(), spec.id.clone());
         let output_id = target_output.map(|output| output.proxy.id().protocol_id());
+        self.state.bind_tray_root(&spec.id, &surface, output_id);
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
@@ -2061,6 +2321,7 @@ impl WaylandPresenter {
                 entered_outputs: output_id.into_iter().collect(),
                 spec,
                 buffers: Vec::new(),
+                pending_redraw: false,
                 #[cfg(feature = "gpu-gles")]
                 egl_window: None,
                 using_gpu: false,
@@ -2076,7 +2337,7 @@ impl WaylandPresenter {
         if self.state.idle_inhibited {
             self.state.sync_idle_inhibitors(&self.queue.handle());
         }
-        self.connection.flush().map_err(|error| error.to_string())?;
+        self.flush_connection()?;
         Ok(())
     }
     pub fn upsert_popup(&mut self, spec: PopupSpec, scene: &Scene) -> Result<(), String> {
@@ -2160,7 +2421,7 @@ impl WaylandPresenter {
                             &qh,
                         )?;
                     }
-                    self.connection.flush().map_err(|error| error.to_string())?;
+                    self.flush_connection()?;
                     return Ok(());
                 }
             }
@@ -2258,6 +2519,8 @@ impl WaylandPresenter {
         self.state
             .surface_ids_by_object
             .insert(surface.id(), spec.id.clone());
+        self.state
+            .bind_tray_root(&spec.id, &surface, parent_output_id);
         let synthetic_spec = SurfaceSpec {
             id: spec.id.clone(),
             namespace: spec.id.clone(),
@@ -2309,6 +2572,7 @@ impl WaylandPresenter {
                 entered_outputs: parent_output_id.into_iter().collect(),
                 spec: synthetic_spec,
                 buffers: Vec::new(),
+                pending_redraw: false,
                 #[cfg(feature = "gpu-gles")]
                 egl_window: None,
                 using_gpu: false,
@@ -2321,7 +2585,7 @@ impl WaylandPresenter {
                 wants_frame,
             },
         );
-        self.connection.flush().map_err(|error| error.to_string())?;
+        self.flush_connection()?;
         Ok(())
     }
     pub fn reposition_popup(&mut self, spec: &PopupSpec) -> Result<(), String> {
@@ -2366,7 +2630,7 @@ impl WaylandPresenter {
         live.spec.height = spec.size.1;
         live.pending_configure = true;
         live.surface.commit();
-        self.connection.flush().map_err(|error| error.to_string())
+        self.flush_connection()
     }
     pub fn remove_popup(&mut self, id: &str) {
         self.remove_surface(id);
@@ -2407,7 +2671,7 @@ impl WaylandPresenter {
         live.spec.input_rect = rect;
         apply_input_region(compositor, &live.surface, &live.spec, &self.queue.handle());
         live.surface.commit();
-        let _ = self.connection.flush();
+        let _ = self.flush_connection();
     }
     pub fn set_surface_passthrough(&mut self, id: &str, passthrough: bool) {
         let (Some(compositor), Some(live)) = (
@@ -2427,7 +2691,7 @@ impl WaylandPresenter {
         live.spec.role = target_role;
         apply_input_region(compositor, &live.surface, &live.spec, &self.queue.handle());
         live.surface.commit();
-        let _ = self.connection.flush();
+        let _ = self.flush_connection();
     }
     pub fn lock_session(&mut self, initial_scenes: &[(String, Scene)]) -> Result<bool, String> {
         let Some(manager) = self.state.lock_manager.as_ref() else {
@@ -2504,6 +2768,7 @@ impl WaylandPresenter {
                     configured: false,
                     scene: scene.clone(),
                     buffers: Vec::new(),
+                    pending_redraw: false,
                     #[cfg(feature = "gpu-gles")]
                     egl_window: None,
                     using_gpu: false,
@@ -2569,7 +2834,7 @@ impl WaylandPresenter {
         for global_name in to_render {
             render_lock_surface_state(&self.connection, &mut self.state, global_name, &qh)?;
         }
-        self.connection.flush().map_err(|error| error.to_string())
+        self.flush_connection()
     }
     pub fn ensure_lock_surfaces(
         &mut self,
@@ -2632,6 +2897,7 @@ impl WaylandPresenter {
                     configured: false,
                     scene,
                     buffers: Vec::new(),
+                    pending_redraw: false,
                     #[cfg(feature = "gpu-gles")]
                     egl_window: None,
                     using_gpu: false,
@@ -2646,7 +2912,7 @@ impl WaylandPresenter {
             added = true;
         }
         if added {
-            self.connection.flush().map_err(|error| error.to_string())?;
+            self.flush_connection()?;
         }
         Ok(())
     }
@@ -2661,7 +2927,7 @@ impl WaylandPresenter {
                 teardown_lock_surface(&mut self.state, surface);
             }
         }
-        self.connection.flush().map_err(|error| error.to_string())
+        self.flush_connection()
     }
     pub fn present_ui(&mut self, spec: SurfaceSpec, ui_root: &mut UiRoot) -> Result<(), String> {
         let style = ThemeStyle {
@@ -2703,10 +2969,18 @@ impl WaylandPresenter {
             .map(|(id, ev, _)| (id, ev))
             .collect()
     }
+    pub fn drain_input_events_with_origin(
+        &mut self,
+    ) -> Vec<(String, InputEvent, Option<InputMeta>)> {
+        std::mem::take(&mut self.state.input_events)
+    }
     pub fn drain_input_events_with_meta(
         &mut self,
     ) -> Vec<(String, InputEvent, Option<ScrollMeta>)> {
-        std::mem::take(&mut self.state.input_events)
+        self.drain_input_events_with_origin()
+            .into_iter()
+            .map(|(id, event, meta)| (id, event, meta.and_then(InputMeta::scroll)))
+            .collect()
     }
 }
 
@@ -2851,9 +3125,10 @@ fn teardown_live_surface(state: &mut WaylandState, id: &str, surface: LiveSurfac
     drop(surface.frame_callback);
     #[cfg(feature = "gpu-gles")]
     if let Some(win) = surface.egl_window {
-        if let Some(egl) = state.egl.as_mut() {
-            egl.destroy_window(win);
-        }
+        state.destroy_egl_window(win);
+    }
+    if !surface.buffers.is_empty() {
+        state.queue_deferred_redraws();
     }
     for slot in surface.buffers {
         slot.buffer.destroy();
@@ -3057,16 +3332,48 @@ pub(crate) fn surface_eligible_for_gpu(logical_w: u32, logical_h: u32, empty_sce
 }
 
 #[cfg(feature = "gpu-gles")]
+impl WaylandState {
+    fn destroy_egl_window(&mut self, win: crate::egl_surface::EglWindow) {
+        if let Some(egl) = self.egl.as_mut() {
+            if let Err(err) = egl.destroy_window(win) {
+                self.handle_egl_error(err, None, None);
+            }
+        }
+    }
+
+    fn handle_egl_error(
+        &mut self,
+        err: crate::egl_surface::EglCallError,
+        skip_surface_id: Option<&str>,
+        skip_lock_global: Option<u32>,
+    ) {
+        self.gpu_fallbacks = self.gpu_fallbacks.saturating_add(1);
+        self.last_fallback_reason = Some(err.to_string());
+        if err.is_fatal() {
+            if let Some(egl) = self.egl.take() {
+                handle_fatal_egl_error(self, egl, skip_surface_id, skip_lock_global);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu-gles")]
 fn handle_fatal_egl_error(
     state: &mut WaylandState,
     mut egl: crate::egl_surface::EglRuntime,
     skip_surface_id: Option<&str>,
     skip_lock_global: Option<u32>,
 ) {
+    state.egl_unavailable = true;
+    let mut destroy = |win| {
+        if let Err(err) = egl.destroy_window(win) {
+            state.last_fallback_reason = Some(err.to_string());
+        }
+    };
     let mut other_gpu_ids = Vec::new();
     for (other_id, surf) in &mut state.surfaces {
         if let Some(win) = surf.egl_window.take() {
-            egl.destroy_window(win);
+            destroy(win);
             surf.using_gpu = false;
             if skip_surface_id != Some(other_id.as_str()) && surf.configured {
                 other_gpu_ids.push(other_id.clone());
@@ -3077,7 +3384,7 @@ fn handle_fatal_egl_error(
     if let Some(lock) = state.lock_state.as_mut() {
         for (&global_name, surf) in &mut lock.surfaces {
             if let Some(win) = surf.egl_window.take() {
-                egl.destroy_window(win);
+                destroy(win);
                 surf.using_gpu = false;
                 if skip_lock_global != Some(global_name) && surf.configured {
                     other_lock_globals.push(global_name);
@@ -3086,7 +3393,6 @@ fn handle_fatal_egl_error(
         }
     }
     egl.shutdown();
-    state.egl_unavailable = true;
     for other_id in other_gpu_ids {
         if is_wallpaper_surface_id(&other_id)
             && state
@@ -3236,56 +3542,44 @@ fn render_surface_with_damage_state(
                     };
                     egl.swap_buffers(win, buf_damage)?;
                     live.using_gpu = true;
+                    live.pending_redraw = false;
                     live.rendered_empty = false;
                     live.last_buffer_size = Some((width, height));
                     prune_stale_buffers(&mut live.buffers, None);
                     Ok(())
                 })();
+                state.egl = Some(egl);
                 match gpu_result {
                     Ok(()) => {
-                        state.egl = Some(egl);
                         state.gpu_swaps = state.gpu_swaps.saturating_add(1);
+                        state.record_tray_commit(id);
                         state.record_frame_time(t0.elapsed());
                         return Ok(());
                     }
-                    Err(err) => {
-                        state.gpu_fallbacks = state.gpu_fallbacks.saturating_add(1);
-                        state.last_fallback_reason = Some(err.to_string());
-                        if err.is_fatal() {
-                            handle_fatal_egl_error(state, egl, Some(id), None);
-                        } else {
-                            if let Some(live) = state.surfaces.get_mut(id) {
-                                if let Some(win) = live.egl_window.take() {
-                                    egl.destroy_window(win);
-                                }
-                                live.using_gpu = false;
-                            }
-                            state.egl = Some(egl);
-                        }
-                    }
+                    Err(err) => state.handle_egl_error(err, Some(id), None),
                 }
             }
-        } else if let Some(live) = state.surfaces.get_mut(id) {
+        }
+        if let Some(live) = state.surfaces.get_mut(id) {
+            live.using_gpu = false;
             if let Some(win) = live.egl_window.take() {
-                if let Some(egl) = state.egl.as_mut() {
-                    egl.destroy_window(win);
-                }
-                live.using_gpu = false;
+                state.destroy_egl_window(win);
             }
         }
     }
 
-    let shm = state
-        .shm
-        .as_ref()
-        .ok_or_else(|| "wl_shm unavailable".to_owned())?
-        .clone();
+    let t0 = Instant::now();
+    let index = state.acquire_shm_slot(ShmTarget::Surface(id), width, height, queue)?;
     let Some(live) = state.surfaces.get_mut(id) else {
         return Ok(());
     };
-    let t0 = Instant::now();
+    let Some(index) = index else {
+        live.pending_redraw = true;
+        return Ok(());
+    };
+    let damage = if live.pending_redraw { None } else { damage };
     let res = render_surface_shm(
-        &shm,
+        index,
         live,
         scene,
         damage,
@@ -3300,8 +3594,9 @@ fn render_surface_with_damage_state(
         size_changed,
     );
     if res.is_ok() {
-        live.using_gpu = false;
+        live.pending_redraw = false;
         state.shm_commits = state.shm_commits.saturating_add(1);
+        state.record_tray_commit(id);
         state.record_frame_time(t0.elapsed());
     }
     res
@@ -3309,7 +3604,7 @@ fn render_surface_with_damage_state(
 
 #[allow(clippy::too_many_arguments)]
 fn render_surface_shm(
-    shm: &WlShm,
+    index: usize,
     live: &mut LiveSurface,
     scene: &Scene,
     damage: Option<(i32, i32, i32, i32)>,
@@ -3323,33 +3618,6 @@ fn render_surface_shm(
     empty_scene: bool,
     size_changed: bool,
 ) -> Result<(), String> {
-    prune_stale_buffers(&mut live.buffers, Some((width, height)));
-    let index = if let Some(index) = live.buffers.iter().position(|slot| {
-        !slot.in_use && slot.storage.width == width && slot.storage.height == height
-    }) {
-        index
-    } else {
-        let storage = ShmSlot::new(width, height).map_err(|error| error.to_string())?;
-        let pool_size = i32::try_from(storage.bytes().len())
-            .map_err(|_| "shm pool size overflow".to_owned())?;
-        let pool = shm.create_pool(storage.borrowed_fd(), pool_size, queue, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            storage.stride,
-            Format::Argb8888,
-            queue,
-            (),
-        );
-        pool.destroy();
-        live.buffers.push(BufferSlot {
-            buffer,
-            storage,
-            in_use: false,
-        });
-        live.buffers.len() - 1
-    };
     let render_scale = compute_render_scale(
         logical_w,
         logical_h,
@@ -3362,7 +3630,9 @@ fn render_surface_shm(
     let dst_w = logical_w.clamp(1, i32::MAX as u32) as i32;
     let dst_h = logical_h.clamp(1, i32::MAX as u32) as i32;
     if use_viewport_1x1 {
-        slot.storage.clear_transparent();
+        slot.storage
+            .clear_transparent()
+            .map_err(|error| error.to_string())?;
         live.surface.set_buffer_scale(1);
         if let Some(vp) = &live.viewport {
             vp.set_destination(dst_w, dst_h);
@@ -3526,53 +3796,36 @@ fn render_lock_surface_state(
                     }
                     egl.swap_buffers(win, None)?;
                     live.using_gpu = true;
+                    live.pending_redraw = false;
                     live.last_buffer_size = Some((width, height));
                     prune_stale_buffers(&mut live.buffers, None);
                     Ok(())
                 })();
+                state.egl = Some(egl);
                 match gpu_result {
                     Ok(()) => {
-                        state.egl = Some(egl);
                         state.gpu_swaps = state.gpu_swaps.saturating_add(1);
                         state.record_frame_time(t0.elapsed());
                         return Ok(());
                     }
-                    Err(err) => {
-                        state.gpu_fallbacks = state.gpu_fallbacks.saturating_add(1);
-                        state.last_fallback_reason = Some(err.to_string());
-                        if err.is_fatal() {
-                            handle_fatal_egl_error(state, egl, None, Some(global_name));
-                        } else {
-                            if let Some(live) = state
-                                .lock_state
-                                .as_mut()
-                                .and_then(|lock| lock.surfaces.get_mut(&global_name))
-                            {
-                                if let Some(win) = live.egl_window.take() {
-                                    egl.destroy_window(win);
-                                }
-                                live.using_gpu = false;
-                            }
-                            state.egl = Some(egl);
-                        }
-                    }
+                    Err(err) => state.handle_egl_error(err, None, Some(global_name)),
                 }
             }
-        } else if let Some(live) = state
+        }
+        if let Some(live) = state
             .lock_state
             .as_mut()
             .and_then(|lock| lock.surfaces.get_mut(&global_name))
         {
+            live.using_gpu = false;
             if let Some(win) = live.egl_window.take() {
-                if let Some(egl) = state.egl.as_mut() {
-                    egl.destroy_window(win);
-                }
-                live.using_gpu = false;
+                state.destroy_egl_window(win);
             }
         }
     }
 
-    let shm = state.shm.clone();
+    let t0 = Instant::now();
+    let index = state.acquire_shm_slot(ShmTarget::Lock(global_name), width, height, queue)?;
     let Some(live) = state
         .lock_state
         .as_mut()
@@ -3580,10 +3833,13 @@ fn render_lock_surface_state(
     else {
         return Ok(());
     };
-    let t0 = Instant::now();
-    let res = render_lock_surface(&shm, live, &scene, queue);
+    let Some(index) = index else {
+        live.pending_redraw = true;
+        return Ok(());
+    };
+    let res = render_lock_surface(live, index, &scene, queue, width, height, use_fractional);
     if res.is_ok() {
-        live.using_gpu = false;
+        live.pending_redraw = false;
         state.shm_commits = state.shm_commits.saturating_add(1);
         state.record_frame_time(t0.elapsed());
     }
@@ -3591,26 +3847,16 @@ fn render_lock_surface_state(
 }
 
 fn render_lock_surface(
-    shm: &Option<WlShm>,
     live: &mut LockSurface,
+    index: usize,
     scene: &Scene,
     queue: &QueueHandle<WaylandState>,
+    width: u32,
+    height: u32,
+    use_fractional: bool,
 ) -> Result<(), String> {
     let logical_w = live.width.max(1);
     let logical_h = live.height.max(1);
-    let (width, height, use_fractional) =
-        if let (Some(scale_120), Some(_)) = (live.fractional_scale_120, &live.viewport) {
-            let bw = u32::try_from(((logical_w as u64 * scale_120 as u64 + 60) / 120).max(1))
-                .map_err(|_| "fractional lock buffer dimensions overflow".to_owned())?;
-            let bh = u32::try_from(((logical_h as u64 * scale_120 as u64 + 60) / 120).max(1))
-                .map_err(|_| "fractional lock buffer dimensions overflow".to_owned())?;
-            (bw, bh, true)
-        } else {
-            let scale = live.scale.max(1);
-            let (bw, bh) = scaled_buffer_size(logical_w, logical_h, scale)
-                .ok_or_else(|| "scaled lock buffer dimensions overflow".to_owned())?;
-            (bw, bh, false)
-        };
     if use_fractional {
         live.surface.set_buffer_scale(1);
         if let Some(vp) = &live.viewport {
@@ -3625,36 +3871,6 @@ fn render_lock_surface(
             vp.set_destination(-1, -1);
         }
     }
-    let shm = shm
-        .as_ref()
-        .ok_or_else(|| "wl_shm unavailable".to_owned())?;
-    prune_stale_buffers(&mut live.buffers, Some((width, height)));
-    let index = if let Some(index) = live.buffers.iter().position(|slot| {
-        !slot.in_use && slot.storage.width == width && slot.storage.height == height
-    }) {
-        index
-    } else {
-        let storage = ShmSlot::new(width, height).map_err(|error| error.to_string())?;
-        let pool_size = i32::try_from(storage.bytes().len())
-            .map_err(|_| "shm pool size overflow".to_owned())?;
-        let pool = shm.create_pool(storage.borrowed_fd(), pool_size, queue, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            storage.stride,
-            Format::Argb8888,
-            queue,
-            (),
-        );
-        pool.destroy();
-        live.buffers.push(BufferSlot {
-            buffer,
-            storage,
-            in_use: false,
-        });
-        live.buffers.len() - 1
-    };
     let render_scale = compute_render_scale(
         logical_w,
         logical_h,
@@ -3810,11 +4026,34 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandState {
 }
 impl PollSource for WaylandPresenter {
     fn append_poll_fds(&mut self, fds: &mut Vec<PollFd>) {
-        fds.push(kaze_core::core::poll_source::readable(self.wayland_fd()));
+        if self.disconnected {
+            return;
+        }
+        let fd = self.wayland_fd();
+        if fd < 0 {
+            return;
+        }
+        fds.push(PollFd {
+            fd,
+            events: self.poll_events(),
+            revents: 0,
+        });
     }
     fn dispatch(&mut self, fds: &[PollFd], start: usize) {
-        if fds.get(start).is_some_and(|fd| fd.revents != 0) {
-            let _ = self.read_and_dispatch();
+        let Some(fd) = fds.get(start) else {
+            return;
+        };
+        if self.disconnected || fd.fd != self.wayland_fd() {
+            return;
+        }
+        let events = fd.revents;
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0
+            || (events & libc::POLLOUT != 0 && self.flush().is_err())
+            || (events & libc::POLLIN != 0 && self.read_and_dispatch().is_err())
+            || events & libc::POLLHUP != 0
+        {
+            self.disconnected = true;
+            self.flush_pending.set(false);
         }
     }
 }
@@ -3877,11 +4116,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     }
                 }
                 state.held_key = None;
-                if let Some((_, surface_id, _)) = state.active_touch.take() {
-                    state
-                        .input_events
-                        .push((surface_id, InputEvent::Leave, None));
-                }
+                state.cancel_active_touch();
                 state.repeat_rate = 0;
                 state.repeat_delay = 0;
                 state.compose_preedit_active = false;
@@ -4275,11 +4510,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 if let Some(touch) = state.touch.take() {
                     touch.release();
                 }
-                if let Some((_, surface_id, _)) = state.active_touch.take() {
-                    state
-                        .input_events
-                        .push((surface_id, InputEvent::Leave, None));
-                }
+                state.cancel_active_touch();
             } else if state.touch.is_none() {
                 state.touch = Some(seat.get_touch(queue, ()));
             }
@@ -4464,7 +4695,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                                 dx,
                                 dy,
                             },
-                            Some(meta),
+                            Some(InputMeta::Scroll(meta)),
                         ));
                     }
                 }
@@ -4486,6 +4717,32 @@ impl Dispatch<WlPointer, ()> for WaylandState {
         }
     }
 }
+
+const MAX_KEYMAP_SIZE: usize = 16 * 1024 * 1024;
+
+fn load_xkb_keymap_from_fd(
+    context: &xkb::Context,
+    fd: OwnedFd,
+    size: usize,
+) -> Option<xkb::Keymap> {
+    if size == 0 || size > MAX_KEYMAP_SIZE {
+        return None;
+    }
+    let file = File::from(fd);
+    let mut bytes = vec![0; size];
+    file.read_exact_at(&mut bytes, 0).ok()?;
+    if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
+        bytes.truncate(end);
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    xkb::Keymap::new_from_string(
+        context,
+        text,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+}
+
 impl Dispatch<WlKeyboard, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -4518,31 +4775,10 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                 if let Some(compose) = &mut state.compose_state {
                     compose.reset();
                 }
-                const MAX_KEYMAP_SIZE: usize = 16 * 1024 * 1024;
-                if size == 0 || (size as usize) > MAX_KEYMAP_SIZE {
-                    return;
-                }
-                let file = std::fs::File::from(fd);
-                let Ok(metadata) = file.metadata() else {
-                    return;
-                };
-                if metadata.len() < u64::from(size) {
-                    return;
-                }
-                let fd = OwnedFd::from(file);
                 let context = state
                     .xkb_context
                     .get_or_insert_with(|| xkb::Context::new(xkb::CONTEXT_NO_FLAGS));
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        context,
-                        fd,
-                        size as usize,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                };
-                if let Ok(Some(keymap)) = keymap {
+                if let Some(keymap) = load_xkb_keymap_from_fd(context, fd, size as usize) {
                     state.xkb_state = Some(xkb::State::new(&keymap));
                     if let Some(context) = &state.xkb_context {
                         let non_empty_env = |key: &str| {
@@ -5073,6 +5309,7 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
                         slot.in_use = false;
                         let keep = (!live.using_gpu).then_some(live.last_buffer_size).flatten();
                         prune_stale_buffers(&mut live.buffers, keep);
+                        state.queue_deferred_redraws();
                         return;
                     }
                 }
@@ -5086,6 +5323,7 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
                     slot.in_use = false;
                     let keep = (!live.using_gpu).then_some(live.last_buffer_size).flatten();
                     prune_stale_buffers(&mut live.buffers, keep);
+                    state.queue_deferred_redraws();
                     break;
                 }
             }
@@ -5105,11 +5343,256 @@ fn is_transient_wayland_error(error: &wayland_client::backend::WaylandError) -> 
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{
-        apply_lock_transition, compute_render_scale, idle_anchor, output_index_by_name,
-        LockTransition, OutputInfo,
-    };
-    use kaze_render::Scene;
+    use super::*;
+    use std::{io::Write, os::fd::FromRawFd};
+
+    const WALLPAPER: &str = "kaze-wallpaper";
+    const OUTPUT: u32 = 5;
+
+    #[test]
+    fn touch_cancel_is_delivered_once_without_a_release() {
+        let mut state = WaylandState {
+            active_touch: Some((5, "kaze-panel".to_owned(), Point::default())),
+            ..WaylandState::default()
+        };
+        state.cancel_active_touch();
+        state.cancel_active_touch();
+        assert!(state.active_touch.is_none());
+        assert!(matches!(
+            state.input_events.as_slice(),
+            [(id, InputEvent::TouchCancel, Some(InputMeta::Touch))] if id == "kaze-panel"
+        ));
+    }
+
+    #[test]
+    fn presenter_polls_for_writes_only_while_flush_is_blocked() {
+        let (mut client, mut peer) = UnixStream::pair().expect("socket pair");
+        client.set_nonblocking(true).expect("nonblocking client");
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let full = std::io::copy(&mut std::io::repeat(0), &mut client).expect_err("full socket");
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+
+        let mut presenter = WaylandPresenter::from_socket(client).expect("presenter");
+        assert!(presenter.needs_flush());
+        presenter.dispatch_pending().expect("still blocked");
+        let mut fds = Vec::new();
+        presenter.append_poll_fds(&mut fds);
+        fds[0].revents = libc::POLLOUT;
+        presenter.dispatch(&fds, 0);
+        assert_eq!(presenter.poll_events(), libc::POLLIN | libc::POLLOUT);
+
+        let drained = std::io::copy(&mut peer, &mut std::io::sink()).expect_err("empty socket");
+        assert_eq!(drained.kind(), std::io::ErrorKind::WouldBlock);
+        presenter.flush().expect("writable");
+        assert!(!presenter.needs_flush());
+        assert_eq!(presenter.poll_events(), libc::POLLIN);
+    }
+
+    #[test]
+    fn disconnected_presenter_stops_polling() {
+        for events in [
+            libc::POLLERR,
+            libc::POLLNVAL,
+            libc::POLLHUP,
+            libc::POLLIN,
+            libc::POLLOUT,
+        ] {
+            let (client, peer) = UnixStream::pair().expect("socket pair");
+            let mut presenter = WaylandPresenter::from_socket(client).expect("presenter");
+            if events == libc::POLLOUT {
+                let _registry = presenter
+                    .connection
+                    .display()
+                    .get_registry(&presenter.queue.handle(), ());
+            }
+            presenter.flush_pending.set(true);
+            let mut fds = Vec::new();
+            presenter.append_poll_fds(&mut fds);
+            assert_eq!(fds[0].events, libc::POLLIN | libc::POLLOUT);
+            drop(peer);
+            fds[0].revents = events;
+            presenter.dispatch(&fds, 0);
+            assert!(!presenter.needs_flush());
+            fds.clear();
+            presenter.append_poll_fds(&mut fds);
+            assert!(fds.is_empty());
+        }
+    }
+
+    fn shm_presenter() -> (WaylandPresenter, UnixStream) {
+        let (client, peer) = UnixStream::pair().expect("socket pair");
+        let mut presenter = WaylandPresenter::from_socket(client).expect("presenter");
+        let queue = presenter.queue.handle();
+        let registry = presenter.connection.display().get_registry(&queue, ());
+        for (name, interface, version) in [
+            (1, "wl_compositor", 4),
+            (2, "wl_shm", 1),
+            (3, "zwlr_layer_shell_v1", 4),
+            (4, "ext_session_lock_manager_v1", 1),
+            (OUTPUT, "wl_output", 4),
+        ] {
+            WaylandState::event(
+                &mut presenter.state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: interface.to_owned(),
+                    version,
+                },
+                &(),
+                &presenter.connection,
+                &queue,
+            );
+        }
+        let spec = SurfaceSpec {
+            id: WALLPAPER.to_owned(),
+            namespace: WALLPAPER.to_owned(),
+            ..SurfaceSpec::default()
+        };
+        let scene = Scene::new(1, 1);
+        presenter.upsert_surface(spec, &scene).expect("wallpaper");
+        assert!(presenter
+            .lock_session(&[(String::new(), scene)])
+            .expect("lock"));
+        let state = &mut presenter.state;
+        state
+            .surfaces
+            .get_mut(WALLPAPER)
+            .expect("surface")
+            .configured = true;
+        let lock = state.lock_state.as_mut().expect("lock");
+        lock.surfaces
+            .get_mut(&OUTPUT)
+            .expect("lock surface")
+            .configured = true;
+        (presenter, peer)
+    }
+
+    fn release(presenter: &mut WaylandPresenter, buffer: &WlBuffer) {
+        WaylandState::event(
+            &mut presenter.state,
+            buffer,
+            wl_buffer::Event::Release,
+            &(),
+            &presenter.connection,
+            &presenter.queue.handle(),
+        );
+    }
+
+    #[test]
+    fn busy_surfaces_defer_until_release_and_trim_idle_slots() -> Result<(), String> {
+        let (mut presenter, _peer) = shm_presenter();
+        for _ in 0..5 {
+            presenter.state.queue_redraw(WALLPAPER);
+            presenter.state.queue_lock_redraw(OUTPUT);
+            presenter.flush_pending_redraws();
+        }
+        assert_eq!(MAX_SLOTS_PER_SURFACE, 3);
+        assert_eq!(presenter.state.shm_commits, 6);
+        presenter.trim_idle_caches();
+        let live = &presenter.state.surfaces[WALLPAPER];
+        assert!(live.pending_redraw && live.scene.is_some());
+        let lock = presenter.state.lock_state.as_ref().expect("lock");
+        assert!(lock.surfaces[&OUTPUT].pending_redraw);
+
+        for target in [ShmTarget::Surface(WALLPAPER), ShmTarget::Lock(OUTPUT)] {
+            let slots = presenter.state.buffers_mut(target)?;
+            assert_eq!(slots.len(), 3);
+            assert!(slots.iter().all(|slot| slot.in_use));
+            let buffers: Vec<_> = slots.iter().map(|slot| slot.buffer.clone()).collect();
+            let commits = presenter.state.shm_commits;
+            release(&mut presenter, &buffers[1]);
+            presenter.flush()?;
+            assert_eq!(presenter.state.shm_commits, commits + 1);
+            let slots = presenter.state.buffers_mut(target)?;
+            assert_eq!(slots.len(), 3);
+            assert!(slots[1].in_use && slots[1].buffer == buffers[1]);
+            for buffer in &buffers {
+                release(&mut presenter, buffer);
+            }
+            assert_eq!(presenter.state.buffers_mut(target)?.len(), 2);
+        }
+        presenter.flush()?;
+        assert_eq!(presenter.state.shm_commits, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_shm_budget_reclaims_other_surfaces_only_after_release() -> Result<(), String> {
+        let (mut presenter, _peer) = shm_presenter();
+        let queue = presenter.queue.handle();
+        let state = &mut presenter.state;
+        let regular = ShmTarget::Surface(WALLPAPER);
+        let lock = ShmTarget::Lock(OUTPUT);
+        assert_eq!(MAX_TOTAL_SHM_BYTES, 256 * 1024 * 1024);
+        for target in [regular, lock, regular, lock] {
+            let index = state
+                .acquire_shm_slot(target, 4096, 4096, &queue)?
+                .expect("space up to the exact budget");
+            state.buffers_mut(target)?[index].in_use = true;
+        }
+        let live = state.surfaces.get_mut(WALLPAPER).expect("wallpaper");
+        live.last_buffer_size = Some((4096, 4096));
+        let buffer = live.buffers[0].buffer.clone();
+        presenter.update_lock_scene("", &Scene::new(1, 1))?;
+        assert_eq!(presenter.state.shm_commits, 0);
+        assert_eq!(presenter.state.buffers_mut(lock)?.len(), 2);
+        release(&mut presenter, &buffer);
+        assert_eq!(presenter.state.buffers_mut(regular)?.len(), 2);
+        presenter.dispatch_pending()?;
+        assert_eq!(presenter.state.shm_commits, 1);
+        let remaining = presenter.state.buffers_mut(regular)?;
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].in_use && remaining[0].buffer != buffer);
+        assert_eq!(presenter.state.buffers_mut(lock)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn keymap_reads_owned_bytes_from_offset_zero_and_checks_bounds() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "evdev",
+            "pc105",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("US keymap");
+        let mut bytes = keymap
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+            .into_bytes();
+        bytes.push(0);
+        let fd = unsafe { libc::memfd_create(c"kaze-test-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&bytes).expect("write keymap");
+        let load = |size| {
+            load_xkb_keymap_from_fd(
+                &context,
+                file.try_clone().expect("clone keymap").into(),
+                size,
+            )
+        };
+        assert!(load(bytes.len()).is_some());
+        assert!(load(0).is_none());
+        assert!(load(bytes.len() + 1).is_none());
+        file.set_len((MAX_KEYMAP_SIZE + 1) as u64)
+            .expect("pad keymap");
+        assert!(load(MAX_KEYMAP_SIZE + 1).is_none());
+    }
+
+    #[test]
+    fn keymap_rejects_invalid_utf8() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let fd = unsafe { libc::memfd_create(c"kaze-test-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&[0xff, 0]).expect("write invalid keymap");
+        assert!(load_xkb_keymap_from_fd(&context, file.into(), 2).is_none());
+    }
 
     #[test]
     fn sleep_requires_all_output_frames() {
@@ -5456,21 +5939,14 @@ fn sync_text_input(state: &WaylandState) {
     if state.ime_surface.is_none() {
         return;
     }
-    if state.ime_enabled {
+    if state.ime_enabled && !state.ime_password {
         ti.enable();
-        if !state.ime_password {
-            ti.set_surrounding_text(
-                state.ime_surrounding_text.clone(),
-                state.ime_surrounding_cursor,
-                state.ime_surrounding_anchor,
-            );
-        }
-        let (hint, purpose) = if state.ime_password {
-            (ContentHint::SensitiveData, ContentPurpose::Password)
-        } else {
-            (ContentHint::None, ContentPurpose::Normal)
-        };
-        ti.set_content_type(hint, purpose);
+        ti.set_surrounding_text(
+            state.ime_surrounding_text.clone(),
+            state.ime_surrounding_cursor,
+            state.ime_surrounding_anchor,
+        );
+        ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
         if let Some((x, y, w, h)) = state.ime_cursor_rect {
             ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
         }
@@ -5559,6 +6035,10 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 let delete = state.ime_pending_delete.take();
                 let commit = state.ime_pending_commit.take();
                 let preedit = state.ime_pending_preedit.take();
+                if state.ime_password {
+                    state.ime_active_preedit = false;
+                    return;
+                }
                 let Some(id) = state.ime_surface.clone() else {
                     return;
                 };
@@ -5699,16 +6179,18 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                             y: y as f32,
                         };
                         state.active_touch = Some((touch_id, surface_id.clone(), pos));
-                        state
-                            .input_events
-                            .push((surface_id.clone(), InputEvent::Move(pos), None));
+                        state.input_events.push((
+                            surface_id.clone(),
+                            InputEvent::Move(pos),
+                            Some(InputMeta::Touch),
+                        ));
                         state.input_events.push((
                             surface_id,
                             InputEvent::Press {
                                 position: pos,
                                 button: 0x110,
                             },
-                            None,
+                            Some(InputMeta::Touch),
                         ));
                     }
                 }
@@ -5722,9 +6204,11 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                             x: x as f32,
                             y: y as f32,
                         };
-                        state
-                            .input_events
-                            .push((surface_id.clone(), InputEvent::Move(*pos), None));
+                        state.input_events.push((
+                            surface_id.clone(),
+                            InputEvent::Move(*pos),
+                            Some(InputMeta::Touch),
+                        ));
                     }
                 }
             }
@@ -5741,20 +6225,18 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                                 position: pos,
                                 button: 0x110,
                             },
-                            None,
+                            Some(InputMeta::Touch),
                         ));
-                        state
-                            .input_events
-                            .push((surface_id, InputEvent::Leave, None));
+                        state.input_events.push((
+                            surface_id,
+                            InputEvent::Leave,
+                            Some(InputMeta::Touch),
+                        ));
                     }
                 }
             }
             wl_touch::Event::Cancel => {
-                if let Some((_, surface_id, _)) = state.active_touch.take() {
-                    state
-                        .input_events
-                        .push((surface_id, InputEvent::Leave, None));
-                }
+                state.cancel_active_touch();
             }
             _ => {}
         }

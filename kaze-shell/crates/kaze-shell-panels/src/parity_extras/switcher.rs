@@ -492,12 +492,11 @@ pub fn render_switcher_parity(
                         .width
                         + draw.px(20.0))
                     .max(draw.px(52.0));
-                    let scope_w = (draw
-                        .label(canvas, scope, Style::FONT_SIZE_CAPTION, 600, OnSurface)
-                        .measure(canvas, None)
-                        .width
-                        + draw.px(22.0))
-                    .max(draw.px(56.0));
+                    let scope_button = Button {
+                        font_size: Some(draw.px(Style::FONT_SIZE_CAPTION)),
+                        ..Button::new("scope", scope, ButtonVariant::Tonal)
+                    };
+                    let scope_w = scope_button.measure(canvas).width.max(draw.px(56.0));
                     let max_pair = (host.width - draw.px(Style::SPACE_SM) * 2.0).max(1.0);
                     let total_w = (count_w + pair_gap + scope_w).min(max_pair);
                     let scale_fit = if count_w + pair_gap + scope_w > max_pair {
@@ -536,14 +535,7 @@ pub fn render_switcher_parity(
                         OnSurfaceVariant,
                     ))
                     .draw(canvas, count_rect);
-                    draw.button(
-                        canvas,
-                        Button {
-                            font_size: Some(draw.px(Style::FONT_SIZE_CAPTION)),
-                            ..Button::new("scope", scope, ButtonVariant::Tonal)
-                        },
-                        scope_rect,
-                    );
+                    draw.button(canvas, scope_button, scope_rect);
                 } else {
                     if expressive {
                         canvas.rect(
@@ -1033,6 +1025,11 @@ mod tests {
             scope_hit.rect.x >= 0.0
                 && scope_hit.rect.x + scope_hit.rect.width <= scene.width as f32
         );
+        let pill = scope_hit.rect;
+        assert!(scene.paint_scene.as_ref().expect("switcher").ops.iter().any(|op|
+            matches!(op, kaze_render::PaintOp::Text { rect, payload, .. }
+                if payload.text == "Workspace" && rect.x >= pill.x && rect.x + rect.width <= pill.x + pill.width)
+        ));
         assert!(hits.iter().any(|h| h.id == "window:0"));
         assert!(hits.iter().any(|h| h.id == "window:1"));
 

@@ -104,6 +104,7 @@ pub(super) fn resolve_settings_context(raw: &str) -> Option<(usize, usize)> {
         | "calendar" | "privacy" | "security" => Some((9, 0)),
         "hooks" | "hook" => Some((parity_session::SETTINGS_HOOKS_TAB, 0)),
         "plugins" | "plugin" => Some((parity_session::SETTINGS_PLUGINS_TAB, 0)),
+        "vm" | "virtualmachines" => Some((parity_session::SETTINGS_VM_TAB, 0)),
         "optimizer" | "optimize" | "mirror" | "mirrors" | "tune" | "tuner" => {
             Some((parity_session::SETTINGS_OPTIMIZER_TAB, 0))
         }
@@ -690,12 +691,20 @@ pub(super) fn relaxed_keyboard_mode(panel: &PanelId) -> Option<KeyboardMode> {
     }
 }
 
+pub(super) fn panel_uses_focus_grab(panel: &PanelId) -> bool {
+    !matches!(panel, PanelId::Launcher)
+        && !matches!(
+            panel,
+            PanelId::Custom(name) if matches!(name.as_str(), "settings" | "polkit" | "confirm")
+        )
+}
+
 pub(super) fn resolve_panel_keyboard_mode(
     panel: &PanelId,
     use_focus_grab: bool,
     relaxed: bool,
 ) -> KeyboardMode {
-    if use_focus_grab && !matches!(panel, PanelId::Custom(name) if name == "settings") {
+    if use_focus_grab && panel_uses_focus_grab(panel) {
         if relaxed {
             relaxed_keyboard_mode(panel).unwrap_or(KeyboardMode::Exclusive)
         } else {
@@ -1119,11 +1128,17 @@ mod cycle5c_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let main_probe = dir.path().join("main.sh");
         let main_out = dir.path().join("main.txt");
+        let main_tmp = dir.path().join("main.txt.tmp");
         let rogue_out = dir.path().join("rogue.txt");
         let rogue_probe = dir.path().join("rogue.sh");
         fs::write(
             &main_probe,
-            format!("#!/bin/sh\necho main > '{}'\n", main_out.display()),
+            format!(
+                "#!/bin/sh\necho main > '{}' && mv '{}' '{}'\n",
+                main_tmp.display(),
+                main_tmp.display(),
+                main_out.display()
+            ),
         )
         .expect("write main probe");
         fs::set_permissions(&main_probe, fs::Permissions::from_mode(0o755)).expect("chmod main");

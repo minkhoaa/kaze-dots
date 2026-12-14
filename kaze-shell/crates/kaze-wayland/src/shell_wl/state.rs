@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
     ffi::CString,
+    fs::File,
+    io::{Seek, Write},
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     sync::{atomic::AtomicBool, Arc},
     time::Instant,
@@ -420,33 +422,17 @@ fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bo
         return false;
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len() as libc::off_t) } < 0 {
+    let mut file = File::from(fd);
+    if file.set_len(bytes.len() as u64).is_err() {
         return false;
     }
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let n = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                bytes[written..].as_ptr().cast(),
-                bytes.len() - written,
-            )
-        };
-        if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if n == 0 {
-            return false;
-        }
-        written += n as usize;
+    if file.write_all(&bytes).is_err() {
+        return false;
     }
-    unsafe {
-        libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+    if file.rewind().is_err() {
+        return false;
     }
-    control.set_gamma(fd.as_fd());
+    control.set_gamma(file.as_fd());
     true
 }
 

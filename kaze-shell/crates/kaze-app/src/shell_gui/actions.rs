@@ -23,6 +23,7 @@ impl ShellGuiState {
     pub fn handle_action(&mut self, action: &str) -> Result<(), String> {
         let prev_panel = self.panel_manager.active().cloned();
         let was_launcher = prev_panel == Some(PanelId::Launcher);
+        let was_vm_settings = self.vm_settings_selected();
         let trimmed = action.trim();
         let (verb, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
         let rest = rest.trim();
@@ -194,6 +195,7 @@ impl ShellGuiState {
             }
             "panel-close" => {
                 let should_close = target.is_empty()
+                    || (target == "vm" && self.vm_settings_selected())
                     || self.panel_manager.active() == Some(&parse_panel_id(target));
                 if should_close {
                     self.close_active_panel_with_cleanup();
@@ -259,6 +261,7 @@ impl ShellGuiState {
                 } else {
                     rest.strip_prefix("widget:")
                 };
+                let page = resolve_settings_context(rest);
                 let (bar, widget) = if let Some(context) = widget_context {
                     let mut parts = context.split_whitespace();
                     let pair = match (parts.next(), parts.next(), parts.next()) {
@@ -284,7 +287,7 @@ impl ShellGuiState {
                     }
                     (Some(bar.to_owned()), Some(widget.to_owned()))
                 } else {
-                    if !rest.is_empty() && resolve_settings_context(rest).is_none() {
+                    if !rest.is_empty() && page.is_none() {
                         return Err("unknown settings context".into());
                     }
                     (None, None)
@@ -300,7 +303,19 @@ impl ShellGuiState {
                     self.settings_subview = 4;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
-                } else if let Some((page_idx, subtab_idx)) = resolve_settings_context(rest) {
+                } else if let Some((
+                    page_idx @ (parity_session::SETTINGS_VM_TAB
+                    | parity_session::SETTINGS_OPTIMIZER_TAB),
+                    _,
+                )) = page
+                {
+                    if page_idx == parity_session::SETTINGS_OPTIMIZER_TAB
+                        && self.active_tray_menu.is_some()
+                    {
+                        self.close_tray_menu();
+                    }
+                    self.select_settings_page(page_idx);
+                } else if let Some((page_idx, subtab_idx)) = page {
                     if let Some(tab) = SettingsTab::ALL
                         .into_iter()
                         .find(|&tab| settings_page(tab) == page_idx)
@@ -313,9 +328,6 @@ impl ShellGuiState {
                     self.settings_subview = 0;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
-                    if page_idx == parity_session::SETTINGS_OPTIMIZER_TAB {
-                        self.optimizer.ensure_loaded(&self.wallpaper_scan_wakeup);
-                    }
                 } else {
                     self.settings_subview = 0;
                 }
@@ -1332,10 +1344,7 @@ impl ShellGuiState {
                 self.vm_running_count = count;
                 self.vm_status_detail = detail;
                 self.mark_bar_dirty();
-                if matches!(
-                    self.panel_manager.active(),
-                    Some(PanelId::Custom(name)) if name == "vm"
-                ) {
+                if self.vm_hub_open() {
                     self.vm_hub_status.clear();
                     self.populate_vm_hub();
                     self.mark_panel_dirty();
@@ -1763,6 +1772,12 @@ impl ShellGuiState {
             && self.dmenu_active
         {
             self.dmenu_finished = Some(None);
+        }
+        if was_vm_settings
+            && !self.vm_settings_selected()
+            && prev_panel.as_ref() == self.panel_manager.active()
+        {
+            self.clear_vm_hub();
         }
         self.cleanup_departing_panel_state(prev_panel.as_ref());
         self.sync_panel_lifecycle(prev_panel.as_ref());

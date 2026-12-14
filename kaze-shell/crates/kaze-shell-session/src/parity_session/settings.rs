@@ -32,15 +32,17 @@ pub const SETTINGS_BAR_TAB: usize = 2;
 pub const SETTINGS_HOOKS_TAB: usize = 10;
 pub const SETTINGS_PLUGINS_TAB: usize = 11;
 pub const SETTINGS_OPTIMIZER_TAB: usize = 12;
+pub const SETTINGS_VM_TAB: usize = 13;
 pub const APPEARANCE_GROUP_COUNT: usize = 5;
 
+const SETTINGS_SYSTEM_TAB: usize = 9;
 const HEADER_HEIGHT: f32 = 60.0;
 const RAIL_HEADER_HEIGHT: f32 = 26.0;
 const RAIL_ITEM_HEIGHT: f32 = 38.0;
 const RAIL_ITEM_STEP: f32 = 42.0;
 const CARD_HEADER_HEIGHT: f32 = 44.0;
 
-pub const SETTINGS_TABS: [(&str, &str); 13] = [
+pub const SETTINGS_TABS: [(&str, &str); 14] = [
     ("Appearance", "palette"),
     ("Wallpaper & Templates", "photo"),
     ("Bar: default", "layout"),
@@ -54,6 +56,7 @@ pub const SETTINGS_TABS: [(&str, &str); 13] = [
     ("Hooks", "link"),
     ("Plugins", "puzzle"),
     ("Optimizer", "bolt"),
+    ("Virtual Machines", "cpu"),
 ];
 
 const SIDEBAR_GROUPS: [(usize, &str); 3] = [(0, "INTERFACE"), (5, "EXPERIENCE"), (9, "SYSTEM")];
@@ -2845,6 +2848,17 @@ fn button(canvas: &mut ControlCanvas<'_>, area: Rect, button: Button<'_>) {
 }
 
 impl SettingsParity<'_> {
+    pub fn reveal_sidebar_tab(tab: usize, height: u32, scroll: f32) -> f32 {
+        let viewport = settings_sidebar_viewport(height).height;
+        let max_scroll = (settings_sidebar_extent() - viewport).max(0.0);
+        let scroll = scroll.clamp(0.0, max_scroll);
+        if max_scroll == 0.0 || tab >= SETTINGS_TABS.len() || height < 480 {
+            return scroll;
+        }
+        let top = settings_tab_rail_y(tab) + 4.0;
+        scroll.clamp((top + RAIL_ITEM_HEIGHT - viewport).max(0.0), top)
+    }
+
     fn control_state(&self, id: &str) -> ControlState {
         ControlState {
             hovered: self.hovered_hit == Some(id),
@@ -3059,11 +3073,70 @@ fn row_width(kind: Kind) -> f32 {
     }
 }
 
-fn row_height(row: &Descriptor, width: f32) -> f32 {
-    if row.description.len() as f32 * 6.8 > width - 56.0 - row_width(row.kind) {
-        76.0
+#[derive(Clone, Copy)]
+struct RowLayout {
+    stacked: bool,
+    wrap_title: bool,
+    wrap_hint: bool,
+    title_h: f32,
+    hint_h: f32,
+}
+
+impl RowLayout {
+    fn height(&self) -> f32 {
+        18.0 + self.title_h + self.hint_h + if self.stacked { 46.0 } else { 0.0 }
+    }
+}
+
+fn row_layout(row: &Descriptor, width: f32, config: &Config, overridden: bool) -> RowLayout {
+    let theme = control_theme_from_config(config);
+    if row.tab != SETTINGS_SYSTEM_TAB || theme.font_scale <= 1.25 {
+        let wrap_hint = row.description.len() as f32 * 6.8 > width - 56.0 - row_width(row.kind);
+        return RowLayout {
+            stacked: false,
+            wrap_title: false,
+            wrap_hint,
+            title_h: 22.0,
+            hint_h: if wrap_hint { 36.0 } else { 20.0 },
+        };
+    }
+    let (title, hint) = kaze_render::with_exact_text(|engine| {
+        let mut measure = |text, size, weight| {
+            let mut t = label(
+                text,
+                theme.font_px(size),
+                ColorF::transparent(),
+                weight,
+                TextAlign::Start,
+            );
+            t.family = &config.shell.font_family;
+            engine.measure_text(&t.spec(1.0, None))
+        };
+        (
+            measure(row.title, 14.0, 600),
+            measure(row.description, 12.0, 400),
+        )
+    });
+    let mark = if overridden { 12.0 } else { 0.0 };
+    let available = width - 32.0 - row_width(row.kind) - if overridden { 34.0 } else { 0.0 };
+    let stacked = matches!(row.kind, Text(_) | StringList(_)) && title.width > available - mark;
+    let text_w = if stacked {
+        width - 32.0
     } else {
-        60.0
+        available - 14.0
+    };
+    let wrap_title = title.width > text_w - mark;
+    let wrap_hint = hint.width > text_w;
+    RowLayout {
+        stacked,
+        wrap_title,
+        wrap_hint,
+        title_h: (title.height * if wrap_title { 2.0 } else { 1.0 })
+            .ceil()
+            .max(22.0),
+        hint_h: (hint.height * if wrap_hint { 2.0 } else { 1.0 })
+            .ceil()
+            .max(20.0),
     }
 }
 
@@ -3078,6 +3151,7 @@ fn draw_row(
     i: usize,
     desc: &Descriptor,
     area: Rect,
+    row: RowLayout,
 ) {
     use ColorRole::*;
     let id = format!("setting:{i}");
@@ -3097,14 +3171,18 @@ fn draw_row(
     let is_overridden =
         !resolved_path.is_empty() && state.overridden_paths.iter().any(|p| *p == resolved_path);
     let reset_w = if is_overridden { 34.0 } else { 0.0 };
-    let width = row_width(desc.kind);
+    let width = if row.stacked {
+        area.width - reset_w
+    } else {
+        row_width(desc.kind)
+    };
     let right = area.x + area.width - width - reset_w;
-    let control = rect(
-        right,
-        area.y + ((area.height - 38.0) / 2.0).floor(),
-        width,
-        38.0,
-    );
+    let control_y = if row.stacked {
+        area.y + area.height - 46.0
+    } else {
+        area.y + ((area.height - 38.0) / 2.0).floor()
+    };
+    let control = rect(right, control_y, width, 38.0);
     if is_overridden {
         let reset_id = format!("reset:{i}");
         button(
@@ -3118,7 +3196,11 @@ fn draw_row(
             },
         );
     }
-    let left = (right - area.x - 14.0).max(80.0);
+    let left = if row.stacked {
+        area.width
+    } else {
+        (right - area.x - 14.0).max(80.0)
+    };
     let mut title_x = area.x;
     let mut title_w = left;
     if is_overridden {
@@ -3130,14 +3212,19 @@ fn draw_row(
         title_x += 12.0;
         title_w = (left - 12.0).max(40.0);
     }
-    label(
+    let mut title = label(
         desc.title,
         14.0,
         canvas.color(OnSurface),
         600,
         TextAlign::Start,
-    )
-    .draw(canvas, rect(title_x, area.y + 8.0, title_w, 22.0));
+    );
+    let large = desc.tab == SETTINGS_SYSTEM_TAB && canvas.theme.font_scale > 1.25;
+    title.ellipsis = large;
+    if row.wrap_title {
+        title = title.multiline(TextWrap::Word, 2, true);
+    }
+    title.draw(canvas, rect(title_x, area.y + 8.0, title_w, row.title_h));
     let hint = label(
         match desc.kind {
             Action(_, _, "action:clipboard-retry") => extras.clipboard_storage,
@@ -3152,11 +3239,13 @@ fn draw_row(
         400,
         TextAlign::Start,
     );
-    if area.height > 60.0 {
-        hint.multiline(TextWrap::Word, 2, true)
-            .draw(canvas, rect(area.x, area.y + 32.0, left, 36.0));
+    let bounds = rect(area.x, area.y + 10.0 + row.title_h, left, row.hint_h);
+    if row.wrap_hint {
+        hint.multiline(TextWrap::Word, 2, true).draw(canvas, bounds);
     } else {
-        hint.draw(canvas, rect(area.x, area.y + 32.0, left, 20.0));
+        let mut hint = hint;
+        hint.ellipsis = large;
+        hint.draw(canvas, bounds);
     }
     match desc.kind {
         Segmented(options) => segmented(canvas, config_raw, &id, control, options, text, state),
@@ -3546,7 +3635,7 @@ fn header(
         ControlState::default(),
     );
     canvas.glyph(rect(18.0, 14.0, 20.0, 32.0), "settings", 18.0, primary);
-    label("Settings", 16.0, on, 700, TextAlign::Start).draw(canvas, rect(44.0, 14.0, 160.0, 32.0));
+    let mut title = label("Settings", 16.0, on, 700, TextAlign::Start);
 
     let show_close = config.shell.show_close_buttons;
     let menu_x = if show_close {
@@ -3584,21 +3673,34 @@ fn header(
         );
     }
 
+    let large = canvas.theme.font_scale > 1.0;
     let compact = width < 820.0;
     let right_edge = menu_x - 10.0;
     let over_toggle_x = right_edge - 40.0;
     let over_lbl = if compact { "Mod." } else { "Modified" };
-    let over_lbl_w = if compact { 38.0 } else { 58.0 };
+    let over = label(over_lbl, 13.0, muted, 500, TextAlign::End);
+    let over_lbl_w = if large {
+        over.measure(canvas, None).width.ceil()
+    } else if compact {
+        38.0
+    } else {
+        58.0
+    };
     let over_lbl_x = over_toggle_x - over_lbl_w - 6.0;
     let adv_toggle_x = over_lbl_x - 52.0;
     let adv_lbl = if compact { "Adv." } else { "Advanced" };
-    let adv_lbl_w = if compact { 36.0 } else { 66.0 };
+    let adv = label(adv_lbl, 13.0, muted, 500, TextAlign::End);
+    let adv_lbl_w = if large {
+        adv.measure(canvas, None).width.ceil()
+    } else if compact {
+        36.0
+    } else {
+        66.0
+    };
     let adv_lbl_x = adv_toggle_x - adv_lbl_w - 6.0;
 
-    label(adv_lbl, 13.0, muted, 500, TextAlign::End)
-        .draw(canvas, rect(adv_lbl_x, 11.0, adv_lbl_w, 38.0));
-    label(over_lbl, 13.0, muted, 500, TextAlign::End)
-        .draw(canvas, rect(over_lbl_x, 11.0, over_lbl_w, 38.0));
+    adv.draw(canvas, rect(adv_lbl_x, 11.0, adv_lbl_w, 38.0));
+    over.draw(canvas, rect(over_lbl_x, 11.0, over_lbl_w, 38.0));
     for (id, x, checked) in [
         ("advanced-toggle", adv_toggle_x, advanced),
         ("overridden-toggle", over_toggle_x, state.overridden_only),
@@ -3612,8 +3714,15 @@ fn header(
         );
     }
 
-    let search_x = SETTINGS_RAIL_WIDTH + 16.0;
-    let search_w = (adv_lbl_x - search_x - 12.0).clamp(110.0, 360.0);
+    let mut search_x = SETTINGS_RAIL_WIDTH + 16.0;
+    if large && adv_lbl_x - search_x < 122.0 {
+        search_x = (56.0 + title.measure(canvas, None).width.ceil())
+            .min(adv_lbl_x - 122.0)
+            .max(112.0);
+        title.ellipsis = true;
+    }
+    title.draw(canvas, rect(44.0, 14.0, (search_x - 56.0).min(160.0), 32.0));
+    let search_w = (adv_lbl_x - search_x - 12.0).clamp(1.0, 360.0);
     input(
         canvas,
         "search",
@@ -3660,7 +3769,7 @@ struct SettingsLayout<'a> {
     query: String,
     value: Value,
     bar_name: &'a str,
-    groups: Vec<Vec<(usize, &'a Descriptor)>>,
+    groups: Vec<Vec<(usize, &'a Descriptor, RowLayout)>>,
     heads: Vec<&'static str>,
     subtabs: bool,
     viewport: Rect,
@@ -3712,9 +3821,10 @@ fn prepare_settings_layout<'a>(
     } else {
         vec!["Search Results"]
     };
-    let mut raw_groups: Vec<Vec<(usize, &Descriptor)>> = vec![Vec::new(); head_titles.len()];
+    let mut raw_groups = vec![Vec::new(); head_titles.len()];
     let bar_name = selected_bar_name(config, state.active_bar);
     let source = get_value(&value, "theme.source").as_str();
+    let card_w = (w - SETTINGS_RAIL_WIDTH - 60.0).max(340.0);
     for (index, desc) in DESCRIPTORS.iter().enumerate() {
         let resolved_path = resolve_descriptor_path(desc.path, bar_name);
         let is_overridden =
@@ -3727,7 +3837,11 @@ fn prepare_settings_layout<'a>(
         }
         if query.is_empty() {
             if tab == desc.tab && desc.group < raw_groups.len() {
-                raw_groups[desc.group].push((index, desc));
+                raw_groups[desc.group].push((
+                    index,
+                    desc,
+                    row_layout(desc, card_w, config, is_overridden),
+                ));
             }
         } else if [
             desc.title,
@@ -3738,7 +3852,7 @@ fn prepare_settings_layout<'a>(
         .iter()
         .any(|text| text.to_lowercase().contains(&query))
         {
-            raw_groups[0].push((index, desc));
+            raw_groups[0].push((index, desc, row_layout(desc, card_w, config, is_overridden)));
         }
     }
 
@@ -3751,7 +3865,7 @@ fn prepare_settings_layout<'a>(
     let viewport = rect(
         SETTINGS_RAIL_WIDTH + 24.0,
         vp_y,
-        (w - SETTINGS_RAIL_WIDTH - 60.0).max(340.0),
+        card_w,
         (h - vp_y - 12.0).max(160.0),
     );
 
@@ -3809,7 +3923,7 @@ fn group_card_height(layout: &SettingsLayout<'_>, state: &SettingsParity<'_>, gr
                 + 8.0
                 + layout.groups[group]
                     .iter()
-                    .map(|(_, desc)| row_height(desc, layout.viewport.width))
+                    .map(|(_, _, row)| row.height())
                     .sum::<f32>()
         }
     } else {
@@ -3825,6 +3939,9 @@ fn compute_content_extent(
 ) -> f32 {
     match extras.subview {
         SettingsSubview::None => {
+            if layout.tab == SETTINGS_VM_TAB && layout.query.is_empty() {
+                return 0.0;
+            }
             if layout.tab == SETTINGS_OPTIMIZER_TAB && layout.query.is_empty() {
                 return optimizer_content_extent(extras.optimizer, layout.viewport.width);
             }
@@ -3972,6 +4089,35 @@ pub fn render_settings_parity_with_extras(
     surface_w: u32,
     surface_h: u32,
 ) -> Surface {
+    render_settings_parity_with_vm(
+        config,
+        state,
+        extras,
+        palette,
+        surface_w,
+        surface_h,
+        |_, _| {},
+    )
+}
+
+pub fn settings_body_rect(width: u32, height: u32) -> Rect {
+    rect(
+        SETTINGS_RAIL_WIDTH + 1.0,
+        HEADER_HEIGHT + 1.0,
+        width.max(640) as f32 - SETTINGS_RAIL_WIDTH - 2.0,
+        height.max(480) as f32 - HEADER_HEIGHT - 2.0,
+    )
+}
+
+pub fn render_settings_parity_with_vm(
+    config: &Config,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    palette: &Palette,
+    surface_w: u32,
+    surface_h: u32,
+    draw_vm: impl FnOnce(&mut ControlCanvas<'_>, Rect),
+) -> Surface {
     let width = surface_w.max(640);
     let height = surface_h.max(480);
     let w = width as f32;
@@ -4035,13 +4181,11 @@ pub fn render_settings_parity_with_extras(
         }
         let primary = canvas.color(ColorRole::Primary);
         let content_opacity = (1.0 - extras.content_fade.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let content_clip = rect(
-            SETTINGS_RAIL_WIDTH + 1.0,
-            HEADER_HEIGHT + 1.0,
-            (w - SETTINGS_RAIL_WIDTH - 2.0).max(1.0),
-            (h - HEADER_HEIGHT - 2.0).max(1.0),
-        );
+        let content_clip = settings_body_rect(width, height);
         let draw_body = |canvas: &mut ControlCanvas<'_>| match extras.subview {
+            SettingsSubview::None if layout.tab == SETTINGS_VM_TAB && layout.query.is_empty() => {
+                draw_vm(canvas, content_clip);
+            }
             SettingsSubview::None => {
                 let search_title = if !layout.query.is_empty()
                     && state.active_bar.is_some_and(|b| b != "default")
@@ -4091,14 +4235,16 @@ pub fn render_settings_parity_with_extras(
                 } else {
                     (w - layout.viewport.x - 52.0).max(180.0)
                 };
-                label(
+                let mut page_title = label(
                     title,
                     19.0,
                     canvas.color(ColorRole::OnSurface),
                     700,
                     TextAlign::Start,
-                )
-                .draw(canvas, rect(layout.viewport.x + 42.0, 74.0, title_w, 34.0));
+                );
+                page_title.ellipsis =
+                    layout.tab == SETTINGS_SYSTEM_TAB && canvas.theme.font_scale > 1.25;
+                page_title.draw(canvas, rect(layout.viewport.x + 42.0, 74.0, title_w, 34.0));
                 if has_tab_overrides {
                     button(
                         canvas,
@@ -4385,14 +4531,16 @@ pub fn render_settings_parity_with_extras(
                                 height
                             };
                             let header_title = rect(area.x + 16.0, y, area.width - 52.0, header_h);
-                            label(
+                            let mut group_title = label(
                                 heading,
                                 15.0,
                                 canvas.color(ColorRole::OnSurface),
                                 700,
                                 TextAlign::Start,
-                            )
-                            .draw(canvas, header_title);
+                            );
+                            group_title.ellipsis =
+                                layout.tab == SETTINGS_SYSTEM_TAB && canvas.theme.font_scale > 1.25;
+                            group_title.draw(canvas, header_title);
                             if layout.subtabs {
                                 let glyph = if group_is_expanded(&layout, state, group) {
                                     "chevron-up"
@@ -4426,9 +4574,10 @@ pub fn render_settings_parity_with_extras(
                                         rect(area.x + 16.0, row_y + 4.0, area.width - 32.0, 28.0),
                                     );
                                 }
-                                for (row_idx, &(i, desc)) in layout.groups[group].iter().enumerate()
+                                for (row_idx, &(i, desc, row)) in
+                                    layout.groups[group].iter().enumerate()
                                 {
-                                    let h = row_height(desc, area.width);
+                                    let h = row.height();
                                     if row_y + h > layout.viewport.y
                                         && row_y < layout.viewport.y + layout.viewport.height
                                     {
@@ -4449,6 +4598,7 @@ pub fn render_settings_parity_with_extras(
                                             i,
                                             desc,
                                             rect(area.x + 16.0, row_y, area.width - 32.0, h),
+                                            row,
                                         );
                                     }
                                     row_y += h;
@@ -6581,4 +6731,81 @@ fn wave2b_settings_tab_order_contains_controls_without_scroll_tracks() {
     extras.menu_open = true;
     let menu = targets(&extras);
     assert!(!menu.is_empty() && menu.iter().all(|(hit, _)| hit.id.starts_with("menu:")));
+}
+
+#[test]
+fn large_type_keeps_setting_rows_and_header_controls_separate() {
+    let mut config = Config::default();
+    config.accessibility.font_scale = 2.0;
+    let state = SettingsParity {
+        tab: 9,
+        ..SettingsParity::default()
+    };
+    let (scene, hits) =
+        render_settings_parity_sized(&config, &state, &Palette::dark_default(), 640, 480);
+    let render = scene.paint_scene.expect("settings");
+    let hit = |id: &str| hits.iter().find(|h| h.id == id).expect("control").rect;
+    let time = DESCRIPTORS
+        .iter()
+        .position(|d| d.title == "Time Format")
+        .expect("time");
+    let control = hit(&format!("setting:{time}"));
+    let text = |name: &str| {
+        render
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                PaintOp::Text { rect, payload, .. } if payload.text == name => {
+                    Some((*rect, payload.font_size))
+                }
+                _ => None,
+            })
+            .expect("label")
+    };
+    let (title, size) = text("Time Format");
+    assert_eq!(size, 28.0);
+    assert!(
+        title.y + title.height <= control.y,
+        "{title:?} overlaps {control:?}"
+    );
+    for (name, toggle) in [("Adv.", "advanced-toggle"), ("Mod.", "overridden-toggle")] {
+        let (label, size) = text(name);
+        assert_eq!(size, 26.0);
+        assert!(hit("search").x + hit("search").width < label.x);
+        assert!(label.x + label.width < hit(toggle).x);
+    }
+}
+
+#[test]
+fn large_type_keeps_focus_and_scroll_geometry_aligned() {
+    let mut config = Config::default();
+    let state = SettingsParity {
+        tab: 9,
+        ..SettingsParity::default()
+    };
+    let extras = SettingsParityExtras::default();
+    let extent = |cfg: &Config| settings_content_extent(cfg, &state, &extras, 640, 480);
+    let normal = extent(&config);
+    config.accessibility.font_scale = 2.0;
+    assert!(extent(&config) > normal);
+    let targets = settings_focus_targets(&config, &state, &extras, 640, 480);
+    let (target, view) = targets
+        .iter()
+        .rev()
+        .find(|(hit, _)| hit.id.starts_with("setting:"))
+        .expect("setting");
+    let view = view.expect("content");
+    let offset = (extent(&config) - view.height).max(0.0);
+    let scrolled = SettingsParity {
+        content_scroll: offset,
+        ..state.clone()
+    };
+    let (_, hits) =
+        render_settings_parity_sized(&config, &scrolled, &Palette::dark_default(), 640, 480);
+    let hit = hits
+        .iter()
+        .find(|hit| hit.id == target.id)
+        .expect("bottom setting");
+    assert_eq!(hit.rect.y, target.rect.y - offset);
+    assert_eq!(hit.rect.height, target.rect.height);
 }

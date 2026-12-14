@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, kaze-shell]
+    branches: [main, kaze-shell, reskin]
   pull_request:
 
 jobs:
@@ -86,7 +86,11 @@ jobs:
             libxml2-dev \
             libpcre2-dev \
             libcurl4-gnutls-dev \
-            libsndfile1-dev
+            libsndfile1-dev \
+            libsecret-1-0 \
+            libsodium23 \
+            fonts-dejavu \
+            fonts-noto-core
 
       - name: Read Rust toolchain channel
         id: toolchain

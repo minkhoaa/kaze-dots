@@ -46,7 +46,7 @@ impl ShellGuiState {
         self.setup_file_dialog_open = false;
         self.avatar_file_dialog = None;
         self.active_dmenu_source_command = None;
-        self.launcher_context_menu_index = None;
+        self.set_launcher_context_menu(None);
         self.launcher_drag_source = None;
         self.launcher_reorder_target = None;
         self.clipboard_confirm_delete = None;
@@ -73,7 +73,7 @@ impl ShellGuiState {
                     self.dmenu_finished = Some(None);
                 }
                 self.active_dmenu_source_command = None;
-                self.launcher_context_menu_index = None;
+                self.set_launcher_context_menu(None);
                 self.launcher_drag_source = None;
                 self.launcher_reorder_target = None;
             }
@@ -147,7 +147,8 @@ impl ShellGuiState {
                 self.mark_panel_dirty();
                 return true;
             }
-            if self.launcher_context_menu_index.take().is_some() {
+            if self.launcher_context_menu_index.is_some() {
+                self.set_launcher_context_menu(None);
                 self.dirty = true;
                 self.mark_panel_dirty();
                 return true;
@@ -410,10 +411,7 @@ impl ShellGuiState {
             self.mark_panel_dirty();
             return true;
         }
-        if matches!(
-            self.panel_manager.active(),
-            Some(PanelId::Custom(name)) if name == "vm"
-        ) {
+        if self.vm_hub_open() {
             if self.vm_hub_armed_snap_delete.take().is_some() {
                 self.vm_hub_status.clear();
                 self.dirty = true;
@@ -451,6 +449,7 @@ impl ShellGuiState {
             Some(PanelId::Custom(name)) if name == "setup-wizard"
         ) && self.setup_file_dialog_open
         {
+            self.active_scrollbar = None;
             self.setup_file_dialog_open = false;
             self.dirty = true;
             self.mark_panel_dirty();

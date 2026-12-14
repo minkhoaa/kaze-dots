@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioEffectsProfileKind {
@@ -248,25 +248,13 @@ fn exchange_server_command(
     }
 
     let _ = stream.shutdown(Shutdown::Write);
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok()?;
     let mut response = Vec::new();
     let mut buffer = [0u8; 512];
     let mut received_response = false;
     loop {
-        let mut pfd = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLIN | libc::POLLHUP,
-            revents: 0,
-        };
-        let poll_rc = unsafe { libc::poll(&mut pfd, 1, 250) };
-        if poll_rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if poll_rc == 0 {
-            break;
-        }
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
@@ -274,6 +262,14 @@ fn exchange_server_command(
                 response.extend_from_slice(&buffer[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
             Err(_) => break,
         }
     }

@@ -432,6 +432,11 @@ impl StorageKeyProvider {
         if inner.revision != revision {
             return;
         }
+        if !inner.secret_store.is_available() {
+            drop(inner);
+            Self::finish(shared, revision, Err(StorageKeyState::Unavailable));
+            return;
+        }
         let weak = Arc::downgrade(shared);
         inner.operation = match request {
             Request::Lookup => {

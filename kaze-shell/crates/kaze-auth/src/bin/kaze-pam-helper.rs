@@ -8,7 +8,7 @@ use libc::{c_char, c_int, c_void};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::ptr;
@@ -17,8 +17,6 @@ use zeroize::Zeroize;
 const SUCCESS: c_int = 0;
 const SYSTEM_ERR: c_int = 4;
 const BUF_ERR: c_int = 5;
-const CRED_INSUFFICIENT: c_int = 8;
-const AUTHINFO_UNAVAIL: c_int = 9;
 const USER_UNKNOWN: c_int = 10;
 const CONV_ERR: c_int = 19;
 const REFRESH_CRED: c_int = 0x10;
@@ -138,6 +136,29 @@ unsafe extern "C" fn respond(
     }
 }
 
+fn evaluate_pam_outcome(
+    auth: c_int,
+    check_account: impl FnOnce() -> c_int,
+    refresh_credentials: impl FnOnce() -> c_int,
+) -> (Reply, c_int) {
+    let mut code = auth;
+    if code == SUCCESS {
+        code = check_account();
+    }
+    if code == SUCCESS {
+        code = refresh_credentials();
+    }
+    let reply = Reply {
+        status: if code == SUCCESS {
+            Status::Success
+        } else {
+            Status::Failed
+        },
+        pam_code: code,
+    };
+    (reply, code)
+}
+
 fn authenticate(password: &CStr) -> Reply {
     let Some(user) =
         current_username().and_then(|name| CString::new(name.as_os_str().as_bytes()).ok())
@@ -164,34 +185,22 @@ fn authenticate(password: &CStr) -> Reply {
         callback: respond,
         data: ptr::from_mut(&mut credential).cast(),
     };
-    let mut handle = Handle(ptr::null_mut(), SUCCESS);
-    handle.1 = unsafe { pam_start(service.as_ptr(), user.as_ptr(), &conv, &mut handle.0) };
-    if handle.1 != SUCCESS || handle.0.is_null() {
+    let mut raw: Pam = ptr::null_mut();
+    let start = unsafe { pam_start(service.as_ptr(), user.as_ptr(), &conv, &mut raw) };
+    if start != SUCCESS || raw.is_null() {
         return Reply {
             status: Status::StartFailed,
-            pam_code: handle.1,
+            pam_code: start,
         };
     }
-    let mut code = unsafe { pam_authenticate(handle.0, 0) };
-    if code == SUCCESS {
-        let account = unsafe { pam_acct_mgmt(handle.0, 0) };
-        if !matches!(account, SUCCESS | AUTHINFO_UNAVAIL | CRED_INSUFFICIENT) {
-            code = account;
-        }
-    }
-    handle.1 = if code == SUCCESS {
-        unsafe { pam_setcred(handle.0, REFRESH_CRED) }
-    } else {
-        code
-    };
-    Reply {
-        status: if code == SUCCESS {
-            Status::Success
-        } else {
-            Status::Failed
-        },
-        pam_code: code,
-    }
+    let mut handle = Handle(raw, SUCCESS);
+    let (reply, pam_end_status) = evaluate_pam_outcome(
+        unsafe { pam_authenticate(handle.0, 0) },
+        || unsafe { pam_acct_mgmt(handle.0, 0) },
+        || unsafe { pam_setcred(handle.0, REFRESH_CRED) },
+    );
+    handle.1 = pam_end_status;
+    reply
 }
 
 fn run(
@@ -221,9 +230,13 @@ fn run(
 
 fn main() -> ExitCode {
     let code = if std::env::args_os().len() == 1 {
-        let mut input = unsafe { File::from_raw_fd(libc::STDIN_FILENO) };
-        let output = unsafe { File::from_raw_fd(libc::STDOUT_FILENO) };
-        run(&mut input, output, authenticate)
+        let (Ok(input), Ok(output)) = (
+            io::stdin().as_fd().try_clone_to_owned().map(File::from),
+            io::stdout().as_fd().try_clone_to_owned().map(File::from),
+        ) else {
+            return ExitCode::from(EXIT_PROTOCOL_ERROR as u8);
+        };
+        run(input, output, authenticate)
     } else {
         EXIT_PROTOCOL_ERROR
     };
@@ -234,6 +247,76 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use kaze_auth::pam_helper_protocol::request_header;
+    use std::cell::Cell;
+
+    const AUTH_ERR: c_int = 7;
+    const CRED_INSUFFICIENT: c_int = 8;
+    const AUTHINFO_UNAVAIL: c_int = 9;
+    const NEW_AUTHTOK_REQD: c_int = 12;
+    const ACCT_EXPIRED: c_int = 13;
+    const CRED_UNAVAIL: c_int = 15;
+    const CRED_ERR: c_int = 17;
+    const IGNORE: c_int = 25;
+
+    #[test]
+    fn authentication_failure_skips_account_and_credentials() {
+        let (reply, pam_end_status) = evaluate_pam_outcome(
+            AUTH_ERR,
+            || panic!("account check ran after authentication failed"),
+            || panic!("credential refresh ran after authentication failed"),
+        );
+        assert_eq!(reply.status, Status::Failed);
+        assert_eq!(reply.pam_code, AUTH_ERR);
+        assert_eq!(pam_end_status, AUTH_ERR);
+    }
+
+    #[test]
+    fn account_failure_skips_credentials() {
+        for code in [
+            CRED_INSUFFICIENT,
+            AUTHINFO_UNAVAIL,
+            NEW_AUTHTOK_REQD,
+            ACCT_EXPIRED,
+        ] {
+            let (reply, pam_end_status) = evaluate_pam_outcome(
+                SUCCESS,
+                || code,
+                || panic!("credential refresh ran after account check failed"),
+            );
+            assert_eq!(reply.status, Status::Failed);
+            assert_eq!(reply.pam_code, code);
+            assert_eq!(pam_end_status, code);
+        }
+    }
+
+    #[test]
+    fn credential_failure_is_reported_in_reply_and_pam_end_status() {
+        for code in [CRED_ERR, USER_UNKNOWN, CRED_UNAVAIL, IGNORE] {
+            let (reply, pam_end_status) = evaluate_pam_outcome(SUCCESS, || SUCCESS, || code);
+            assert_eq!(reply.status, Status::Failed);
+            assert_eq!(reply.pam_code, code);
+            assert_eq!(pam_end_status, code);
+        }
+    }
+
+    #[test]
+    fn successful_account_check_and_credential_refresh_run_in_order() {
+        let account_checked = Cell::new(false);
+        let (reply, pam_end_status) = evaluate_pam_outcome(
+            SUCCESS,
+            || {
+                account_checked.set(true);
+                SUCCESS
+            },
+            || {
+                assert!(account_checked.get());
+                SUCCESS
+            },
+        );
+        assert_eq!(reply.status, Status::Success);
+        assert_eq!(reply.pam_code, SUCCESS);
+        assert_eq!(pam_end_status, SUCCESS);
+    }
 
     #[test]
     fn helper_exposes_exact_protocol_without_pam() -> Result<(), ProtocolError> {

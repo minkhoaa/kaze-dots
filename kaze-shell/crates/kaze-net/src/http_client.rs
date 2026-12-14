@@ -9,13 +9,51 @@ use std::time::{Duration, Instant};
 use kaze_core::core::{deferred_call::DeferredCall, log::Logger, poll_source::PollFd};
 use libc::{c_char, c_void};
 use tempfile::NamedTempFile;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::curl::{self, Easy, Handle, Multi, Stable};
+use crate::curl::{self, Easy, Handle, LongOption, Multi, Stable, StringOption};
 
 const LOG: Logger<'_> = Logger::new("http");
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 256 * 1024;
 const HTTP_AUTH_BASIC: libc::c_long = 1;
+const CURL_PROTOCOL_HTTPS: libc::c_long = 1 << 1;
+
+pub fn allows_authenticated_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return false;
+    }
+    match scheme {
+        "https" => true,
+        "http" => {
+            const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+            LOOPBACK_HOSTS.contains(&authority)
+                || authority.rsplit_once(':').is_some_and(|(host, port)| {
+                    LOOPBACK_HOSTS.contains(&host)
+                        && port.bytes().all(|byte| byte.is_ascii_digit())
+                        && port.parse::<u16>().is_ok_and(|port| port != 0)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn requires_https_redirects(url: &str, has_basic_auth: bool) -> bool {
+    has_basic_auth
+        || url
+            .trim_start()
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+}
 
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct HttpTlsClientCert {
@@ -34,7 +72,7 @@ pub struct HttpRequest {
     pub allow_insecure_tls: bool,
     pub fresh_connection: bool,
     pub basic_username: String,
-    pub basic_password: String,
+    pub basic_password: Zeroizing<String>,
     pub tls_client_cert: Option<HttpTlsClientCert>,
 }
 
@@ -50,9 +88,18 @@ impl Default for HttpRequest {
             allow_insecure_tls: false,
             fresh_connection: false,
             basic_username: String::new(),
-            basic_password: String::new(),
+            basic_password: Zeroizing::default(),
             tls_client_cert: None,
         }
+    }
+}
+
+impl Zeroize for HttpRequest {
+    fn zeroize(&mut self) {
+        self.basic_username.zeroize();
+        self.basic_password.zeroize();
+        self.headers.zeroize();
+        self.body.zeroize();
     }
 }
 
@@ -179,67 +226,85 @@ impl Output {
     fn configure(
         &self,
         easy: &mut Easy,
-        mut request: HttpRequest,
+        mut request: Zeroizing<HttpRequest>,
         ca_path: &Path,
     ) -> Result<(), curl::Code> {
+        let has_basic_auth =
+            !request.basic_username.is_empty() || !request.basic_password.is_empty();
+        if has_basic_auth && !allows_authenticated_url(&request.url) {
+            return Err(curl::BAD_FUNCTION_ARGUMENT);
+        }
         easy.set_common()?;
-        easy.set_string(curl::URL, request.url.as_bytes())?;
+        easy.set_long(LongOption::DisallowUsernameInUrl, 1)?;
+        easy.set_string(StringOption::Url, request.url.as_bytes())?;
         if !ca_path.as_os_str().is_empty() {
-            easy.set_string(curl::CA_INFO, ca_path.as_os_str().as_bytes())?;
+            easy.set_string(StringOption::CaInfo, ca_path.as_os_str().as_bytes())?;
         }
         match self {
             Self::Post { .. } => {
-                easy.set_long(curl::CONNECT_TIMEOUT, 5)?;
-                easy.set_long(curl::TIMEOUT, 10)?;
-                easy.set_long(curl::FAIL_ON_ERROR, 1)?;
+                easy.set_long(LongOption::ConnectTimeout, 5)?;
+                easy.set_long(LongOption::Timeout, 10)?;
+                easy.set_long(LongOption::FailOnError, 1)?;
                 easy.set_max_size(MAX_RESPONSE_BYTES as i64)?;
             }
             Self::Download(_) => {
-                easy.set_long(curl::CONNECT_TIMEOUT, 10)?;
-                easy.set_long(curl::TIMEOUT, 30)?;
-                easy.set_long(curl::FAIL_ON_ERROR, 1)?;
+                easy.set_long(LongOption::ConnectTimeout, 10)?;
+                easy.set_long(LongOption::Timeout, 30)?;
+                easy.set_long(LongOption::FailOnError, 1)?;
                 request.follow_redirects = true;
             }
             Self::Request(_, _) => {
-                easy.set_long(curl::CONNECT_TIMEOUT, 10)?;
-                easy.set_long(curl::TIMEOUT, 30)?;
+                easy.set_long(LongOption::ConnectTimeout, 10)?;
+                easy.set_long(LongOption::Timeout, 30)?;
                 easy.set_max_size(MAX_RESPONSE_BYTES as i64)?;
             }
-            Self::Stream(_) => easy.set_long(curl::CONNECT_TIMEOUT, 10)?,
+            Self::Stream(_) => easy.set_long(LongOption::ConnectTimeout, 10)?,
         }
         if request.allow_insecure_tls {
-            easy.set_long(curl::SSL_VERIFY_PEER, 0)?;
-            easy.set_long(curl::SSL_VERIFY_HOST, 0)?;
+            easy.set_long(LongOption::SslVerifyPeer, 0)?;
+            easy.set_long(LongOption::SslVerifyHost, 0)?;
         }
-        if let Some(cert) = request.tls_client_cert {
-            easy.set_string(curl::SSL_CERT, cert.client_cert_path.as_os_str().as_bytes())?;
-            easy.set_string(curl::SSL_KEY, cert.client_key_path.as_os_str().as_bytes())?;
+        if let Some(cert) = &request.tls_client_cert {
+            easy.set_string(
+                StringOption::SslCert,
+                cert.client_cert_path.as_os_str().as_bytes(),
+            )?;
+            easy.set_string(
+                StringOption::SslKey,
+                cert.client_key_path.as_os_str().as_bytes(),
+            )?;
         }
         if request.follow_redirects {
-            easy.set_long(curl::FOLLOW_LOCATION, 1)?;
+            if requires_https_redirects(&request.url, has_basic_auth) {
+                easy.set_long(LongOption::RedirProtocols, CURL_PROTOCOL_HTTPS)?;
+            }
+            easy.set_long(LongOption::FollowLocation, 1)?;
             if request.allow_redirect_auth {
-                easy.set_long(curl::UNRESTRICTED_AUTH, 1)?;
+                easy.set_long(LongOption::UnrestrictedAuth, 1)?;
             }
         }
         if request.fresh_connection {
-            easy.set_long(curl::FRESH_CONNECT, 1)?;
-            easy.set_long(curl::FORBID_REUSE, 1)?;
+            easy.set_long(LongOption::FreshConnect, 1)?;
+            easy.set_long(LongOption::ForbidReuse, 1)?;
         }
-        if !request.basic_username.is_empty() || !request.basic_password.is_empty() {
-            easy.set_long(curl::HTTP_AUTH, HTTP_AUTH_BASIC)?;
-            easy.set_string(curl::USERNAME, request.basic_username.as_bytes())?;
-            easy.set_string(curl::PASSWORD, request.basic_password.as_bytes())?;
+        if has_basic_auth {
+            if request.url.starts_with("http://") {
+                easy.set_string(StringOption::Proxy, b"")?;
+            }
+            easy.set_long(LongOption::HttpAuth, HTTP_AUTH_BASIC)?;
+            easy.set_string(StringOption::Username, request.basic_username.as_bytes())?;
+            easy.set_string(StringOption::Password, request.basic_password.as_bytes())?;
         }
         match request.method.as_str() {
-            "POST" => easy.set_long(curl::POST, 1)?,
-            "HEAD" => easy.set_long(curl::NO_BODY, 1)?,
+            "POST" => easy.set_long(LongOption::Post, 1)?,
+            "HEAD" => easy.set_long(LongOption::NoBody, 1)?,
             "GET" if request.body.is_empty() => {}
-            custom => easy.set_string(curl::CUSTOM_REQUEST, custom.as_bytes())?,
+            custom => easy.set_string(StringOption::CustomRequest, custom.as_bytes())?,
         }
         if request.method == "POST" || (request.method != "HEAD" && !request.body.is_empty()) {
-            easy.set_upload(request.body)?;
+            easy.set_upload(std::mem::take(&mut request.body))?;
         }
-        easy.set_headers(request.headers)
+        easy.set_headers(&request.headers)
     }
 }
 
@@ -380,10 +445,6 @@ impl HttpClient {
         content_type: &str,
         completion: impl FnOnce(bool) + Send + 'static,
     ) {
-        if self.offline {
-            DeferredCall::call_later(move || completion(false));
-            return;
-        }
         let request = HttpRequest {
             method: String::from("POST"),
             url: url.into(),
@@ -395,7 +456,7 @@ impl HttpClient {
             received: 0,
             completion: Box::new(completion),
         };
-        if let Err(output) = self.submit(request, output) {
+        if let Err(output) = self.submit(request.into(), output) {
             if let Output::Post { completion, .. } = output.into_inner() {
                 DeferredCall::call_later(move || completion(false));
             }
@@ -404,15 +465,11 @@ impl HttpClient {
 
     pub fn request(
         &mut self,
-        request: HttpRequest,
+        request: impl Into<Zeroizing<HttpRequest>>,
         callback: impl FnOnce(HttpResponse) + Send + 'static,
     ) {
-        if self.offline {
-            DeferredCall::call_later(move || callback(HttpResponse::default()));
-            return;
-        }
         let output = Output::Request(ResponseBuffer::default(), Box::new(callback));
-        if let Err(output) = self.submit(request, output) {
+        if let Err(output) = self.submit(request.into(), output) {
             if let Output::Request(_, callback) = output.into_inner() {
                 DeferredCall::call_later(move || callback(HttpResponse::default()));
             }
@@ -425,10 +482,6 @@ impl HttpClient {
         on_data: impl FnMut(&[u8]) + 'static,
         on_close: impl FnOnce(HttpStreamResult) + Send + 'static,
     ) -> StreamId {
-        if self.offline {
-            DeferredCall::call_later(move || on_close(HttpStreamResult::default()));
-            return 0;
-        }
         let id = self.next_stream_id;
         let output = Output::Stream(Stream {
             id,
@@ -436,7 +489,7 @@ impl HttpClient {
             on_close: Box::new(on_close),
             panic: None,
         });
-        match self.submit(request, output) {
+        match self.submit(request.into(), output) {
             Ok(handle) => {
                 self.streams.insert(id, handle);
                 self.next_stream_id = id.checked_add(1).expect("stream IDs exhausted");
@@ -519,19 +572,25 @@ impl HttpClient {
                 "libcurl dispatch failed: {}",
                 curl::multi_error(code).to_string_lossy()
             ));
-            let handles: Vec<_> = self.transfers.keys().copied().collect();
-            for handle in handles {
-                self.finish(handle, None);
-            }
+            self.fail_all();
         } else {
             while let Some((handle, result)) = self.multi.as_mut().and_then(Multi::next_done) {
-                self.finish(handle, Some(result));
+                if let Some(transfer) = self.remove(handle) {
+                    self.finish(transfer, Some(result));
+                }
             }
         }
     }
 
-    fn submit(&mut self, request: HttpRequest, output: Output) -> Result<Handle, Stable<Output>> {
+    fn submit(
+        &mut self,
+        request: Zeroizing<HttpRequest>,
+        output: Output,
+    ) -> Result<Handle, Stable<Output>> {
         let output = Stable::new(output);
+        if self.offline {
+            return Err(output);
+        }
         let (Some(multi), Some(mut easy)) = (&mut self.multi, Easy::new()) else {
             return Err(output);
         };
@@ -556,7 +615,7 @@ impl HttpClient {
             return Err(output);
         }
         let handle = easy.handle();
-        if let Err(code) = multi.add(handle) {
+        if let Err(code) = multi.add(&easy) {
             LOG.warn(format_args!(
                 "could not queue HTTP transfer: {}",
                 curl::multi_error(code).to_string_lossy()
@@ -615,7 +674,7 @@ impl HttpClient {
                 primary: attempt,
                 duplicates: Vec::new(),
             });
-            match self.submit(HttpRequest::get(url), output) {
+            match self.submit(HttpRequest::get(url).into(), output) {
                 Ok(handle) => {
                     self.downloads.insert(destination.to_owned(), handle);
                     return Ok(());
@@ -637,7 +696,13 @@ impl HttpClient {
     fn remove(&mut self, handle: Handle) -> Option<Transfer> {
         let transfer = self.transfers.remove(&handle)?;
         if let Some(multi) = &mut self.multi {
-            multi.remove(handle);
+            if let Err(code) = multi.remove(&transfer.easy) {
+                LOG.warn(format_args!(
+                    "could not detach HTTP transfer: {}",
+                    curl::multi_error(code).to_string_lossy()
+                ));
+                self.fail_all();
+            }
         }
         if self.transfers.is_empty() {
             self.last_service = None;
@@ -645,10 +710,31 @@ impl HttpClient {
         Some(transfer)
     }
 
-    fn finish(&mut self, handle: Handle, result: Option<curl::Code>) {
-        let Some(Transfer { easy, output }) = self.remove(handle) else {
-            return;
-        };
+    fn shutdown_multi(&mut self) {
+        if let Some(mut multi) = self.multi.take() {
+            for transfer in self.transfers.values() {
+                if let Err(code) = multi.remove(&transfer.easy) {
+                    LOG.warn(format_args!(
+                        "could not detach HTTP transfer during cleanup: {}",
+                        curl::multi_error(code).to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn fail_all(&mut self) {
+        self.shutdown_multi();
+        self.multi = Multi::new();
+        self.last_service = None;
+        self.poll_count = 0;
+        for transfer in std::mem::take(&mut self.transfers).into_values() {
+            self.finish(transfer, None);
+        }
+    }
+
+    fn finish(&mut self, transfer: Transfer, result: Option<curl::Code>) {
+        let Transfer { easy, output } = transfer;
         let transport_ok = result == Some(0);
         let status = easy.status();
         let effective_url = if matches!(output.get(), Output::Request(..)) {
@@ -723,12 +809,7 @@ impl HttpClient {
 
 impl Drop for HttpClient {
     fn drop(&mut self) {
-        if let Some(multi) = &mut self.multi {
-            for &handle in self.transfers.keys() {
-                multi.remove(handle);
-            }
-        }
-        self.transfers.clear();
+        self.shutdown_multi();
     }
 }
 
@@ -738,6 +819,86 @@ mod tests {
     use crate::HttpClientPollSource;
     use kaze_core::core::poll_source::PollSource;
     use std::sync::mpsc;
+
+    #[test]
+    fn request_scrubs_credentials_headers_and_body() {
+        let mut request = HttpRequest {
+            basic_username: "alice".into(),
+            basic_password: Zeroizing::new("secret".into()),
+            headers: vec!["Authorization: Bearer token".into()],
+            body: b"refresh_token=secret".to_vec(),
+            ..HttpRequest::default()
+        };
+        request.zeroize();
+        assert!(request.basic_username.is_empty());
+        assert!(request.basic_password.is_empty());
+        assert!(request.headers.is_empty());
+        assert!(request.body.is_empty());
+    }
+
+    #[test]
+    fn multi_teardown_fails_pending_transfers_and_allows_new_requests() {
+        let mut client = HttpClient::default();
+        let (send, receive) = mpsc::channel();
+        let request = HttpRequest::get("https://example.com/");
+        for _ in 0..2 {
+            let send = send.clone();
+            client.request(request.clone(), move |response| {
+                send.send(response.transport_ok).expect("request result");
+            });
+        }
+        assert_eq!(client.transfers.len(), 2);
+        client.fail_all();
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [false, false]);
+        assert_eq!(client.timeout_ms(), -1);
+        client.request(request, |_| {});
+        assert_eq!(client.transfers.len(), 1);
+    }
+
+    #[test]
+    fn basic_auth_requires_https_or_loopback() -> Result<(), curl::Code> {
+        let output = Output::Request(ResponseBuffer::default(), Box::new(|_| {}));
+        for (url, valid) in [
+            ("http://example.com/dav/", false),
+            ("http://localhost.evil.com/dav/", false),
+            ("http://127.0.0.1.evil.com/dav/", false),
+            ("http://user@127.0.0.1/dav/", false),
+            ("http://localhost:/dav/", false),
+            ("http://localhost:65536/dav/", false),
+            ("http://localhost/dav/\n", false),
+            ("http://localhost/dav/\u{a0}", false),
+            ("http://localhost\\evil.com/dav/", false),
+            ("https://example.com/dav/", true),
+            ("http://127.0.0.1:8080/dav/", true),
+            ("http://localhost/dav/", true),
+            ("http://[::1]:8080/dav/", true),
+        ] {
+            let request = HttpRequest {
+                basic_password: Zeroizing::new("secret".into()),
+                ..HttpRequest::get(url)
+            };
+            let mut easy = Easy::new().ok_or(curl::BAD_FUNCTION_ARGUMENT)?;
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err(curl::BAD_FUNCTION_ARGUMENT)
+            };
+            assert_eq!(
+                output.configure(&mut easy, Zeroizing::new(request), Path::new("")),
+                expected,
+                "{url:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redirects_require_https_after_https_or_with_basic_auth() {
+        assert!(requires_https_redirects("https://example.com/dav/", false));
+        assert!(requires_https_redirects("HTTPS://example.com/dav/", false));
+        assert!(requires_https_redirects("http://127.0.0.1:8080/dav/", true));
+        assert!(!requires_https_redirects("http://example.com/dav/", false));
+    }
 
     #[test]
     fn download_failure_is_shared_without_leaving_partial_files() -> std::io::Result<()> {

@@ -11,6 +11,7 @@ workspace = true
 kaze-render.workspace = true
 kaze-theme.workspace = true
 unicode-segmentation.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 type Pointer = *mut c_void;
 type Callback = unsafe extern "C" fn();
+type ClosureNotify = unsafe extern "C" fn(Pointer, Pointer);
 
 type VoidFn = unsafe extern "C" fn(Pointer);
 
@@ -46,7 +47,7 @@ api! {
     g_main_context_wakeup: VoidFn,
     g_main_context_iteration: unsafe extern "C" fn(Pointer, c_int) -> c_int,
     g_object_unref: VoidFn,
-    g_signal_connect_data: unsafe extern "C" fn(Pointer, *const c_char, Callback, Pointer, Option<Callback>, c_int) -> c_ulong,
+    g_signal_connect_data: unsafe extern "C" fn(Pointer, *const c_char, Callback, Pointer, Option<ClosureNotify>, c_int) -> c_ulong,
     g_signal_handler_disconnect: unsafe extern "C" fn(Pointer, c_ulong),
     polkit_unix_user_new: unsafe extern "C" fn(c_int) -> Pointer,
     polkit_agent_session_new: unsafe extern "C" fn(Pointer, *const c_char) -> Pointer,
@@ -307,38 +308,21 @@ fn run(
         }
         if awaiting {
             if let Some(secret) = pending_answer.take() {
-                if !secret.bytes().contains(&0) {
-                    unsafe { (*state_ptr).awaiting_answer = false };
-                    let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
-                    terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
-                    unsafe {
-                        (api.polkit_agent_session_response)(
-                            guard.session.0,
-                            terminated.bytes().as_ptr().cast(),
-                        )
-                    };
-                    continue;
-                }
+                unsafe { (*state_ptr).awaiting_answer = false };
+                let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
+                terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
+                unsafe {
+                    (api.polkit_agent_session_response)(
+                        guard.session.0,
+                        terminated.bytes().as_ptr().cast(),
+                    )
+                };
+                continue;
             }
         }
         match answers.try_recv() {
-            Ok(Some(secret)) if !secret.bytes().contains(&0) => {
-                if unsafe { (*state_ptr).awaiting_answer } {
-                    unsafe { (*state_ptr).awaiting_answer = false };
-                    let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
-                    terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
-                    unsafe {
-                        (api.polkit_agent_session_response)(
-                            guard.session.0,
-                            terminated.bytes().as_ptr().cast(),
-                        )
-                    };
-                } else {
-                    pending_answer = Some(secret);
-                }
-            }
-            Ok(Some(_)) => (),
-            Ok(None) | Err(std_mpsc::TryRecvError::Disconnected) => break,
+            Ok(Some(secret)) if !secret.bytes().contains(&0) => pending_answer = Some(secret),
+            Ok(_) | Err(std_mpsc::TryRecvError::Disconnected) => break,
             Err(std_mpsc::TryRecvError::Empty) => {
                 unsafe { (api.g_main_context_iteration)(context, 1) };
             }

@@ -49,47 +49,51 @@ pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
 
 pub struct GlesApi {
     handle: *mut c_void,
-    pub viewport: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
-    pub scissor: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
-    pub enable: unsafe extern "C" fn(GLenum),
-    pub disable: unsafe extern "C" fn(GLenum),
-    pub blend_func: unsafe extern "C" fn(GLenum, GLenum),
-    pub blend_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
-    pub clear_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
-    pub clear: unsafe extern "C" fn(GLbitfield),
-    pub get_error: unsafe extern "C" fn() -> GLenum,
-    pub get_string: unsafe extern "C" fn(GLenum) -> *const c_uchar,
-    pub create_shader: unsafe extern "C" fn(GLenum) -> GLuint,
-    pub shader_source: unsafe extern "C" fn(GLuint, GLsizei, *const *const c_char, *const GLint),
-    pub compile_shader: unsafe extern "C" fn(GLuint),
-    pub get_shaderiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
-    pub get_shader_info_log: unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
-    pub delete_shader: unsafe extern "C" fn(GLuint),
-    pub create_program: unsafe extern "C" fn() -> GLuint,
-    pub attach_shader: unsafe extern "C" fn(GLuint, GLuint),
-    pub link_program: unsafe extern "C" fn(GLuint),
-    pub get_programiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
-    pub get_program_info_log: unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
-    pub delete_program: unsafe extern "C" fn(GLuint),
-    pub use_program: unsafe extern "C" fn(GLuint),
-    pub get_attrib_location: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
-    pub get_uniform_location: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
-    pub uniform1i: unsafe extern "C" fn(GLint, GLint),
-    pub uniform1f: unsafe extern "C" fn(GLint, GLfloat),
-    pub uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
-    pub uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
-    pub uniform4fv: unsafe extern "C" fn(GLint, GLsizei, *const GLfloat),
-    pub enable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
-    pub disable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
-    pub vertex_attrib_pointer:
+    pub(super) viewport: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
+    pub(super) scissor: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
+    pub(super) enable: unsafe extern "C" fn(GLenum),
+    pub(super) disable: unsafe extern "C" fn(GLenum),
+    pub(super) blend_func: unsafe extern "C" fn(GLenum, GLenum),
+    pub(super) blend_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
+    pub(super) clear_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
+    pub(super) clear: unsafe extern "C" fn(GLbitfield),
+    pub(super) get_error: unsafe extern "C" fn() -> GLenum,
+    pub(super) get_string: unsafe extern "C" fn(GLenum) -> *const c_uchar,
+    pub(super) create_shader: unsafe extern "C" fn(GLenum) -> GLuint,
+    pub(super) shader_source:
+        unsafe extern "C" fn(GLuint, GLsizei, *const *const c_char, *const GLint),
+    pub(super) compile_shader: unsafe extern "C" fn(GLuint),
+    pub(super) get_shaderiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+    pub(super) get_shader_info_log:
+        unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
+    pub(super) delete_shader: unsafe extern "C" fn(GLuint),
+    pub(super) create_program: unsafe extern "C" fn() -> GLuint,
+    pub(super) attach_shader: unsafe extern "C" fn(GLuint, GLuint),
+    pub(super) link_program: unsafe extern "C" fn(GLuint),
+    pub(super) get_programiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+    pub(super) get_program_info_log:
+        unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
+    pub(super) delete_program: unsafe extern "C" fn(GLuint),
+    pub(super) use_program: unsafe extern "C" fn(GLuint),
+    pub(super) get_attrib_location: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
+    pub(super) get_uniform_location: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
+    pub(super) uniform1i: unsafe extern "C" fn(GLint, GLint),
+    pub(super) uniform1f: unsafe extern "C" fn(GLint, GLfloat),
+    pub(super) uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
+    pub(super) uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
+    #[allow(dead_code)]
+    pub(super) uniform4fv: unsafe extern "C" fn(GLint, GLsizei, *const GLfloat),
+    pub(super) enable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
+    pub(super) disable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
+    pub(super) vertex_attrib_pointer:
         unsafe extern "C" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
-    pub draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
-    pub gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
-    pub delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
-    pub bind_texture: unsafe extern "C" fn(GLenum, GLuint),
-    pub active_texture: unsafe extern "C" fn(GLenum),
-    pub tex_parameteri: unsafe extern "C" fn(GLenum, GLenum, GLint),
-    pub tex_image_2d: unsafe extern "C" fn(
+    pub(super) draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
+    pub(super) gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    pub(super) delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
+    pub(super) bind_texture: unsafe extern "C" fn(GLenum, GLuint),
+    pub(super) active_texture: unsafe extern "C" fn(GLenum),
+    pub(super) tex_parameteri: unsafe extern "C" fn(GLenum, GLenum, GLint),
+    pub(super) tex_image_2d: unsafe extern "C" fn(
         GLenum,
         GLint,
         GLint,
@@ -100,7 +104,7 @@ pub struct GlesApi {
         GLenum,
         *const c_void,
     ),
-    pub tex_sub_image_2d: unsafe extern "C" fn(
+    pub(super) tex_sub_image_2d: unsafe extern "C" fn(
         GLenum,
         GLint,
         GLint,
@@ -111,18 +115,20 @@ pub struct GlesApi {
         GLenum,
         *const c_void,
     ),
-    pub pixel_storei: unsafe extern "C" fn(GLenum, GLint),
-    pub copy_tex_sub_image_2d:
+    pub(super) pixel_storei: unsafe extern "C" fn(GLenum, GLint),
+    pub(super) copy_tex_sub_image_2d:
         unsafe extern "C" fn(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei),
-    pub gen_framebuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
-    pub delete_framebuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
-    pub bind_framebuffer: unsafe extern "C" fn(GLenum, GLuint),
-    pub framebuffer_texture_2d: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint),
-    pub check_framebuffer_status: unsafe extern "C" fn(GLenum) -> GLenum,
-    pub finish: unsafe extern "C" fn(),
+    pub(super) gen_framebuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    pub(super) delete_framebuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
+    pub(super) bind_framebuffer: unsafe extern "C" fn(GLenum, GLuint),
+    pub(super) framebuffer_texture_2d: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint),
+    pub(super) check_framebuffer_status: unsafe extern "C" fn(GLenum) -> GLenum,
+    #[allow(dead_code)]
+    pub(super) finish: unsafe extern "C" fn(),
 }
 
-unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, GpuRenderError> {
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Result<T, GpuRenderError> {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>()) };
     let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
     if ptr.is_null() {
         return Err(GpuRenderError::Load(format!(
@@ -208,6 +214,14 @@ impl GlesApi {
             }
         }
         result
+    }
+
+    pub(super) fn clear_errors(&self) {
+        for _ in 0..8 {
+            if unsafe { (self.get_error)() } == GL_NO_ERROR {
+                break;
+            }
+        }
     }
 
     pub fn get_string_lossy(&self, name: GLenum) -> Option<String> {
@@ -348,6 +362,8 @@ pub(super) mod mock {
 
     pub(crate) static TEST_GL_LOCK: Mutex<()> = Mutex::new(());
     static FAIL_GEN_TEXTURES: AtomicBool = AtomicBool::new(false);
+    static FAIL_NEXT_TEXTURE_UPLOAD: AtomicBool = AtomicBool::new(false);
+    static GL_ERROR: AtomicU32 = AtomicU32::new(GL_NO_ERROR);
     static NEXT_TEX_ID: AtomicU32 = AtomicU32::new(1);
     static NEXT_FBO_ID: AtomicU32 = AtomicU32::new(1);
     static BOUND_TEX: AtomicU32 = AtomicU32::new(0);
@@ -360,6 +376,8 @@ pub(super) mod mock {
 
     pub(crate) fn reset(fail_gen_textures: bool) {
         FAIL_GEN_TEXTURES.store(fail_gen_textures, Ordering::SeqCst);
+        FAIL_NEXT_TEXTURE_UPLOAD.store(false, Ordering::SeqCst);
+        GL_ERROR.store(GL_NO_ERROR, Ordering::SeqCst);
         NEXT_TEX_ID.store(1, Ordering::SeqCst);
         NEXT_FBO_ID.store(1, Ordering::SeqCst);
         BOUND_TEX.store(0, Ordering::SeqCst);
@@ -369,6 +387,10 @@ pub(super) mod mock {
         NON_FINITE_UNIFORMS.store(0, Ordering::SeqCst);
         LAST_MIN_FILTER.store(0, Ordering::SeqCst);
         LAST_MAG_FILTER.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_next_texture_upload() {
+        FAIL_NEXT_TEXTURE_UPLOAD.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn tex0_uploads() -> usize {
@@ -403,7 +425,7 @@ pub(super) mod mock {
     unsafe extern "C" fn stub_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
     unsafe extern "C" fn stub_clear(_: GLbitfield) {}
     unsafe extern "C" fn stub_get_error() -> GLenum {
-        GL_NO_ERROR
+        GL_ERROR.swap(GL_NO_ERROR, Ordering::SeqCst)
     }
     unsafe extern "C" fn stub_get_string(_: GLenum) -> *const c_uchar {
         c"mock-gles".as_ptr().cast::<c_uchar>()
@@ -547,6 +569,15 @@ pub(super) mod mock {
             LAST_MAG_FILTER.store(param, Ordering::SeqCst);
         }
     }
+    fn record_texture_upload() {
+        if BOUND_TEX.load(Ordering::SeqCst) == 0 {
+            TEX0_UPLOADS.fetch_add(1, Ordering::SeqCst);
+        }
+        if FAIL_NEXT_TEXTURE_UPLOAD.swap(false, Ordering::SeqCst) {
+            GL_ERROR.store(0x0505, Ordering::SeqCst);
+        }
+    }
+
     unsafe extern "C" fn stub_tex_image_2d(
         _: GLenum,
         _: GLint,
@@ -558,9 +589,7 @@ pub(super) mod mock {
         _: GLenum,
         _: *const c_void,
     ) {
-        if BOUND_TEX.load(Ordering::SeqCst) == 0 {
-            TEX0_UPLOADS.fetch_add(1, Ordering::SeqCst);
-        }
+        record_texture_upload();
     }
     unsafe extern "C" fn stub_tex_sub_image_2d(
         _: GLenum,
@@ -573,9 +602,7 @@ pub(super) mod mock {
         _: GLenum,
         _: *const c_void,
     ) {
-        if BOUND_TEX.load(Ordering::SeqCst) == 0 {
-            TEX0_UPLOADS.fetch_add(1, Ordering::SeqCst);
-        }
+        record_texture_upload();
     }
     unsafe extern "C" fn stub_pixel_storei(_: GLenum, _: GLint) {}
     unsafe extern "C" fn stub_copy_tex_sub_image_2d(

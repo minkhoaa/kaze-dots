@@ -4,7 +4,11 @@ mod __interfaces {
     use wayland_client::backend as wayland_backend;
     use wayland_client::protocol::__interfaces::*;
     struct SyncWrapper<T>(T);
-    unsafe impl<T> Sync for SyncWrapper<T> {}
+    unsafe impl<const N: usize> Sync
+        for SyncWrapper<[*const wayland_backend::protocol::wl_interface; N]>
+    {
+    }
+    unsafe impl<const N: usize> Sync for SyncWrapper<[wayland_backend::protocol::wl_message; N]> {}
     static types_null: SyncWrapper<[*const wayland_backend::protocol::wl_interface; 0]> =
         SyncWrapper([null::<wayland_backend::protocol::wl_interface>(); 0]);
     pub static HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE: wayland_backend::protocol::Interface =
@@ -30,7 +34,7 @@ mod __interfaces {
                 },
             ],
             events: &[],
-            c_ptr: Some(unsafe { &hyprland_focus_grab_manager_v1_interface }),
+            c_ptr: Some(&hyprland_focus_grab_manager_v1_interface),
         };
     static hyprland_focus_grab_manager_v1_requests_create_grab_types: SyncWrapper<
         [*const wayland_backend::protocol::wl_interface; 1],
@@ -112,7 +116,7 @@ mod __interfaces {
                 child_interface: None,
                 arg_interfaces: &[],
             }],
-            c_ptr: Some(unsafe { &hyprland_focus_grab_v1_interface }),
+            c_ptr: Some(&hyprland_focus_grab_v1_interface),
         };
     static hyprland_focus_grab_v1_requests_add_surface_types: SyncWrapper<
         [*const wayland_backend::protocol::wl_interface; 1],

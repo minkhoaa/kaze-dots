@@ -828,6 +828,9 @@ pub fn render_toast_parity(
             engine,
         );
         canvas.text_scale = positive(scaled_style.buffer_scale);
+        canvas.theme.content_scale = positive(scaled_style.ui_scale);
+        canvas.theme.font_scale = positive(scaled_style.font_scale);
+        canvas.font_family.clone_from(&scaled_style.font_family);
         let measure = |canvas: &mut ControlCanvas<'_>, text: &str, font, weight, lines, width| {
             if text.is_empty() {
                 0.0
@@ -892,12 +895,20 @@ pub fn render_toast_parity(
             } else {
                 action.label
             };
-            let width = (draw
-                .label(&canvas, label, Style::FONT_SIZE_CAPTION, 400, OnSurface)
-                .measure(&mut canvas, None)
+            let width = if expressive {
+                draw.label(&canvas, label, Style::FONT_SIZE_CAPTION, 700, OnSurface)
+                    .measure(&mut canvas, None)
+                    .width
+                    + 2.0 * pad
+            } else {
+                Button {
+                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                    ..Button::new(action.key, label, ButtonVariant::Tonal)
+                }
+                .measure(&mut canvas)
                 .width
-                + 2.0 * pad)
-                .min(inner_w);
+            }
+            .min(inner_w);
             if x > 0.0 && x + width > inner_w {
                 row += 1;
                 x = 0.0;
@@ -1165,13 +1176,13 @@ pub fn render_toast_parity(
                     bg
                 };
                 canvas.rect(send_rect, send_rect.height * 0.5, fill);
-                canvas.glyph(send_rect, "send", px(Style::FONT_SIZE_BODY), fg);
+                canvas.glyph(send_rect, "arrow-up", px(Style::FONT_SIZE_BODY), fg);
                 canvas.hit("reply-send", send_rect, send_ctrl);
             } else {
                 draw.icon(
                     canvas,
                     "reply-send",
-                    "send",
+                    "arrow-up",
                     send_rect,
                     ButtonVariant::Primary,
                     Style::FONT_SIZE_BODY,
@@ -1527,6 +1538,14 @@ pub fn render_calendar_parity(
     style: &ExtraStyle,
     state: &CalendarState<'_>,
 ) -> ParitySurface {
+    render_calendar_measured(palette, style, state).0
+}
+
+pub fn render_calendar_measured(
+    palette: &Palette,
+    style: &ExtraStyle,
+    state: &CalendarState<'_>,
+) -> (ParitySurface, f32) {
     use ColorRole::*;
     let draw = Draw {
         style,
@@ -1567,7 +1586,8 @@ pub fn render_calendar_parity(
     };
     let panel_w = px(if expressive { 384.0 } else { 360.0 });
     let panel_h = px(if expressive { 496.0 } else { 424.0 });
-    render_popup(
+    let mut agenda_max = 0.0;
+    let surface = render_popup(
         palette,
         style,
         panel_w,
@@ -1599,7 +1619,16 @@ pub fn render_calendar_parity(
             );
             let is_off_today =
                 state.show_today_button && (state.today.is_none() || state.selected != state.today);
-            let today_w = if is_off_today { px(52.0) } else { 0.0 };
+            let today_button = Button {
+                font_size: Some(px(Style::FONT_SIZE_MINI)),
+                padding_x: Some(px(Style::SPACE_SM)),
+                ..Button::new("today", "Today", ButtonVariant::Tonal)
+            };
+            let today_w = if is_off_today {
+                today_button.measure(canvas).width.max(px(52.0))
+            } else {
+                0.0
+            };
             let title_x = bar.x + day_size + gap;
             let title_right =
                 right(bar) - day_size - gap - if is_off_today { today_w + xs } else { 0.0 };
@@ -1617,14 +1646,7 @@ pub fn render_calendar_parity(
                     today_w,
                     today_h,
                 );
-                draw.button(
-                    canvas,
-                    Button {
-                        font_size: Some(px(Style::FONT_SIZE_MINI)),
-                        ..Button::new("today", "Today", ButtonVariant::Tonal)
-                    },
-                    today_rect,
-                );
+                draw.button(canvas, today_button, today_rect);
             }
             let card_pad = if expressive { px(10.0) } else { 0.0 };
             let card_top = bottom(bar) + gap;
@@ -1642,13 +1664,37 @@ pub fn render_calendar_parity(
             }
             let grid_outer_x = inner.x + card_pad;
             let grid_outer_w = (inner.width - 2.0 * card_pad).max(1.0);
+            static CALENDAR_NUMBERS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                (1..=53)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            let number_width = |canvas: &mut ControlCanvas<'_>, font, weight| {
+                draw.label(canvas, &CALENDAR_NUMBERS, font, weight, OnSurface)
+                    .multiline(TextWrap::None, 0, false)
+                    .measure(canvas, None)
+                    .width
+            };
             let wk_w = if state.show_week_numbers {
-                px(24.0)
+                number_width(canvas, Style::FONT_SIZE_MINI, 400)
+                    .max(px(24.0))
+                    .min(grid_outer_w - day_size * 7.0)
             } else {
                 0.0
             };
             let grid_x = grid_outer_x + wk_w;
             let col_width = (grid_outer_w - wk_w) / 7.0;
+            let digits = number_width(canvas, Style::FONT_SIZE_BODY, 400).max(number_width(
+                canvas,
+                Style::FONT_SIZE_BODY,
+                700,
+            ));
+            let button_w = if digits + xs > day_size {
+                (digits + 2.0 * xs).min(col_width - px(2.0)).max(day_size)
+            } else {
+                day_size
+            };
             let weekdays_y = card_top + card_pad;
             let date_y = weekdays_y + weekday_h + xs;
             for col in 0..7 {
@@ -1723,7 +1769,7 @@ pub fn render_calendar_parity(
                         col_width,
                         day_stride,
                     );
-                    let button = center(cell, day_size, day_size);
+                    let button = center(cell, button_w, day_size);
                     let id = if shift == 0 {
                         format!("day:{day}")
                     } else {
@@ -1885,14 +1931,15 @@ pub fn render_calendar_parity(
             draw.label(canvas, "Agenda", Style::FONT_SIZE_TITLE, 700, Primary)
                 .draw(canvas, rect(inner.x, agenda_y, agenda_title_w, agenda_h));
             let top = agenda_y + agenda_h + if expressive { px(Style::SPACE_SM) } else { xs };
-            paint_agenda(
+            agenda_max = paint_agenda(
                 canvas,
                 draw,
                 rect(inner.x, top, inner.width, bottom(inner) - top),
                 state,
             );
         },
-    )
+    );
+    (surface, agenda_max)
 }
 
 fn paint_agenda(
@@ -1900,7 +1947,7 @@ fn paint_agenda(
     draw: Draw<'_>,
     view: Rect,
     state: &CalendarState<'_>,
-) {
+) -> f32 {
     use ColorRole::*;
     let expressive = draw.expressive();
     let px = |n| draw.px(n);
@@ -1975,13 +2022,14 @@ fn paint_agenda(
             )
             .draw(canvas, rect(view.x, view.y, view.width, px(20.0)));
         }
-        return;
+        return 0.0;
     }
+    let content_height = extent - gap;
     draw.scroll(
         canvas,
         "agenda-scrollbar",
         view,
-        extent - gap,
+        content_height,
         state.agenda_offset,
         |canvas, offset| {
             canvas.hit("agenda", view, ControlState::default());
@@ -2043,11 +2091,122 @@ fn paint_agenda(
             }
         },
     );
+    (content_height - view.height).max(0.0)
 }
 
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
+
+    #[test]
+    fn calendar_large_font_keeps_day_and_week_numbers_across_months() {
+        let style = ExtraStyle {
+            font_scale: 2.0,
+            font_family: "sans-serif".to_owned(),
+            ..ExtraStyle::default()
+        };
+        let mut first_cell = None;
+        for (month, weeks) in [
+            (1, [1, 2, 3, 4, 5, 6]),
+            (9, [36, 37, 38, 39, 40, 41]),
+            (12, [49, 50, 51, 52, 53, 1]),
+        ] {
+            let (scene, hits) = render_calendar_parity(
+                &Palette::dark_default(),
+                &style,
+                &CalendarState {
+                    year: 2026,
+                    month,
+                    selected: Some(20),
+                    show_week_numbers: true,
+                    ..CalendarState::default()
+                },
+            );
+            let cells: Vec<_> = hits.iter().filter(|h| h.id.starts_with("day:")).collect();
+            assert_eq!(cells.len(), 42);
+            let first = cells[0].rect;
+            assert_eq!(*first_cell.get_or_insert(first), first);
+            let mut rail = Vec::new();
+            let mut dates = 0;
+            for op in &scene.paint_scene.as_ref().expect("calendar").ops {
+                if let kaze_render::PaintOp::Text {
+                    rect,
+                    payload,
+                    transform,
+                } = op
+                {
+                    let (x, y) = transform
+                        .transform_point(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+                    if let Some(cell) = cells.iter().find(|h| h.rect.contains(Point { x, y })) {
+                        assert_eq!(cell.id.rsplit(':').next(), Some(payload.text.as_str()));
+                        dates += 1;
+                    } else if x < first.x && (first.y..first.y + 6.0 * first.height).contains(&y) {
+                        rail.push(payload.text.parse::<u8>().expect("week number"));
+                    }
+                }
+            }
+            assert_eq!(dates, 42);
+            assert_eq!(rail, weeks);
+        }
+    }
+
+    #[test]
+    fn calendar_agenda_measurement_tracks_scale_and_filtered_rows() {
+        let palette = Palette::dark_default();
+        let mut events = [CalendarEvent {
+            title: "Event",
+            detail: "Calendar fixture",
+            days: (14, 14),
+            link: true,
+            passed: true,
+            ..CalendarEvent::default()
+        }; 40];
+        events[0].passed = false;
+        for expressive in [false, true] {
+            for ui_scale in [1.0, 1.25, 1.5] {
+                let mut style = ExtraStyle {
+                    ui_scale,
+                    ..ExtraStyle::default()
+                };
+                if expressive {
+                    style.runtime.popup_borders = false;
+                    style.runtime.button_borders = false;
+                    style.runtime.card_borders = false;
+                    style.runtime.set_corner_radius_scale(1.2);
+                }
+                let render = |day, hide_passed, agenda_offset| {
+                    render_calendar_measured(
+                        &palette,
+                        &style,
+                        &CalendarState {
+                            events: &events,
+                            selected: Some(day),
+                            hide_passed,
+                            agenda_offset,
+                            ..CalendarState::default()
+                        },
+                    )
+                };
+                let (_, limit) = render(14, false, 0.0);
+                assert!(limit > 1200.0);
+                let ((_, hits), at_end) = render(14, false, limit);
+                assert_eq!(at_end, limit);
+                let hit = |id: &str| hits.iter().find(|h| h.id == id).expect("agenda hit").rect;
+                let link = hit("event-link:39");
+                let view = hit("agenda");
+                assert!(link.y >= view.y && bottom(link) <= bottom(view) + 0.01);
+                assert!(
+                    (bottom(hit("agenda-scrollbar")) - bottom(hit("agenda-scrollbar:track"))).abs()
+                        < 0.01
+                );
+                let ((_, filtered), short) = render(14, true, limit);
+                assert_eq!(short, 0.0);
+                assert!(filtered.iter().any(|h| h.id == "event-link:0"));
+                assert!(!filtered.iter().any(|h| h.id == "agenda-scrollbar"));
+                assert_eq!(render(15, false, limit).1, 0.0);
+            }
+        }
+    }
 
     #[test]
     fn calendar_off_today_shows_today_button_and_agenda_count() {
@@ -2085,6 +2244,11 @@ mod calendar_tests {
         );
         let today_hits: Vec<_> = hits.iter().filter(|h| h.id == "today").collect();
         assert!(today_hits.len() >= 2);
+        let button = today_hits.last().expect("Today button").rect;
+        assert!(scene.paint_scene.as_ref().expect("calendar").ops.iter().any(|op|
+            matches!(op, kaze_render::PaintOp::Text { rect, payload, .. }
+                if payload.text == "Today" && rect.x >= button.x && rect.x + rect.width <= button.x + button.width)
+        ));
         let prev = hits
             .iter()
             .find(|h| h.id == "previous-month")

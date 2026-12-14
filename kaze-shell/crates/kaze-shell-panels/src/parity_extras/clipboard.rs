@@ -95,6 +95,7 @@ pub struct ClipboardState<'a> {
     pub now_ms: u64,
     pub selected: Option<usize>,
     pub list_offset: f32,
+    pub history_pointer: Option<Point>,
     pub preview_offset: f32,
     pub row_backgrounds: bool,
     pub confirming_delete: Option<usize>,
@@ -562,6 +563,10 @@ pub fn render_clipboard_measured(
                                     pos,
                                     selected: selected == Some(i),
                                     row_backgrounds: state.row_backgrounds,
+                                    pointer: state.history_pointer.map(|p| Point {
+                                        x: p.x + list.x,
+                                        y: p.y + list.y,
+                                    }),
                                 },
                                 &state.entries[i],
                             );
@@ -787,6 +792,7 @@ struct HistoryRowMeta {
     pos: usize,
     selected: bool,
     row_backgrounds: bool,
+    pointer: Option<Point>,
 }
 
 fn history_row(
@@ -802,10 +808,14 @@ fn history_row(
         pos,
         selected,
         row_backgrounds,
+        pointer,
     } = row_meta;
     let expressive = draw.expressive();
     let id = format!("entry:{index}");
-    let control = draw.input.control(&id);
+    let mut control = draw.input.control(&id);
+    if let Some(point) = pointer {
+        control.hovered = row.contains(point);
+    }
     let base = if selected {
         if expressive {
             Some((PrimaryContainer, OnPrimaryContainer))

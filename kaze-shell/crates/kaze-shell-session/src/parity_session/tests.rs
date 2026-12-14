@@ -207,6 +207,66 @@ fn lockscreen_rasterizes_masked_input_over_blurred_backdrop() {
 }
 
 #[test]
+fn polkit_multiline_copy_stays_clear_of_the_prompt_and_actions() {
+    use kaze_render::{PaintScene, SoftwareRenderer};
+
+    let palette = palette();
+    let renderer = SoftwareRenderer::new(1.25);
+    for font_scale in [1.0, 1.5, 2.0, 2.5] {
+        for m3 in [false, true] {
+            let state = PolkitParity {
+                theme: ControlTheme {
+                    font_scale,
+                    corner_radius_scale: if m3 { 1.25 } else { 1.0 },
+                    card_borders: !m3,
+                    button_borders: !m3,
+                    popup_borders: !m3,
+                    ..ControlTheme::default()
+                },
+                message: "First\nSecond\nThird\nFourth\nFifth\nSixth",
+                prompt: "Sample\nprompt",
+                supplementary: Some("One\nTwo\nThree\nFour"),
+                ..PolkitParity::default()
+            };
+            let (scene, hits) = render_polkit_parity(&state, &palette);
+            let paint = scene.paint_scene.as_ref().expect("polkit paint scene");
+            let rows =
+                |text: &str| {
+                    let op = paint.ops.iter().find(|op| {
+                    matches!(op, PaintOp::Text { payload, .. } if payload.text == text)
+                }).expect("full multiline label");
+                    let layer = Scene::from_paint_scene(PaintScene {
+                        ops: vec![op.clone()],
+                        ..paint.clone()
+                    });
+                    let raster = renderer.render(&layer, None).expect("text mask");
+                    let mut ink = raster
+                        .data()
+                        .chunks_exact(raster.width() as usize * 4)
+                        .enumerate()
+                        .filter(|(_, row)| row.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0))
+                        .map(|(y, _)| y);
+                    let top = ink.next().expect("visible text");
+                    (top, ink.next_back().unwrap_or(top))
+                };
+            let message = rows(state.message);
+            let prompt = rows(state.prompt);
+            let detail = rows(state.supplementary.expect("help text"));
+            let field = hit(&hits, "password").rect;
+            let cancel = hit(&hits, "cancel").rect;
+            assert!(
+                message.1 < prompt.0,
+                "{message:?} vs {prompt:?} at {font_scale}"
+            );
+            assert!((prompt.1 as f32) < field.y * 1.25);
+            assert!((field.y + field.height) * 1.25 <= detail.0 as f32);
+            assert!((detail.1 as f32) < cancel.y * 1.25);
+            assert!(cancel.y + cancel.height <= scene.height as f32);
+        }
+    }
+}
+
+#[test]
 fn polkit_only_allows_submission_with_a_response() {
     let state = PolkitParity::default();
     let (scene, hits) = render_polkit_parity(&state, &palette());
@@ -223,6 +283,17 @@ fn polkit_only_allows_submission_with_a_response() {
     );
     hit(&hits, "authenticate");
     paint(&scene, Some("polkit.png"));
+    let (auth_scene, _) = render_polkit_parity(
+        &PolkitParity {
+            authenticating: true,
+            ..state
+        },
+        &palette(),
+    );
+    let auth_paint = auth_scene.paint_scene.as_ref().expect("auth paint scene");
+    assert!(auth_paint.ops.iter().any(
+        |op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "Authenticating...")
+    ));
 }
 
 #[test]
@@ -600,6 +671,66 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
 }
 
 #[test]
+fn setup_wizard_mode_labels_fit_accessibility_scale() {
+    for font_scale in [1.0, 1.5, 2.0, 2.5] {
+        let mut config = Config::default();
+        config.accessibility.font_scale = font_scale;
+        let state = SetupWizardParity {
+            control_theme: control_theme_from_config(&config),
+            ..SetupWizardParity::default()
+        };
+        let (scene, hits) = render_setup_wizard_parity(&state, &palette());
+        let paint = scene.paint_scene.expect("wizard paint");
+        let mut right = 0.0;
+        for (id, name) in [
+            ("mode:dark", "Dark"),
+            ("mode:light", "Light"),
+            ("mode:auto", "Auto"),
+        ] {
+            let slot = hit(&hits, id).rect;
+            assert!(slot.x >= right && slot.y + slot.height < hit(&hits, "palette:Ayu").rect.y);
+            right = slot.x + slot.width;
+            assert!(paint.ops.iter().any(|op| matches!(
+                op, PaintOp::Text { payload, rect, .. }
+                    if payload.text == name && rect.x >= slot.x && rect.x + rect.width <= right
+                        && rect.y >= slot.y && rect.y + rect.height <= slot.y + slot.height
+            )));
+        }
+    }
+}
+
+#[test]
+fn setup_wizard_footer_keeps_action_labels_at_accessibility_scale() {
+    for font_scale in [1.0, 1.5, 2.0, 2.5] {
+        let mut config = Config::default();
+        config.accessibility.font_scale = font_scale;
+        let state = SetupWizardParity {
+            control_theme: control_theme_from_config(&config),
+            use_wallpaper_colors: true,
+            ..SetupWizardParity::default()
+        };
+        let (scene, hits) = render_setup_wizard_parity(&state, &palette());
+        let paint = scene.paint_scene.expect("wizard paint");
+        let cancel = hit(&hits, "cancel").rect;
+        let apply = hit(&hits, "apply").rect;
+        assert_eq!(cancel.x + cancel.width + 8.0, apply.x);
+        assert_eq!(cancel.y, apply.y);
+        assert!(hits
+            .iter()
+            .filter(|item| item.id.starts_with("scheme:"))
+            .all(|item| item.rect.y + item.rect.height < cancel.y));
+        for (slot, name) in [(cancel, "Cancel"), (apply, "Finish")] {
+            assert!(paint.ops.iter().any(|op| matches!(
+                op, PaintOp::Text { payload, rect, .. }
+                    if payload.text == name && rect.x >= slot.x
+                        && rect.x + rect.width <= slot.x + slot.width
+                        && rect.y >= slot.y && rect.y + rect.height <= slot.y + slot.height
+            )));
+        }
+    }
+}
+
+#[test]
 fn setup_wizard_parity_exposes_palette_chips_and_file_dialog() {
     let entries = [
         FileEntry {
@@ -703,6 +834,80 @@ fn lockscreen_parity_applies_shake_layout_chip_and_fingerprint_error() {
     let pw_shaken = hit(&hits_shaken, "password").rect.x;
     assert!((pw_shaken - pw_zero - 12.0).abs() < 0.01);
     paint(&scene_shaken, None);
+}
+
+#[test]
+fn color_picker_hue_drag_keeps_the_indicator_at_each_red_endpoint() {
+    use kaze_ui::{input::InputEvent, Point};
+
+    let pal = palette();
+    let mut picker = ColorPickerState::from_color(ColorF::rgba(0.0, 1.0, 1.0, 0.5));
+    let (_, hits) = render_color_picker_state(&picker, &pal);
+    let bar = hit(&hits, "hue").rect;
+    let position = |t: f32| Point {
+        x: bar.x + t * bar.width,
+        y: bar.y + bar.height * 0.5,
+    };
+    picker.handle_input(
+        &InputEvent::Press {
+            position: position(0.5),
+            button: 1,
+        },
+        &pal,
+    );
+    for t in [1.0_f32, 1.02, 0.99, 0.0, -0.02, 0.01] {
+        picker.handle_input(&InputEvent::Move(position(t)), &pal);
+        let expected = t.clamp(0.0, 1.0);
+        assert!((picker.hue - expected).abs() < 0.0001);
+        if expected == 0.0 || expected == 1.0 {
+            assert_eq!(picker.current_color(), ColorF::rgba(1.0, 0.0, 0.0, 0.5));
+        }
+        let (scene, _) = render_color_picker_state(&picker, &pal);
+        let Some(paint) = scene.paint_scene else {
+            panic!("missing color picker paint scene");
+        };
+        assert!(paint.ops.iter().any(|op| {
+            matches!(
+                op,
+                PaintOp::Rect { rect: r, style, .. }
+                    if style.border_width > 0.0 && r.y < bar.y && r.bottom() > bar.y + bar.height
+                        && r.width < bar.width
+                        && (r.x - bar.x - expected * (bar.width - r.width)).abs() < 0.01
+            )
+        }));
+    }
+}
+
+#[test]
+fn color_picker_hue_ramp_matches_pointer_at_fractional_midpoint() {
+    use kaze_ui::{input::InputEvent, Point};
+
+    let pal = palette();
+    let mut picker = ColorPickerState::from_color(ColorF::rgba(1.0, 0.0, 0.0, 1.0));
+    let (scene, hits) = render_color_picker_state(&picker, &pal);
+    let bar = hit(&hits, "hue").rect;
+    let midpoint = Point {
+        x: bar.x + bar.width * 0.5,
+        y: bar.y + bar.height * 0.5,
+    };
+    let scale = 1.25;
+    let Ok(pixels) = kaze_render::SoftwareRenderer::new(scale).render(&scene, None) else {
+        panic!("failed to render color picker");
+    };
+    picker.handle_input(
+        &InputEvent::Press {
+            position: midpoint,
+            button: 1,
+        },
+        &pal,
+    );
+    assert_eq!(picker.current_color(), ColorF::rgba(0.0, 1.0, 1.0, 1.0));
+    for y in (bar.y * scale) as u32..((bar.y + bar.height) * scale) as u32 {
+        let Some(rgb) = pixels.pixel((midpoint.x * scale) as u32, y) else {
+            panic!("hue ramp outside color picker");
+        };
+        assert_eq!([rgb.red(), rgb.green(), rgb.blue()], [0, 255, 255]);
+    }
 }
 
 #[test]

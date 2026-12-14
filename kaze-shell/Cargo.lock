@@ -641,6 +641,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -670,6 +671,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -680,7 +682,6 @@ dependencies = [
  "kaze-core",
  "kaze-wayland",
  "libc",
- "memmap2",
  "serde",
  "tempfile",
  "thiserror",
@@ -836,6 +837,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -871,7 +873,6 @@ dependencies = [
  "cosmic-text",
  "image",
  "libc",
- "memmap2",
  "resvg",
  "tempfile",
  "thiserror",
@@ -960,7 +961,6 @@ dependencies = [
  "kaze-theme",
  "kaze-ui",
  "libc",
- "memmap2",
  "thiserror",
  "wayland-client",
  "wayland-protocols",
@@ -1009,6 +1009,7 @@ dependencies = [
  "kaze-theme",
  "tempfile",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]
@@ -1019,7 +1020,6 @@ dependencies = [
  "image",
  "kaze-core",
  "libc",
- "memmap2",
  "serde",
  "serde_json",
  "tempfile",
@@ -1030,6 +1030,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "xkbcommon",
  "xkeysym",
+ "zeroize",
 ]
 
 [[package]]

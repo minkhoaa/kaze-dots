@@ -1342,6 +1342,7 @@ impl ShellGuiState {
         &mut self,
         output_name: Option<&str>,
         event: &InputEvent,
+        from_touch: bool,
     ) -> bool {
         use kaze_capture::annotation_document::AnnotationPoint as CapPoint;
         use kaze_capture::screenshot_geometry::LogicalRect as CapRect;
@@ -1350,6 +1351,16 @@ impl ShellGuiState {
         let (ox, oy, ow, oh) =
             self.output_rect_for_name(output_name, self.monitor_w, self.monitor_h);
         let (handled_outcome, key_changed) = if let Some(ref mut region) = self.region_overlay {
+            let dragging = region.overlay.drag_mode() != DragMode::None;
+            if dragging
+                && from_touch != region.drag_from_touch
+                && matches!(
+                    event,
+                    InputEvent::Move(_) | InputEvent::Press { .. } | InputEvent::Release { .. }
+                )
+            {
+                return false;
+            }
             let overlay = &mut region.overlay;
             let out_rect = CapRect {
                 x: ox,
@@ -1377,6 +1388,9 @@ impl ShellGuiState {
                             false,
                         )
                     };
+                    if !dragging && overlay.drag_mode() != DragMode::None {
+                        region.drag_from_touch = from_touch;
+                    }
                     (outcome, false)
                 }
                 InputEvent::Move(position) => {
@@ -1784,6 +1798,7 @@ impl ShellGuiState {
                     kaze_render::core::Texture::new(w, h, img.into_raw())
                 });
                 self.region_overlay = Some(RegionOverlayState {
+                    drag_from_touch: false,
                     overlay,
                     backdrop,
                     hovered_action: None,

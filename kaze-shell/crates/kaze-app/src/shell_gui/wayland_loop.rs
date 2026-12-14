@@ -1,9 +1,76 @@
 use super::*;
+use crate::deferred_call_poll_source::DeferredCallPollSource;
+use kaze_core::core::poll_source::{readable, PollSource};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, AtomicUsize};
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    SIGNAL_STOP.store(true, Ordering::Release);
+    SIGNAL_WRITERS.fetch_add(1, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        SIGNAL_STOP.store(true, Ordering::Release);
+        unsafe {
+            let errno = libc::__errno_location();
+            let saved = *errno;
+            libc::write(fd, std::ptr::from_ref(&1u8).cast(), 1);
+            *errno = saved;
+        }
+    }
+    SIGNAL_WRITERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+struct TerminationSignals {
+    read: OwnedFd,
+    _write: Arc<OwnedFd>,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl TerminationSignals {
+    fn install() -> io::Result<Self> {
+        let (read, write) = create_wakeup_pipe()?;
+        SIGNAL_WAKE_FD
+            .compare_exchange(-1, write.as_raw_fd(), Ordering::SeqCst, Ordering::Relaxed)
+            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "signal pipe active"))?;
+        let mut guard = Self {
+            read,
+            _write: write,
+            previous: Vec::with_capacity(2),
+        };
+        SIGNAL_STOP.store(false, Ordering::Release);
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handle_termination_signal as *const () as libc::sighandler_t;
+        if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let mut old = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(signal, &action, &mut old) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            guard.previous.push((signal, old));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminationSignals {
+    fn drop(&mut self) {
+        for (signal, old) in self.previous.iter().rev() {
+            if unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) } != 0 {
+                let err = io::Error::last_os_error();
+                eprintln!("kaze-shell: failed to restore signal {signal}: {err}");
+            }
+        }
+        SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+        while SIGNAL_WRITERS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
 }
 
 pub(super) struct SharedGuiHost {
@@ -268,6 +335,36 @@ impl LockPhase {
     }
 }
 
+#[derive(Default)]
+struct FrameFallback {
+    deadline: Option<Instant>,
+}
+
+impl FrameFallback {
+    fn timeout_ms(&mut self, now: Instant, interval: Option<Duration>) -> Option<i32> {
+        let Some(interval) = interval else {
+            self.deadline = None;
+            return None;
+        };
+        let next = now + interval;
+        let due = self.deadline.map_or(next, |deadline| deadline.min(next));
+        self.deadline = Some(due);
+        Some(
+            due.saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000) as i32,
+        )
+    }
+
+    fn frame_due(&mut self, now: Instant, ready: bool) -> bool {
+        if ready || self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            return true;
+        }
+        false
+    }
+}
+
 pub fn run_live_wayland_shell() -> Result<(), String> {
     run_live_wayland_shell_with_ready(|| Ok(()))
 }
@@ -276,17 +373,8 @@ pub fn run_live_wayland_shell_with_ready(
     ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     crate::shell_identity::shell_application_identity();
-    SIGNAL_STOP.store(false, Ordering::Release);
-    unsafe {
-        libc::signal(
-            libc::SIGINT,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGTERM,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-    }
+    let signals = TerminationSignals::install()
+        .map_err(|err| format!("failed to install termination handlers: {err}"))?;
 
     let mut presenter = WaylandPresenter::connect()?;
     let (mut monitor_w, mut monitor_h) = presenter
@@ -461,7 +549,7 @@ pub fn run_live_wayland_shell_with_ready(
 
     let mut hook_manager = build_hook_manager(backends.borrow().config.config());
     hook_manager.fire(kaze_hooks::HookKind::Started);
-    let img_pipe = create_wakeup_pipe();
+    let img_pipe = create_wakeup_pipe().ok();
     let _async_wakeup_guard = AsyncWakeupGuard {
         gui: Arc::clone(&gui),
     };
@@ -485,9 +573,7 @@ pub fn run_live_wayland_shell_with_ready(
             if let Some(mut shell) = ShellWayland::new(&core, aux_compositor_kind) {
                 shell.synchronize(&mut core);
                 let _ = shell.dispatch_pending();
-                if let Some(conn) = core.live_connection() {
-                    let _ = conn.flush();
-                }
+                let _ = core.flush_nonblocking();
                 let serial = shell.state.clipboard.change_serial();
                 {
                     let cfg = backends.borrow().config.config().clone();
@@ -593,6 +679,8 @@ pub fn run_live_wayland_shell_with_ready(
         monitor_h,
     )?;
 
+    let mut deferred_calls = DeferredCallPollSource::new();
+    let mut frame_fallback = FrameFallback::default();
     ready()?;
     while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         let loop_now = Instant::now();
@@ -669,11 +757,11 @@ pub fn run_live_wayland_shell_with_ready(
             }
         }
         ipc.flush_deferred();
-        let mut poll_fds = vec![libc::pollfd {
-            fd: presenter.wayland_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
+        let mut poll_fds = vec![
+            readable(presenter.wayland_fd()),
+            readable(signals.read.as_raw_fd()),
+        ];
+        let deferred_start = deferred_calls.add_poll_fds(&mut poll_fds);
         let mut ipc_pfds = Vec::new();
         ipc.append_poll_fds(&mut ipc_pfds);
         let ipc_start = poll_fds.len();
@@ -784,11 +872,11 @@ pub fn run_live_wayland_shell_with_ready(
                 } else {
                     let wl_idx = core.poll_fd().map(|fd| {
                         let index = poll_fds.len();
-                        poll_fds.push(libc::pollfd {
-                            fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        });
+                        let mut pfd = readable(fd);
+                        if core.needs_flush() {
+                            pfd.events |= libc::POLLOUT;
+                        }
+                        poll_fds.push(pfd);
                         index
                     });
                     let before = poll_fds.len();
@@ -815,7 +903,6 @@ pub fn run_live_wayland_shell_with_ready(
         let thumb_start = poll_fds.len();
         if let Some(ref thumb) = clipboard_thumbnailer {
             for bfd in thumb.pending_fds() {
-                use std::os::fd::AsRawFd;
                 poll_fds.push(libc::pollfd {
                     fd: bfd.as_raw_fd(),
                     events: libc::POLLIN,
@@ -826,6 +913,7 @@ pub fn run_live_wayland_shell_with_ready(
         let thumb_count = poll_fds.len().saturating_sub(thumb_start);
         let mut need_monitor = false;
         let mut animating = false;
+        let mut frame_interval = None;
         let mut timeout_ms = ms_until_next_minute();
         if backends.borrow().notification_history_changed() {
             notification_save_at.get_or_insert(loop_now + Duration::from_millis(150));
@@ -875,7 +963,7 @@ pub fn run_live_wayland_shell_with_ready(
             {
                 timeout_ms = timeout_ms.min(1000);
             }
-            animating = state.motion.has_active_animations();
+            animating = state.motion.prepare_animation_frame();
             if !state.pending_clipboard_ops.is_empty()
                 || state.pending_config_reload
                 || state.pending_theme_templates.is_some()
@@ -977,7 +1065,7 @@ pub fn run_live_wayland_shell_with_ready(
                 || state.has_bar_auto_hide_slide_animating()
                 || state.has_dock_auto_hide_slide_animating()
             {
-                timeout_ms = timeout_ms.min(16);
+                frame_interval = Some(Duration::from_millis(16));
             }
             for item in &state.notifications.items {
                 if state.managed_notifications.contains(&item.id)
@@ -1011,7 +1099,7 @@ pub fn run_live_wayland_shell_with_ready(
             if !presenter.has_pending_frames() {
                 presenter.request_frame();
             }
-            timeout_ms = timeout_ms.min(50);
+            frame_interval.get_or_insert(Duration::from_millis(50));
         } else if presenter.has_pending_frame_for("kaze-panel") {
             let region_dirty = gui.lock().is_ok_and(|state| {
                 state.region_overlay.is_some() && (state.dirty || !state.dirty_surfaces.is_empty())
@@ -1020,14 +1108,15 @@ pub fn run_live_wayland_shell_with_ready(
                 timeout_ms = timeout_ms.min(33);
             }
         }
-        if ipc_timeout >= 0 {
-            timeout_ms = timeout_ms.min(ipc_timeout);
-        }
-        if dmenu_timeout >= 0 {
-            timeout_ms = timeout_ms.min(dmenu_timeout);
-        }
-        if net_timeout >= 0 {
-            timeout_ms = timeout_ms.min(net_timeout);
+        for source_timeout in [
+            ipc_timeout,
+            dmenu_timeout,
+            net_timeout,
+            deferred_calls.poll_timeout_ms(),
+        ] {
+            if source_timeout >= 0 {
+                timeout_ms = timeout_ms.min(source_timeout);
+            }
         }
         let pw_timeout = pw_plan.timeout_ms(loop_now);
         if pw_timeout >= 0 {
@@ -1064,10 +1153,13 @@ pub fn run_live_wayland_shell_with_ready(
                 .min(i32::MAX as u128) as i32;
             timeout_ms = timeout_ms.min(ms);
         }
+        if let Some(ms) = frame_fallback.timeout_ms(Instant::now(), frame_interval) {
+            timeout_ms = timeout_ms.min(ms);
+        }
         if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
-        presenter.flush_nonblocking()?;
+        poll_fds[0].events = presenter.poll_events();
         let ready = unsafe {
             libc::poll(
                 poll_fds.as_mut_ptr(),
@@ -1082,10 +1174,21 @@ pub fn run_live_wayland_shell_with_ready(
             }
             return Err(err.to_string());
         }
-        if poll_fds[0].revents != 0 {
-            if (poll_fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                return Err("primary Wayland display socket error".to_owned());
-            }
+        if poll_fds[1].revents & libc::POLLIN != 0 {
+            drain_wakeup_pipe(signals.read.as_raw_fd());
+        }
+        if SIGNAL_STOP.load(Ordering::Acquire) {
+            break;
+        }
+        deferred_calls.dispatch(&poll_fds, deferred_start);
+        let revents = poll_fds[0].revents;
+        if revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err("primary Wayland display socket error".to_owned());
+        }
+        if revents & libc::POLLOUT != 0 {
+            presenter.flush()?;
+        }
+        if revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             presenter.read_and_dispatch()?;
             if let Ok(mut state) = gui.lock() {
                 state.render_telemetry = presenter.render_telemetry();
@@ -1097,9 +1200,10 @@ pub fn run_live_wayland_shell_with_ready(
                         .take()
                         .is_some_and(|until| Instant::now() < until);
                     let close_panel = !suppress_stale_clear
-                        && state.panel_manager.active().is_some_and(
-                            |panel| !matches!(panel, PanelId::Custom(name) if name == "settings"),
-                        );
+                        && state
+                            .panel_manager
+                            .active()
+                            .is_some_and(panel_uses_focus_grab);
                     if close_panel {
                         state.close_panel_and_sync();
                         state.dirty = true;
@@ -1191,7 +1295,7 @@ pub fn run_live_wayland_shell_with_ready(
                 }
             }
             let _ = presenter.poll_key_repeat();
-            let events = presenter.drain_input_events_with_meta();
+            let events = presenter.drain_input_events_with_origin();
             let input_serial = presenter.last_input_serial();
             let mods = presenter.modifiers();
             let mod_bits = (u32::from(mods.control) << 1)
@@ -1278,8 +1382,8 @@ pub fn run_live_wayland_shell_with_ready(
                         } else {
                             events
                         };
-                    for (surface_id, event, scroll_meta) in events {
-                        let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
+                    for (surface_id, event, meta) in events {
+                        let handled = state.handle_input_with_origin(&surface_id, event, meta);
                         if handled && surface_id == "kaze-panel" {
                             state.mark_panel_dirty();
                         } else if handled
@@ -1349,11 +1453,11 @@ pub fn run_live_wayland_shell_with_ready(
                 presenter.set_cursor_shape(shape);
             }
         } else if presenter.poll_key_repeat() {
-            let repeated = presenter.drain_input_events_with_meta();
+            let repeated = presenter.drain_input_events_with_origin();
             if !repeated.is_empty() {
                 if let Ok(mut state) = gui.lock() {
-                    for (surface_id, event, scroll_meta) in repeated {
-                        let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
+                    for (surface_id, event, meta) in repeated {
+                        let handled = state.handle_input_with_origin(&surface_id, event, meta);
                         if handled && surface_id == "kaze-panel" {
                             state.mark_panel_dirty();
                         } else if handled
@@ -1429,12 +1533,15 @@ pub fn run_live_wayland_shell_with_ready(
                 .map(|index| poll_fds[index].revents)
                 .filter(|&revents| revents != 0)
             {
-                if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
-                    || core.read_events_nonblocking().is_err()
-                    || core.dispatch_pending().is_err()
+                let read_ready = revents & (libc::POLLIN | libc::POLLHUP) != 0;
+                if revents & (libc::POLLERR | libc::POLLNVAL) != 0
+                    || (revents & libc::POLLOUT != 0 && core.flush_nonblocking().is_err())
+                    || (read_ready
+                        && (core.read_events_nonblocking().is_err()
+                            || core.dispatch_pending().is_err()))
                 {
                     aux_wayland_drop = true;
-                } else {
+                } else if read_ready {
                     shell.synchronize(core);
                     if shell.dispatch_pending().is_err()
                         || ((revents & libc::POLLHUP) != 0
@@ -1587,9 +1694,7 @@ pub fn run_live_wayland_shell_with_ready(
                             }
                         }
                     }
-                    if let Some(conn) = core.live_connection() {
-                        let _ = conn.flush();
-                    }
+                    let _ = core.flush_nonblocking();
                     flush_clipboard_archive(&backends, &mut shell.state.clipboard);
                     shell.state.clipboard.sync_persistence();
                 }
@@ -1630,7 +1735,7 @@ pub fn run_live_wayland_shell_with_ready(
                                 conn,
                                 &qh,
                             );
-                            let _ = conn.flush();
+                            let _ = core.flush_nonblocking();
                         }
                     }
                 }
@@ -2438,8 +2543,7 @@ pub fn run_live_wayland_shell_with_ready(
                                 &state.settings.config,
                                 state.wallpaper_path.as_deref(),
                             );
-                        state.style = style;
-                        state.dark_mode = dark;
+                        apply_community_palette(&mut state, style, dark);
                         let app_dark = LiveFeatures::resolve_app_theme_dark(&state.settings.config);
                         state.trigger_theme_templates(generated, app_dark);
                         state
@@ -2763,7 +2867,10 @@ pub fn run_live_wayland_shell_with_ready(
                 }
             }
             if let Some((ref panel_id, deadline)) = state.panel_keyboard_relax_at {
-                if !state.use_focus_grab || state.panel_manager.active() != Some(panel_id) {
+                if !state.use_focus_grab
+                    || !panel_uses_focus_grab(panel_id)
+                    || state.panel_manager.active() != Some(panel_id)
+                {
                     state.panel_keyboard_relax_at = None;
                 } else if now >= deadline {
                     state.panel_keyboard_relax_at = None;
@@ -3397,7 +3504,10 @@ pub fn run_live_wayland_shell_with_ready(
         }
         let ready_frames = presenter.drain_ready_frames();
         let has_pending_frames = presenter.has_pending_frames();
-        let frame_due = ready == 0 || !ready_frames.is_empty() || !has_pending_frames;
+        let frame_due = frame_fallback.frame_due(
+            now,
+            ready == 0 || !ready_frames.is_empty() || !has_pending_frames,
+        );
         if let Ok(mut state) = gui.lock() {
             state.tick_hot_corners(now);
             if frame_due
@@ -3460,7 +3570,18 @@ pub fn run_live_wayland_shell_with_ready(
         let (needs_draw, defer_region_drag) = gui
             .lock()
             .map(|state| {
-                let dirty = state.dirty || state.dirty_all || !state.dirty_surfaces.is_empty();
+                let grab_ready = presenter.supports_focus_grab()
+                    && !presenter.has_focus_grab()
+                    && presenter.is_surface_mapped("kaze-panel")
+                    && !state.locked
+                    && state
+                        .panel_manager
+                        .active()
+                        .is_some_and(panel_uses_focus_grab);
+                let dirty = state.dirty
+                    || state.dirty_all
+                    || !state.dirty_surfaces.is_empty()
+                    || grab_ready;
                 let dragging = state.region_overlay.as_ref().is_some_and(|region| {
                     region.overlay.drag_mode()
                         != kaze_capture::screenshot_region_gesture::DragMode::None
@@ -3580,6 +3701,14 @@ pub fn run_live_wayland_shell_with_ready(
 
 const CLIPBOARD_HISTORY_MAX_BYTES: usize = 48 * 1024 * 1024;
 const CLIPBOARD_IMAGE_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn apply_community_palette(state: &mut ShellGuiState, style: ThemeStyle, dark: bool) {
+    if state.style != style || state.dark_mode != dark {
+        state.motion.invalidate_panel_cache();
+    }
+    state.style = style;
+    state.dark_mode = dark;
+}
 
 fn notification_wall_ms() -> i64 {
     SystemTime::now()
@@ -3897,21 +4026,23 @@ pub(super) fn clipboard_thumbnail_id(data: &[u8]) -> String {
     format!("clip:{}:{hash:016x}", data.len())
 }
 
-fn create_wakeup_pipe() -> Option<(std::os::fd::OwnedFd, Arc<std::os::fd::OwnedFd>)> {
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
-        let read = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[0]) };
-        let write = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[1]) };
-        Some((read, Arc::new(write)))
-    } else {
-        None
+fn create_wakeup_pipe() -> io::Result<(OwnedFd, Arc<OwnedFd>)> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read, Arc::new(write)))
 }
 
 fn drain_wakeup_pipe(fd: libc::c_int) {
     let mut buf = [0_u8; 64];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
         if n <= 0 {
             break;
         }
@@ -4104,8 +4235,6 @@ fn wait_child_process_group_bounded(
     timeout: Duration,
     allow_pidfd: bool,
 ) -> bool {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
     let deadline = Instant::now() + timeout;
     let raw_pidfd = if allow_pidfd && pid > 0 {
         unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) }
@@ -4458,6 +4587,16 @@ fn capture_switcher_thumbnails(
     out
 }
 
+fn is_toast_layer(spec: &SurfaceSpec) -> bool {
+    spec.namespace == "kaze-toast"
+}
+
+fn layer_marked_dirty(spec: &SurfaceSpec, dirty: &HashSet<String>) -> bool {
+    dirty.contains(&spec.id)
+        || ((spec.namespace == "kaze-bar" || is_toast_layer(spec))
+            && dirty.contains(&spec.namespace))
+}
+
 pub(super) fn has_active_osd_surface(active_ids: &HashSet<String>) -> bool {
     active_ids.contains("kaze-osd") || active_ids.iter().any(|id| id.starts_with("kaze-osd:"))
 }
@@ -4481,14 +4620,14 @@ pub(super) fn osd_poll_timeout_ms(
     }
 }
 
-pub(super) fn coalesce_pointer_moves<M>(
+pub(super) fn coalesce_pointer_moves<M: PartialEq>(
     events: Vec<(String, InputEvent, M)>,
 ) -> Vec<(String, InputEvent, M)> {
     let mut out: Vec<(String, InputEvent, M)> = Vec::with_capacity(events.len());
     for item in events {
         if matches!(item.1, InputEvent::Move(_)) {
             if let Some(last) = out.last_mut() {
-                if last.0 == item.0 && matches!(last.1, InputEvent::Move(_)) {
+                if last.0 == item.0 && last.2 == item.2 && matches!(last.1, InputEvent::Move(_)) {
                     *last = item;
                     continue;
                 }
@@ -4891,7 +5030,7 @@ fn reconcile_surfaces(
     };
     if let Some((updates, dragging)) = fast_region_updates {
         for (spec, output_name, scene) in updates {
-            let damage = Some((0, 0, spec.width as i32, spec.height as i32));
+            let damage = configured_surface_damage(presenter.surface_configured_size(&spec.id));
             presenter.upsert_surface_with_frame(
                 spec,
                 output_name.as_deref(),
@@ -4922,7 +5061,7 @@ fn reconcile_surfaces(
             .lock()
             .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
         let force_all = std::mem::take(&mut state.dirty_all);
-        let dirty_set = std::mem::take(&mut state.dirty_surfaces);
+        let mut dirty_set = std::mem::take(&mut state.dirty_surfaces);
         state.output_sizes.clear();
         for (name, _, _, w, h) in &output_rects {
             if !name.is_empty() {
@@ -4990,12 +5129,16 @@ fn reconcile_surfaces(
         if include_wallpaper {
             state.wallpaper_pending = false;
         }
+        if state.active_tray_menu.is_none() && !presenter.has_committed_tray_frame() {
+            state.motion.invalidate_tray_cache();
+        }
         let primary_surfaces = state.render_surfaces(
             target_w,
             target_h,
             include_wallpaper,
             target_output.as_deref(),
         );
+        dirty_set.extend(state.dirty_surfaces.drain());
         let mut desired: Vec<(SurfaceSpec, Option<String>, Scene)> = Vec::new();
         let mut persistent_wp_ids = Vec::new();
         if !multi_output {
@@ -5027,12 +5170,7 @@ fn reconcile_surfaces(
                 }
             }
         }
-        let toast_ids = state.toast_hits.values().map(|(id, _)| *id).collect();
-        let mut exiting = Vec::new();
-        state
-            .motion
-            .collect_exiting_toasts(&toast_ids, &mut exiting);
-        for (spec, scene) in exiting {
+        for (spec, scene) in state.collect_exiting_toasts() {
             let output = spec
                 .id
                 .split_once(':')
@@ -5044,13 +5182,6 @@ fn reconcile_surfaces(
                     .is_none_or(|name| state.output_sizes.contains_key(name))
             {
                 desired.push((spec, output, scene));
-            }
-        }
-        if state.osd_content.is_some() {
-            for (spec, _, scene) in &mut desired {
-                if spec.namespace == "kaze-osd" {
-                    state.present_osd_content(spec, scene);
-                }
             }
         }
         let bar_cfg =
@@ -5129,12 +5260,12 @@ fn reconcile_surfaces(
                 );
             }
         }
-        let non_settings_panel = !state.locked
+        let grabbed_panel = !state.locked
             && state
                 .panel_manager
                 .active()
-                .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
-        let need_grab = !state.locked && (non_settings_panel || state.active_tray_menu.is_some());
+                .is_some_and(panel_uses_focus_grab);
+        let need_grab = !state.locked && (grabbed_panel || state.active_tray_menu.is_some());
         let (ime_en, ime_pw, ime_r) = state.ime_state();
         let tray_menu_meta = state.active_tray_menu.as_ref().map(|m| {
             (
@@ -5168,6 +5299,10 @@ fn reconcile_surfaces(
                 snap.output.clone(),
                 snap.anchor_rect,
                 snap.edge.clone(),
+                state
+                    .tooltip_visible_bar
+                    .as_ref()
+                    .map_or(0, |(_, idx)| *idx),
             )
         });
         let anim_flags = (
@@ -5198,6 +5333,7 @@ fn reconcile_surfaces(
                 surface_blur_map,
                 panel_blur,
                 need_grab,
+                grabbed_panel,
                 ime_en,
                 ime_pw,
                 ime_r,
@@ -5207,8 +5343,16 @@ fn reconcile_surfaces(
             ),
         )
     };
-    let (surface_blur_map, panel_blur, need_grab, ime_enabled, ime_password, ime_rect, surrounding) =
-        blur_meta;
+    let (
+        surface_blur_map,
+        panel_blur,
+        need_grab,
+        grabbed_panel,
+        ime_enabled,
+        ime_password,
+        ime_rect,
+        surrounding,
+    ) = blur_meta;
     let is_popup_surface = |id: &str| {
         id == "kaze-tray-menu" || id.starts_with("kaze-tray-submenu-") || id == "kaze-tooltip"
     };
@@ -5343,10 +5487,13 @@ fn reconcile_surfaces(
             let _ = tray_menu_size;
             tooltip_meta
                 .as_ref()
-                .and_then(|(from_dock, out_opt, rect, edge)| {
+                .and_then(|(from_dock, out_opt, rect, edge, bar_index)| {
                     let p_out = out_opt.as_deref().or(primary_output_name.as_deref());
                     let parent_prefix = if *from_dock { "kaze-dock" } else { "kaze-bar" };
                     let parent_id = match p_out {
+                        out if !from_dock && *bar_index > 0 => {
+                            format!("kaze-bar:{}:{bar_index}", out.unwrap_or_default())
+                        }
                         Some(o) if multi_output && !o.is_empty() => format!("{parent_prefix}:{o}"),
                         _ => parent_prefix.to_owned(),
                     };
@@ -5418,6 +5565,9 @@ fn reconcile_surfaces(
         presenter.remove_surface(stale);
         cached_specs.remove(stale);
     }
+    if presenter.supports_focus_grab() && !need_grab {
+        presenter.clear_focus_grab();
+    }
     let dirty_empty = dirty_set.is_empty();
     let supports_blur = presenter.supports_blur();
     let shield_holes = shield_exclusions(&layer_entries);
@@ -5425,8 +5575,7 @@ fn reconcile_surfaces(
         let surface_id = spec.id.clone();
         let is_dirty = force_all
             || dirty_empty
-            || dirty_set.contains(&surface_id)
-            || (spec.namespace == "kaze-bar" && dirty_set.contains("kaze-bar"))
+            || layer_marked_dirty(&spec, &dirty_set)
             || !active_ids.contains(&surface_id)
             || cached_specs.get(&surface_id) != Some(&spec);
         let blur_rect_for_surface = if supports_blur {
@@ -5451,7 +5600,7 @@ fn reconcile_surfaces(
                 anim_flags.1
             } else if surface_id == "kaze-osd" || surface_id.starts_with("kaze-osd:") {
                 anim_flags.2
-            } else if surface_id == "kaze-toast" || surface_id.starts_with("kaze-toast-") {
+            } else if is_toast_layer(&spec) {
                 anim_flags.3
             } else if surface_id == "kaze-wallpaper" || surface_id.starts_with("kaze-wallpaper:") {
                 anim_flags.4
@@ -5467,18 +5616,15 @@ fn reconcile_surfaces(
             } else {
                 surface_id == "kaze-idle-grace" && anim_flags.6
             };
-            let mut full_damage = kaze_render::DamageRegion::new();
-            if active_ids.contains(&surface_id) && cached_specs.get(&surface_id) == Some(&spec) {
-                full_damage.add(kaze_render::Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: spec.width as f32,
-                    height: spec.height as f32,
-                });
-            }
-            let damage = full_damage
-                .bounds()
-                .map(|b| (b.x as i32, b.y as i32, b.width as i32, b.height as i32));
+            let damage = if active_ids.contains(&surface_id)
+                && cached_specs.get(&surface_id) == Some(&spec)
+                && spec.width > 0
+                && spec.height > 0
+            {
+                configured_surface_damage(presenter.surface_configured_size(&surface_id))
+            } else {
+                None
+            };
             presenter.upsert_surface_with_frame(
                 spec.clone(),
                 output_name.as_deref(),
@@ -5505,7 +5651,10 @@ fn reconcile_surfaces(
         }
     }
     if presenter.supports_focus_grab() {
-        if need_grab {
+        let defer_panel_grab = grabbed_panel
+            && desired_layer_ids.contains("kaze-panel")
+            && !presenter.is_surface_mapped("kaze-panel");
+        if need_grab && !defer_panel_grab {
             let mut grab_ids: Vec<String> = Vec::new();
             if desired_popup_ids.contains("kaze-tray-menu")
                 || desired_layer_ids.contains("kaze-tray-menu")
@@ -5521,7 +5670,7 @@ fn reconcile_surfaces(
             subs.sort();
             subs.dedup();
             grab_ids.extend(subs);
-            if desired_layer_ids.contains("kaze-panel") {
+            if grabbed_panel && desired_layer_ids.contains("kaze-panel") {
                 grab_ids.push("kaze-panel".to_owned());
             }
             let mut capture_ids: Vec<String> = desired_layer_ids
@@ -5582,6 +5731,11 @@ pub(super) fn shield_exclusions(
         .collect()
 }
 
+fn configured_surface_damage(size: Option<(u32, u32)>) -> Option<(i32, i32, i32, i32)> {
+    let (w, h) = size?;
+    Some((0, 0, i32::try_from(w).ok()?, i32::try_from(h).ok()?))
+}
+
 pub(super) fn surface_input_bounds(spec: &SurfaceSpec, w: u32, h: u32) -> (i32, i32, i32, i32) {
     let (top, right, bottom, left) = spec.margins;
     let pos = |extent: i32, start: bool, end: bool, a: i32, b: i32| match (start, end) {
@@ -5615,6 +5769,151 @@ mod tests {
     use kaze_shell_panels::osd::{Osd, OsdKind};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn community_palette_refreshes_opening_panel_only_when_appearance_changes() {
+        use super::{
+            apply_community_palette, PanelId, Scene, ShellGuiState, SurfaceSpec, ThemeStyle,
+        };
+
+        let panel = PanelId::ControlCenter;
+        for gpu in [false, true] {
+            let mut state = ShellGuiState::new();
+            state.style = ThemeStyle::dark_default();
+            state.dark_mode = true;
+            state.motion.enable_live(1.25);
+            state.motion.sync_config(true, 1.0, false);
+            state.motion.set_gpu_transitions(gpu);
+            state.motion.notify_panel_change(Some(&panel), None, None);
+            let mut spec = SurfaceSpec {
+                id: "kaze-panel".into(),
+                width: 64,
+                height: 48,
+                ..Default::default()
+            };
+            for (next, dark, changed) in [
+                (ThemeStyle::dark_default(), true, false),
+                (ThemeStyle::light_default(), true, true),
+                (ThemeStyle::light_default(), false, true),
+                (ThemeStyle::light_default(), false, false),
+            ] {
+                let mut scene = Scene::new(spec.width, spec.height);
+                state
+                    .motion
+                    .apply_panel_transition(&panel, &mut spec, &mut scene);
+                assert!(state.motion.cached_panel_size(&panel).is_some());
+                apply_community_palette(&mut state, next, dark);
+                assert_eq!(state.motion.cached_panel_size(&panel).is_none(), changed);
+                assert!(state.motion.is_panel_opening());
+            }
+        }
+    }
+
+    #[test]
+    fn full_damage_covers_configured_buffer_after_layer_resize() {
+        for (logical, buffer) in [
+            ((280, 76), (350, 95)),
+            ((350, 95), (438, 119)),
+            ((308, 84), (462, 126)),
+            ((276, 72), (345, 90)),
+        ] {
+            let full = super::configured_surface_damage(Some(logical)).expect("configured");
+            assert_eq!(
+                kaze_shell_wayland::compute_buffer_damage_rect(full, logical, buffer),
+                Some((0, 0, buffer.0 as i32, buffer.1 as i32))
+            );
+        }
+        assert_eq!(super::configured_surface_damage(None), None);
+        assert_eq!(super::configured_surface_damage(Some((u32::MAX, 1))), None);
+    }
+
+    #[test]
+    fn termination_pipe_wakes_and_restores_handlers() -> std::io::Result<()> {
+        use super::{handle_termination_signal, TerminationSignals, SIGNAL_STOP, SIGNAL_WAKE_FD};
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering;
+
+        fn disposition(signal: libc::c_int) -> libc::sigaction {
+            let mut action = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+                0
+            );
+            action
+        }
+
+        let signals = [libc::SIGINT, libc::SIGTERM];
+        let previous = signals.map(disposition);
+        let guard = TerminationSignals::install()?;
+        for signal in signals {
+            let action = disposition(signal);
+            assert_eq!(
+                action.sa_sigaction,
+                handle_termination_signal as *const () as libc::sighandler_t
+            );
+            assert_eq!(action.sa_flags & libc::SA_RESTART, 0);
+        }
+        let mut fd = super::readable(guard.read.as_raw_fd());
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        handle_termination_signal(libc::SIGTERM);
+        assert!(SIGNAL_STOP.load(Ordering::Acquire));
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        assert_ne!(fd.revents & libc::POLLIN, 0);
+        super::drain_wakeup_pipe(fd.fd);
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        drop(guard);
+        assert_eq!(SIGNAL_WAKE_FD.load(Ordering::Acquire), -1);
+        for (signal, old) in signals.into_iter().zip(previous) {
+            assert_eq!(disposition(signal).sa_sigaction, old.sa_sigaction);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_call_wakes_poll_and_dispatches_without_wayland() {
+        use super::{DeferredCallPollSource, PollSource};
+        use kaze_core::core::deferred_call::DeferredCall;
+
+        let mut source = DeferredCallPollSource::new();
+        let mut fds = vec![super::readable(-1), super::readable(-1)];
+        let start = source.add_poll_fds(&mut fds);
+        assert_eq!(source.poll_timeout_ms(), -1);
+        let (send, receive) = std::sync::mpsc::channel();
+        DeferredCall::call_later(move || send.send(()).expect("deferred callback"));
+
+        source.dispatch(&fds, start);
+        assert!(receive.try_recv().is_err());
+        assert_eq!(
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) },
+            1
+        );
+        source.dispatch(&fds, start);
+        assert_eq!(receive.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn frame_deadline_survives_busy_fds_and_clears_when_idle() {
+        let mut fallback = super::FrameFallback::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let interval = Some(Duration::from_millis(50));
+        for ms in [0, 7, 14, 21, 28, 35, 42, 49] {
+            assert_eq!(fallback.timeout_ms(at(ms), interval), Some(50 - ms as i32));
+            assert!(!fallback.frame_due(at(ms), false));
+        }
+        assert!(fallback.frame_due(at(50), false));
+        assert_eq!(fallback.timeout_ms(at(51), interval), Some(50));
+        assert!(fallback.frame_due(at(60), true));
+        assert_eq!(fallback.timeout_ms(at(61), interval), Some(50));
+        assert_eq!(
+            fallback.timeout_ms(at(62), Some(Duration::from_millis(16))),
+            Some(16)
+        );
+        assert_eq!(fallback.timeout_ms(at(63), interval), Some(15));
+        assert_eq!(fallback.timeout_ms(at(64), None), None);
+        assert!(!fallback.frame_due(at(161), false));
+        assert_eq!(fallback.timeout_ms(at(162), interval), Some(50));
+    }
 
     #[test]
     fn requested_lock_and_unlock_never_ack_sleep_and_frame_fallback_is_bounded() {
@@ -5800,6 +6099,64 @@ mod tests {
         assert!(!services.clipboard_archive_path().exists());
         assert_eq!(std::fs::read(services.clipboard_history_path())?, original);
         Ok(())
+    }
+
+    #[test]
+    fn toast_layer_updates_cover_configured_depth_and_output_aliases() {
+        use super::{is_toast_layer, layer_marked_dirty, Notification, ShellGuiState, SurfaceSpec};
+
+        let mut state = ShellGuiState::new();
+        let panel_dirty = HashSet::from(["kaze-panel".to_owned()]);
+        state.settings.config.notification.follow_focused_output = false;
+        state.settings.config.notification.group_by_app = false;
+        state.settings.config.notification.scale = 0.5;
+        state.notifications.items = (1..=20)
+            .map(|id| Notification {
+                id,
+                ..Default::default()
+            })
+            .collect();
+        state.dirty_surfaces.clear();
+        state.mark_toast_dirty();
+        assert_eq!(state.dirty_surfaces.len(), 1);
+        for count in [1, 10, 12, 20] {
+            state.settings.config.notification.max_visible = count;
+            for output in [None, Some("DP-1"), Some("HDMI-A-1")] {
+                let mut rows = Vec::new();
+                state.render_toasts_for(output, "top", 38, 0, &mut rows);
+                assert_eq!(rows.len(), count as usize);
+                for (spec, _) in rows {
+                    assert!(is_toast_layer(&spec));
+                    assert!(
+                        layer_marked_dirty(&spec, &state.dirty_surfaces),
+                        "{}",
+                        spec.id
+                    );
+                    assert!(!layer_marked_dirty(&spec, &panel_dirty));
+                }
+            }
+        }
+        let unrelated = SurfaceSpec {
+            id: "kaze-toast-lookalike".into(),
+            namespace: "plugin".into(),
+            ..Default::default()
+        };
+        assert!(!is_toast_layer(&unrelated));
+        assert!(!layer_marked_dirty(&unrelated, &state.dirty_surfaces));
+        assert!(layer_marked_dirty(
+            &unrelated,
+            &HashSet::from([unrelated.id.clone()])
+        ));
+        let bar = SurfaceSpec {
+            id: "kaze-bar:DP-1".into(),
+            namespace: "kaze-bar".into(),
+            ..Default::default()
+        };
+        assert!(!layer_marked_dirty(&bar, &state.dirty_surfaces));
+        assert!(layer_marked_dirty(
+            &bar,
+            &HashSet::from(["kaze-bar".to_owned()])
+        ));
     }
 
     #[test]

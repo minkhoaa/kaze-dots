@@ -249,7 +249,7 @@ impl ShellGuiState {
         notifications_only: bool,
         interaction: panels::PanelInteraction<'_>,
         max_body_size: Option<(f32, f32)>,
-    ) -> RenderedPanel {
+    ) -> (RenderedPanel, Option<Rect>) {
         self.refresh_uptime_cache(false);
         let mut model = self.control_center.clone();
         if notifications_only {
@@ -1186,7 +1186,7 @@ impl ShellGuiState {
             || !config.control_center.calendar_tab.show_events_card
             || !config.control_center.media_tab.show_visualizer;
         if !needs_direct {
-            return parity_bridge::render_control_center_panel_parity_sized(
+            return parity_bridge::render_control_center_panel_measured(
                 config,
                 &self.style,
                 bar,
@@ -1312,7 +1312,7 @@ impl ShellGuiState {
             date_text: self.date_text.clone(),
             style: panel_style,
         };
-        let (mut scene, mut hits) = render_control_center_raw(
+        let (mut scene, mut hits, rail) = render_control_center_measured(
             &render_config,
             &state,
             &Palette::from_theme_style(&self.style),
@@ -1359,7 +1359,7 @@ impl ShellGuiState {
         let body_h = scene.height - (bleed.top + bleed.bottom) as u32;
         let top_y =
             bar.bar_margin_edge + bar.bar_height as i32 + shell.panel.floating_offset - bleed.top;
-        RenderedPanel {
+        let panel = RenderedPanel {
             width: scene.width,
             height: scene.height,
             anchor: Anchor::TOP,
@@ -1367,7 +1367,95 @@ impl ShellGuiState {
             input_rect: Some((bleed.left, bleed.top, body_w as i32, body_h as i32)),
             scene,
             hits,
+        };
+        (panel, rail)
+    }
+
+    fn with_vm_hub_state<T>(
+        &self,
+        pressed_panel_hit: Option<&str>,
+        (tab_offset_x, tab_fade, scroll_offset): (f32, f32, f32),
+        render: impl FnOnce(&extras::VmHubState<'_>) -> T,
+    ) -> T {
+        let now_ms = self.motion_elapsed_ms();
+        let mut name_input = self.vm_hub_name_input.clone();
+        if self.vm_hub_tab == extras::VmHubTab::Create && !self.settings_owns_vm_keyboard() {
+            name_input.focus(true, now_ms);
         }
+        let cursor_chars = {
+            let val = name_input.value();
+            let byte_at = name_input.cursor().min(val.len());
+            val[..byte_at].chars().count()
+        };
+        let port_fwd_refs: Vec<Vec<&str>> = self
+            .vm_hub_items
+            .iter()
+            .map(|v| v.port_forwards.iter().map(String::as_str).collect())
+            .collect();
+        let items: Vec<extras::VmHubItem<'_>> = self
+            .vm_hub_items
+            .iter()
+            .zip(port_fwd_refs.iter())
+            .map(|(v, fwds)| extras::VmHubItem {
+                name: v.name.as_str(),
+                distro: v.distro.as_str(),
+                state: v.state.as_str(),
+                ssh_port: v.ssh_port,
+                cpus: v.cpus,
+                mem_mb: v.mem_mb,
+                disk: v.disk_size.as_str(),
+                firmware: v.firmware.as_str(),
+                port_forwards: fwds.as_slice(),
+                share_dir: v.share_dir.as_deref(),
+            })
+            .collect();
+        let snap_items: Vec<extras::VmHubSnapshotItem<'_>> = self
+            .vm_hub_snaps
+            .iter()
+            .map(|s| extras::VmHubSnapshotItem {
+                tag: s.tag.as_str(),
+                date: s.date.as_str(),
+                vm_size: s.vm_size.as_str(),
+            })
+            .collect();
+        let vm_interaction = extras::Interaction {
+            hovered: self.panel_hover.as_deref(),
+            pressed: pressed_panel_hit,
+            focused: self
+                .settings_focus
+                .as_deref()
+                .filter(|_| self.vm_settings_visible()),
+        };
+        render(&extras::VmHubState {
+            tab: self.vm_hub_tab,
+            kvm_ready: self.vm_hub_kvm_ready,
+            cli_available: self.vm_hub_cli_available,
+            status_message: &self.vm_hub_status,
+            items: &items,
+            distros: extras::DEFAULT_VM_DISTROS,
+            armed_delete: self.vm_hub_armed_delete.as_deref(),
+            expanded_snapshots_vm: self.vm_hub_snaps_vm.as_deref(),
+            snapshots_loading: self.vm_hub_snaps_loading,
+            snapshots: &snap_items,
+            armed_snapshot_delete: self.vm_hub_armed_snap_delete.as_deref(),
+            selected_preset: self.vm_hub_preset,
+            name_query: name_input.value(),
+            name_input: Some(&name_input),
+            name_cursor: Some(cursor_chars),
+            now_ms,
+            scroll_offset,
+            tab_offset_x,
+            tab_fade,
+            interaction: vm_interaction,
+        })
+    }
+
+    fn vm_motion(&mut self) -> (f32, f32, f32) {
+        self.vm_hub_scroll = self.vm_hub_scroll.min(self.vm_hub_max_scroll());
+        self.motion.sync_vm_hub(
+            u8::from(self.vm_hub_tab == extras::VmHubTab::Create),
+            self.vm_hub_scroll,
+        )
     }
 
     pub(super) fn render_parity_panel(
@@ -1516,6 +1604,7 @@ impl ShellGuiState {
                         .position(|name| Some(name.as_str()) == self.launcher.category())
                         .unwrap_or(0),
                     context_menu,
+                    context_menu_scroll: self.launcher_context_scroll.offset(),
                     popup_progress,
                     providers_overview: &providers_overview,
                     drag_source_index: self.launcher_drag_source,
@@ -1523,14 +1612,27 @@ impl ShellGuiState {
                     interaction: panel_input,
                     ..panels::LauncherRenderState::default()
                 };
-                parity_bridge::render_launcher_panel_parity_sized(
+                let panel = parity_bridge::render_launcher_panel_parity_sized(
                     &self.settings.config,
                     &self.style,
                     bar,
                     &state,
                     &categories,
                     max_body_size,
-                )
+                );
+                if let Some(menu) = context_menu {
+                    let style = parity_bridge::detached_panel_style(&self.settings.config);
+                    let extent = menu.content_extent(&style);
+                    let viewport = panel
+                        .hits
+                        .iter()
+                        .find(|h| {
+                            h.id.strip_suffix(":track") == Some(LauncherContextMenu::SCROLLBAR)
+                        })
+                        .map_or(extent, |track| track.rect.height);
+                    self.launcher_context_scroll.set_extents(viewport, extent);
+                }
+                panel
             }
             PanelId::ControlCenter | PanelId::Notifications => {
                 let hovered = self.panel_hover.clone();
@@ -1540,12 +1642,20 @@ impl ShellGuiState {
                     pressed: pressed_panel_hit.as_deref(),
                     focused: focused.as_deref(),
                 };
-                self.render_control_center_parity(
+                let (panel, mut rail) = self.render_control_center_parity(
                     bar,
                     *active == PanelId::Notifications,
                     panel_input,
                     max_body_size,
-                )
+                );
+                if !self.settings.config.shell.panel.shadow {
+                    if let (Some(bounds), Some((x, y, _, _))) = (&mut rail, panel.input_rect) {
+                        bounds.x += x as f32;
+                        bounds.y += y as f32;
+                    }
+                }
+                self.cc_sidebar_rect = rail;
+                panel
             }
             PanelId::Clipboard => {
                 let list_offset = self.motion.sync_clipboard_scroll(self.clipboard_scroll);
@@ -1716,6 +1826,7 @@ impl ShellGuiState {
                         now_ms,
                         selected: sel_filtered,
                         list_offset,
+                        history_pointer: self.panel_scroll_hover.map(|pointer| pointer.in_view),
                         preview_offset: self.clipboard_preview_scroll,
                         confirming_delete: indices
                             .iter()
@@ -1777,7 +1888,7 @@ impl ShellGuiState {
                 let (month_offset_x, month_fade, agenda_offset) =
                     self.motion
                         .sync_calendar(year, month, self.calendar_agenda_scroll);
-                parity_bridge::render_calendar_panel_parity(
+                let (panel, agenda_max) = parity_bridge::render_calendar_panel_measured(
                     &self.settings.config,
                     &self.style,
                     bar,
@@ -1807,7 +1918,10 @@ impl ShellGuiState {
                         interaction: extra_input,
                         ..extras::CalendarState::default()
                     },
-                )
+                );
+                self.calendar_agenda_max = agenda_max;
+                self.calendar_agenda_scroll = self.calendar_agenda_scroll.min(agenda_max);
+                panel
             }
             PanelId::Switcher => {
                 let sw_cfg = &self.settings.config.shell.window_switcher;
@@ -1876,12 +1990,15 @@ impl ShellGuiState {
                         extras::SwitcherMode::Icons
                     }
                 };
-                let selection_glide = (!items.is_empty())
-                    .then(|| {
-                        self.motion
-                            .sync_switcher(self.switcher.selected % items.len())
-                    })
-                    .flatten();
+                let selected = self.switcher.selected % items.len().max(1);
+                let selection_glide = match mode {
+                    extras::SwitcherMode::Compact | extras::SwitcherMode::Carousel => self
+                        .motion
+                        .sync_switcher_selection(selected, Some(items.len())),
+                    extras::SwitcherMode::Grid | extras::SwitcherMode::Icons => (!items.is_empty())
+                        .then(|| self.motion.sync_switcher(selected))
+                        .flatten(),
+                };
                 parity_bridge::render_switcher_panel_parity(
                     &self.settings.config,
                     &self.style,
@@ -1992,6 +2109,7 @@ impl ShellGuiState {
                         current_favorite: current_fav,
                         favorites_only: self.wallpaper_favorites_only,
                         scroll_offset,
+                        grid_pointer: self.panel_scroll_hover.map(|pointer| pointer.in_view),
                         monitor_menu_open: self.wallpaper_monitor_menu_open,
                         monitor_options: &monitor_opts,
                         palette_menu_open: self.wallpaper_palette_menu_open,
@@ -2042,6 +2160,34 @@ impl ShellGuiState {
                 } else {
                     0
                 };
+                let (w, h) = self
+                    .settings_window_size
+                    .unwrap_or_else(|| parity_session::settings_window_size(monitor_w, monitor_h));
+                let rail_height = h.max(480);
+                let rail_anchor = (tab_idx, rail_height);
+                if self.settings_rail_anchor != Some(rail_anchor)
+                    && self.settings.query().trim().is_empty()
+                    && !self.settings_menu_open
+                    && self.settings_sidebar_drag.active_id.is_none()
+                {
+                    let target = if self
+                        .settings_rail_anchor
+                        .is_some_and(|(tab, _)| tab == tab_idx)
+                    {
+                        self.settings_focus
+                            .as_deref()
+                            .and_then(|id| hit_index(id, "tab:"))
+                            .unwrap_or(tab_idx)
+                    } else {
+                        tab_idx
+                    };
+                    self.settings_sidebar_scroll = SettingsParity::reveal_sidebar_tab(
+                        target,
+                        rail_height,
+                        self.settings_sidebar_scroll,
+                    );
+                    self.settings_rail_anchor = Some(rail_anchor);
+                }
                 let (
                     sidebar_indicator_y,
                     content_offset_x,
@@ -2059,6 +2205,13 @@ impl ShellGuiState {
                     self.settings_scroll,
                     self.settings_sidebar_scroll,
                 );
+                let vm_motion = if tab_idx == parity_session::SETTINGS_VM_TAB
+                    && self.settings.query().trim().is_empty()
+                {
+                    self.vm_motion()
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
                 let overridden_refs: Vec<&str> = self
                     .settings_overridden_paths
                     .iter()
@@ -2138,16 +2291,22 @@ impl ShellGuiState {
                         self.settings_renameable_bars.contains(active_bar_name)
                     },
                 };
-                let (w, h) = self
-                    .settings_window_size
-                    .unwrap_or_else(|| parity_session::settings_window_size(monitor_w, monitor_h));
-                let surface = parity_session::render_settings_parity_with_extras(
+                let surface = parity_session::render_settings_parity_with_vm(
                     &self.settings.config,
                     &state,
                     &extras,
                     &kaze_ui::Palette::from_theme_style(&self.style),
                     w,
                     h,
+                    |canvas, bounds| {
+                        let mut style = parity_bridge::extra_style(
+                            parity_bridge::detached_panel_style(&self.settings.config),
+                        );
+                        style.ui_scale = canvas.theme.content_scale;
+                        self.with_vm_hub_state(pressed_panel_hit.as_deref(), vm_motion, |vm| {
+                            vm.draw(canvas, &style, bounds, true);
+                        });
+                    },
                 );
                 let top_y = ((monitor_h.saturating_sub(surface.0.height)) / 2 + 23) as i32;
                 parity_bridge::RenderedPanel {
@@ -2177,6 +2336,10 @@ impl ShellGuiState {
                         })
                     })
                     .flatten();
+                let theme = parity_session::control_theme_from_config(&self.settings.config);
+                let now_ms = self.motion.sync_polkit_spinner(
+                    self.polkit_authenticating && parity_session::is_m3_expressive(theme),
+                );
                 parity_bridge::render_polkit_panel_parity(
                     &self.style,
                     &PolkitParity {
@@ -2190,7 +2353,8 @@ impl ShellGuiState {
                         identity: self.polkit.selected_identity(),
                         identity_switchable: self.polkit.identities.len() > 1,
                         password_chars: self.polkit.password_mask().chars().count(),
-                        theme: parity_session::control_theme_from_config(&self.settings.config),
+                        now_ms,
+                        theme,
                         ..PolkitParity::default()
                     },
                 )
@@ -2295,82 +2459,15 @@ impl ShellGuiState {
                 )
             }
             PanelId::Custom(name) if name == "vm" => {
-                let now_ms = self.motion_elapsed_ms();
-                let mut name_input = self.vm_hub_name_input.clone();
-                if self.vm_hub_tab == extras::VmHubTab::Create {
-                    name_input.focus(true, now_ms);
-                }
-                let cursor_chars = {
-                    let val = name_input.value();
-                    let byte_at = name_input.cursor().min(val.len());
-                    val[..byte_at].chars().count()
-                };
-                let port_fwd_refs: Vec<Vec<&str>> = self
-                    .vm_hub_items
-                    .iter()
-                    .map(|v| v.port_forwards.iter().map(String::as_str).collect())
-                    .collect();
-                let items: Vec<extras::VmHubItem<'_>> = self
-                    .vm_hub_items
-                    .iter()
-                    .zip(port_fwd_refs.iter())
-                    .map(|(v, fwds)| extras::VmHubItem {
-                        name: v.name.as_str(),
-                        distro: v.distro.as_str(),
-                        state: v.state.as_str(),
-                        ssh_port: v.ssh_port,
-                        cpus: v.cpus,
-                        mem_mb: v.mem_mb,
-                        disk: v.disk_size.as_str(),
-                        firmware: v.firmware.as_str(),
-                        port_forwards: fwds.as_slice(),
-                        share_dir: v.share_dir.as_deref(),
-                    })
-                    .collect();
-                let snap_items: Vec<extras::VmHubSnapshotItem<'_>> = self
-                    .vm_hub_snaps
-                    .iter()
-                    .map(|s| extras::VmHubSnapshotItem {
-                        tag: s.tag.as_str(),
-                        date: s.date.as_str(),
-                        vm_size: s.vm_size.as_str(),
-                    })
-                    .collect();
-                let vm_interaction = extras::Interaction {
-                    hovered: self.panel_hover.as_deref(),
-                    pressed: pressed_panel_hit.as_deref(),
-                    ..extras::Interaction::default()
-                };
-                let vm_tab_idx = usize::from(self.vm_hub_tab == extras::VmHubTab::Create) as u8;
-                let (tab_offset_x, tab_fade, scroll_offset) =
-                    self.motion.sync_vm_hub(vm_tab_idx, self.vm_hub_scroll);
-                parity_bridge::render_vm_hub_panel_parity(
-                    &self.settings.config,
-                    &self.style,
-                    monitor_h,
-                    &extras::VmHubState {
-                        tab: self.vm_hub_tab,
-                        kvm_ready: self.vm_hub_kvm_ready,
-                        cli_available: self.vm_hub_cli_available,
-                        status_message: &self.vm_hub_status,
-                        items: &items,
-                        distros: extras::DEFAULT_VM_DISTROS,
-                        armed_delete: self.vm_hub_armed_delete.as_deref(),
-                        expanded_snapshots_vm: self.vm_hub_snaps_vm.as_deref(),
-                        snapshots_loading: self.vm_hub_snaps_loading,
-                        snapshots: &snap_items,
-                        armed_snapshot_delete: self.vm_hub_armed_snap_delete.as_deref(),
-                        selected_preset: self.vm_hub_preset,
-                        name_query: name_input.value(),
-                        name_input: Some(&name_input),
-                        name_cursor: Some(cursor_chars),
-                        now_ms,
-                        scroll_offset,
-                        tab_offset_x,
-                        tab_fade,
-                        interaction: vm_interaction,
-                    },
-                )
+                let motion = self.vm_motion();
+                self.with_vm_hub_state(pressed_panel_hit.as_deref(), motion, |vm| {
+                    parity_bridge::render_vm_hub_panel_parity(
+                        &self.settings.config,
+                        &self.style,
+                        monitor_h,
+                        vm,
+                    )
+                })
             }
             PanelId::Custom(name) if name == "avatar-picker" => {
                 let (dir, entries_owned): (&str, Vec<(String, bool)>) =
@@ -2743,6 +2840,19 @@ impl ShellGuiState {
     }
 
     fn osd_parity_state(&self, level: f32) -> extras::OsdState<'_> {
+        if let Some(content) = &self.osd_content {
+            return extras::OsdState {
+                kind: extras::OsdKind::Custom {
+                    icon: &content.icon,
+                    text: &content.text,
+                    progress: content.progress,
+                    inactive: content.inactive,
+                },
+                vertical: self.settings.config.osd.orientation == "vertical"
+                    && content.text.is_empty(),
+                opacity: self.settings.config.osd.background_opacity,
+            };
+        }
         let kind = match self.osd.kind {
             OsdKind::Volume | OsdKind::Microphone | OsdKind::MicVolume => extras::OsdKind::Audio {
                 level,
@@ -3264,7 +3374,7 @@ impl ShellGuiState {
             } else {
                 (edge_offset, side_margin, 0, side_margin)
             };
-            let mut spec = SurfaceSpec {
+            let spec = SurfaceSpec {
                 id,
                 namespace: "kaze-toast".to_owned(),
                 role: layer_role,
@@ -3280,14 +3390,41 @@ impl ShellGuiState {
                 },
                 input_rect: None,
             };
-            self.motion
-                .animate_toast(item.id, edge_offset, &mut spec, &mut scene);
+            self.motion.animate_toast_for_output(
+                item.id,
+                output_name,
+                edge_offset,
+                &spec,
+                &mut scene,
+            );
             surfaces.push((spec, scene));
             edge_offset += height as i32 + 6;
         }
         if has_active_countdown {
             self.motion.sync_toast_countdown(true);
         }
+    }
+
+    pub(super) fn collect_exiting_toasts(&mut self) -> Vec<(SurfaceSpec, Scene)> {
+        let active: HashSet<_> = self.toast_hits.values().map(|(id, _)| *id).collect();
+        if let Some(drag) = self.toast_drag.as_ref().filter(|drag| {
+            self.toast_hits
+                .get(&drag.surface_id)
+                .is_none_or(|(id, _)| *id != drag.notif_id)
+        }) {
+            let id = drag.notif_id;
+            self.toast_drag = None;
+            if self.hovered_toast_id == Some(id) {
+                self.hovered_toast_id = None;
+                self.toast_hover_hit = None;
+            }
+            if active.contains(&id) {
+                self.resume_toast_expiry(id, Instant::now(), Duration::from_millis(800));
+            }
+        }
+        let mut exiting = Vec::new();
+        self.motion.collect_exiting_toasts(&active, &mut exiting);
+        exiting
     }
 
     pub fn render_surface_specs(&mut self, width: u32, height: u32) -> Vec<(SurfaceSpec, Scene)> {
@@ -3350,24 +3487,28 @@ impl ShellGuiState {
             .filter(|_| wp_cfg.enabled)
             .map(str::to_owned);
         if include_wallpaper {
+            let load = |path: Option<&str>| {
+                wallpaper_scene_status(monitor_w, monitor_h, path, fill_mode, bg_color, span)
+            };
+            let mut pending = self.motion.wallpaper_resize_pending(
+                output,
+                resolved_wp.as_deref(),
+                (monitor_w, monitor_h),
+                |path| {
+                    let (scene, loading) = load(Some(path));
+                    (!loading).then_some(scene)
+                },
+            );
             let animated = self.motion.wallpaper_transition_scene(
                 output,
                 resolved_wp.as_deref(),
                 monitor_w,
                 monitor_h,
             );
-            let mut pending = false;
             let wallpaper = if let Some(scene) = animated {
                 scene
-            } else if wp_cfg.enabled {
-                let (scene, wp_pending) = wallpaper_scene_status(
-                    monitor_w,
-                    monitor_h,
-                    resolved_wp.as_deref(),
-                    fill_mode,
-                    bg_color,
-                    span,
-                );
+            } else if wp_cfg.enabled && !pending {
+                let (scene, wp_pending) = load(resolved_wp.as_deref());
                 pending = wp_pending;
                 scene
             } else {
@@ -3479,6 +3620,7 @@ impl ShellGuiState {
         };
         if self.locked {
             self.bar_caches.clear();
+            self.motion.retain_bar_groups(|_| false);
             return host_layer;
         }
         let out_key = output_name
@@ -3578,6 +3720,7 @@ impl ShellGuiState {
             let (bar_w, bar_h, margins, exclusive_zone, input_rect, scene) = if bar_hidden {
                 let (hw, hh) = if vertical { (3, full_h) } else { (full_w, 3) };
                 self.bar_caches.remove(&cache_key);
+                self.motion.retain_bar_groups(|key| key != cache_key);
                 let ez = kaze_shell_bar::auto_hide::exclusive_zone(&bar_cfg, false, 0);
                 (hw, hh, (0, 0, 0, 0), ez, None, Scene::new(hw, hh))
             } else {
@@ -3992,17 +4135,18 @@ impl ShellGuiState {
         }
     }
 
-    fn append_dock_for_output(
-        &mut self,
+    fn resolve_dock_output_state(
+        &self,
         output_name: Option<&str>,
-        is_primary: bool,
-        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
-    ) {
+    ) -> Option<(
+        kaze_config::config_types::DockConfig,
+        String,
+        bool,
+        bool,
+        f32,
+    )> {
         if self.locked {
-            if is_primary {
-                self.dock_blur_rect = None;
-            }
-            return;
+            return None;
         }
         let mut base_dock = self.settings.config.dock.clone();
         if !self.live_mode && base_dock.monitor_overrides.is_empty() {
@@ -4022,20 +4166,18 @@ impl ShellGuiState {
                         .is_some_and(|focused| focused != out)
                 }))
         {
-            if is_primary {
-                self.dock_blur_rect = None;
-            }
-            return;
+            return None;
         }
         let out_key = output_name
             .filter(|n| !n.is_empty())
-            .unwrap_or("__primary__");
+            .unwrap_or("__primary__")
+            .to_owned();
         let dock_auto = dock_cfg.auto_hide || dock_cfg.smart_auto_hide;
         let dock_smart_keep =
             dock_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(output_name);
-        let popup_open = self.dock_has_open_popup(out_key);
+        let popup_open = self.dock_has_open_popup(&out_key);
         let now_ms = self.motion_elapsed_ms();
-        let dock_ctrl = self.dock_auto_hide_by_output.get(out_key);
+        let dock_ctrl = self.dock_auto_hide_by_output.get(&out_key);
         let dock_target_visible = dock_ctrl
             .map_or(!dock_auto || dock_smart_keep || popup_open, |c| {
                 c.is_visible_at(now_ms, dock_auto, dock_smart_keep, popup_open)
@@ -4051,13 +4193,56 @@ impl ShellGuiState {
             dock_auto && dock_ctrl.is_some_and(|c| c.is_slide_animating(dock_target_visible));
         let dock_hidden =
             dock_auto && !dock_target_visible && dock_progress <= 0.001 && !dock_animating;
+        Some((dock_cfg, out_key, dock_auto, dock_hidden, dock_progress))
+    }
+
+    fn sync_secondary_dock_tooltip(&mut self, primary_out: Option<&str>) {
+        if !self.tooltip_from_dock
+            || self.locked
+            || (self.tooltip_candidate.is_none() && self.tooltip_shown.is_none())
+            || self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+        {
+            return;
+        }
+        let tip_out = Self::dock_motion_output(self.tooltip_output.as_deref(), &self.output_sizes)
+            .map(str::to_owned);
+        if tip_out.as_deref() == primary_out {
+            return;
+        }
+        let Some(out_name) = tip_out.as_deref().filter(|n| !n.is_empty()) else {
+            return;
+        };
+        if let Some((_, out_key, _, false, _)) = self.resolve_dock_output_state(Some(out_name)) {
+            let dock = self.build_dock_for_output(Some(&out_key));
+            self.sync_rendered_dock_tooltip(Some(out_name), &dock);
+        }
+    }
+
+    fn append_dock_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        let Some((dock_cfg, out_key, dock_auto, dock_hidden, dock_progress)) =
+            self.resolve_dock_output_state(output_name)
+        else {
+            if is_primary {
+                self.dock_blur_rect = None;
+            }
+            return;
+        };
         let dock_layer = if dock_cfg.layer == "overlay" {
             LayerRole::Overlay
         } else {
             LayerRole::Top
         };
         let margin = dock_cfg.margin_edge.max(6);
-        let mut dock = self.build_dock_for_output(Some(out_key));
+        let mut dock = self.build_dock_for_output(Some(&out_key));
+        if is_primary && !dock_hidden {
+            self.sync_rendered_dock_tooltip(output_name, &dock);
+        }
         let full_w = dock.size.0.max(36);
         let full_h = dock.size.1.max(36);
         let dock_cross = match dock_cfg.position {
@@ -4177,7 +4362,15 @@ impl ShellGuiState {
             }
             return;
         }
-        if !self.osd_enabled_for_output(output_name, is_primary) {
+        let owner_changed = !osd_active
+            && self
+                .osd_output
+                .as_deref()
+                .is_some_and(|owner| Some(owner) != output_name);
+        if owner_changed || !self.osd_enabled_for_output(output_name, is_primary) {
+            if is_primary {
+                self.motion.retire_osd_surface(osd_active);
+            }
             return;
         }
         let (osd_visible, smooth_level) = if is_primary {
@@ -4253,7 +4446,9 @@ impl ShellGuiState {
             .then(|| self.panel_manager.active().cloned())
             .flatten();
         if self.rendered_panel != active {
+            self.cc_sidebar_rect = None;
             self.panel_hover = None;
+            self.panel_scroll_hover = None;
             self.panel_slider = None;
             self.active_scrollbar = None;
             self.session_keyboard_selected = false;
@@ -4446,10 +4641,17 @@ impl ShellGuiState {
             let is_settings_toplevel =
                 matches!(&active, PanelId::Custom(name) if name == "settings");
             let is_instant_overlay = crate::motion::is_instant_overlay_panel(&active);
+            let panel_uses_grab = self.use_focus_grab && panel_uses_focus_grab(&active);
             let cached_opening = if !is_settings_toplevel
                 && !is_instant_overlay
                 && self.rendered_panel.as_ref() == Some(&active)
             {
+                if self.last_panel_monitor != (monitor_w, monitor_h) {
+                    if self.panel_scroll_hover.take().is_some() {
+                        self.panel_hover = None;
+                    }
+                    self.motion.invalidate_panel_cache();
+                }
                 self.motion.opening_panel_surface(&active)
             } else {
                 None
@@ -4460,7 +4662,12 @@ impl ShellGuiState {
                     self.use_focus_grab,
                     self.panel_keyboard_relaxed,
                 );
-                if !self.use_focus_grab {
+                if !panel_uses_grab {
+                    let shield_kb = if opening_spec.keyboard_mode == KeyboardMode::Exclusive {
+                        KeyboardMode::None
+                    } else {
+                        fallback_shield_kb
+                    };
                     surfaces.push((
                         SurfaceSpec {
                             id: "kaze-panel-shield".to_owned(),
@@ -4471,12 +4678,13 @@ impl ShellGuiState {
                             height: monitor_h,
                             exclusive_zone: -1,
                             margins: (0, 0, 0, 0),
-                            keyboard_mode: fallback_shield_kb,
+                            keyboard_mode: shield_kb,
                             input_rect: None,
                         },
                         Scene::new(monitor_w, monitor_h),
                     ));
                 }
+                self.motion.record_panel_pose(&opening_scene);
                 surfaces.push((opening_spec, opening_scene));
             } else {
                 self.rendered_panel = None;
@@ -4489,6 +4697,20 @@ impl ShellGuiState {
                         self.render_fallback_panel(&active, monitor_w)
                     };
                 self.last_panel_hits = panel.hits;
+                if self.rendered_panel.as_ref() == Some(&PanelId::Switcher)
+                    && !self.last_panel_hits.is_empty()
+                {
+                    self.switcher_hits_stale = false;
+                }
+                if let Some(pointer) = self.panel_scroll_hover {
+                    let hovered = self.panel_hit(pointer.position).map(|hit| hit.id.as_str());
+                    if hovered != self.panel_hover.as_deref() {
+                        self.panel_hover = hovered.map(str::to_owned);
+                    }
+                    if !self.motion.has_panel_animations() {
+                        self.panel_scroll_hover = None;
+                    }
+                }
                 let panel_cfg = &self.settings.config.shell.panel;
                 let attached = primary_bar.enabled && self.panel_attaches_to_bar(&active);
                 let (panel_anchor, panel_margins) = if !is_settings_toplevel {
@@ -4593,6 +4815,7 @@ impl ShellGuiState {
                         LayerRole::Toplevel
                     } else if is_instant_overlay
                         || matches!(active, PanelId::Overview | PanelId::Switcher)
+                        || matches!(&active, PanelId::Custom(name) if name == "polkit")
                     {
                         LayerRole::Overlay
                     } else if attached {
@@ -4607,7 +4830,7 @@ impl ShellGuiState {
                             | PanelId::Clipboard
                             | PanelId::ControlCenter
                             | PanelId::Notifications
-                    ) || matches!(&active,PanelId::Custom(name) if matches!(name.as_str(),"wallpaper"|"session"|"polkit"))
+                    ) || matches!(&active, PanelId::Custom(name) if matches!(name.as_str(), "wallpaper" | "session"))
                     {
                         configured_layer(&panel_cfg.floating_layer)
                     } else {
@@ -4650,7 +4873,12 @@ impl ShellGuiState {
                             &mut panel_scene,
                         );
                     }
-                    if !self.use_focus_grab && !is_instant_overlay {
+                    if !panel_uses_grab && !is_instant_overlay {
+                        let shield_kb = if panel_spec.keyboard_mode == KeyboardMode::Exclusive {
+                            KeyboardMode::None
+                        } else {
+                            fallback_shield_kb
+                        };
                         surfaces.push((
                             SurfaceSpec {
                                 id: "kaze-panel-shield".to_owned(),
@@ -4661,7 +4889,7 @@ impl ShellGuiState {
                                 height: monitor_h,
                                 exclusive_zone: -1,
                                 margins: (0, 0, 0, 0),
-                                keyboard_mode: fallback_shield_kb,
+                                keyboard_mode: shield_kb,
                                 input_rect: None,
                             },
                             Scene::new(monitor_w, monitor_h),
@@ -4671,6 +4899,7 @@ impl ShellGuiState {
                     self.last_panel_spec = None;
                     self.last_panel_scene = None;
                 }
+                self.motion.record_panel_pose(&panel_scene);
                 surfaces.push((panel_spec, panel_scene));
             }
             if let Some((handoff_spec, handoff_scene)) = self.motion.handoff_closing_panel_surface()
@@ -4821,6 +5050,7 @@ impl ShellGuiState {
                 };
                 self.motion
                     .apply_tray_menu_transition(&tray_spec, &mut scene);
+                self.motion.record_tray_pose(0, &scene);
                 surfaces.push((tray_spec, scene));
                 let mut cur_items = active_menu.view.items.as_slice();
                 let mut parent_rect = (left, top, menu.size.0, menu.size.1);
@@ -4872,6 +5102,7 @@ impl ShellGuiState {
                         &sub_spec,
                         &mut sub_scene,
                     );
+                    self.motion.record_tray_pose(level_idx + 1, &sub_scene);
                     surfaces.push((sub_spec, sub_scene));
                     cur_items = children;
                     parent_rect = (sub_left, sub_top, sub_w, sub_h);
@@ -4899,30 +5130,45 @@ impl ShellGuiState {
             self.render_toasts(primary_out.as_deref(), monitor_w, monitor_h, &mut surfaces);
         }
 
+        if self
+            .tooltip_hover_bar
+            .as_ref()
+            .is_some_and(|(key, _)| !self.bar_caches.contains_key(key))
+        {
+            self.clear_tooltip();
+        }
+        self.sync_secondary_dock_tooltip(primary_out.as_deref());
         let raw_tip = (!self.locked
             && self.panel_manager.active().is_none()
             && self.active_tray_menu.is_none())
         .then(|| self.tooltip_shown.clone())
         .flatten();
-        if let Some((text, rect)) = raw_tip {
-            let tip_edge = if self.tooltip_from_dock {
-                match self.settings.config.dock.position {
-                    kaze_config::config_types::DockEdge::Top => "top",
-                    kaze_config::config_types::DockEdge::Left => "left",
-                    kaze_config::config_types::DockEdge::Right => "right",
-                    kaze_config::config_types::DockEdge::Bottom => "bottom",
-                }
-            } else {
-                let bar_cfg = self.primary_bar_config_for_output(
-                    self.tooltip_output.as_deref(),
-                    monitor_w,
-                    monitor_h,
-                );
+        if raw_tip.is_some() {
+            self.tooltip_visible_bar.clone_from(&self.tooltip_hover_bar);
+        }
+        let tip_bar = self
+            .tooltip_visible_bar
+            .as_ref()
+            .and_then(|(key, _)| self.bar_caches.get(key))
+            .map(|entry| &entry.config);
+        if tip_bar.is_none() {
+            self.tooltip_visible_bar = None;
+        }
+        if let Some((text, rect)) = raw_tip.filter(|_| self.tooltip_from_dock || tip_bar.is_some())
+        {
+            let tip_edge = if let Some(bar_cfg) = tip_bar {
                 match bar_cfg.position.as_str() {
                     "bottom" => "bottom",
                     "left" => "left",
                     "right" => "right",
                     _ => "top",
+                }
+            } else {
+                match self.settings.config.dock.position {
+                    kaze_config::config_types::DockEdge::Top => "top",
+                    kaze_config::config_types::DockEdge::Left => "left",
+                    kaze_config::config_types::DockEdge::Right => "right",
+                    kaze_config::config_types::DockEdge::Bottom => "bottom",
                 }
             };
             self.motion.sync_tooltip(Some((
@@ -4938,27 +5184,16 @@ impl ShellGuiState {
 
         if !self.locked && self.panel_manager.active().is_none() && self.active_tray_menu.is_none()
         {
-            if let Some(snap) = self.motion.active_tooltip_snapshot() {
+            if let Some(snap) = self
+                .motion
+                .active_tooltip_snapshot()
+                .filter(|snap| snap.from_dock || tip_bar.is_some())
+            {
                 let mut tip = Tooltip::new(snap.text, 0.0, 0.0, &self.style);
                 let (tw, th) = tip.size;
                 let mut scene = tip.scene(&self.style);
-                let origin = if snap.from_dock {
-                    let dock_cfg = &self.settings.config.dock;
-                    let dock = self.build_dock_for_output(snap.output.as_deref());
-                    Tooltip::dock_surface_origin(
-                        &snap.edge,
-                        (monitor_w, monitor_h),
-                        dock.size,
-                        dock_cfg.margin_edge.max(6),
-                        0,
-                    )
-                } else {
-                    let bar_cfg = self.primary_bar_config_for_output(
-                        snap.output.as_deref(),
-                        monitor_w,
-                        monitor_h,
-                    );
-                    let bar_size = self.bar_surface_dims(&bar_cfg, monitor_w, monitor_h);
+                let origin = if let Some(bar_cfg) = tip_bar {
+                    let bar_size = self.bar_surface_dims(bar_cfg, monitor_w, monitor_h);
                     let bar_extent = if matches!(bar_cfg.position.as_str(), "left" | "right") {
                         monitor_h as i32
                     } else {
@@ -4970,6 +5205,16 @@ impl ShellGuiState {
                         bar_size,
                         bar_cfg.margin_edge.max(0),
                         bar_cfg.margin_ends.resolve(bar_extent).max(0),
+                    )
+                } else {
+                    let dock_cfg = &self.settings.config.dock;
+                    let dock = self.build_dock_for_output(snap.output.as_deref());
+                    Tooltip::dock_surface_origin(
+                        &snap.edge,
+                        (monitor_w, monitor_h),
+                        dock.size,
+                        dock_cfg.margin_edge.max(6),
+                        0,
                     )
                 };
                 let screen_anchor = Tooltip::screen_anchor_rect(origin, snap.anchor_rect);
@@ -5163,13 +5408,31 @@ impl ShellGuiState {
         } else {
             KeyboardMode::OnDemand
         };
-        let non_settings_panel_open = !self.locked
-            && !self.use_focus_grab
-            && self.panel_manager.active().is_some_and(|panel| {
-                !matches!(panel, PanelId::Custom(name) if name == "settings")
-                    && !crate::motion::is_instant_overlay_panel(panel)
-            });
-        if non_settings_panel_open {
+        let shield_panel_kb = if !self.locked {
+            self.panel_manager.active().and_then(|panel| {
+                let uses_grab = self.use_focus_grab && panel_uses_focus_grab(panel);
+                if uses_grab
+                    || matches!(panel, PanelId::Custom(name) if name == "settings")
+                    || crate::motion::is_instant_overlay_panel(panel)
+                {
+                    None
+                } else {
+                    let panel_kb = resolve_panel_keyboard_mode(
+                        panel,
+                        self.use_focus_grab,
+                        self.panel_keyboard_relaxed,
+                    );
+                    Some(if panel_kb == KeyboardMode::Exclusive {
+                        KeyboardMode::None
+                    } else {
+                        fallback_shield_kb
+                    })
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(keyboard_mode) = shield_panel_kb {
             surfaces.push((
                 SurfaceSpec {
                     id: format!("kaze-panel-shield:{output_name}"),
@@ -5180,7 +5443,7 @@ impl ShellGuiState {
                     height: monitor_h,
                     exclusive_zone: -1,
                     margins: (0, 0, 0, 0),
-                    keyboard_mode: fallback_shield_kb,
+                    keyboard_mode,
                     input_rect: None,
                 },
                 Scene::new(monitor_w, monitor_h),
@@ -5219,6 +5482,221 @@ fn configured_layer(token: &str) -> LayerRole {
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    fn m3_polkit() -> ShellGuiState {
+        let mut state = ShellGuiState::new();
+        let shell = &mut state.settings.config.shell;
+        shell.corner_radius_scale = 1.45;
+        shell.button_borders = false;
+        shell.card_borders = false;
+        shell.popup_borders = false;
+        shell.input_borders = false;
+        shell.panel.borders = false;
+        state.motion.enable_live(1.0);
+        state.motion.sync_config(true, 1.0, false);
+        state.panel_manager.open(PanelId::Custom("polkit".into()));
+        state.polkit.action_message = "Test authorization".into();
+        let _ = state.render_surfaces(1920, 1080, false, None);
+        state.motion.snap_all();
+        state
+    }
+
+    #[test]
+    fn polkit_spinner_advances_only_while_visible_and_authenticating() {
+        let mut state = m3_polkit();
+        let draw = |s: &mut ShellGuiState| {
+            let (_, panel) = s
+                .render_surfaces(1920, 1080, false, None)
+                .into_iter()
+                .find(|(spec, _)| spec.id == "kaze-panel")
+                .expect("polkit");
+            panel
+                .paint_scene
+                .as_ref()
+                .expect("paint")
+                .ops
+                .iter()
+                .find_map(|op| {
+                    if let kaze_render::PaintOp::Spinner { transform, .. } = op {
+                        Some(*transform)
+                    } else {
+                        None
+                    }
+                })
+        };
+        assert!(draw(&mut state).is_none());
+        assert!(!state.motion.has_panel_animations());
+        state.polkit_authenticating = true;
+        let start = draw(&mut state).expect("spinner");
+        let now = Instant::now();
+        state.motion.tick(now + Duration::from_millis(300));
+        let quarter = draw(&mut state).expect("spinner after tick");
+        assert_ne!(start, quarter);
+        assert!(state.motion.prepare_animation_frame());
+        assert!(state.motion.has_panel_animations());
+        state.polkit_authenticating = false;
+        assert!(draw(&mut state).is_none());
+        assert!(!state.motion.has_panel_animations());
+        state.polkit_authenticating = true;
+        state.motion.sync_config(false, 1.0, true);
+        assert_eq!(draw(&mut state), Some(start));
+        assert!(!state.motion.has_panel_animations());
+        state.motion.sync_config(true, 1.0, false);
+        state.settings.config.shell.card_borders = true;
+        assert!(draw(&mut state).is_none());
+        assert!(!state.motion.has_panel_animations());
+    }
+
+    #[test]
+    fn opening_panel_resize_refreshes_geometry_and_hits_without_restarting() {
+        for gpu in [false, true] {
+            let mut state = ShellGuiState::new();
+            state.motion.enable_live(1.0);
+            state.motion.sync_config(true, 1.0, false);
+            state.motion.set_gpu_transitions(gpu);
+            state.settings.config.shell.window_switcher.style =
+                kaze_config::config_types::WindowSwitcherStyle::Compact;
+            state.switcher.set_windows(
+                (0..8)
+                    .map(|i| (i.to_string(), format!("Fixture {i}")))
+                    .collect(),
+            );
+            state.panel_manager.open(PanelId::Switcher);
+            let draw = |state: &mut ShellGuiState, w, h| {
+                state
+                    .render_surface_specs(w, h)
+                    .into_iter()
+                    .find(|(s, _)| s.id == "kaze-panel")
+                    .expect("switcher")
+            };
+            let _ = draw(&mut state, 800, 600);
+            state
+                .motion
+                .tick(Instant::now() + Duration::from_millis(50));
+            let (_, before) = draw(&mut state, 800, 600);
+            let opacity = before.transition.expect("opening").opacity;
+            assert!(opacity > 0.0 && opacity < 1.0);
+            let (resized, after) = draw(&mut state, 1280, 720);
+            assert_eq!((resized.width, resized.height), (1280, 720));
+            assert_eq!(after.transition.expect("still opening").opacity, opacity);
+            let hits = state.last_panel_hits.clone();
+            let selected = hits
+                .iter()
+                .find(|hit| hit.id == "window:0")
+                .expect("first window");
+            assert!((selected.rect.x + selected.rect.width * 0.5 - 640.).abs() < 1.);
+            let (warm, _) = draw(&mut state, 1280, 720);
+            assert_eq!(warm, resized);
+            assert_eq!(state.last_panel_hits, hits);
+            state.panel_manager.close();
+            let (exit, _) = draw(&mut state, 1280, 720);
+            assert_eq!((exit.width, exit.height), (1280, 720));
+            assert_eq!(exit.keyboard_mode, KeyboardMode::None);
+            assert_eq!(exit.input_rect, Some((0, 0, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn expired_osd_does_not_reappear_when_its_output_becomes_primary_again() {
+        for (draw_expiry, detach) in [(true, false), (false, false), (false, true)] {
+            let mut state = ShellGuiState::new();
+            state.output_sizes =
+                HashMap::from([("A".into(), (1920, 1080)), ("B".into(), (1280, 720))]);
+            state.focused_output = Some("A".into());
+            state.settings.config.osd = Default::default();
+            state.settings.config.osd.enabled = true;
+            state.settings.config.osd.follow_focused_output = true;
+            state.settings.config.osd.kinds.wifi = true;
+            state.settings.config.osd.hide_delay_ms = 10_000;
+            state.motion.enable_live(1.0);
+            state.motion.set_gpu_transitions(true);
+            let draw = |s: &mut ShellGuiState, out: &str| {
+                s.focused_output = Some(out.to_owned());
+                let mut surfaces = Vec::new();
+                s.append_osd_for_output(Some(out), true, &mut surfaces);
+                if out == "B" && s.output_sizes.contains_key("A") {
+                    s.append_osd_for_output(Some("A"), false, &mut surfaces);
+                }
+                surfaces
+            };
+            state.show_osd(OsdKind::Wifi, 1.0, false);
+            assert_eq!(draw(&mut state, "A").len(), 1);
+            let t = Instant::now();
+            for i in 1..=60 {
+                state.motion.tick(t + Duration::from_millis(i * 16));
+            }
+            assert_eq!(draw(&mut state, "A").len(), 1);
+            if detach {
+                state.output_sizes.remove("A");
+            } else {
+                let secondary = draw(&mut state, "B");
+                assert_eq!(secondary.len(), 1);
+                assert_eq!(secondary[0].0.id, "kaze-osd:A");
+            }
+            state.hide_osd();
+            if draw_expiry {
+                assert!(draw(&mut state, "B").is_empty());
+            }
+            let target = if detach { "B" } else { "A" };
+            assert!(
+                draw(&mut state, target).is_empty(),
+                "expiry={draw_expiry}, detach={detach}"
+            );
+            assert!(!state.motion.has_osd_animations());
+
+            state.show_osd(OsdKind::Wifi, 0.0, false);
+            assert_eq!(draw(&mut state, target).len(), 1);
+            state
+                .motion
+                .tick(Instant::now() + Duration::from_millis(50));
+            state.hide_osd();
+            let (_, exit) = draw(&mut state, target).pop().expect("same-output fade");
+            let alpha = exit.transition.expect("exit transform").opacity;
+            assert!(alpha > 0.0 && alpha < 1.0);
+        }
+    }
+
+    #[test]
+    fn custom_osd_captures_the_payload_before_opening_and_reuses_it_on_exit() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.osd = Default::default();
+        state.settings.config.osd.orientation = "vertical".into();
+        state.settings.config.osd.kinds.custom = true;
+        state.motion.enable_live(1.25);
+        state.motion.sync_config(true, 1.0, false);
+        state.motion.set_gpu_transitions(false);
+        state
+            .handle_action(r#"osd-show {"icon":"star","text":"Demo","progress":0.4}"#)
+            .expect("custom osd");
+        let model = state.osd_parity_state(0.9);
+        assert!(!model.vertical);
+        assert!(matches!(
+            model.kind,
+            extras::OsdKind::Custom {
+                icon: "star",
+                text: "Demo",
+                progress: Some(0.4),
+                inactive: false,
+            }
+        ));
+
+        let mut surfaces = Vec::new();
+        state.append_osd_for_output(None, true, &mut surfaces);
+        let (spec, opening) = surfaces.pop().expect("opening");
+        let entry = opening.transition.expect("opening transform");
+        let frame = entry.cached_frame.expect("payload");
+        state
+            .motion
+            .tick(Instant::now() + Duration::from_millis(50));
+        state.hide_osd();
+        state.append_osd_for_output(None, true, &mut surfaces);
+        let (exit_spec, closing) = surfaces.pop().expect("closing");
+        assert_eq!(spec, exit_spec);
+        let exit = closing.transition.expect("closing transform");
+        assert!(exit.opacity > 0.0 && exit.opacity < 1.0);
+        let last = exit.cached_frame.expect("exit payload");
+        assert!(Arc::ptr_eq(&frame, &last));
+    }
 
     #[test]
     fn osd_focus_precedes_selectors_and_disconnected_filters_fall_back() {

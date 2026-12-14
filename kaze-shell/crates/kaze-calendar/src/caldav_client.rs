@@ -63,6 +63,21 @@ pub fn parse_report(
         };
         good += 1;
         for mut event in rows {
+            let extra = collection
+                .source
+                .name
+                .len()
+                .saturating_add(collection.source.id.len())
+                .saturating_add(if event.color_hex.is_empty() {
+                    collection.color.len()
+                } else {
+                    0
+                });
+            match control.consume_output_bytes(extra) {
+                Ok(()) => {}
+                Err(ParseError::Cancelled) => return Err(SyncFailure::Cancelled),
+                Err(_) => return Err(SyncFailure::InvalidResponse),
+            }
             event.calendar_name.clone_from(&collection.source.name);
             event.source_id.clone_from(&collection.source.id);
             if event.color_hex.is_empty() {
@@ -75,4 +90,50 @@ pub fn parse_report(
         return Err(SyncFailure::InvalidResponse);
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ical_parser::OutputByteBudget, CalendarSource};
+
+    #[test]
+    fn collections_share_the_account_output_limit() -> Result<(), SyncFailure> {
+        let response = HttpResponse {
+            status: 207,
+            transport_ok: true,
+            body: b"<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                    <c:calendar-data>BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                    UID:one\r\nSUMMARY:Sync\r\nDTSTART:20240308T000000Z\r\n\
+                    END:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data></d:multistatus>"
+                .to_vec(),
+            ..Default::default()
+        };
+        let window = TimeWindow {
+            start: 1_709_856_000,
+            end: 1_710_028_800,
+        };
+        let collection = |id: &str| CalDavCollection {
+            source: CalendarSource {
+                id: id.into(),
+                name: "Work".into(),
+                default_selected: true,
+            },
+            url: String::new(),
+            color: String::new(),
+        };
+        let bytes = size_of::<CalendarEvent>() + "one".len() + "Sync".len();
+        let budget = OutputByteBudget::new(2 * bytes + "a".len() + "Work".len());
+        let mut first = ParseControl::new(None, budget.clone());
+        let mut second = ParseControl::new(None, budget);
+        assert_eq!(
+            parse_report(&response, &collection("a"), window, &mut first)?.len(),
+            1
+        );
+        assert_eq!(
+            parse_report(&response, &collection("b"), window, &mut second),
+            Err(SyncFailure::InvalidResponse)
+        );
+        Ok(())
+    }
 }

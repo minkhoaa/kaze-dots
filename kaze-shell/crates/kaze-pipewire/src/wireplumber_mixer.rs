@@ -71,10 +71,9 @@ pub struct WirePlumberMixer {
 
 impl Default for WirePlumberMixer {
     fn default() -> Self {
-        let changed = Box::into_raw(Box::<Changed>::default());
         Self {
             native: None,
-            changed: unsafe { NonNull::new_unchecked(changed) },
+            changed: NonNull::from(Box::leak(Box::<Changed>::default())),
             pending: BTreeMap::new(),
             defaults: BTreeMap::new(),
             retry: Backoff::default(),

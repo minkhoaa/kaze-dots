@@ -42,8 +42,28 @@ impl RevealMask {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ShmHandoff(std::sync::Mutex<Option<tiny_skia::Pixmap>>);
+
+impl ShmHandoff {
+    pub fn replace_bgra(&self, frame: Option<tiny_skia::Pixmap>) {
+        if let Ok(mut last) = self.0.try_lock() {
+            *last = frame;
+        }
+    }
+
+    pub fn take_rgba(&self) -> Option<FramePixmap> {
+        let mut frame = self.0.try_lock().ok()?.take()?;
+        for pixel in frame.data_mut().as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Some(Arc::new(frame))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SurfaceTransition {
+    pub shm_handoff: std::sync::Weak<ShmHandoff>,
     pub reveal: Option<RevealMask>,
     pub translate_x: f32,
     pub translate_y: f32,
@@ -53,6 +73,7 @@ pub struct SurfaceTransition {
     pub pivot_y: f32,
     pub opacity: f32,
     pub cached_frame: Option<FramePixmap>,
+    pub cached_frame_scene: Option<Arc<Scene>>,
     pub crossfade_from: Option<FramePixmap>,
     pub crossfade_from_scene: Option<Arc<Scene>>,
     pub crossfade_alpha: f32,
@@ -65,6 +86,7 @@ pub struct SurfaceTransition {
 impl Default for SurfaceTransition {
     fn default() -> Self {
         Self {
+            shm_handoff: Default::default(),
             reveal: None,
             translate_x: 0.0,
             translate_y: 0.0,
@@ -74,6 +96,7 @@ impl Default for SurfaceTransition {
             pivot_y: 0.0,
             opacity: 1.0,
             cached_frame: None,
+            cached_frame_scene: None,
             crossfade_from: None,
             crossfade_from_scene: None,
             crossfade_alpha: 0.0,
@@ -86,9 +109,21 @@ impl Default for SurfaceTransition {
 }
 
 impl SurfaceTransition {
+    pub(crate) fn source_scene<'a>(&'a self, scene: &'a Scene) -> &'a Scene {
+        self.cached_frame_scene
+            .as_deref()
+            .filter(|source| {
+                scene.commands.is_empty()
+                    && scene.paint_scene.is_none()
+                    && (source.width, source.height) == (scene.width, scene.height)
+            })
+            .unwrap_or(scene)
+    }
+
     pub fn is_identity(&self) -> bool {
         self.reveal.is_none()
             && self.cached_frame.is_none()
+            && self.cached_frame_scene.is_none()
             && self.crossfade_from.is_none()
             && self.crossfade_from_scene.is_none()
             && self.clip_rect.is_none()

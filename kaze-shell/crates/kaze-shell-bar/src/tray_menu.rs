@@ -773,7 +773,34 @@ impl TrayMenu {
         next.clamp(0.0, self.max_scroll())
     }
 
+    fn content_clip(&self) -> (RenderRect, f32) {
+        let (w, h) = self.size;
+        (
+            RenderRect::new(
+                2.0,
+                2.0,
+                (w as f32 - 4.0).max(1.0),
+                (h as f32 - 4.0).max(1.0),
+            ),
+            10.0,
+        )
+    }
+
     pub fn hit_entry(&self, x: f32, y: f32) -> Option<(usize, i32, bool)> {
+        let (clip, radius) = self.content_clip();
+        if !(clip.x..clip.right()).contains(&x)
+            || !(clip.y..clip.bottom()).contains(&y)
+            || kaze_render::backend::analytic::rounded_box_sdf(
+                x - clip.x,
+                y - clip.y,
+                clip,
+                Radii::uniform(radius),
+                Default::default(),
+                Default::default(),
+            ) > 0.0
+        {
+            return None;
+        }
         let pt = Point {
             x,
             y: y + self.scroll_offset,
@@ -841,15 +868,8 @@ impl TrayMenu {
             },
             transform: Mat3::identity(),
         });
-        paint.ops.push(PaintOp::PushClip {
-            rect: RenderRect::new(
-                2.0,
-                2.0,
-                (w as f32 - 4.0).max(1.0),
-                (h as f32 - 4.0).max(1.0),
-            ),
-            radius: 10.0,
-        });
+        let (rect, radius) = self.content_clip();
+        paint.ops.push(PaintOp::PushClip { rect, radius });
         if let Some((pill_y, pill_h, alpha)) = self.hover_pill {
             let alpha = alpha.clamp(0.0, 1.0);
             if alpha > 0.005 && pill_h > 1.0 {
@@ -1156,6 +1176,29 @@ mod tests {
         assert_eq!(image_count, 2);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scrolled_entries_only_receive_pointer_hits_inside_the_painted_clip() {
+        let style = test_style();
+        let items: Vec<_> = (1..=17)
+            .map(|id| TrayMenuItem::Entry {
+                id,
+                label: format!("Item {id}"),
+                enabled: true,
+                checked: None,
+                children: Vec::new(),
+            })
+            .collect();
+        let top = TrayMenu::level_with_interaction(&items, 220, &style, None, 35.0);
+        let bottom = TrayMenu::level_with_interaction(&items, 220, &style, None, 27.0);
+        assert_eq!(top.hit_menu_id(110.0, 0.4), None);
+        assert_eq!(bottom.hit_menu_id(110.0, 459.6), None);
+        assert_eq!(top.hovered_index(6.5, 2.5), None);
+        assert_eq!(bottom.hovered_index(213.5, 457.5), None);
+        assert_eq!(top.hit_menu_id(110.0, 2.0), Some(2));
+        assert_eq!(bottom.hit_menu_id(110.0, 457.5), Some(16));
+        assert_eq!(bottom.hit_menu_id(110.0, 458.0), None);
     }
 
     #[test]

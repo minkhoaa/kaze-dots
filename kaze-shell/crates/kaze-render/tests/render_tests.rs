@@ -245,6 +245,7 @@ fn exact_text_engine_cache_distinguishes_keys_and_bounds_eviction() {
         text: "One Two Three Four".to_owned(),
         font_family: "sans-serif".to_owned(),
         font_size: 14.0,
+        font_weight: 400,
         ..TextSpec::default()
     };
 

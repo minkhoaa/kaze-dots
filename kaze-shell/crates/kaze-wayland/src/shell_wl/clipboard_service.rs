@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use wayland_client::{
     backend::ObjectId, protocol::wl_seat::WlSeat, Connection, Dispatch, Proxy, QueueHandle,
 };
+use zeroize::Zeroize;
 
 use super::clipboard_globals::{ext, wlr, ClipboardGlobals, ExtDevice, WlrDevice};
 use ext::{
@@ -327,14 +328,12 @@ struct SecretText(Vec<u8>);
 
 impl Drop for SecretText {
     fn drop(&mut self) {
-        scrub(&mut self.0);
+        self.0.zeroize();
     }
 }
 
 fn scrub(bytes: &mut [u8]) {
-    for byte in bytes {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
+    bytes.zeroize();
 }
 
 fn receive_mime(mimes: &[String], sensitive: bool) -> Option<&'static str> {
@@ -1750,6 +1749,11 @@ mod tests {
             let mut flood = Vec::new();
             push_s(&mut flood, &format!("application/x-dummy-{idx}"));
             send_ev(&mut peer, offer_id, 0, &flood);
+            conn2
+                .prepare_read()
+                .expect("prep")
+                .read()
+                .expect("read MIME");
         }
         let mut secret_mime = Vec::new();
         push_s(&mut secret_mime, "x-kde-passwordManagerHint");

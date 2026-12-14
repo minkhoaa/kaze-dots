@@ -10,7 +10,7 @@ use crate::{
     google_calendar_list::{parse_calendar_list, GoogleCalendar},
     google_client::{self, GoogleEndpoints},
     google_oauth::{self, OAuthTokens},
-    ical_parser::ParseControl,
+    ical_parser::{OutputByteBudget, ParseControl},
     sync_failure::SyncFailure,
     vdir_reader, CalendarEvent, CalendarSnapshot, CalendarSource, TimeWindow,
 };
@@ -33,6 +33,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const MAX_EVENTS: usize = 20_000;
 const MAX_PAGES: usize = 128;
@@ -132,11 +133,12 @@ struct Active {
     sources: Vec<CalendarSource>,
     events: Vec<CalendarEvent>,
     cancel: Arc<AtomicBool>,
+    output_budget: OutputByteBudget,
     retried_auth: bool,
 }
 
 enum Step {
-    Request(HttpRequest),
+    Request(Zeroizing<HttpRequest>),
     Wait,
     Finish,
 }
@@ -344,7 +346,7 @@ impl CalendarService {
         }
     }
 
-    fn submit(&mut self, active: Active, request: HttpRequest) {
+    fn submit(&mut self, active: Active, request: Zeroizing<HttpRequest>) {
         let done = self.inbox.callback(active.generation);
         self.http
             .request(request, move |response| done(Reply::Http(response)));
@@ -361,6 +363,7 @@ impl CalendarService {
         let done = self.inbox.callback(active.generation);
         let window = active.window;
         let cancel = Arc::clone(&active.cancel);
+        let output_budget = active.output_budget.clone();
         self.worker = Some(
             thread::Builder::new()
                 .name("calendar-local".into())
@@ -383,11 +386,11 @@ impl CalendarService {
                             .filter(|c| selected.contains(&c.source.id))
                         {
                             events.extend(
-                                vdir_reader::load_events(
+                                vdir_reader::load_events_with_control(
                                     collection,
                                     window,
                                     &mut remaining,
-                                    Some(&cancel),
+                                    &mut ParseControl::new(Some(&cancel), output_budget.clone()),
                                 )
                                 .map_err(|_| SyncFailure::InvalidResponse)?,
                             );
@@ -420,6 +423,7 @@ impl CalendarService {
             sources: Vec::new(),
             events: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            output_budget: OutputByteBudget::default(),
             retried_auth: false,
         };
         let step = match &account.backend {
@@ -437,7 +441,7 @@ impl CalendarService {
                 let discovery = Discovery::new(credentials.clone());
                 let request = discovery.request();
                 active.job = Job::Discover(discovery);
-                request.map(Step::Request)
+                request.map(|request| Step::Request(request.into()))
             }
             CalendarBackend::Google {
                 refresh_token,
@@ -485,7 +489,7 @@ impl CalendarService {
             ) => match discovery.advance(&response)? {
                 DiscoveryStep::Request(request) => {
                     active.job = job;
-                    Ok(Step::Request(request))
+                    Ok(Step::Request(request.into()))
                 }
                 DiscoveryStep::Complete(collections) => {
                     start_dav(active, credentials, collections, &account.selected)
@@ -516,11 +520,12 @@ impl CalendarService {
                     let request =
                         caldav_client::report_request_at(credentials, url, active.window)?;
                     active.job = job;
-                    return Ok(Step::Request(request));
+                    return Ok(Step::Request(request.into()));
                 }
                 SyncFailure::check(&response, &[200, 207])?;
                 let done = self.inbox.callback(active.generation);
                 let cancel = Arc::clone(&active.cancel);
+                let output_budget = active.output_budget.clone();
                 let collection = current.clone();
                 let window = active.window;
                 self.worker = Some(
@@ -529,10 +534,8 @@ impl CalendarService {
                         .spawn(move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let mut control = ParseControl {
-                                        cancelled: Some(&cancel),
-                                        ..Default::default()
-                                    };
+                                    let mut control =
+                                        ParseControl::new(Some(&cancel), output_budget);
                                     caldav_client::parse_report(
                                         &response,
                                         &collection,
@@ -622,7 +625,7 @@ impl CalendarService {
                         Some(&page),
                     )?;
                     active.job = job;
-                    Ok(Step::Request(request))
+                    Ok(Step::Request(request.into()))
                 } else {
                     active.sources = calendars.iter().map(|c| c.source.clone()).collect();
                     let ids = selected_source_ids(&active.sources, &account.selected);
@@ -661,7 +664,7 @@ impl CalendarService {
                         Some(&page),
                     )?;
                     active.job = job;
-                    Ok(Step::Request(request))
+                    Ok(Step::Request(request.into()))
                 } else {
                     next_google(&self.endpoints, active, token, std::mem::take(pending))
                 }
@@ -768,7 +771,7 @@ fn start_google_list(
         pages: HashSet::new(),
     };
     google_client::calendar_list_request_with_endpoints(endpoints, token_text(token)?, None)
-        .map(Step::Request)
+        .map(|request| Step::Request(request.into()))
 }
 fn next_google(
     endpoints: &GoogleEndpoints,
@@ -791,7 +794,7 @@ fn next_google(
         current,
         pages: HashSet::new(),
     };
-    Ok(Step::Request(request))
+    Ok(Step::Request(request.into()))
 }
 fn start_dav(
     active: &mut Active,
@@ -830,5 +833,5 @@ fn next_dav(
         redirects: 0,
         parsing: false,
     };
-    Ok(Step::Request(request))
+    Ok(Step::Request(request.into()))
 }

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionEntry {
@@ -73,32 +74,34 @@ enum GreetdResponse {
     },
 }
 
-struct ScrubbedBytes(Vec<u8>);
+const MAX_GREETD_SECRET_BYTES: usize = 64 * 1024;
 
-impl Drop for ScrubbedBytes {
-    fn drop(&mut self) {
-        self.0.clear();
-        for slot in self.0.spare_capacity_mut() {
-            unsafe {
-                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+fn greetd_request_buffer(request: &GreetdRequest<'_>) -> Result<Zeroizing<Vec<u8>>, String> {
+    let secret_len = match request {
+        GreetdRequest::PostAuthMessageResponse {
+            response: Some(secret),
+        } => secret.len(),
+        _ => 0,
+    };
+    if secret_len > MAX_GREETD_SECRET_BYTES {
+        return Err("greetd response secret too large".to_owned());
     }
+    Ok(Zeroizing::new(Vec::with_capacity(256 + secret_len * 6)))
 }
 
 fn send_greetd_request(
     stream: &mut UnixStream,
     request: &GreetdRequest<'_>,
 ) -> Result<GreetdResponse, String> {
-    let payload = ScrubbedBytes(serde_json::to_vec(request).map_err(|err| err.to_string())?);
-    let len = u32::try_from(payload.0.len())
-        .map_err(|_| "greetd request payload too large".to_owned())?;
+    let mut payload = greetd_request_buffer(request)?;
+    serde_json::to_writer(&mut *payload, request).map_err(|err| err.to_string())?;
+    let len =
+        u32::try_from(payload.len()).map_err(|_| "greetd request payload too large".to_owned())?;
     stream
         .write_all(&len.to_ne_bytes())
         .map_err(|err| format!("greetd write len failed: {err}"))?;
     stream
-        .write_all(&payload.0)
+        .write_all(&payload)
         .map_err(|err| format!("greetd write payload failed: {err}"))?;
     stream
         .flush()
@@ -113,7 +116,7 @@ fn send_greetd_request(
     if resp_len > 1024 * 1024 {
         return Err("greetd response too large".to_owned());
     }
-    let mut resp_buf = vec![0u8; resp_len];
+    let mut resp_buf = Zeroizing::new(vec![0u8; resp_len]);
     stream
         .read_exact(&mut resp_buf)
         .map_err(|err| format!("greetd read payload failed: {err}"))?;
@@ -121,17 +124,6 @@ fn send_greetd_request(
 }
 
 const MAX_GREETD_ROUNDS: usize = 16;
-
-fn scrub_secret_string(secret: &mut String) {
-    let vec = unsafe { secret.as_mut_vec() };
-    vec.clear();
-    for slot in vec.spare_capacity_mut() {
-        unsafe {
-            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
 
 struct GreeterImageWakeupGuard;
 
@@ -822,7 +814,7 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
-        presenter.flush_nonblocking()?;
+        pfds[0].events = presenter.poll_events();
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -874,7 +866,10 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
             return Err("Wayland display disconnected".to_owned());
         }
-        if pfds[0].revents != 0 {
+        if pfds[0].revents & libc::POLLOUT != 0 {
+            presenter.flush()?;
+        }
+        if pfds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             presenter.read_and_dispatch()?;
             let next_primary_scale = presenter.primary_scale().max(1.0);
             if (next_primary_scale - primary_scale).abs() > 0.01 {
@@ -915,13 +910,13 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         let _ = presenter.poll_key_repeat();
         for (surface_id, event) in presenter.drain_input_events() {
             match event {
-                InputEvent::TextInput(TextEvent::Commit(mut text) | TextEvent::Paste(mut text)) => {
+                InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
+                    let text = Zeroizing::new(text);
                     if !authenticating {
                         view.push_password_str(&text);
                         status_error = None;
                         dirty = true;
                     }
-                    scrub_secret_string(&mut text);
                 }
                 InputEvent::KeyPress { key, modifiers } => {
                     if authenticating {
@@ -1005,10 +1000,8 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         }
 
         if submit_now && !authenticating {
-            if let Some(GreeterAction::Login {
-                user, mut password, ..
-            }) = view.submit()
-            {
+            if let Some(GreeterAction::Login { user, password, .. }) = view.submit() {
+                let password = Zeroizing::new(password);
                 let cmd = sessions
                     .get(view.selected_session_index())
                     .map(|s| s.command.clone())
@@ -1023,7 +1016,6 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         let wake_fd = auth_wake_w.as_ref().map(Arc::clone);
                         std::thread::spawn(move || {
                             let res = authenticate_greetd(&sock_path, &user, &password, &cmd);
-                            scrub_secret_string(&mut password);
                             let _ = tx.send(res);
                             if let Some(fd) = wake_fd {
                                 let byte = [1u8];
@@ -1033,7 +1025,6 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         });
                     }
                     _ => {
-                        scrub_secret_string(&mut password);
                         status_error = Some("GREETD_SOCK is not set".to_owned());
                         authenticating = false;
                         dirty = true;
@@ -1054,10 +1045,10 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        authenticate_greetd, authenticate_greetd_with_timeout, greeter_config_from_cache,
-        load_greeter_cache, ms_until_next_minute, parse_desktop_session, parse_passwd_users,
-        render_greeter_surface, scrub_secret_string, GreeterCache, GreeterParity,
-        MAX_GREETD_ROUNDS,
+        authenticate_greetd, authenticate_greetd_with_timeout, greetd_request_buffer,
+        greeter_config_from_cache, load_greeter_cache, ms_until_next_minute, parse_desktop_session,
+        parse_passwd_users, render_greeter_surface, GreetdRequest, GreeterCache, GreeterParity,
+        MAX_GREETD_ROUNDS, MAX_GREETD_SECRET_BYTES,
     };
     use crate::live_features::LiveFeatures;
     use kaze_render::PaintOp;
@@ -1066,6 +1057,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::thread;
     use std::time::{Duration, Instant};
+    use zeroize::{Zeroize, Zeroizing};
 
     fn read_msg(stream: &mut std::os::unix::net::UnixStream) -> serde_json::Value {
         let mut len = [0u8; 4];
@@ -1159,18 +1151,34 @@ mod tests {
         assert_eq!(ms_until_next_minute(0), 60_000);
         assert_eq!(ms_until_next_minute(15_250), 44_750);
         assert_eq!(ms_until_next_minute(59_999), 1);
+    }
 
-        let mut secret = String::with_capacity(32);
-        secret.push_str("super-secret-pass");
-        secret.truncate(5);
-        let cap = secret.capacity();
-        scrub_secret_string(&mut secret);
-        assert!(secret.is_empty());
-        assert_eq!(secret.capacity(), cap);
-        let vec = unsafe { secret.as_mut_vec() };
-        for slot in vec.spare_capacity_mut() {
-            assert_eq!(unsafe { slot.assume_init_read() }, 0);
-        }
+    #[test]
+    fn greetd_secret_serialization_keeps_its_allocation_and_scrubs_on_drop() {
+        let secret = Zeroizing::new("\0".repeat(MAX_GREETD_SECRET_BYTES));
+        let request = GreetdRequest::PostAuthMessageResponse {
+            response: Some(&secret),
+        };
+        let mut buf: Zeroizing<Vec<u8>> = greetd_request_buffer(&request).expect("request buffer");
+        let ptr = buf.as_ptr();
+        let capacity = buf.capacity();
+        serde_json::to_writer(&mut *buf, &request).expect("serialize secret");
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), capacity);
+        assert!(buf.len() > secret.len() * 6);
+        drop(Zeroizing::new(buf.iter_mut()));
+        assert!(buf.iter().all(|&byte| byte == 0));
+        buf.zeroize();
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn greetd_rejects_oversized_secrets_before_serialization() {
+        let secret = Zeroizing::new("x".repeat(MAX_GREETD_SECRET_BYTES + 1));
+        let request = GreetdRequest::PostAuthMessageResponse {
+            response: Some(&secret),
+        };
+        assert!(greetd_request_buffer(&request).is_err());
     }
 
     #[test]

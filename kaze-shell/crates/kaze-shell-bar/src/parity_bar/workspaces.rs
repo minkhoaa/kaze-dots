@@ -144,19 +144,7 @@ impl<'a> Layout<'a> {
             base
         };
         let active_color = spec("focused_color", ColorRole::Primary);
-        let active_ws_id = items.iter().find_map(|item| match item.kind {
-            WidgetSubItemKind::Workspace {
-                id, active: true, ..
-            } => Some(id),
-            _ => None,
-        });
-        let liquid_ws = motion.prev_workspace.is_some_and(|prev| {
-            Some(prev) != active_ws_id && (motion.workspace_progress - 1.0).abs() > 0.001
-        });
-        let ws_p = motion.workspace_progress.clamp(0.0, 1.0);
-        let mut cursor = 0.0;
-        let mut slots = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
+        let visible = items.iter().enumerate().filter_map(|(index, item)| {
             let WidgetSubItemKind::Workspace {
                 id,
                 active,
@@ -165,11 +153,11 @@ impl<'a> Layout<'a> {
                 alerted,
             } = item.kind
             else {
-                continue;
+                return None;
             };
             let attention = urgent || alerted;
             if hide_empty && !active && !occupied && !attention {
-                continue;
+                return None;
             }
             let monitor = snapshot
                 .workspaces
@@ -177,7 +165,7 @@ impl<'a> Layout<'a> {
                 .find(|w| w.id == id)
                 .map_or("", |w| w.monitor.as_str());
             if boolean("only_monitor", false) && monitor != snapshot.monitor_name {
-                continue;
+                return None;
             }
             if !monitor.is_empty() {
                 let selected = monitors.filter(|list| !list.is_empty()).map_or_else(
@@ -185,9 +173,23 @@ impl<'a> Layout<'a> {
                     |list| list.iter().any(|name| name == "*" || name == monitor),
                 );
                 if !selected {
-                    continue;
+                    return None;
                 }
             }
+            Some((index, item, id, active, occupied, attention, monitor))
+        });
+        let liquid_ws = motion.prev_workspace.is_some_and(|prev| {
+            (motion.workspace_progress - 1.0).abs() > 0.001
+                && visible.clone().any(|(_, _, id, ..)| id == prev)
+                && visible
+                    .clone()
+                    .find(|(_, _, _, active, ..)| *active)
+                    .is_some_and(|(_, _, id, ..)| id != prev)
+        });
+        let ws_p = motion.workspace_progress.clamp(0.0, 1.0);
+        let mut cursor = 0.0;
+        let mut slots = Vec::with_capacity(items.len());
+        for (index, item, id, active, occupied, attention, monitor) in visible {
             let label = if use_id && id > 0 {
                 id.to_string()
             } else if !item.label.is_empty() {
@@ -641,6 +643,77 @@ mod tests {
     use crate::parity_bar::{paint_configured_bar_scene_with_motion, BarMotion};
     use crate::widget::{BarSnapshot, WorkspaceSnapshot};
     use crate::widgets_shell::create_shell_widget;
+
+    #[test]
+    fn workspace_morph_requires_two_distinct_visible_slots() {
+        let bar = BarConfig::default();
+        let theme = ThemeStyle::dark_default();
+        let workspace = |id, monitor: &str| WorkspaceSnapshot {
+            id,
+            monitor: monitor.into(),
+            occupied: id == 1 || id == 14,
+            active: id == 14,
+            urgent: id == 93,
+            ..WorkspaceSnapshot::default()
+        };
+        let mut snapshot = BarSnapshot {
+            monitor_name: "B".into(),
+            workspaces: vec![
+                workspace(1, "A"),
+                workspace(7, "B"),
+                workspace(14, "B"),
+                workspace(93, "B"),
+            ],
+            ..BarSnapshot::default()
+        };
+        for only_monitor in [false, true] {
+            let mut ws = WidgetConfig::default();
+            ws.settings.insert(
+                "only_monitor".into(),
+                WidgetSettingValue::Bool(only_monitor),
+            );
+            ws.settings
+                .insert("hide_when_empty".into(), WidgetSettingValue::Bool(true));
+            let widgets =
+                [create_shell_widget("ws", "workspaces", &bar, Some(&ws))
+                    .expect("workspace widget")];
+            let configs = BTreeMap::from([("ws".into(), ws)]);
+            let hits = |snapshot: &BarSnapshot, prev_workspace| {
+                let motion = BarMotion {
+                    prev_workspace,
+                    workspace_progress: 0.25,
+                    ..BarMotion::default()
+                };
+                paint_configured_bar_scene_with_motion(
+                    &bar,
+                    (1920, 42),
+                    &widgets,
+                    &[],
+                    &[],
+                    snapshot,
+                    &theme,
+                    None,
+                    &configs,
+                    motion,
+                )
+                .1
+            };
+            let idle = hits(&snapshot, None);
+            assert_eq!(
+                idle.iter()
+                    .filter_map(|hit| hit.sub_item.as_deref())
+                    .collect::<Vec<_>>(),
+                ["ws:14", "ws:93"]
+            );
+            for prev in [1, 7, 14, 999] {
+                assert_eq!(hits(&snapshot, Some(prev)), idle);
+            }
+            assert_ne!(hits(&snapshot, Some(93)), idle);
+            snapshot.workspaces[2].active = false;
+            assert_eq!(hits(&snapshot, Some(93)), hits(&snapshot, None));
+            snapshot.workspaces[2].active = true;
+        }
+    }
 
     #[test]
     fn liquid_glide_does_not_panic_when_pill_exceeds_strip_width() {

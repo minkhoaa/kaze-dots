@@ -7,7 +7,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -18,6 +18,7 @@ use std::{
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SESSIONS: usize = 8;
 const IO_BUDGET: usize = 128 * 1024;
+const DIRECTORY_LOCK: &str = ".kaze-dmenu.lock";
 
 pub(crate) fn peer_matches_euid(fd: RawFd) -> bool {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
@@ -114,6 +115,38 @@ pub struct DmenuIpc {
     poll_session_fds: usize,
 }
 
+fn lock_socket_directory(path: &Path) -> io::Result<fs::File> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let uid = unsafe { libc::geteuid() };
+    let directory = fs::symlink_metadata(parent.components().as_path())?;
+    if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe dmenu socket directory",
+        ));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(parent.join(DIRECTORY_LOCK))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe dmenu directory lock file",
+        ));
+    }
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
 fn remove_socket_if_matches(path: &Path, expected: (u64, u64)) {
     if fs::symlink_metadata(path)
         .is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected)
@@ -124,6 +157,7 @@ fn remove_socket_if_matches(path: &Path, expected: (u64, u64)) {
 
 impl DmenuIpc {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        let _lock = lock_socket_directory(path)?;
         if let Ok(metadata) = fs::symlink_metadata(path) {
             if !metadata.file_type().is_socket() {
                 return Err(io::Error::new(
@@ -137,12 +171,7 @@ impl DmenuIpc {
                     "dmenu socket is already in use",
                 ));
             }
-            if fs::symlink_metadata(path).is_ok_and(|current| {
-                current.file_type().is_socket()
-                    && (current.dev(), current.ino()) == (metadata.dev(), metadata.ino())
-            }) {
-                let _ = fs::remove_file(path);
-            }
+            remove_socket_if_matches(path, (metadata.dev(), metadata.ino()));
         }
         let listener = UnixListener::bind(path)?;
         let mut bound_identity = None;
@@ -361,9 +390,10 @@ impl PollSource for DmenuIpc {
 
 impl Drop for DmenuIpc {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity) {
-            let _ = fs::remove_file(&self.path);
-        }
+        let Ok(_lock) = lock_socket_directory(&self.path) else {
+            return;
+        };
+        remove_socket_if_matches(&self.path, self.identity);
     }
 }
 
@@ -391,6 +421,38 @@ mod tests {
     }
 
     #[test]
+    fn directory_lock_blocks_stale_socket_cleanup_until_released() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dmenu.sock");
+        drop(UnixListener::bind(&path)?);
+        let inode = fs::symlink_metadata(&path)?.ino();
+        let lock = lock_socket_directory(&dir.path().join("other.sock"))?;
+        assert!(
+            matches!(DmenuIpc::bind(&path), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(fs::symlink_metadata(&path)?.ino(), inode);
+        drop(lock);
+        let ipc = DmenuIpc::bind(&path)?;
+        UnixStream::connect(&path)?;
+        drop(ipc);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinked_directory_lock() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target");
+        fs::write(&target, b"keep")?;
+        std::os::unix::fs::symlink(&target, dir.path().join(DIRECTORY_LOCK))?;
+        let path = dir.path().join("dmenu.sock");
+        assert!(DmenuIpc::bind(&path).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(target)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
     fn setup_cleanup_checks_identity_and_dispatch_matches_fd_after_swap_remove() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("dmenu.sock");
@@ -398,11 +460,11 @@ mod tests {
         let first_meta = fs::symlink_metadata(&path)?;
         let first_id = (first_meta.dev(), first_meta.ino());
         fs::remove_file(&path)?;
-        drop(first);
 
         let mut ipc = DmenuIpc::bind(&path)?;
         remove_socket_if_matches(&path, first_id);
         assert!(path.exists());
+        drop(first);
 
         let (c1_server, _c1_client) = UnixStream::pair()?;
         let (c2_server, mut c2_client) = UnixStream::pair()?;

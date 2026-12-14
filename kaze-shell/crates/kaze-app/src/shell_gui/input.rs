@@ -1,6 +1,50 @@
 use super::*;
 
 impl ShellGuiState {
+    pub(super) fn setup_file_scroll_geometry(&self) -> (Rect, f32) {
+        parity_session::SetupWizardParity::file_scroll_geometry(
+            parity_session::control_theme_from_config(&self.settings.config),
+            self.setup_file_dialog_grid,
+            self.setup_file_dialog_entries.len(),
+        )
+    }
+
+    fn scroll_setup_files(&mut self, dy: f32) {
+        let (viewport, extent) = self.setup_file_scroll_geometry();
+        let max = (extent - viewport.height).max(0.0);
+        let current = self.setup_file_dialog_scroll.clamp(0.0, max);
+        self.setup_file_dialog_scroll = (current + dy * 40.0).clamp(0.0, max);
+    }
+
+    fn vm_name_has_focus(&self) -> bool {
+        self.vm_hub_tab == extras::VmHubTab::Create
+            && (matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "vm")
+                || (self.vm_settings_visible() && !self.settings_owns_vm_keyboard()))
+    }
+
+    fn vm_settings_input(&self, event: &InputEvent, hit: &str) -> bool {
+        if !self.vm_settings_visible() || self.settings_menu_open {
+            return false;
+        }
+        if hit.starts_with("vm-") || matches!(hit, "filter" | "filter/clear") {
+            return true;
+        }
+        match event {
+            InputEvent::Scroll { position, .. } => {
+                let (w, h) = self.settings_window_dims();
+                parity_session::settings_body_rect(w, h).contains(*position)
+            }
+            InputEvent::KeyPress { key, modifiers } if !self.settings_owns_vm_keyboard() => {
+                let settings_shortcut = modifiers.control
+                    && (matches!(key.as_str(), "Tab" | "ISO_Left_Tab" | "f" | "F" | "o" | "O")
+                        || matches!(key.as_bytes(), [b'1'..=b'9']));
+                !modifiers.alt && !modifiers.super_key && !settings_shortcut
+            }
+            InputEvent::TextInput(_) => !self.settings_owns_vm_keyboard(),
+            _ => false,
+        }
+    }
+
     pub(super) fn ime_surrounding(&self) -> Option<(&str, usize, usize)> {
         let (enabled, password, _) = self.ime_state();
         if !enabled || password {
@@ -13,6 +57,9 @@ impl ShellGuiState {
                 if name == "settings" && self.settings_focus.as_deref() == Some("search") =>
             {
                 &self.settings_search_input
+            }
+            Some(PanelId::Custom(name)) if name == "settings" && self.vm_settings_visible() => {
+                &self.vm_hub_name_input
             }
             Some(PanelId::Custom(name)) if name == "settings" => {
                 &self.settings_text_input.as_ref()?.1
@@ -60,10 +107,20 @@ impl ShellGuiState {
             Some(PanelId::Custom(name)) if name == "keybinds" => {
                 (true, false, Some((24, 60, 420, 36)))
             }
-            Some(PanelId::Custom(name))
-                if name == "vm" && self.vm_hub_tab == extras::VmHubTab::Create =>
-            {
-                (true, false, Some((24, 96, 420, 36)))
+            Some(PanelId::Custom(_)) if self.vm_name_has_focus() => {
+                let input = self
+                    .last_panel_hits
+                    .iter()
+                    .find(|h| h.id == "filter")
+                    .map(|h| {
+                        (
+                            h.rect.x as i32,
+                            h.rect.y as i32,
+                            h.rect.width as i32,
+                            h.rect.height as i32,
+                        )
+                    });
+                (true, false, input.or(Some((24, 96, 420, 36))))
             }
             Some(PanelId::Custom(name)) if name == "polkit" => {
                 (true, true, Some((40, 140, 280, 36)))
@@ -113,6 +170,178 @@ impl ShellGuiState {
         }
     }
 
+    fn panel_pointer_event(&mut self, mut event: InputEvent) -> Option<InputEvent> {
+        let Some(panel) = self.rendered_panel.as_ref() else {
+            return Some(event);
+        };
+        if self.panel_manager.active() != Some(panel)
+            || self.panel_slider.is_some()
+            || self.active_scrollbar.is_some()
+            || self.launcher_drag_source.is_some()
+        {
+            return Some(event);
+        }
+        let released_button = match event {
+            InputEvent::Release { button: 1, .. } => Some(0x110),
+            InputEvent::Release { button: 3, .. } => Some(0x111),
+            InputEvent::Release { button, .. } => Some(button),
+            _ => None,
+        };
+        if *panel == PanelId::Switcher
+            && self.pressed_target.as_ref().is_some_and(|target| {
+                target.surface_id == "kaze-panel"
+                    && Some(target.button) == released_button
+                    && target.hit_id == "cancel"
+            })
+        {
+            return Some(event);
+        }
+        let buttons_only = crate::motion::panel_buttons_only(panel);
+        let picker = matches!(panel, PanelId::Custom(name) if name == "color-picker");
+        let position = match &mut event {
+            InputEvent::Move(position) if picker && self.color_picker_state.dragging.is_some() => {
+                *position = self.motion.panel_drag_point(panel, *position);
+                return Some(event);
+            }
+            InputEvent::Move(position) if !buttons_only => position,
+            InputEvent::Press { .. } if *panel == PanelId::Switcher => return Some(event),
+            InputEvent::Press { position, .. } | InputEvent::Release { position, .. } => position,
+            _ => return Some(event),
+        };
+        if let Some(point) = self.motion.panel_button_point(panel, *position) {
+            *position = point;
+            return Some(event);
+        }
+        if let Some(button) = released_button {
+            if picker && button == 0x110 {
+                self.color_picker_state.pressed_hit = None;
+                self.color_picker_state.dragging = None;
+            }
+            if self
+                .pressed_target
+                .take_if(|target| target.surface_id == "kaze-panel" && target.button == button)
+                .is_some()
+            {
+                if buttons_only {
+                    self.motion.notify_panel_press(false);
+                }
+                self.mark_panel_dirty();
+            }
+        }
+        (!buttons_only).then_some(InputEvent::Leave)
+    }
+
+    fn panel_press_hit(&self, position: Point) -> Option<&HitRegion> {
+        if self.rendered_panel.as_ref() != Some(&PanelId::Switcher) {
+            return self.panel_hit(position);
+        }
+        self.motion
+            .panel_button_point(&PanelId::Switcher, position)
+            .and_then(|point| self.panel_hit(point))
+            .or_else(|| {
+                self.last_panel_hits
+                    .iter()
+                    .find(|hit| hit.id == "cancel" && hit.rect.contains(position))
+            })
+            .filter(|hit| !self.switcher_hits_stale || !Self::switcher_card_hit(&hit.id))
+    }
+
+    fn panel_item_key(&self, id: &str) -> Option<PanelItemKey> {
+        match self.panel_manager.active()? {
+            PanelId::Calendar if id.starts_with("day:") => Some(
+                self.motion
+                    .rendered_calendar_month()
+                    .map_or(PanelItemKey::Unavailable, PanelItemKey::CalendarDay),
+            ),
+            PanelId::Custom(name)
+                if name == "theme-hub"
+                    && (id.starts_with("hub-style:") || id.starts_with("hub-palette:")) =>
+            {
+                Some(PanelItemKey::ThemeHub)
+            }
+            PanelId::Clipboard => {
+                let row = hit_index(id, "entry:")?;
+                Some(match self.clipboard_indices().get(row) {
+                    Some(&index) => PanelItemKey::Clipboard(self.clipboard_generation, index),
+                    None => PanelItemKey::Unavailable,
+                })
+            }
+            PanelId::Custom(name) if name == "wallpaper" => {
+                let favorite = id.starts_with("favorite:");
+                let index = hit_index(id, "wallpaper:").or_else(|| hit_index(id, "favorite:"))?;
+                Some(match self.wallpaper_panel.items.get(index) {
+                    Some(tile) if !tile.path.is_empty() => PanelItemKey::Wallpaper {
+                        path: tile.path.clone(),
+                        favorite,
+                    },
+                    _ => PanelItemKey::Unavailable,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn panel_release_hit(&self, target: PressedTarget, position: Point) -> Option<HitRegion> {
+        if !target.rect.contains(position) {
+            return None;
+        }
+        if let Some(item) = target.panel_item {
+            let hit = self.panel_hit(position)?;
+            let same = match item {
+                PanelItemKey::CalendarDay(month) => {
+                    hit.id == target.hit_id
+                        && (self.calendar.year, self.calendar.month) == month
+                        && self.motion.rendered_calendar_month() == Some(month)
+                }
+                PanelItemKey::Clipboard(generation, index) => {
+                    let row = hit_index(&hit.id, "entry:")?;
+                    self.clipboard_generation == generation
+                        && self.clipboard_indices().get(row) == Some(&index)
+                }
+                PanelItemKey::Wallpaper { path, favorite } => {
+                    let prefix = if favorite { "favorite:" } else { "wallpaper:" };
+                    let index = hit_index(&hit.id, prefix)?;
+                    self.wallpaper_panel.items.get(index)?.path == path
+                }
+                PanelItemKey::ThemeHub => {
+                    if hit.id != target.hit_id {
+                        return None;
+                    }
+                    let query = self.theme_hub_input.value();
+                    match self.theme_hub_tab {
+                        extras::ThemeHubTab::Styles => {
+                            let id = hit.id.strip_prefix("hub-style:")?;
+                            let cards = self.theme_hub_presets();
+                            extras::theme_hub_filtered_preset_indices(&cards, query)
+                                .into_iter()
+                                .any(|i| cards[i].id == id)
+                        }
+                        extras::ThemeHubTab::Palettes => {
+                            let id = hit.id.strip_prefix("hub-palette:")?;
+                            let cards = self.theme_hub_palettes_view("");
+                            extras::theme_hub_filtered_palette_indices(&cards, query)
+                                .into_iter()
+                                .any(|i| cards[i].id == id)
+                        }
+                    }
+                }
+                PanelItemKey::Unavailable => false,
+            };
+            return same.then(|| hit.clone());
+        }
+        if (self.rendered_panel.as_ref() == Some(&PanelId::Switcher) && target.hit_id != "cancel")
+            || target.hit_id.starts_with("notification:")
+            || target.hit_id.starts_with("notification-group:")
+        {
+            self.panel_hit(position)
+                .filter(|hit| hit.id == target.hit_id)?;
+        }
+        Some(HitRegion {
+            id: target.hit_id,
+            rect: target.rect,
+        })
+    }
+
     pub fn handle_input(&mut self, surface_id: &str, event: InputEvent) -> bool {
         self.handle_input_with_meta(surface_id, event, None)
     }
@@ -122,6 +351,15 @@ impl ShellGuiState {
         surface_id: &str,
         event: InputEvent,
         scroll_meta: Option<ScrollMeta>,
+    ) -> bool {
+        self.handle_input_with_origin(surface_id, event, scroll_meta.map(InputMeta::Scroll))
+    }
+
+    pub(super) fn handle_input_with_origin(
+        &mut self,
+        surface_id: &str,
+        event: InputEvent,
+        meta: Option<InputMeta>,
     ) -> bool {
         if surface_id == "kaze-overview-capture" {
             if !self.overview_capture_enabled() {
@@ -150,8 +388,11 @@ impl ShellGuiState {
             return true;
         }
         let prev_panel = self.panel_manager.active().cloned();
-        let handled = self.handle_input_inner(surface_id, event, scroll_meta);
+        let handled = self.handle_input_inner(surface_id, event, meta);
         self.sync_panel_lifecycle(prev_panel.as_ref());
+        if self.vm_hub_name_input.preedit_cursor_range().is_some() && !self.vm_name_has_focus() {
+            self.vm_hub_name_input.set_preedit("");
+        }
         handled
     }
 
@@ -226,11 +467,24 @@ impl ShellGuiState {
         true
     }
 
+    fn finish_panel_slider(&mut self) -> bool {
+        if self.panel_slider.take().is_none() {
+            return false;
+        }
+        if self.slider_dirty_pending {
+            self.slider_dirty_pending = false;
+            self.last_slider_commit_at = Some(Instant::now());
+            self.persist_settings_patches();
+        }
+        self.mark_panel_dirty();
+        true
+    }
+
     fn handle_input_inner(
         &mut self,
         surface_id: &str,
         event: InputEvent,
-        scroll_meta: Option<ScrollMeta>,
+        meta: Option<InputMeta>,
     ) -> bool {
         let is_lockscreen_surface = surface_id == "kaze-lockscreen"
             || surface_id
@@ -243,6 +497,37 @@ impl ShellGuiState {
         } else if is_lockscreen_surface {
             return false;
         }
+        let scroll_meta = meta.and_then(InputMeta::scroll);
+        let from_touch = meta == Some(InputMeta::Touch);
+        let touch_cancelled = matches!(event, InputEvent::TouchCancel);
+        if touch_cancelled
+            && (surface_id == "kaze-panel" || surface_id.starts_with("kaze-region-capture:"))
+        {
+            if let Some(region) = self.region_overlay.as_mut() {
+                if !region.drag_from_touch || !region.overlay.cancel_drag() {
+                    return false;
+                }
+                region.drag_from_touch = false;
+                region.hovered_action = None;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        let event = if touch_cancelled {
+            self.pressed_target.take_if(|target| {
+                target.surface_id == surface_id
+                    && (target.button == 0x110 || target.panel_item.is_some())
+            });
+            if surface_id == "kaze-panel" {
+                self.finish_panel_slider();
+                if self.active_scrollbar.take().is_some() {
+                    self.mark_panel_dirty();
+                }
+            }
+            InputEvent::Leave
+        } else {
+            event
+        };
         match surface_id {
             id if id == "kaze-bar" || id.starts_with("kaze-bar:") => {
                 let (output, bar_idx) = self.bar_input_target(id);
@@ -333,6 +618,9 @@ impl ShellGuiState {
                         let changed = hover_changed || entered || !was_visible;
                         if self.panel_manager.active().is_none() && self.active_tray_menu.is_none()
                         {
+                            if hovered_tip.is_some() {
+                                self.tooltip_hover_bar = Some((cache_key, bar_idx));
+                            }
                             self.update_tooltip_candidate(hovered_tip, false);
                         } else {
                             self.clear_tooltip();
@@ -409,6 +697,7 @@ impl ShellGuiState {
                                 }
                             } else if bar_event.is_some() {
                                 self.pressed_target = Some(PressedTarget {
+                                    panel_item: None,
                                     surface_id: id.to_owned(),
                                     button,
                                     hit_id,
@@ -616,7 +905,14 @@ impl ShellGuiState {
                 if matches!(event, InputEvent::Press { .. })
                     || matches!(&event, InputEvent::KeyPress { key, .. } if key == "Escape")
                 {
-                    self.close_active_panel_with_cleanup();
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "polkit"
+                    ) {
+                        self.dismiss_polkit_and_restore();
+                    } else {
+                        self.close_active_panel_with_cleanup();
+                    }
                     return true;
                 }
                 false
@@ -674,7 +970,12 @@ impl ShellGuiState {
                         } else {
                             position.x
                         };
-                        self.motion.notify_dock_hover(Some(ptr_main));
+                        let output = Self::dock_motion_output(
+                            (!out_name.is_empty()).then_some(out_name),
+                            &self.output_sizes,
+                        );
+                        self.motion
+                            .notify_dock_hover_for_output(output, Some(ptr_main));
                     }
                     self.tooltip_output = (!out_name.is_empty()).then(|| out_name.to_owned());
                     let mut dock = self.build_dock_for_output(Some(out_key));
@@ -729,7 +1030,11 @@ impl ShellGuiState {
                         .or_default()
                         .on_leave(now_ms, 0);
                     let hover_taken = self.dock_hover_by_output.remove(out_key).is_some();
-                    self.motion.notify_dock_hover(None);
+                    let output = Self::dock_motion_output(
+                        (!out_name.is_empty()).then_some(out_name),
+                        &self.output_sizes,
+                    );
+                    self.motion.notify_dock_hover_for_output(output, None);
                     let changed = hover_taken || left || self.motion.has_dock_animations();
                     if changed {
                         self.mark_dirty(id);
@@ -767,7 +1072,11 @@ impl ShellGuiState {
                         else {
                             return false;
                         };
-                        if !target.rect.contains(position) {
+                        if !target.rect.contains(position)
+                            || dock
+                                .hovered_hit_rect()
+                                .is_none_or(|(hit, _)| hit != target.hit_id)
+                        {
                             return false;
                         }
                         if let Some(action) = dock.click_button(position, button) {
@@ -849,6 +1158,7 @@ impl ShellGuiState {
                         }
                         if self.click_on_release {
                             self.pressed_target = Some(PressedTarget {
+                                panel_item: None,
                                 surface_id: id.to_owned(),
                                 button,
                                 hit_id,
@@ -938,6 +1248,9 @@ impl ShellGuiState {
                 false
             }
             "kaze-panel" => {
+                let Some(event) = self.panel_pointer_event(event) else {
+                    return true;
+                };
                 let is_literal_escape = matches!(
                     &event,
                     InputEvent::KeyPress { key, .. } if key == "Escape"
@@ -985,14 +1298,8 @@ impl ShellGuiState {
                     && self.rendered_panel.as_ref() == self.panel_manager.active();
                 if parity
                     && matches!(event, InputEvent::Release { .. })
-                    && self.panel_slider.take().is_some()
+                    && self.finish_panel_slider()
                 {
-                    if self.slider_dirty_pending {
-                        self.slider_dirty_pending = false;
-                        self.last_slider_commit_at = Some(Instant::now());
-                        self.persist_settings_patches();
-                    }
-                    self.mark_panel_dirty();
                     return true;
                 }
                 let mut released_right: Option<(HitRegion, Point)> = None;
@@ -1002,7 +1309,7 @@ impl ShellGuiState {
                             position,
                             button: 1 | 0x110,
                         } => {
-                            if let Some(hit) = self.panel_hit(position).cloned() {
+                            if let Some(hit) = self.panel_press_hit(position).cloned() {
                                 if self.try_press_scrollbar(&hit, position) {
                                     return true;
                                 }
@@ -1049,6 +1356,7 @@ impl ShellGuiState {
                                     && !hit.id.starts_with("pinned-drag:")
                                 {
                                     self.pressed_target = Some(PressedTarget {
+                                        panel_item: self.panel_item_key(&hit.id),
                                         surface_id: "kaze-panel".to_owned(),
                                         button: 0x110,
                                         hit_id: hit.id,
@@ -1080,8 +1388,9 @@ impl ShellGuiState {
                                     )
                             );
                             if self.click_on_release && !native_press_release {
-                                if let Some(hit) = self.panel_hit(position).cloned() {
+                                if let Some(hit) = self.panel_press_hit(position).cloned() {
                                     self.pressed_target = Some(PressedTarget {
+                                        panel_item: self.panel_item_key(&hit.id),
                                         surface_id: "kaze-panel".to_owned(),
                                         button: 0x111,
                                         hit_id: hit.id,
@@ -1119,17 +1428,10 @@ impl ShellGuiState {
                                 .pressed_target
                                 .take()
                                 .filter(|t| t.surface_id == "kaze-panel" && t.button == 0x110);
-                            if let Some(target) = target.filter(|t| t.rect.contains(position)) {
-                                (
-                                    Some((
-                                        HitRegion {
-                                            id: target.hit_id,
-                                            rect: target.rect,
-                                        },
-                                        position,
-                                    )),
-                                    true,
-                                )
+                            if let Some(hit) =
+                                target.and_then(|t| self.panel_release_hit(t, position))
+                            {
+                                (Some((hit, position)), true)
                             } else {
                                 (None, false)
                             }
@@ -1157,14 +1459,10 @@ impl ShellGuiState {
                                 .pressed_target
                                 .take()
                                 .filter(|t| t.surface_id == "kaze-panel" && t.button == 0x111);
-                            if let Some(target) = target.filter(|t| t.rect.contains(position)) {
-                                released_right = Some((
-                                    HitRegion {
-                                        id: target.hit_id,
-                                        rect: target.rect,
-                                    },
-                                    position,
-                                ));
+                            if let Some(hit) =
+                                target.and_then(|t| self.panel_release_hit(t, position))
+                            {
+                                released_right = Some((hit, position));
                                 (None, true)
                             } else {
                                 (None, false)
@@ -1275,6 +1573,9 @@ impl ShellGuiState {
                         }
                         if let Some(action) = self.parity_control_action(hit_id) {
                             self.apply_control_center_action(action);
+                            return true;
+                        }
+                        if hit_id == "sys-tool:vm" && self.vm_settings_visible() {
                             return true;
                         }
                         if let Some(id) = hit_id
@@ -1438,7 +1739,14 @@ impl ShellGuiState {
                         }
                         match &event {
                             InputEvent::Scroll { position, dy, .. } if *dy != 0.0 => {
-                                if let Some(hit) = self.panel_hit(*position).cloned() {
+                                let Some(position) =
+                                    self.rendered_panel.as_ref().and_then(|panel| {
+                                        self.motion.panel_source_point(panel, *position)
+                                    })
+                                else {
+                                    return false;
+                                };
+                                if let Some(hit) = self.panel_hit(position).cloned() {
                                     let delta: i32 = if *dy < 0.0 { 5 } else { -5 };
                                     if self.adjust_cc_slider_by_delta(hit.id.as_str(), delta) {
                                         return true;
@@ -1452,24 +1760,11 @@ impl ShellGuiState {
                                         return true;
                                     }
                                 }
-                                let sidebar_limit = match self
-                                    .settings
-                                    .config
-                                    .control_center
-                                    .sidebar_mode
-                                {
-                                    kaze_config::config_types::ControlCenterSidebarMode::None => {
-                                        0.0
-                                    }
-                                    kaze_config::config_types::ControlCenterSidebarMode::Compact => {
-                                        76.0
-                                    }
-                                    kaze_config::config_types::ControlCenterSidebarMode::Full => {
-                                        168.0
-                                    }
-                                };
                                 let step = Self::scroll_step_px(*dy, scroll_meta, 48.0);
-                                if position.x < sidebar_limit {
+                                if self
+                                    .cc_sidebar_rect
+                                    .is_some_and(|rail| rail.contains(position))
+                                {
                                     self.cc_sidebar_scroll =
                                         (self.cc_sidebar_scroll + step).clamp(0.0, 600.0);
                                 } else {
@@ -1534,7 +1829,7 @@ impl ShellGuiState {
                                             return true;
                                         }
                                     }
-                                    "Page_Down" | "PageDown" => {
+                                    "Page_Down" | "PageDown" | "Next" => {
                                         if is_cc && !modifiers.shift {
                                             if !tabs.is_empty() {
                                                 let next = (cur + 1) % tabs.len();
@@ -1551,7 +1846,7 @@ impl ShellGuiState {
                                             return true;
                                         }
                                     }
-                                    "Page_Up" | "PageUp" => {
+                                    "Page_Up" | "PageUp" | "Prior" => {
                                         if is_cc && !modifiers.shift {
                                             if !tabs.is_empty() {
                                                 let next = (cur + tabs.len() - 1) % tabs.len();
@@ -1969,9 +2264,11 @@ impl ShellGuiState {
                     Some(PanelId::Calendar) if parity => {
                         if let InputEvent::Scroll { dy, .. } = event {
                             let step = Self::scroll_step_px(dy, scroll_meta, 36.0);
-                            self.calendar_agenda_scroll =
-                                (self.calendar_agenda_scroll + step).clamp(0.0, 1200.0);
-                            self.mark_panel_dirty();
+                            self.apply_scrollbar_offset(
+                                "agenda-scrollbar",
+                                0.0,
+                                self.calendar_agenda_scroll + step,
+                            );
                             return true;
                         }
                         if parity_press {
@@ -2086,7 +2383,8 @@ impl ShellGuiState {
                         }
                     }
                     Some(PanelId::Overview) => {
-                        let workspaces = self.build_overview_workspaces();
+                        let workspaces =
+                            self.overview_workspaces_for(self.overview_capture.query());
                         let prev_selected = self.overview.selected;
                         let action = if parity_press {
                             if hit_id == "close" {
@@ -2142,23 +2440,15 @@ impl ShellGuiState {
                                 None
                             };
                             if let Some(idx) = digit {
-                                let filtered = self.overview.filtered_workspaces(
-                                    &workspaces,
-                                    self.overview_capture.query(),
-                                );
-                                filtered
+                                workspaces
                                     .get(idx)
                                     .map(|ws| OverviewAction::SelectWorkspace(ws.id))
                             } else if modifiers.control
                                 && !modifiers.alt
                                 && matches!(key.as_str(), "w" | "W")
                             {
-                                let filtered = self.overview.filtered_workspaces(
-                                    &workspaces,
-                                    self.overview_capture.query(),
-                                );
                                 if let Some(wi) = self.overview_capture.focused_window {
-                                    if let Some(ws) = filtered.get(self.overview.selected) {
+                                    if let Some(ws) = workspaces.get(self.overview.selected) {
                                         if let Some(win) = ws.windows.get(wi) {
                                             self.pending_close_window = Some(win.id.clone());
                                             if ws.windows.len() <= 1 {
@@ -2175,7 +2465,7 @@ impl ShellGuiState {
                                 }
                                 None
                             } else {
-                                match self.overview_capture.handle_input(
+                                match self.overview_capture.handle_visible_input(
                                     &mut self.overview,
                                     &event,
                                     &workspaces,
@@ -2198,7 +2488,7 @@ impl ShellGuiState {
                                 }
                             }
                         } else {
-                            match self.overview_capture.handle_input(
+                            match self.overview_capture.handle_visible_input(
                                 &mut self.overview,
                                 &event,
                                 &workspaces,
@@ -2312,7 +2602,7 @@ impl ShellGuiState {
                                 button: 2 | 0x112,
                             } if parity => {
                                 if let Some(index) = self
-                                    .panel_hit(*position)
+                                    .panel_press_hit(*position)
                                     .and_then(|hit| hit_index(&hit.id, "window:"))
                                 {
                                     return self.close_switcher_window_at(index);
@@ -2392,7 +2682,9 @@ impl ShellGuiState {
                             return true;
                         }
                     }
-                    Some(PanelId::Custom(name)) if name == "settings" => {
+                    Some(PanelId::Custom(name))
+                        if name == "settings" && !self.vm_settings_input(&event, hit_id) =>
+                    {
                         let bounds = Rect {
                             x: 0.0,
                             y: 0.0,
@@ -3199,8 +3491,12 @@ impl ShellGuiState {
                             _ => {}
                         }
                     }
-                    Some(PanelId::Custom(name)) if name == "vm" => {
+                    Some(PanelId::Custom(name)) if name == "vm" || self.vm_settings_visible() => {
                         let now_ms = self.motion_elapsed_ms();
+                        if name == "settings" && !matches!(&event, InputEvent::Scroll { .. }) {
+                            self.settings_focus = None;
+                            self.settings_preedit.clear();
+                        }
                         if parity_press {
                             match hit_id {
                                 "close" => {
@@ -3879,11 +4175,7 @@ impl ShellGuiState {
                     Some(PanelId::Custom(name)) if name == "setup-wizard" => {
                         if let InputEvent::Scroll { dy, .. } = event {
                             if self.setup_file_dialog_open {
-                                let max = (self.setup_file_dialog_entries.len() as f32 * 34.0
-                                    - 300.0)
-                                    .max(0.0);
-                                self.setup_file_dialog_scroll =
-                                    (self.setup_file_dialog_scroll + dy * 40.0).clamp(0.0, max);
+                                self.scroll_setup_files(dy);
                                 self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
@@ -3924,11 +4216,9 @@ impl ShellGuiState {
                                 "file-dialog:cancel" => {
                                     self.setup_file_dialog_open = false;
                                 }
-                                "file-dialog:grid" => {
-                                    self.setup_file_dialog_grid = true;
-                                }
-                                "file-dialog:list" => {
-                                    self.setup_file_dialog_grid = false;
+                                "file-dialog:grid" | "file-dialog:list" => {
+                                    self.setup_file_dialog_grid = hit.id == "file-dialog:grid";
+                                    self.scroll_setup_files(0.0);
                                 }
                                 "file-dialog:scrim" => {}
                                 "file-dialog:apply" => {
@@ -4154,7 +4444,8 @@ impl ShellGuiState {
                     }
                     Some(PanelId::Custom(name)) if name == "region-capture" => {
                         let focused = self.focused_output.clone();
-                        if self.handle_region_capture_input(focused.as_deref(), &event) {
+                        if self.handle_region_capture_input(focused.as_deref(), &event, from_touch)
+                        {
                             return true;
                         }
                     }
@@ -4175,6 +4466,7 @@ impl ShellGuiState {
                     }
                     Some(PanelId::Custom(name)) if name == "confirm" => {
                         if let Some((dialog, action_cmd)) = self.confirm_dialog.as_mut() {
+                            let previous = dialog.selected.clone();
                             if let Some(decision) = dialog.handle_input(&event, 460, 240) {
                                 let cmd = action_cmd.clone();
                                 self.confirm_dialog = None;
@@ -4185,10 +4477,12 @@ impl ShellGuiState {
                                 self.dirty = true;
                                 return true;
                             }
-                            if matches!(
-                                event,
-                                InputEvent::Press { .. } | InputEvent::Release { .. }
-                            ) {
+                            if dialog.selected != previous
+                                || matches!(
+                                    event,
+                                    InputEvent::Press { .. } | InputEvent::Release { .. }
+                                )
+                            {
                                 self.dirty = true;
                                 return true;
                             }
@@ -4250,16 +4544,39 @@ impl ShellGuiState {
                         height: 480.0,
                     };
                     if matches!(&event, InputEvent::KeyPress { key, .. } if key == "Escape")
-                        && self.launcher_context_menu_index.take().is_some()
+                        && self.launcher_context_menu_index.is_some()
                     {
+                        self.set_launcher_context_menu(None);
                         self.mark_panel_dirty();
                         return true;
+                    }
+                    if self.launcher_context_menu_index.is_some() {
+                        let scroll = &self.launcher_context_scroll;
+                        let step = match &event {
+                            InputEvent::Scroll { dy, .. } => {
+                                Some(Self::scroll_step_px(*dy, scroll_meta, 48.0))
+                            }
+                            InputEvent::KeyPress { key, .. } => match key.as_str() {
+                                "Page_Up" | "PageUp" | "Prior" => Some(-scroll.viewport_extent()),
+                                "Page_Down" | "PageDown" | "Next" => Some(scroll.viewport_extent()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(step) = step {
+                            self.apply_scrollbar_offset(
+                                LauncherContextMenu::SCROLLBAR,
+                                0.0,
+                                scroll.offset() + step,
+                            );
+                            return true;
+                        }
                     }
                     if let InputEvent::KeyPress { key, modifiers } = &event {
                         if key == "Tab" && modifiers.control {
                             let step = if modifiers.shift { 2 } else { 1 };
                             self.launcher_section = (self.launcher_section + step) % 3;
-                            self.launcher_context_menu_index = None;
+                            self.set_launcher_context_menu(None);
                             if self.launcher_section != 1 {
                                 self.launcher.set_category(None);
                             }
@@ -4271,7 +4588,7 @@ impl ShellGuiState {
                             && modifiers.shift
                             && !self.launcher.results().is_empty()
                         {
-                            self.launcher_context_menu_index = Some(self.launcher.selected());
+                            self.set_launcher_context_menu(Some(self.launcher.selected()));
                             self.mark_panel_dirty();
                             return true;
                         }
@@ -4296,12 +4613,9 @@ impl ShellGuiState {
                     let action = if let Some((hit, _)) = released_right.as_ref() {
                         if let Some(idx) = hit_index(&hit.id, "result:") {
                             if idx < self.launcher.results().len() {
-                                self.launcher_context_menu_index =
-                                    if self.launcher_context_menu_index == Some(idx) {
-                                        None
-                                    } else {
-                                        Some(idx)
-                                    };
+                                self.set_launcher_context_menu(
+                                    (self.launcher_context_menu_index != Some(idx)).then_some(idx),
+                                );
                                 self.mark_panel_dirty();
                                 return true;
                             }
@@ -4315,12 +4629,10 @@ impl ShellGuiState {
                         if let Some(hit) = self.panel_hit(position) {
                             if let Some(idx) = hit_index(&hit.id, "result:") {
                                 if idx < self.launcher.results().len() {
-                                    self.launcher_context_menu_index =
-                                        if self.launcher_context_menu_index == Some(idx) {
-                                            None
-                                        } else {
-                                            Some(idx)
-                                        };
+                                    self.set_launcher_context_menu(
+                                        (self.launcher_context_menu_index != Some(idx))
+                                            .then_some(idx),
+                                    );
                                     self.mark_panel_dirty();
                                     return true;
                                 }
@@ -4466,8 +4778,9 @@ impl ShellGuiState {
                                         }
                                         self.panel_manager.close();
                                     } else {
-                                        self.launcher_context_menu_index =
-                                            Some(self.launcher.selected());
+                                        self.set_launcher_context_menu(Some(
+                                            self.launcher.selected(),
+                                        ));
                                         self.mark_panel_dirty();
                                     }
                                 } else if let Some(proj_path) = id.strip_prefix("proj:") {
@@ -4496,8 +4809,7 @@ impl ShellGuiState {
                                     }
                                     self.open_or_toggle_panel(false, "vm", Some("instances"), None);
                                 } else {
-                                    self.launcher_context_menu_index =
-                                        Some(self.launcher.selected());
+                                    self.set_launcher_context_menu(Some(self.launcher.selected()));
                                     self.mark_panel_dirty();
                                 }
                             }
@@ -5037,7 +5349,8 @@ impl ShellGuiState {
                     .toast_hits
                     .get(id)
                     .map(|(nid, _)| *nid)
-                    .or_else(|| self.toast_dismiss.get(id).map(|(nid, _)| *nid));
+                    .or_else(|| self.toast_dismiss.get(id).map(|(nid, _)| *nid))
+                    .filter(|nid| self.notifications.items.iter().any(|item| item.id == *nid));
                 if let Some(notif_id) = notif_id {
                     match event {
                         InputEvent::Move(position) => {
@@ -5068,7 +5381,11 @@ impl ShellGuiState {
                                         drag.dx = delta_x;
                                         drag.last_pos = position;
                                         drag.last_time = now;
-                                        self.motion.set_toast_drag_x(notif_id, delta_x);
+                                        self.motion.set_toast_drag_for_surface(
+                                            notif_id,
+                                            Some(id),
+                                            delta_x,
+                                        );
                                         self.mark_toast_dirty();
                                         return true;
                                     }
@@ -5106,7 +5423,7 @@ impl ShellGuiState {
                                     changed = true;
                                     if drag.dragging {
                                         let w = self.toast_effective_width();
-                                        if drag.dx.abs() >= w * 0.28 {
+                                        if !touch_cancelled && drag.dx.abs() >= w * 0.28 {
                                             self.motion.begin_toast_swipe_exit(
                                                 notif_id,
                                                 drag.dx.signum(),
@@ -5117,7 +5434,11 @@ impl ShellGuiState {
                                         }
                                         self.motion.release_toast_drag_snap_back(
                                             notif_id,
-                                            drag.velocity_x,
+                                            if touch_cancelled {
+                                                0.0
+                                            } else {
+                                                drag.velocity_x
+                                            },
                                         );
                                     }
                                 }
@@ -5239,13 +5560,15 @@ impl ShellGuiState {
                                     .or_insert((0.0, now));
                                 if now.saturating_duration_since(entry.1)
                                     > Duration::from_millis(350)
+                                    || self.motion.toast_swipe_surface(notif_id) != Some(id)
                                 {
                                     entry.0 = 0.0;
                                 }
                                 entry.0 += dx * 2.5;
                                 entry.1 = now;
                                 let accum = entry.0;
-                                self.motion.set_toast_drag_x(notif_id, accum);
+                                self.motion
+                                    .set_toast_drag_for_surface(notif_id, Some(id), accum);
                                 if accum.abs() >= 72.0 {
                                     self.motion.begin_toast_swipe_exit(
                                         notif_id,
@@ -5360,7 +5683,7 @@ impl ShellGuiState {
             }
             id if id.starts_with("kaze-region-capture:") => {
                 let out = id.strip_prefix("kaze-region-capture:");
-                self.handle_region_capture_input(out, &event)
+                self.handle_region_capture_input(out, &event, from_touch)
             }
             "kaze-pin" => self.handle_pin_input(&event),
             _ => false,

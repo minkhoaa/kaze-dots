@@ -68,7 +68,7 @@ fn encrypted_storage_is_bound_to_the_temporary_object_context() -> Result<(), Bo
     assert!(write_encrypted_file(&path, plaintext, &key, &context));
     let loaded = read_encrypted_file(&path, &key, &context, 1024);
     assert_eq!(loaded.status, EncryptedReadStatus::Success);
-    assert_eq!(loaded.plaintext, plaintext);
+    assert_eq!(loaded.plaintext.as_slice(), plaintext);
     let wrong_context = EncryptionContext {
         purpose: "integration-test".to_owned(),
         object_id: "other-token".to_owned(),

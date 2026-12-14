@@ -46,6 +46,28 @@ pub struct LauncherContextMenu<'a> {
     pub anchor_rect: Option<Rect>,
 }
 
+impl LauncherContextMenu<'_> {
+    pub const SCROLLBAR: &'static str = "ctx:menu-scrollbar";
+
+    fn gap(style: &PanelRenderStyle) -> f32 {
+        style.scale()
+            * if style.is_tonal_expressive() {
+                Style::SPACE_SM * 0.75
+            } else {
+                Style::SPACE_XS
+            }
+    }
+
+    pub fn content_extent(&self, style: &PanelRenderStyle) -> f32 {
+        let rows = 2
+            + self.actions.len()
+            + usize::from(self.pinned && self.can_move_up)
+            + usize::from(self.pinned && self.can_move_down);
+        let gap = Self::gap(style);
+        rows as f32 * (Style::CONTROL_HEIGHT_SM * style.scale() + gap) - gap
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LauncherProviderOverviewItem<'a> {
     pub id: &'a str,
@@ -144,6 +166,7 @@ pub struct LauncherRenderState<'a> {
     pub ignore_mouse: bool,
     pub now_ms: u64,
     pub context_menu: Option<LauncherContextMenu<'a>>,
+    pub context_menu_scroll: f32,
     pub popup_progress: Option<f32>,
     pub providers_overview: &'a [LauncherProviderOverviewItem<'a>],
     pub drag_source_index: Option<usize>,
@@ -169,6 +192,7 @@ impl Default for LauncherRenderState<'_> {
             ignore_mouse: false,
             now_ms: 750,
             context_menu: None,
+            context_menu_scroll: 0.0,
             popup_progress: None,
             providers_overview: &[],
             drag_source_index: None,
@@ -421,11 +445,17 @@ pub fn render_launcher(
                         .sample((p * 1.3).clamp(0.0, 1.0));
                     canvas.opacity(alpha, |canvas| {
                         canvas.translated(0.0, -12.0 * (1.0 - p), |canvas| {
-                            draw_context_menu(canvas, painter, panel, menu);
+                            draw_context_menu(
+                                canvas,
+                                painter,
+                                panel,
+                                menu,
+                                state.context_menu_scroll,
+                            );
                         });
                     });
                 } else {
-                    draw_context_menu(canvas, painter, panel, menu);
+                    draw_context_menu(canvas, painter, panel, menu, state.context_menu_scroll);
                 }
             }
         },
@@ -1520,6 +1550,7 @@ fn draw_context_menu(
     painter: Painter<'_>,
     panel: Rect,
     menu: &LauncherContextMenu<'_>,
+    offset: f32,
 ) {
     let expressive = painter.tonal_expressive();
     let pad = painter.px(if expressive {
@@ -1528,26 +1559,18 @@ fn draw_context_menu(
         Style::SPACE_SM
     });
     let btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
-    let gap = painter.px(if expressive {
-        Style::SPACE_SM * 0.75
-    } else {
-        Style::SPACE_XS
-    });
-    let mut item_count = 2 + menu.actions.len();
-    if menu.pinned && menu.can_move_up {
-        item_count += 1;
-    }
-    if menu.pinned && menu.can_move_down {
-        item_count += 1;
-    }
+    let gap = LauncherContextMenu::gap(painter.style);
+    let extent = menu.content_extent(painter.style);
     let menu_w = painter.px(220.0).min((panel.width - 2.0 * pad).max(120.0));
     let header_h = if menu.title.is_empty() {
         0.0
     } else {
         painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_SM)
     };
-    let menu_h = (2.0 * pad + header_h + item_count as f32 * (btn_h + gap) - gap)
-        .min((panel.height - 2.0 * pad).max(btn_h));
+    let available = (panel.height - 4.0 * pad - header_h).max(btn_h);
+    let stride = btn_h + gap;
+    let visible_rows = ((available + gap) / stride).floor().max(1.0);
+    let menu_h = 2.0 * pad + header_h + extent.min(visible_rows * stride - gap);
     let (mx, my) = if let Some(anchor) = menu.anchor_rect {
         let x = anchor.x.clamp(
             panel.x + pad,
@@ -1601,16 +1624,60 @@ fn draw_context_menu(
             .draw(canvas, rect(inner.x, cy, inner.width, header_h));
         cy += header_h;
     }
+    let viewport = rect(inner.x, cy, inner.width, bottom(inner) - cy);
+    if extent <= viewport.height + 0.5 {
+        draw_context_items(canvas, painter, menu, viewport, 0.0);
+        return;
+    }
+
+    let gutter = painter.px(24.0);
+    let rows = rect(
+        viewport.x + if canvas.rtl { gutter } else { 0.0 },
+        viewport.y,
+        viewport.width - gutter,
+        viewport.height,
+    );
+    let start = canvas.hits.len();
+    painter.scroll(
+        canvas,
+        LauncherContextMenu::SCROLLBAR,
+        viewport,
+        extent,
+        offset,
+        |canvas, offset| {
+            draw_context_items(canvas, painter, menu, rows, offset);
+        },
+    );
+    clip_hits_to_rect(canvas.hits, start, viewport);
+    for hit in &mut canvas.hits[start..] {
+        if hit.id.starts_with(LauncherContextMenu::SCROLLBAR) {
+            hit.rect.x = if canvas.rtl { viewport.x } else { right(rows) };
+            hit.rect.width = gutter;
+        }
+    }
+}
+
+fn draw_context_items(
+    canvas: &mut ControlCanvas<'_>,
+    painter: Painter<'_>,
+    menu: &LauncherContextMenu<'_>,
+    rows: Rect,
+    offset: f32,
+) {
+    let btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
+    let stride = btn_h + LauncherContextMenu::gap(painter.style);
+    let mut cy = rows.y - offset;
     let mut draw_item = |id: &str, label: &str, variant: ButtonVariant| {
-        if cy + btn_h > bottom(inner) + 1.0 {
+        let y = cy;
+        cy += stride;
+        if y + btn_h <= rows.y || y >= bottom(rows) {
             return;
         }
         let mut button = StyledButton::new(id, label, variant);
         button.state = painter.interaction.state(id);
         button.font_size = Some(painter.px(Style::FONT_SIZE_CAPTION));
         button.surface = SurfaceLevel::CardHigh;
-        painter.draw_button(canvas, button, rect(inner.x, cy, inner.width, btn_h));
-        cy += btn_h + gap;
+        painter.draw_button(canvas, button, rect(rows.x, y, rows.width, btn_h));
     };
     draw_item("ctx:launch", "Launch", ButtonVariant::Primary);
     for &(action_id, action_label) in menu.actions {
@@ -1687,6 +1754,86 @@ fn draw_icon(
             canvas.glyph(art, glyph, (art.width * 0.58).round(), fg);
         } else {
             canvas.glyph(art, glyph, art.width, canvas.color(role));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_context_menu_scroll_reaches_every_action_and_clips_hits() {
+        let palette = Palette::dark_default();
+        let labels: Vec<_> = (1..=10).map(|i| format!("Action {i}")).collect();
+        let actions: Vec<_> = labels.iter().map(|s| (s.as_str(), s.as_str())).collect();
+        let menu = LauncherContextMenu {
+            title: "App",
+            pinned: true,
+            actions: &actions,
+            can_move_up: true,
+            can_move_down: true,
+            ..Default::default()
+        };
+        let mut expected = vec![String::from("ctx:launch")];
+        expected.extend(labels.iter().map(|s| format!("ctx:action:{s}")));
+        expected.extend(["ctx:pin", "ctx:move-up", "ctx:move-down"].map(String::from));
+        for mut config in [
+            LauncherRenderConfig::default(),
+            LauncherRenderConfig::browser(),
+        ] {
+            for scale in [1.0, 1.25, 1.5] {
+                config.style.content_scale = scale;
+                for height in [500.0, 240.0] {
+                    config.height = height;
+                    let render = |offset| {
+                        render_launcher(
+                            &config,
+                            &LauncherRenderState {
+                                context_menu: Some(menu),
+                                context_menu_scroll: offset,
+                                ..Default::default()
+                            },
+                            &palette,
+                        )
+                        .1
+                    };
+                    let hits = render(0.0);
+                    let track = hits
+                        .iter()
+                        .find(|h| h.id == "ctx:menu-scrollbar:track")
+                        .expect("track")
+                        .rect;
+                    assert_eq!(track.width, 24.0 * scale);
+                    let mut reached = Vec::new();
+                    let mut offset = 0.0;
+                    let extent = menu.content_extent(&config.style);
+                    let row = Style::CONTROL_HEIGHT_SM * scale;
+                    assert!(track.height > row);
+                    while offset < extent {
+                        for hit in render(offset) {
+                            if !expected.contains(&hit.id) {
+                                continue;
+                            }
+                            assert!(hit.rect.y >= track.y && bottom(hit.rect) <= bottom(track));
+                            assert!(right(hit.rect) <= track.x);
+                            if hit.rect.height == row && !reached.contains(&hit.id) {
+                                reached.push(hit.id);
+                            }
+                        }
+                        offset += track.height - row;
+                    }
+                    assert_eq!(reached, expected);
+                    let bottom_hits = render(f32::MAX);
+                    let last = bottom_hits
+                        .iter()
+                        .find(|h| h.id == "ctx:move-down")
+                        .expect("last row");
+                    assert_eq!(last.rect.height, row);
+                    assert_eq!(bottom(last.rect), bottom(track));
+                    assert!(!bottom_hits.iter().any(|h| h.id == "ctx:launch"));
+                }
+            }
         }
     }
 }

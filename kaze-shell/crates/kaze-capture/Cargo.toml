@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 image.workspace = true
 libc.workspace = true
-memmap2.workspace = true
 kaze-core.workspace = true
 kaze-wayland.workspace = true
 serde.workspace = true

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use kaze_core::util::file_utils::{private_directory_mode, private_file_mode};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::secure_buffer::{fill_random, security_primitives_ready, SecureKey};
 
@@ -43,7 +43,7 @@ pub enum EncryptedReadStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptedReadResult {
     pub status: EncryptedReadStatus,
-    pub plaintext: Vec<u8>,
+    pub plaintext: Zeroizing<Vec<u8>>,
 }
 
 impl EncryptedReadResult {
@@ -54,7 +54,7 @@ impl EncryptedReadResult {
     fn error(status: EncryptedReadStatus) -> Self {
         Self {
             status,
-            plaintext: Vec::new(),
+            plaintext: Zeroizing::default(),
         }
     }
 }
@@ -256,13 +256,12 @@ pub fn read_encrypted_file(
         return EncryptedReadResult::error(EncryptedReadStatus::UnsupportedAlgorithm);
     }
 
-    let mut plaintext = Vec::new();
+    let mut plaintext = Zeroizing::new(Vec::new());
     if plaintext.try_reserve_exact(ciphertext_size).is_err() {
         return EncryptedReadResult::error(EncryptedReadStatus::Oversized);
     }
     plaintext.resize(ciphertext_size, 0);
     if input.read_exact(&mut plaintext).is_err() {
-        plaintext.zeroize();
         return EncryptedReadResult::error(EncryptedReadStatus::Truncated);
     }
 
@@ -271,10 +270,7 @@ pub fn read_encrypted_file(
         match input.read(&mut trailing) {
             Ok(0) => break,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            _ => {
-                plaintext.zeroize();
-                return EncryptedReadResult::error(EncryptedReadStatus::IoError);
-            }
+            _ => return EncryptedReadResult::error(EncryptedReadStatus::IoError),
         }
     }
 
@@ -282,10 +278,9 @@ pub fn read_encrypted_file(
     let nonce = XNonce::from_slice(&header[ENCRYPTED_FILE_MAGIC.len() + 2..]);
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.bytes()));
     if cipher
-        .decrypt_in_place(nonce, &aad, &mut plaintext)
+        .decrypt_in_place(nonce, &aad, &mut *plaintext)
         .is_err()
     {
-        plaintext.zeroize();
         return EncryptedReadResult::error(EncryptedReadStatus::AuthenticationFailed);
     }
 
@@ -330,8 +325,21 @@ mod tests {
             assert!(write_encrypted_file(&path, fixture, &key, &context));
             let result = read_encrypted_file(&path, &key, &context, fixture.len());
             assert!(result.succeeded());
-            assert_eq!(result.plaintext, *fixture);
+            assert_eq!(result.plaintext.as_slice(), fixture.as_slice());
         }
+    }
+
+    #[test]
+    fn cloned_read_results_keep_plaintext_guarded_and_redacted() {
+        let result = EncryptedReadResult {
+            status: EncryptedReadStatus::Success,
+            plaintext: Zeroizing::new(vec![17, 42, 93]),
+        };
+        let mut copy = result.clone();
+        assert!(!format!("{copy:?}").contains("17, 42, 93"));
+        copy.plaintext.zeroize();
+        assert!(copy.plaintext.is_empty());
+        assert_eq!(result.plaintext.as_slice(), &[17, 42, 93]);
     }
 
     #[test]
@@ -367,7 +375,7 @@ mod tests {
         fs::write(&path, envelope).expect("write fixture");
         let result = read_encrypted_file(&path, &key, &context, 32);
         assert!(result.succeeded());
-        assert_eq!(result.plaintext, b"inherited\0payload\xff");
+        assert_eq!(result.plaintext.as_slice(), b"inherited\0payload\xff");
     }
 
     #[test]
@@ -399,7 +407,9 @@ mod tests {
         assert_eq!(fs::read_link(&sibling).expect("keep sibling"), sentinel);
         assert_eq!(fs::read(&sentinel).expect("keep contents"), b"keep");
         assert_eq!(
-            read_encrypted_file(&target, &key, &context, 7).plaintext,
+            read_encrypted_file(&target, &key, &context, 7)
+                .plaintext
+                .as_slice(),
             b"private"
         );
     }
@@ -597,7 +607,7 @@ mod tests {
         assert!(!priv_dir.join("payload.enc.tmp").exists());
         let restored = read_encrypted_file(&priv_file, &key, &context, 64);
         assert!(restored.succeeded());
-        assert_eq!(restored.plaintext, vec![4, 5, 6, 7]);
+        assert_eq!(restored.plaintext.as_slice(), &[4, 5, 6, 7]);
     }
 
     #[test]
