@@ -691,12 +691,20 @@ pub(super) fn relaxed_keyboard_mode(panel: &PanelId) -> Option<KeyboardMode> {
     }
 }
 
+pub(super) fn panel_uses_focus_grab(panel: &PanelId) -> bool {
+    !matches!(panel, PanelId::Launcher)
+        && !matches!(
+            panel,
+            PanelId::Custom(name) if matches!(name.as_str(), "settings" | "polkit" | "confirm")
+        )
+}
+
 pub(super) fn resolve_panel_keyboard_mode(
     panel: &PanelId,
     use_focus_grab: bool,
     relaxed: bool,
 ) -> KeyboardMode {
-    if use_focus_grab && !matches!(panel, PanelId::Custom(name) if name == "settings") {
+    if use_focus_grab && panel_uses_focus_grab(panel) {
         if relaxed {
             relaxed_keyboard_mode(panel).unwrap_or(KeyboardMode::Exclusive)
         } else {

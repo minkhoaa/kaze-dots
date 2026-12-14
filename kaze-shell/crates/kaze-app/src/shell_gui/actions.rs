@@ -303,8 +303,18 @@ impl ShellGuiState {
                     self.settings_subview = 4;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
-                } else if let Some((parity_session::SETTINGS_VM_TAB, _)) = page {
-                    self.select_settings_page(parity_session::SETTINGS_VM_TAB);
+                } else if let Some((
+                    page_idx @ (parity_session::SETTINGS_VM_TAB
+                    | parity_session::SETTINGS_OPTIMIZER_TAB),
+                    _,
+                )) = page
+                {
+                    if page_idx == parity_session::SETTINGS_OPTIMIZER_TAB
+                        && self.active_tray_menu.is_some()
+                    {
+                        self.close_tray_menu();
+                    }
+                    self.select_settings_page(page_idx);
                 } else if let Some((page_idx, subtab_idx)) = page {
                     if let Some(tab) = SettingsTab::ALL
                         .into_iter()
@@ -318,9 +328,6 @@ impl ShellGuiState {
                     self.settings_subview = 0;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
-                    if page_idx == parity_session::SETTINGS_OPTIMIZER_TAB {
-                        self.optimizer.ensure_loaded(&self.wallpaper_scan_wakeup);
-                    }
                 } else {
                     self.settings_subview = 0;
                 }

@@ -1905,10 +1905,15 @@ pub fn render_polkit_parity_with_theme(
                     );
                     top += 54.0;
                 } else {
-                    password(
+                    password_with_placeholder(
                         canvas,
                         rect(x, top, text_width, 38.0),
                         state.password_chars,
+                        if state.authenticating {
+                            "Authenticating..."
+                        } else {
+                            "Password"
+                        },
                         TextInputStyle {
                             font_family: ORACLE_FONT,
                             invalid: state.error,

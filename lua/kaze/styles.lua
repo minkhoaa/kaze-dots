@@ -1925,14 +1925,14 @@ local EXTRA_WIDGETS = {
             'type = "custom_button"',
             'glyph = "server"',
             'icon_color = "on_surface_variant"',
-            'tooltip = "Mirror Optimizer (Left: Menu, Right: TUI)"',
+            'tooltip = "Mirror Optimizer (Left: Settings, Right: TUI)"',
         },
     },
     {
         name = "widget.mirror.actions",
         lines = {
             "[widget.mirror.actions]",
-            'left = "exec kaze-mirror --menu"',
+            'left = "settings-open mirror"',
             'right = "exec kaze-mirror --tui-window"',
         },
     },

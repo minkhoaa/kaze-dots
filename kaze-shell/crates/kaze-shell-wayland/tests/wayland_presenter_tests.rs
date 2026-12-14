@@ -3382,3 +3382,108 @@ fn detached_tray_output_cannot_rehome_a_cached_exit() {
         .iter()
         .any(|m| m.iface == "zwlr_layer_shell_v1" && m.opcode == 0));
 }
+
+#[test]
+fn password_text_input_stays_disabled_drops_ime_done_and_tracks_surface_mapping() {
+    let (mut presenter, server) = MockServer::start_with_config(false, false, 4, true);
+    let spec = SurfaceSpec {
+        id: "kaze-panel".to_owned(),
+        namespace: "kaze-polkit".to_owned(),
+        role: LayerRole::Overlay,
+        width: 480,
+        height: 260,
+        keyboard_mode: KeyboardMode::Exclusive,
+        ..SurfaceSpec::default()
+    };
+    presenter
+        .upsert_surface(spec, &non_empty_scene(480, 260))
+        .expect("upsert polkit");
+    assert!(!presenter.is_surface_mapped("kaze-panel"));
+    server.sync(&mut presenter);
+    assert!(presenter.is_surface_mapped("kaze-panel"));
+
+    let wl_surf = server.find_object("wl_surface").expect("wl_surface");
+    let ti = server
+        .find_object("zwp_text_input_v3")
+        .expect("zwp_text_input_v3");
+    server.send_event(ti, 0, &wl_surf.to_ne_bytes());
+    server.sync(&mut presenter);
+    let _ = server.take_log();
+
+    presenter.set_text_input_state_with_surrounding(
+        true,
+        false,
+        Some((12, 24, 4, 18)),
+        Some(("abc", 3, 3)),
+    );
+    server.sync(&mut presenter);
+    let enable_log = server.take_log();
+    assert!(enable_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 1));
+    assert!(enable_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 7));
+    assert!(!enable_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 2));
+
+    let mut preedit_args = Vec::new();
+    wire_push_str(&mut preedit_args, "vi");
+    preedit_args.extend_from_slice(&0i32.to_ne_bytes());
+    preedit_args.extend_from_slice(&2i32.to_ne_bytes());
+    server.send_event(ti, 2, &preedit_args);
+    server.send_event(ti, 5, &1u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    let _ = presenter.drain_input_events();
+    let _ = server.take_log();
+
+    presenter.set_text_input_state_with_surrounding(true, true, Some((12, 24, 4, 18)), None);
+    server.sync(&mut presenter);
+    let pw_events = presenter.drain_input_events();
+    assert!(pw_events.iter().any(|(id, ev)| {
+        id == "kaze-panel"
+            && matches!(
+                ev,
+                InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit(s)) if s.is_empty()
+            )
+    }));
+    let pw_log = server.take_log();
+    assert!(pw_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 2));
+    assert!(pw_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 7));
+    assert!(!pw_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 1));
+
+    let mut del_args = Vec::new();
+    del_args.extend_from_slice(&1u32.to_ne_bytes());
+    del_args.extend_from_slice(&0u32.to_ne_bytes());
+    server.send_event(ti, 4, &del_args);
+    let mut commit_args = Vec::new();
+    wire_push_str(&mut commit_args, "viet");
+    server.send_event(ti, 3, &commit_args);
+    server.send_event(ti, 2, &preedit_args);
+    server.send_event(ti, 5, &2u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    assert!(presenter.drain_input_events().is_empty());
+
+    let _ = server.take_log();
+    presenter.set_text_input_state_with_surrounding(
+        true,
+        false,
+        Some((12, 24, 4, 18)),
+        Some(("", 0, 0)),
+    );
+    server.sync(&mut presenter);
+    let reenable_log = server.take_log();
+    assert!(reenable_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 1));
+    assert!(reenable_log
+        .iter()
+        .any(|m| m.iface == "zwp_text_input_v3" && m.opcode == 7));
+}

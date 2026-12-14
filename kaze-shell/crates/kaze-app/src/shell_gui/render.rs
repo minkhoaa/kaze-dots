@@ -4590,6 +4590,7 @@ impl ShellGuiState {
             let is_settings_toplevel =
                 matches!(&active, PanelId::Custom(name) if name == "settings");
             let is_instant_overlay = crate::motion::is_instant_overlay_panel(&active);
+            let panel_uses_grab = self.use_focus_grab && panel_uses_focus_grab(&active);
             let cached_opening = if !is_settings_toplevel
                 && !is_instant_overlay
                 && self.rendered_panel.as_ref() == Some(&active)
@@ -4610,7 +4611,12 @@ impl ShellGuiState {
                     self.use_focus_grab,
                     self.panel_keyboard_relaxed,
                 );
-                if !self.use_focus_grab {
+                if !panel_uses_grab {
+                    let shield_kb = if opening_spec.keyboard_mode == KeyboardMode::Exclusive {
+                        KeyboardMode::None
+                    } else {
+                        fallback_shield_kb
+                    };
                     surfaces.push((
                         SurfaceSpec {
                             id: "kaze-panel-shield".to_owned(),
@@ -4621,7 +4627,7 @@ impl ShellGuiState {
                             height: monitor_h,
                             exclusive_zone: -1,
                             margins: (0, 0, 0, 0),
-                            keyboard_mode: fallback_shield_kb,
+                            keyboard_mode: shield_kb,
                             input_rect: None,
                         },
                         Scene::new(monitor_w, monitor_h),
@@ -4758,6 +4764,7 @@ impl ShellGuiState {
                         LayerRole::Toplevel
                     } else if is_instant_overlay
                         || matches!(active, PanelId::Overview | PanelId::Switcher)
+                        || matches!(&active, PanelId::Custom(name) if name == "polkit")
                     {
                         LayerRole::Overlay
                     } else if attached {
@@ -4772,7 +4779,7 @@ impl ShellGuiState {
                             | PanelId::Clipboard
                             | PanelId::ControlCenter
                             | PanelId::Notifications
-                    ) || matches!(&active,PanelId::Custom(name) if matches!(name.as_str(),"wallpaper"|"session"|"polkit"))
+                    ) || matches!(&active, PanelId::Custom(name) if matches!(name.as_str(), "wallpaper" | "session"))
                     {
                         configured_layer(&panel_cfg.floating_layer)
                     } else {
@@ -4815,7 +4822,12 @@ impl ShellGuiState {
                             &mut panel_scene,
                         );
                     }
-                    if !self.use_focus_grab && !is_instant_overlay {
+                    if !panel_uses_grab && !is_instant_overlay {
+                        let shield_kb = if panel_spec.keyboard_mode == KeyboardMode::Exclusive {
+                            KeyboardMode::None
+                        } else {
+                            fallback_shield_kb
+                        };
                         surfaces.push((
                             SurfaceSpec {
                                 id: "kaze-panel-shield".to_owned(),
@@ -4826,7 +4838,7 @@ impl ShellGuiState {
                                 height: monitor_h,
                                 exclusive_zone: -1,
                                 margins: (0, 0, 0, 0),
-                                keyboard_mode: fallback_shield_kb,
+                                keyboard_mode: shield_kb,
                                 input_rect: None,
                             },
                             Scene::new(monitor_w, monitor_h),
@@ -5344,13 +5356,31 @@ impl ShellGuiState {
         } else {
             KeyboardMode::OnDemand
         };
-        let non_settings_panel_open = !self.locked
-            && !self.use_focus_grab
-            && self.panel_manager.active().is_some_and(|panel| {
-                !matches!(panel, PanelId::Custom(name) if name == "settings")
-                    && !crate::motion::is_instant_overlay_panel(panel)
-            });
-        if non_settings_panel_open {
+        let shield_panel_kb = if !self.locked {
+            self.panel_manager.active().and_then(|panel| {
+                let uses_grab = self.use_focus_grab && panel_uses_focus_grab(panel);
+                if uses_grab
+                    || matches!(panel, PanelId::Custom(name) if name == "settings")
+                    || crate::motion::is_instant_overlay_panel(panel)
+                {
+                    None
+                } else {
+                    let panel_kb = resolve_panel_keyboard_mode(
+                        panel,
+                        self.use_focus_grab,
+                        self.panel_keyboard_relaxed,
+                    );
+                    Some(if panel_kb == KeyboardMode::Exclusive {
+                        KeyboardMode::None
+                    } else {
+                        fallback_shield_kb
+                    })
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(keyboard_mode) = shield_panel_kb {
             surfaces.push((
                 SurfaceSpec {
                     id: format!("kaze-panel-shield:{output_name}"),
@@ -5361,7 +5391,7 @@ impl ShellGuiState {
                     height: monitor_h,
                     exclusive_zone: -1,
                     margins: (0, 0, 0, 0),
-                    keyboard_mode: fallback_shield_kb,
+                    keyboard_mode,
                     input_rect: None,
                 },
                 Scene::new(monitor_w, monitor_h),

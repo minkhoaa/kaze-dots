@@ -905,7 +905,14 @@ impl ShellGuiState {
                 if matches!(event, InputEvent::Press { .. })
                     || matches!(&event, InputEvent::KeyPress { key, .. } if key == "Escape")
                 {
-                    self.close_active_panel_with_cleanup();
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "polkit"
+                    ) {
+                        self.dismiss_polkit_and_restore();
+                    } else {
+                        self.close_active_panel_with_cleanup();
+                    }
                     return true;
                 }
                 false

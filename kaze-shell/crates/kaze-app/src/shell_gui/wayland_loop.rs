@@ -1165,9 +1165,10 @@ pub fn run_live_wayland_shell_with_ready(
                         .take()
                         .is_some_and(|until| Instant::now() < until);
                     let close_panel = !suppress_stale_clear
-                        && state.panel_manager.active().is_some_and(
-                            |panel| !matches!(panel, PanelId::Custom(name) if name == "settings"),
-                        );
+                        && state
+                            .panel_manager
+                            .active()
+                            .is_some_and(panel_uses_focus_grab);
                     if close_panel {
                         state.close_panel_and_sync();
                         state.dirty = true;
@@ -2831,7 +2832,10 @@ pub fn run_live_wayland_shell_with_ready(
                 }
             }
             if let Some((ref panel_id, deadline)) = state.panel_keyboard_relax_at {
-                if !state.use_focus_grab || state.panel_manager.active() != Some(panel_id) {
+                if !state.use_focus_grab
+                    || !panel_uses_focus_grab(panel_id)
+                    || state.panel_manager.active() != Some(panel_id)
+                {
                     state.panel_keyboard_relax_at = None;
                 } else if now >= deadline {
                     state.panel_keyboard_relax_at = None;
@@ -3528,7 +3532,18 @@ pub fn run_live_wayland_shell_with_ready(
         let (needs_draw, defer_region_drag) = gui
             .lock()
             .map(|state| {
-                let dirty = state.dirty || state.dirty_all || !state.dirty_surfaces.is_empty();
+                let grab_ready = presenter.supports_focus_grab()
+                    && !presenter.has_focus_grab()
+                    && presenter.is_surface_mapped("kaze-panel")
+                    && !state.locked
+                    && state
+                        .panel_manager
+                        .active()
+                        .is_some_and(panel_uses_focus_grab);
+                let dirty = state.dirty
+                    || state.dirty_all
+                    || !state.dirty_surfaces.is_empty()
+                    || grab_ready;
                 let dragging = state.region_overlay.as_ref().is_some_and(|region| {
                     region.overlay.drag_mode()
                         != kaze_capture::screenshot_region_gesture::DragMode::None
@@ -5206,12 +5221,12 @@ fn reconcile_surfaces(
                 );
             }
         }
-        let non_settings_panel = !state.locked
+        let grabbed_panel = !state.locked
             && state
                 .panel_manager
                 .active()
-                .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
-        let need_grab = !state.locked && (non_settings_panel || state.active_tray_menu.is_some());
+                .is_some_and(panel_uses_focus_grab);
+        let need_grab = !state.locked && (grabbed_panel || state.active_tray_menu.is_some());
         let (ime_en, ime_pw, ime_r) = state.ime_state();
         let tray_menu_meta = state.active_tray_menu.as_ref().map(|m| {
             (
@@ -5279,6 +5294,7 @@ fn reconcile_surfaces(
                 surface_blur_map,
                 panel_blur,
                 need_grab,
+                grabbed_panel,
                 ime_en,
                 ime_pw,
                 ime_r,
@@ -5288,8 +5304,16 @@ fn reconcile_surfaces(
             ),
         )
     };
-    let (surface_blur_map, panel_blur, need_grab, ime_enabled, ime_password, ime_rect, surrounding) =
-        blur_meta;
+    let (
+        surface_blur_map,
+        panel_blur,
+        need_grab,
+        grabbed_panel,
+        ime_enabled,
+        ime_password,
+        ime_rect,
+        surrounding,
+    ) = blur_meta;
     let is_popup_surface = |id: &str| {
         id == "kaze-tray-menu" || id.starts_with("kaze-tray-submenu-") || id == "kaze-tooltip"
     };
@@ -5502,6 +5526,9 @@ fn reconcile_surfaces(
         presenter.remove_surface(stale);
         cached_specs.remove(stale);
     }
+    if presenter.supports_focus_grab() && !need_grab {
+        presenter.clear_focus_grab();
+    }
     let dirty_empty = dirty_set.is_empty();
     let supports_blur = presenter.supports_blur();
     let shield_holes = shield_exclusions(&layer_entries);
@@ -5585,7 +5612,10 @@ fn reconcile_surfaces(
         }
     }
     if presenter.supports_focus_grab() {
-        if need_grab {
+        let defer_panel_grab = grabbed_panel
+            && desired_layer_ids.contains("kaze-panel")
+            && !presenter.is_surface_mapped("kaze-panel");
+        if need_grab && !defer_panel_grab {
             let mut grab_ids: Vec<String> = Vec::new();
             if desired_popup_ids.contains("kaze-tray-menu")
                 || desired_layer_ids.contains("kaze-tray-menu")
@@ -5601,7 +5631,7 @@ fn reconcile_surfaces(
             subs.sort();
             subs.dedup();
             grab_ids.extend(subs);
-            if desired_layer_ids.contains("kaze-panel") {
+            if grabbed_panel && desired_layer_ids.contains("kaze-panel") {
                 grab_ids.push("kaze-panel".to_owned());
             }
             let mut capture_ids: Vec<String> = desired_layer_ids

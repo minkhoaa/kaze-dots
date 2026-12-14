@@ -283,6 +283,17 @@ fn polkit_only_allows_submission_with_a_response() {
     );
     hit(&hits, "authenticate");
     paint(&scene, Some("polkit.png"));
+    let (auth_scene, _) = render_polkit_parity(
+        &PolkitParity {
+            authenticating: true,
+            ..state
+        },
+        &palette(),
+    );
+    let auth_paint = auth_scene.paint_scene.as_ref().expect("auth paint scene");
+    assert!(auth_paint.ops.iter().any(
+        |op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "Authenticating...")
+    ));
 }
 
 #[test]

@@ -574,7 +574,12 @@ impl BarWidget for ShellWidget {
                     view.label = Some(label);
                 }
                 let configured_tooltip = config.map_or("", |c| c.get_string("tooltip", ""));
-                view.tooltip = if !configured_tooltip.is_empty() {
+                view.tooltip = if self.name == "mirror"
+                    && configured_tooltip == "Mirror Optimizer (Left: Menu, Right: TUI)"
+                    && matches!(self.bindings.find(Gesture::Left), Some(WidgetAction::Ipc { verb, args }) if verb == "settings-open" && args == "mirror")
+                {
+                    MIRROR_SETTINGS_TOOLTIP.to_owned()
+                } else if !configured_tooltip.is_empty() {
                     configured_tooltip.to_owned()
                 } else {
                     defaults.map_or("", |(_, t)| t).to_owned()
@@ -771,6 +776,8 @@ fn truncate(value: &str, max_chars: usize) -> String {
     }
 }
 
+const MIRROR_SETTINGS_TOOLTIP: &str = "Mirror Optimizer (Left: Settings, Right: TUI)";
+
 fn custom_button_defaults(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "record" => Some(("video", "Screen Recorder (Left: Menu, Right: Toggle)")),
@@ -779,7 +786,7 @@ fn custom_button_defaults(name: &str) -> Option<(&'static str, &'static str)> {
             "Display & Share (Left: Menu, Right: Push/Pull Window)",
         )),
         "present" => Some(("presentation", "Display Share Inactive")),
-        "mirror" => Some(("server", "Mirror Optimizer (Left: Menu, Right: TUI)")),
+        "mirror" => Some(("server", MIRROR_SETTINGS_TOOLTIP)),
         "vm" => Some(("cpu", "Virtual Machines (Left: VM Hub, Right: Quick Menu)")),
         "theme" => Some((
             "palette",
@@ -813,7 +820,7 @@ fn custom_button_default_gestures(name: &str) -> &'static [GestureBinding] {
     static MIRROR: [GestureBinding; 2] = [
         GestureBinding {
             gesture: Gesture::Left,
-            action: "exec kaze-mirror --menu",
+            action: "settings-open mirror",
         },
         GestureBinding {
             gesture: Gesture::Right,
@@ -870,7 +877,7 @@ pub fn create_shell_widget(
     } else {
         &[]
     };
-    let bindings = WidgetActionBindings::resolve(WidgetActionInputs {
+    let mut bindings = WidgetActionBindings::resolve(WidgetActionInputs {
         widget_type: canonical_type,
         widget_config: config,
         widget_defaults,
@@ -879,6 +886,18 @@ pub fn create_shell_widget(
         reserved: widget_type_reserved_gestures(canonical_type),
         ..WidgetActionInputs::default()
     });
+    if canonical_type == "custom_button"
+        && name == "mirror"
+        && matches!(bindings.find(Gesture::Left), Some(WidgetAction::Exec(cmd)) if cmd == "kaze-mirror --menu")
+    {
+        bindings.bind(
+            Gesture::Left,
+            WidgetAction::Ipc {
+                verb: "settings-open".into(),
+                args: "mirror".into(),
+            },
+        );
+    }
     build_shell_widget(
         name,
         canonical_type,

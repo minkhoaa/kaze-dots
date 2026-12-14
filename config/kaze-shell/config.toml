@@ -212,10 +212,10 @@ right = "exec kaze-record"
 type = "custom_button"
 glyph = "server"
 icon_color = "on_surface_variant"
-tooltip = "Mirror Optimizer (Left: Menu, Right: TUI)"
+tooltip = "Mirror Optimizer (Left: Settings, Right: TUI)"
 
 [widget.mirror.actions]
-left = "exec kaze-mirror --menu"
+left = "settings-open mirror"
 right = "exec kaze-mirror --tui-window"
 
 [widget.vm]

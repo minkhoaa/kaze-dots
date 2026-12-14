@@ -5504,8 +5504,8 @@ impl ShellGuiState {
         self.panel_keyboard_relax_at = match curr.as_ref() {
             Some(id)
                 if self.use_focus_grab
-                    && relaxed_keyboard_mode(id).is_some()
-                    && !matches!(id, PanelId::Custom(name) if name == "settings") =>
+                    && panel_uses_focus_grab(id)
+                    && relaxed_keyboard_mode(id).is_some() =>
             {
                 Some((id.clone(), Instant::now() + Duration::from_millis(100)))
             }

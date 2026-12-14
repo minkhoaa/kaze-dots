@@ -1908,6 +1908,110 @@ fn vm_name_blur_drops_only_the_uncommitted_composition() -> Result<(), String> {
 }
 
 #[test]
+fn mirror_bar_click_opens_optimizer_settings() -> Result<(), String> {
+    use kaze_shell_bar::widget_gesture::Gesture;
+
+    let bar = kaze_config::config_types::BarConfig::default();
+    let mut legacy = kaze_config::config_types::WidgetConfig::default();
+    legacy.tables.insert(
+        "actions".into(),
+        [("left".into(), "exec kaze-mirror --menu".into())].into(),
+    );
+    legacy.settings.insert(
+        "tooltip".into(),
+        kaze_config::widget_setting_value::WidgetSettingValue::String(
+            "Mirror Optimizer (Left: Menu, Right: TUI)".into(),
+        ),
+    );
+    for config in [None, Some(&legacy)] {
+        let mut state = ShellGuiState::new();
+        state.optimizer.view.mirror.loaded = true;
+        state.optimizer.view.tune.loaded = true;
+        state.handle_action("settings-open appearance")?;
+        state.settings.set_query("clipboard");
+        state.settings_search_input.set_value("clipboard");
+        state.settings_focus = Some("search".into());
+        let widget = kaze_shell_bar::widgets_shell::create_shell_widget(
+            "mirror",
+            "custom_button",
+            &bar,
+            config,
+        )
+        .expect("Mirror bar widget");
+        let action = widget.bindings().find(Gesture::Left).expect("Mirror click");
+        assert_eq!(
+            action.command_line().as_deref(),
+            Some("settings-open mirror")
+        );
+        assert_eq!(
+            widget
+                .bindings()
+                .find(Gesture::Right)
+                .and_then(WidgetAction::command_line)
+                .as_deref(),
+            Some("exec kaze-mirror --tui-window")
+        );
+        assert_eq!(
+            widget.view(&Default::default()).tooltip,
+            "Mirror Optimizer (Left: Settings, Right: TUI)"
+        );
+        state.apply_bar_event_for(
+            &bar,
+            None,
+            BarEvent::WidgetAction {
+                widget_name: "mirror".into(),
+                action: action.clone(),
+                anchor_x: 21.0,
+                anchor_y: 12.0,
+            },
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 42.0,
+                height: 24.0,
+            }),
+        );
+        assert_eq!(
+            state.active_settings_page_index(),
+            parity_session::SETTINGS_OPTIMIZER_TAB
+        );
+        assert_eq!(state.settings_subtab, 0);
+        assert_eq!(state.settings.query(), "");
+        assert_eq!(state.settings_focus, None);
+        assert!(state.pending_bar_exec_commands.is_empty());
+        assert!(!state.dmenu_active);
+        let surfaces = state.render_surface_specs(1920, 1080);
+        let panel = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .expect("Settings window");
+        assert_eq!(panel.0.namespace, "kaze-settings");
+        assert_eq!(panel.0.role, LayerRole::Toplevel);
+    }
+    legacy
+        .tables
+        .get_mut("actions")
+        .expect("actions")
+        .insert("left".into(), "exec custom-mirror".into());
+    let widget = kaze_shell_bar::widgets_shell::create_shell_widget(
+        "mirror",
+        "custom_button",
+        &bar,
+        Some(&legacy),
+    )
+    .expect("custom Mirror");
+    assert_eq!(
+        widget
+            .bindings()
+            .find(Gesture::Left)
+            .and_then(WidgetAction::command_line)
+            .as_deref(),
+        Some("exec custom-mirror")
+    );
+    Ok(())
+}
+
+#[test]
 fn vm_settings_quick_tools_button_opens_the_same_page() {
     for click_on_release in [false, true] {
         let mut state = ShellGuiState::new();
@@ -11823,6 +11927,96 @@ mod wave2b {
             resolve_panel_keyboard_mode(&PanelId::Clipboard, false, true),
             KeyboardMode::Exclusive
         );
+    }
+    #[test]
+    fn polkit_and_launcher_bypass_focus_grab_with_non_stealing_shield() {
+        assert!(!panel_uses_focus_grab(&PanelId::Custom("polkit".into())));
+        assert!(!panel_uses_focus_grab(&PanelId::Launcher));
+        assert!(!panel_uses_focus_grab(&PanelId::Custom("confirm".into())));
+        assert!(!panel_uses_focus_grab(&PanelId::Custom("settings".into())));
+        assert!(panel_uses_focus_grab(&PanelId::ControlCenter));
+        assert!(panel_uses_focus_grab(&PanelId::Clipboard));
+
+        let mut state = ShellGuiState::new();
+        state.use_focus_grab = true;
+        state.settings.config.shell.panel.floating_layer = "bottom".into();
+        state.polkit_return_panel = Some(PanelId::Custom("settings".into()));
+        state.polkit_cookie = Some("cookie-shield".into());
+        state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+        assert!(state.panel_keyboard_relax_at.is_none());
+
+        let surfaces = state.render_surface_specs(1920, 1080);
+        let polkit_panel = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("polkit panel");
+        assert_eq!(polkit_panel.namespace, "kaze-polkit");
+        assert_eq!(polkit_panel.role, LayerRole::Overlay);
+        assert_eq!(polkit_panel.keyboard_mode, KeyboardMode::Exclusive);
+
+        let polkit_shield = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel-shield")
+            .map(|(spec, _)| spec)
+            .expect("polkit shield");
+        assert_eq!(polkit_shield.role, LayerRole::Overlay);
+        assert_eq!(polkit_shield.keyboard_mode, KeyboardMode::None);
+
+        let secondary = state.render_secondary_output_surfaces("DP-2", 1920, 1080, false);
+        let secondary_shield = secondary
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel-shield:DP-2")
+            .map(|(spec, _)| spec)
+            .expect("secondary polkit shield");
+        assert_eq!(secondary_shield.keyboard_mode, KeyboardMode::None);
+
+        assert!(state.handle_input(
+            "kaze-panel-shield",
+            InputEvent::Press {
+                position: Point { x: 20.0, y: 20.0 },
+                button: 1,
+            },
+        ));
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("settings".into()))
+        );
+        assert!(state.polkit_cookie.is_none());
+        assert!(state.pending_media_net.iter().any(|cmd| matches!(
+            cmd,
+            LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-shield"
+        )));
+
+        state.open_panel_and_sync(PanelId::Launcher);
+        let launcher_surfaces = state.render_surface_specs(1920, 1080);
+        let launcher_panel = launcher_surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("launcher panel");
+        assert_eq!(launcher_panel.keyboard_mode, KeyboardMode::Exclusive);
+        let launcher_shield = launcher_surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel-shield")
+            .map(|(spec, _)| spec)
+            .expect("launcher shield");
+        assert_eq!(launcher_shield.keyboard_mode, KeyboardMode::None);
+        let launcher_secondary = state.render_secondary_output_surfaces("DP-2", 1920, 1080, false);
+        assert!(launcher_secondary
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-panel-shield:DP-2"
+                && spec.keyboard_mode == KeyboardMode::None));
+
+        state.open_panel_and_sync(PanelId::ControlCenter);
+        let cc_surfaces = state.render_surface_specs(1920, 1080);
+        assert!(!cc_surfaces
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-panel-shield"));
+        let cc_secondary = state.render_secondary_output_surfaces("DP-2", 1920, 1080, false);
+        assert!(!cc_secondary
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-panel-shield:DP-2"));
     }
     #[test]
     fn readline_and_standard_shortcuts_are_distinct() {

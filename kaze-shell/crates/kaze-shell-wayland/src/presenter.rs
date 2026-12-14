@@ -1730,6 +1730,12 @@ impl WaylandPresenter {
             }
         }
     }
+    pub fn is_surface_mapped(&self, id: &str) -> bool {
+        self.state
+            .surfaces
+            .get(id)
+            .is_some_and(|live| live.configured && live.last_buffer_size.is_some())
+    }
     pub fn has_focus_grab(&self) -> bool {
         self.state.focus_grab.is_some()
     }
@@ -2005,6 +2011,21 @@ impl WaylandPresenter {
         self.state.ime_surrounding_text = next_text;
         self.state.ime_surrounding_cursor = next_cursor;
         self.state.ime_surrounding_anchor = next_anchor;
+        if !enabled || password {
+            if self.state.ime_active_preedit {
+                if let Some(id) = self.state.ime_surface.clone() {
+                    self.state.input_events.push((
+                        id,
+                        InputEvent::TextInput(TextEvent::Preedit(String::new())),
+                        None,
+                    ));
+                }
+                self.state.ime_active_preedit = false;
+            }
+            self.state.ime_pending_preedit = None;
+            self.state.ime_pending_commit = None;
+            self.state.ime_pending_delete = None;
+        }
         sync_text_input(&self.state);
         let _ = self.flush_connection();
     }
@@ -5918,21 +5939,14 @@ fn sync_text_input(state: &WaylandState) {
     if state.ime_surface.is_none() {
         return;
     }
-    if state.ime_enabled {
+    if state.ime_enabled && !state.ime_password {
         ti.enable();
-        if !state.ime_password {
-            ti.set_surrounding_text(
-                state.ime_surrounding_text.clone(),
-                state.ime_surrounding_cursor,
-                state.ime_surrounding_anchor,
-            );
-        }
-        let (hint, purpose) = if state.ime_password {
-            (ContentHint::SensitiveData, ContentPurpose::Password)
-        } else {
-            (ContentHint::None, ContentPurpose::Normal)
-        };
-        ti.set_content_type(hint, purpose);
+        ti.set_surrounding_text(
+            state.ime_surrounding_text.clone(),
+            state.ime_surrounding_cursor,
+            state.ime_surrounding_anchor,
+        );
+        ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
         if let Some((x, y, w, h)) = state.ime_cursor_rect {
             ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
         }
@@ -6021,6 +6035,10 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 let delete = state.ime_pending_delete.take();
                 let commit = state.ime_pending_commit.take();
                 let preedit = state.ime_pending_preedit.take();
+                if state.ime_password {
+                    state.ime_active_preedit = false;
+                    return;
+                }
                 let Some(id) = state.ime_surface.clone() else {
                     return;
                 };

@@ -165,6 +165,10 @@ impl WidgetActionBindings {
         })
     }
 
+    pub(crate) fn bind(&mut self, gesture: Gesture, action: WidgetAction) {
+        self.actions[gesture.index()] = Some(action);
+    }
+
     pub fn find(&self, gesture: Gesture) -> Option<&WidgetAction> {
         self.actions[gesture.index()]
             .as_ref()
