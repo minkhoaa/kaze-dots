@@ -164,9 +164,14 @@ pub async fn authenticate_with(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static MOCK_EXEC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static MOCK_SEQ: AtomicUsize = AtomicUsize::new(0);
 
     fn mock(dir: &Path, script: &str) -> io::Result<PathBuf> {
-        let path = dir.join("helper");
+        let id = MOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("helper-{id}"));
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n"))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
         Ok(path)
@@ -174,6 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn talks_only_to_mock_and_checks_exit() -> Result<(), PamError> {
+        let _guard = MOCK_EXEC_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
         let helper = mock(
             dir.path(),
@@ -195,6 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn kills_and_reaps_unresponsive_helper() -> Result<(), PamError> {
+        let _guard = MOCK_EXEC_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
         let helper = mock(dir.path(), "exec sleep 30")?;
         let result =
@@ -205,6 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_nul_password_and_invalid_helper_paths() -> Result<(), PamError> {
+        let _guard = MOCK_EXEC_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
         let helper = mock(dir.path(), "exit 0")?;
         let nul_result =
