@@ -7,6 +7,18 @@ use kaze_ui::{
     UiRoot,
 };
 
+pub fn overview_workspace_matches<'a>(
+    query: &str,
+    name: &str,
+    mut windows: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    query.is_empty()
+        || name.to_lowercase().contains(query)
+        || windows.any(|(title, app_id)| {
+            title.to_lowercase().contains(query) || app_id.to_lowercase().contains(query)
+        })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverviewWindow {
     pub id: String,
@@ -414,6 +426,25 @@ impl OverviewLauncherCapture {
         event: &InputEvent,
         workspaces: &[OverviewWorkspace],
     ) -> OverviewCaptureOutcome {
+        self.handle_input_inner(overview, event, workspaces, false)
+    }
+
+    pub fn handle_visible_input(
+        &mut self,
+        overview: &mut Overview,
+        event: &InputEvent,
+        workspaces: &[OverviewWorkspace],
+    ) -> OverviewCaptureOutcome {
+        self.handle_input_inner(overview, event, workspaces, true)
+    }
+
+    fn handle_input_inner(
+        &mut self,
+        overview: &mut Overview,
+        event: &InputEvent,
+        workspaces: &[OverviewWorkspace],
+        already_filtered: bool,
+    ) -> OverviewCaptureOutcome {
         match event {
             InputEvent::TextInput(TextEvent::Preedit(text)) => {
                 self.preedit = text.clone();
@@ -505,7 +536,11 @@ impl OverviewLauncherCapture {
                         if let Some(action) = overview.handle_key_with_window_focus(
                             effective_key,
                             workspaces,
-                            self.search_input.value(),
+                            if already_filtered {
+                                ""
+                            } else {
+                                self.search_input.value()
+                            },
                             &mut self.focused_window,
                         ) {
                             OverviewCaptureOutcome::Action(action)

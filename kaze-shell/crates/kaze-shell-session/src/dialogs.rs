@@ -459,7 +459,7 @@ impl ConfirmDialog {
         draw.push(DrawCommand::Text {
             origin: Point {
                 x: cancel.x + 18.0,
-                y: cancel.y + (cancel.height - 16.0) * 0.5 + 12.0,
+                y: cancel.y + (cancel.height - 16.0) * 0.5,
             },
             text: "Cancel".to_owned(),
             color: style.text,
@@ -468,7 +468,7 @@ impl ConfirmDialog {
         draw.push(DrawCommand::Text {
             origin: Point {
                 x: confirm.x + 19.0,
-                y: confirm.y + (confirm.height - 16.0) * 0.5 + 12.0,
+                y: confirm.y + (confirm.height - 16.0) * 0.5,
             },
             text: "Confirm".to_owned(),
             color: style.on_primary,
@@ -538,6 +538,25 @@ mod tests {
     use super::*;
     use kaze_theme::palette::UiPalette;
     use kaze_ui::input::Modifiers;
+
+    #[test]
+    fn confirm_button_labels_are_centered_in_their_hit_regions() {
+        let dialog = ConfirmDialog::new("Confirm", "Proceed?");
+        let style = ThemeStyle::dark_default();
+        for (width, height) in [(460, 240), (300, 200)] {
+            let draw = dialog.paint_styled(&style, width, height);
+            assert_eq!(draw.hit_regions.len(), 2);
+            for hit in &draw.hit_regions {
+                let centered = draw.commands.iter().any(|command| {
+                    matches!(command, DrawCommand::Text { origin, text, size, .. }
+                        if text.eq_ignore_ascii_case(&hit.id)
+                            && hit.rect.contains(*origin)
+                            && (origin.y + size * 0.5 - hit.rect.y - hit.rect.height * 0.5).abs() < 2.0)
+                });
+                assert!(centered, "misaligned {}", hit.id);
+            }
+        }
+    }
 
     #[test]
     fn modal_paints_and_confirms_or_cancels_from_keyboard_and_pointer() {

@@ -434,6 +434,15 @@ pub fn render_control_center(
     state: &ControlCenterRenderState<'_>,
     palette: &Palette,
 ) -> (Scene, Vec<HitRegion>) {
+    let (scene, hits, _) = render_control_center_measured(config, state, palette);
+    (scene, hits)
+}
+
+pub fn render_control_center_measured(
+    config: &ControlCenterRenderConfig,
+    state: &ControlCenterRenderState<'_>,
+    palette: &Palette,
+) -> (Scene, Vec<HitRegion>, Option<Rect>) {
     let painter = Painter {
         style: &config.style,
         interaction: state.interaction,
@@ -441,7 +450,8 @@ pub fn render_control_center(
     let popup = config
         .style
         .popup(config.width, config.height, config.shadow_enabled);
-    render_panel(
+    let mut rail = None;
+    let (scene, hits) = render_panel(
         popup,
         &config.style,
         config.border_width,
@@ -453,12 +463,8 @@ pub fn render_control_center(
                 Style::PANEL_PADDING
             });
             let inner = inset(panel, pad, pad);
-            let sidebar_width = sidebar(canvas, painter, config, state, inner);
-            let reserved = if sidebar_width > 0.0 {
-                sidebar_width + pad
-            } else {
-                0.0
-            };
+            rail = sidebar(canvas, painter, config, state, inner, pad);
+            let reserved = rail.map_or(0.0, |bounds| bounds.width + pad);
             let content = rect(
                 inner.x + if canvas.rtl { 0.0 } else { reserved },
                 inner.y,
@@ -511,7 +517,8 @@ pub fn render_control_center(
             });
             clip_hits_to_rect(canvas.hits, body_hit_start, body);
         },
-    )
+    );
+    (scene, hits, rail)
 }
 
 fn tab_glyph(tab: ControlCenterTab) -> &'static str {
@@ -538,14 +545,15 @@ fn sidebar(
     config: &ControlCenterRenderConfig,
     state: &ControlCenterRenderState<'_>,
     inner: Rect,
-) -> f32 {
+    panel_gap: f32,
+) -> Option<Rect> {
     let mode = if state.model.active_tab == ControlCenterTab::Home {
         config.sidebar
     } else {
         config.sidebar_section_mode.unwrap_or(config.sidebar)
     };
     if mode == SidebarMode::None {
-        return 0.0;
+        return None;
     }
     let mut tabs = vec![ControlCenterTab::Home];
     for &tab in config.sidebar_order.iter().chain(&TABS) {
@@ -574,7 +582,6 @@ fn sidebar(
     let glyph_size = painter
         .px(TAB_GLYPH)
         .min((side - painter.px(8.0)).max(14.0));
-    let full = mode == SidebarMode::Full;
     let hpad = painter.px(Style::SPACE_SM);
     let extent = ((side + gap) * tabs.len() as f32 - gap).max(0.0);
     let overflow = extent > avail;
@@ -583,6 +590,10 @@ fn sidebar(
     } else {
         0.0
     };
+    let min_card_width = painter.px(3.0 * Style::CONTROL_HEIGHT_SM + Style::SPACE_SM);
+    let min_body_width = 2.0 * min_card_width + pad;
+    let button_budget = inner.width - panel_gap - min_body_width - 2.0 * pad - gutter;
+    let full = mode == SidebarMode::Full && button_budget >= glyph_size + 3.0 * hpad + side;
     let width = if full {
         let longest = tabs
             .iter()
@@ -599,7 +610,9 @@ fn sidebar(
                     .width
             })
             .fold(0.0, f32::max);
-        (longest + 3.0 * hpad + glyph_size).max(side)
+        (longest + 3.0 * hpad + glyph_size)
+            .max(side)
+            .min(button_budget)
     } else {
         side
     };
@@ -640,19 +653,21 @@ fn sidebar(
                 canvas.theme.radius(Style::RADIUS_LG)
             };
             let active_visible = tabs.contains(&state.model.active_tab);
-            let glide_active =
-                active_visible && state.sidebar_indicator.is_some() && !tabs.is_empty();
-            if let Some(glide_idx) = state
+            let indicator = state
                 .sidebar_indicator
                 .filter(|_| active_visible && !tabs.is_empty())
-            {
-                let button = rect(
-                    view.x + if canvas.rtl { gutter } else { 0.0 },
-                    view.y + (side + gap) * glide_idx - offset,
-                    view.width - gutter,
-                    side,
-                );
-                canvas.rect(button, radius, canvas.color(ColorRole::Primary));
+                .map(|index| {
+                    rect(
+                        view.x + if canvas.rtl { gutter } else { 0.0 },
+                        view.y + (side + gap) * index - offset,
+                        view.width - gutter,
+                        side,
+                    )
+                });
+            let mut indicator_layer = canvas.ops.len();
+            let mut covered = [None, None];
+            if let Some(bounds) = indicator {
+                canvas.rect(bounds, radius, canvas.color(ColorRole::Primary));
             }
             for (index, tab) in tabs.iter().enumerate() {
                 let id = format!("tab:{}", tab.id());
@@ -688,7 +703,8 @@ fn sidebar(
                 } else {
                     foreground(canvas, is_active, input.hovered || input.pressed)
                 };
-                if let Some(fill) = fill.filter(|_| !(is_active && glide_active)) {
+                let fill = fill.filter(|_| !(is_active && indicator.is_some()));
+                if let Some(fill) = fill {
                     canvas.rect(button, radius, fill);
                 }
                 if input.focused && *tab != state.model.active_tab {
@@ -718,33 +734,69 @@ fn sidebar(
                 } else {
                     button
                 };
-                canvas.glyph(icon, tab_glyph(*tab), glyph_size, canvas.color(role));
-                if full {
-                    let label = rect(
-                        if canvas.rtl {
-                            button.x + hpad
+                let draw = move |canvas: &mut ControlCanvas<'_>, role| {
+                    canvas.glyph(icon, tab_glyph(*tab), glyph_size, canvas.color(role));
+                    if full {
+                        let label = rect(
+                            if canvas.rtl {
+                                button.x + hpad
+                            } else {
+                                right(icon) + hpad
+                            },
+                            button.y,
+                            button.width - glyph_size - 3.0 * hpad,
+                            button.height,
+                        );
+                        painter
+                            .label(
+                                canvas,
+                                tab.title(),
+                                Style::FONT_SIZE_BODY,
+                                if expressive && !is_active { 600 } else { 700 },
+                                role,
+                            )
+                            .draw(canvas, label);
+                    }
+                };
+                if let Some(bounds) = indicator
+                    .filter(|_| fill.is_none() && canvas.color(ColorRole::Primary).a == 1.0)
+                {
+                    if bounds == button {
+                        draw(canvas, ColorRole::OnPrimary);
+                    } else {
+                        let base = if expressive {
+                            ColorRole::OnSurfaceVariant
                         } else {
-                            right(icon) + hpad
-                        },
-                        button.y,
-                        button.width - glyph_size - 3.0 * hpad,
-                        button.height,
-                    );
-                    painter
-                        .label(
-                            canvas,
-                            tab.title(),
-                            Style::FONT_SIZE_BODY,
-                            if expressive && !is_active { 600 } else { 700 },
-                            role,
-                        )
-                        .draw(canvas, label);
+                            ColorRole::OnSurface
+                        };
+                        let ink_start = canvas.ops.len();
+                        draw(canvas, base);
+                        if bounds.y < bottom(button)
+                            && button.y < bottom(bounds)
+                            && canvas.color(base) != canvas.color(ColorRole::OnPrimary)
+                        {
+                            let ink_len = canvas.ops.len() - ink_start;
+                            canvas.ops[indicator_layer..].rotate_right(ink_len);
+                            indicator_layer += ink_len;
+                            covered[usize::from(covered[0].is_some())] = Some(draw);
+                        }
+                    }
+                } else {
+                    draw(canvas, role);
                 }
+            }
+            if let (Some(bounds), [Some(first), second]) = (indicator, covered) {
+                canvas.clipped(bounds, radius, |canvas| {
+                    first(canvas, ColorRole::OnPrimary);
+                    if let Some(next) = second {
+                        next(canvas, ColorRole::OnPrimary);
+                    }
+                });
             }
         },
     );
     clip_hits_to_rect(canvas.hits, sidebar_hit_start, view);
-    rail_width
+    Some(rail)
 }
 
 fn header(
@@ -914,7 +966,17 @@ fn home(
         .round();
     let left_width = (body.width - right_width - gap).max(0.0);
     let cell_width = ((right_width - gap) * 0.5).max(0.0);
-    let bento_height = (3.0 * cell_width * SHORTCUT_ASPECT + 2.0 * gap)
+    let pad = painter.px(Style::SPACE_XS);
+    let glyph_size = painter.px(Style::FONT_SIZE_TITLE * 1.35);
+    let caption = painter.px(Style::FONT_SIZE_MINI + Style::SPACE_XS);
+    let label_stack = glyph_size + pad + caption;
+    let min_height = if config.show_shortcut_labels {
+        label_stack + 2.0 * pad
+    } else {
+        glyph_size + 2.0 * pad
+    };
+    let cell_target = (cell_width * SHORTCUT_ASPECT).max(min_height.ceil());
+    let bento_height = (3.0 * cell_target + 2.0 * gap)
         .round()
         .min((body.height - gap - painter.px(Style::CONTROL_HEIGHT_LG)).max(0.0));
     let bento_top = bottom(body) - bento_height;
@@ -1051,6 +1113,8 @@ fn home(
     let expressive = painter.tonal_expressive();
     let rows = shortcuts.len().clamp(1, 6).div_ceil(2).max(3);
     let cell_height = (bento_height - (rows - 1) as f32 * gap) / rows as f32;
+    let labels = config.show_shortcut_labels && cell_height.floor() >= label_stack;
+    let total_h = if labels { label_stack } else { glyph_size };
     for (index, shortcut) in shortcuts.iter().take(6).enumerate() {
         let col = if canvas.rtl { 1 - index % 2 } else { index % 2 };
         let y = (index / 2) as f32 * (cell_height + gap);
@@ -1143,19 +1207,6 @@ fn home(
             );
         }
         canvas.hit(id, area, input);
-        let pad = painter.px(Style::SPACE_XS);
-        let glyph_size = painter.px(Style::FONT_SIZE_TITLE * 1.35);
-        let caption = if config.show_shortcut_labels {
-            painter.px(Style::FONT_SIZE_MINI + Style::SPACE_XS)
-        } else {
-            0.0
-        };
-        let total_h = glyph_size
-            + if config.show_shortcut_labels {
-                painter.px(Style::SPACE_XS) + caption
-            } else {
-                0.0
-            };
         let content = centered(area, area.width - 2.0 * pad, total_h);
         canvas.clipped(area, 0.0, |canvas| {
             canvas.glyph(
@@ -1164,7 +1215,7 @@ fn home(
                 glyph_size,
                 canvas.color(role),
             );
-            if config.show_shortcut_labels {
+            if labels {
                 let text = nonempty(&shortcut.subtitle, &shortcut.label);
                 centered_label(painter.label(
                     canvas,
@@ -2063,6 +2114,28 @@ fn section(
     heading(canvas, painter, title, inset(card, pad, pad))
 }
 
+fn slider_value_width(
+    canvas: &mut ControlCanvas<'_>,
+    painter: Painter<'_>,
+    alternate: &str,
+) -> f32 {
+    ["100%", alternate]
+        .into_iter()
+        .map(|text| {
+            painter
+                .label(
+                    canvas,
+                    text,
+                    Style::FONT_SIZE_BODY,
+                    700,
+                    ColorRole::OnSurface,
+                )
+                .measure(canvas, None)
+                .width
+        })
+        .fold(0.0, f32::max)
+}
+
 fn audio(
     canvas: &mut ControlCanvas<'_>,
     painter: Painter<'_>,
@@ -2077,6 +2150,13 @@ fn audio(
     let card_h = 2.0 * pad + heading_h + row_gap + slider_h;
     let left_w = ((body.width - pad) * 0.5).floor();
     let right_w = body.width - pad - left_w;
+    let button_size = painter.px(Style::CONTROL_HEIGHT_SM);
+    let value_w = button_size.max(slider_value_width(canvas, painter, "150%"));
+    let value_slot = (button_size + gap + row_gap).max(value_w + row_gap);
+    let value_inset = ((value_slot - value_w) * 0.5).min(row_gap);
+    let min_track =
+        painter.px(SliderMetrics::default().thumb_size) + 2.0 * SliderMetrics::HORIZONTAL_PADDING;
+    let narrow = left_w < 2.0 * pad + button_size + value_slot + min_track;
     for (index, (title, fallback, device, id, mute, value, muted, overdrive)) in [
         (
             "Output",
@@ -2110,12 +2190,19 @@ fn audio(
             card_h,
         );
         painter.card(canvas, area);
-        let inner = inset(area, pad, pad);
-        let button_size = painter.px(Style::CONTROL_HEIGHT_SM);
+        let inner = if narrow {
+            inset(area, row_gap, row_gap)
+        } else {
+            inset(area, pad, pad)
+        };
+        let value_w = value_w.min(inner.width);
         let button_x = right(inner) - button_size;
-        let title_w = button_x - gap - inner.x;
-        let heading_h =
-            painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM - Style::SPACE_XS * 0.5);
+        let title_w = button_x - if narrow { row_gap } else { gap } - inner.x;
+        let heading_h = if narrow {
+            button_size
+        } else {
+            painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM - Style::SPACE_XS * 0.5)
+        };
         painter
             .label(
                 canvas,
@@ -2133,11 +2220,20 @@ fn audio(
             ColorRole::OnSurfaceVariant,
         );
         subtitle.ellipsis = false;
+        let controls = rect(inner.x, bottom(inner) - slider_h, inner.width, slider_h);
         let subtitle_bounds = rect(
             inner.x,
             inner.y + heading_h,
-            title_w,
-            painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS),
+            if narrow {
+                (inner.width - value_w - row_gap).max(0.0)
+            } else {
+                title_w
+            },
+            if narrow {
+                controls.y - inner.y - heading_h
+            } else {
+                painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS)
+            },
         );
         draw_middle_ellipsized(canvas, subtitle, subtitle_bounds);
         let menu_id = format!("audio-device:{id}");
@@ -2146,7 +2242,12 @@ fn audio(
             painter,
             &menu_id,
             "dots-vertical",
-            rect(button_x, inner.y + row_gap, button_size, button_size),
+            rect(
+                button_x,
+                inner.y + if narrow { 0.0 } else { row_gap },
+                button_size,
+                button_size,
+            ),
             device.is_none(),
             matches!(
                 (id, state.audio_device_menu),
@@ -2154,12 +2255,10 @@ fn audio(
             ),
             SurfaceLevel::Card,
         );
-        let controls = rect(inner.x, bottom(inner) - slider_h, inner.width, slider_h);
-        let value_w = painter.px(Style::CONTROL_HEIGHT_SM);
         let track = rect(
             controls.x,
             controls.y,
-            controls.width - button_size - value_w - gap - row_gap,
+            controls.width - button_size - if narrow { gap } else { value_slot },
             controls.height,
         );
         let disabled = device.is_none();
@@ -2199,10 +2298,17 @@ fn audio(
             },
         );
         value_label.align = TextAlign::End;
-        value_label.draw(
-            canvas,
-            rect(right(track) + row_gap, controls.y, value_w, slider_h),
-        );
+        let value_bounds = if narrow {
+            rect(
+                right(inner) - value_w,
+                subtitle_bounds.y,
+                value_w,
+                subtitle_bounds.height,
+            )
+        } else {
+            rect(right(track) + value_inset, controls.y, value_w, slider_h)
+        };
+        value_label.draw(canvas, value_bounds);
         let glyph = match (id, muted) {
             ("volume", true) => "volume-off",
             ("volume", false) => "volume",
@@ -4665,24 +4771,31 @@ fn notifications(
                                 content_x
                             };
                             let ay = bottom(inner) - reply_reserved - action_h;
-                            for &(key, label) in meta.actions.iter().take(3) {
-                                let rem = if canvas.rtl {
-                                    (ax - content_x).max(0.0)
-                                } else {
-                                    (content_x + width - ax).max(0.0)
-                                };
-                                let bw = (painter
+                            let actions = &meta.actions[..meta.actions.len().min(3)];
+                            let mut widths = [0.0; 3];
+                            for (&(_, label), bw) in actions.iter().zip(&mut widths) {
+                                *bw = (painter
                                     .label(
                                         canvas,
                                         label,
                                         Style::FONT_SIZE_CAPTION,
-                                        400,
+                                        600,
                                         ColorRole::OnSurface,
                                     )
                                     .measure(canvas, None)
                                     .width
                                     + if expressive { 2.5 * gap } else { 2.0 * gap })
-                                .min(rem);
+                                .max(painter.px(24.0));
+                            }
+                            let gaps = (actions.len() - 1) as f32;
+                            let action_gap = if widths.iter().sum::<f32>() + gaps * gap > width {
+                                let compact = painter.px(Style::SPACE_XS);
+                                widths.fill((width - gaps * compact) / actions.len() as f32);
+                                compact
+                            } else {
+                                gap
+                            };
+                            for (&(key, label), bw) in actions.iter().zip(widths) {
                                 if bw <= 4.0 {
                                     break;
                                 }
@@ -4692,10 +4805,14 @@ fn notifications(
                                     StyledButton::new(&aid, label, ButtonVariant::Tonal);
                                 act_btn.state = painter.interaction.state(&aid);
                                 act_btn.font_size = Some(painter.px(Style::FONT_SIZE_CAPTION));
-                                act_btn.padding_x = Some(gap);
+                                act_btn.padding_x = Some(action_gap);
                                 act_btn.surface = SurfaceLevel::CardHigh;
                                 painter.draw_button(canvas, act_btn, rect(bx, ay, bw, action_h));
-                                ax += if canvas.rtl { -(bw + gap) } else { bw + gap };
+                                ax += if canvas.rtl {
+                                    -(bw + action_gap)
+                                } else {
+                                    bw + action_gap
+                                };
                             }
                         }
                         if replying {
@@ -4753,7 +4870,7 @@ fn notifications(
                                 painter.card_icon(
                                     canvas,
                                     &format!("notification-reply-send:{}", entry.id),
-                                    "send",
+                                    "arrow-up",
                                     rect(send_x, ry, btn_w, reply_h),
                                     ButtonVariant::Primary,
                                 );
@@ -5771,7 +5888,9 @@ fn extra_tab(
                 };
                 let card_h = 2.0 * side + pad + sub_h;
                 let slider_h = painter.px(Style::CONTROL_HEIGHT);
-                let value_w = painter.px(Style::CONTROL_HEIGHT_SM + Style::SPACE_XS);
+                let value_w = painter
+                    .px(Style::CONTROL_HEIGHT_SM + Style::SPACE_XS)
+                    .max(slider_value_width(canvas, painter, "N/A"));
                 let glyph_w = painter.px(Style::BASE_GLYPH_SIZE);
                 painter.scroll(
                     canvas,
@@ -6138,7 +6257,20 @@ fn extra_tab(
                     rect(inner.x, inner.y, btn_sm, btn_sm),
                     ButtonVariant::Tonal,
                 );
-                let today_w = painter.px(56.0);
+                let today_label_w = painter
+                    .label(
+                        canvas,
+                        "Today",
+                        Style::FONT_SIZE_MINI,
+                        600,
+                        ColorRole::OnSurface,
+                    )
+                    .measure(canvas, None)
+                    .width;
+                let today_w = painter
+                    .px(56.0)
+                    .max(today_label_w + 2.0 * painter.px(Style::SPACE_XS))
+                    .min((inner.width - 2.0 * btn_sm - 3.0 * gap).max(0.0));
                 painter.card_icon(
                     canvas,
                     "cc-cal-next",
@@ -6150,7 +6282,7 @@ fn extra_tab(
                     StyledButton::new("cc-cal-today", "Today", ButtonVariant::Tonal);
                 today_btn.state = painter.interaction.state("cc-cal-today");
                 today_btn.font_size = Some(painter.px(Style::FONT_SIZE_MINI));
-                today_btn.padding_x = Some(painter.px(Style::SPACE_SM));
+                today_btn.padding_x = Some(((today_w - today_label_w) * 0.5).clamp(0.0, gap));
                 today_btn.surface = SurfaceLevel::Card;
                 painter.draw_button(
                     canvas,
@@ -6213,15 +6345,11 @@ fn extra_tab(
                 let offset = (first_dow + 7 - start_wd) % 7;
                 let last_day = cc_days_in_month(state.calendar_year, month);
                 let date_y = wd_y + painter.px(18.0);
-                for slot in 0..42 {
+                for slot in 0..offset + usize::from(last_day) {
                     let row = slot / 7;
                     let col = slot % 7;
                     if col == 0 && config.calendar_show_week_numbers {
-                        let ref_day = if slot < offset {
-                            1
-                        } else {
-                            (slot - offset + 1).min(usize::from(last_day)) as u8
-                        };
+                        let ref_day = (slot.saturating_sub(offset) + 1) as u8;
                         let wk = cc_iso_week(state.calendar_year, month, ref_day);
                         let wk_str = format!("{wk}");
                         centered_label(painter.label(
@@ -6236,7 +6364,7 @@ fn extra_tab(
                             rect(inner.x, date_y + row as f32 * day_row_h, wk_w, day_row_h),
                         );
                     }
-                    if slot < offset || slot >= offset + usize::from(last_day) {
+                    if slot < offset {
                         continue;
                     }
                     let day = (slot - offset + 1) as u8;
@@ -6747,5 +6875,149 @@ fn extra_tab(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_glide_keeps_ink_on_the_painted_selection() {
+        let palette = Palette::dark_default();
+        for sidebar in [SidebarMode::Compact, SidebarMode::Full] {
+            let config = ControlCenterRenderConfig {
+                width: 700.0,
+                sidebar,
+                shadow_enabled: false,
+                ..Default::default()
+            };
+            let render = |active, sidebar_indicator| {
+                let mut state = ControlCenterRenderState {
+                    sidebar_indicator,
+                    ..Default::default()
+                };
+                state.model.active_tab = active;
+                let (scene, hits) = render_control_center(&config, &state, &palette);
+                let row = |id| hits.iter().find(|hit| hit.id == id).expect("tab").rect;
+                let rows = [row("tab:media"), row("tab:audio")];
+                let mut paint = scene.paint_scene.expect("paint");
+                paint.width = right(rows[0]).ceil() as u32;
+                paint.height = bottom(rows[1]).ceil() as u32;
+                (kaze_render::render_paint_scene(&paint).expect("rail"), rows)
+            };
+            let (media, rows) = render(ControlCenterTab::Media, None);
+            let (audio, _) = render(ControlCenterTab::Audio, None);
+            let (glide, targets) = render(ControlCenterTab::Audio, Some(2.5));
+            assert_eq!(rows, targets);
+            for row in rows {
+                let mid = (row.y + row.height * 0.5) as u32;
+                for x in (row.x + 12.0) as u32..(right(row) - 12.0) as u32 {
+                    for y in mid - 9..mid - 3 {
+                        assert_eq!(glide.pixel(x, y), audio.pixel(x, y));
+                    }
+                    for y in mid + 3..mid + 9 {
+                        assert_eq!(glide.pixel(x, y), media.pixel(x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn percentage_labels_fit_without_moving_slider_targets() {
+        let palette = Palette::dark_default();
+        for (width, font_scale) in [(595.0, 1.0), (510.0, 1.25), (320.0, 1.5)] {
+            let config = ControlCenterRenderConfig {
+                width,
+                style: PanelRenderStyle {
+                    font_scale,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for (tab, id) in [
+                (ControlCenterTab::Audio, "slider:volume"),
+                (ControlCenterTab::Monitor, "slider:monitor:0"),
+            ] {
+                let mut target = None;
+                for (level, label) in [(0.0, "0%"), (0.65, "65%"), (1.0, "100%")] {
+                    let monitors = [
+                        MonitorDisplay {
+                            brightness: level,
+                            controllable: true,
+                            ..Default::default()
+                        },
+                        MonitorDisplay::default(),
+                    ];
+                    let mut state = ControlCenterRenderState {
+                        monitors: &monitors,
+                        output_device: Some("Speakers"),
+                        input_device: Some("Mic"),
+                        ..Default::default()
+                    };
+                    state.model.active_tab = tab;
+                    state.model.volume = level;
+                    state.model.mic_volume = 0.42;
+                    let (scene, hits) = render_control_center(&config, &state, &palette);
+                    let track = hits.iter().find(|hit| hit.id == id).expect("slider").rect;
+                    assert_eq!(*target.get_or_insert(track), track);
+                    assert!(track.width >= SliderMetrics::default().thumb_size);
+                    let ops = &scene.paint_scene.as_ref().expect("control center").ops;
+                    assert!(ops.iter().any(|op| matches!(op, PaintOp::Text { rect, payload, .. }
+                        if payload.text == label && (rect.x >= right(track) || rect.y + rect.height <= track.y))));
+                    if tab == ControlCenterTab::Monitor {
+                        assert!(!hits.iter().any(|hit| hit.id == "slider:monitor:1"));
+                        assert!(ops.iter().any(|op| matches!(op, PaintOp::Text { payload, .. } if payload.text == "N/A")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_week_numbers_only_label_populated_rows() {
+        let config = ControlCenterRenderConfig {
+            calendar_show_week_numbers: true,
+            style: PanelRenderStyle {
+                font_scale: 1.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (year, month, weeks) in [
+            (2026, 11, &["44", "45", "46", "47", "48", "49"][..]),
+            (2026, 12, &["49", "50", "51", "52", "53"][..]),
+            (2027, 1, &["53", "1", "2", "3", "4"][..]),
+            (2027, 2, &["5", "6", "7", "8"][..]),
+        ] {
+            let mut state = ControlCenterRenderState {
+                calendar_year: year,
+                calendar_month: month,
+                ..Default::default()
+            };
+            state.model.active_tab = ControlCenterTab::Calendar;
+            let (scene, hits) = render_control_center(&config, &state, &Palette::dark_default());
+            let today = hits
+                .iter()
+                .find(|hit| hit.id == "cc-cal-today")
+                .expect("today")
+                .rect;
+            let ops = &scene.paint_scene.as_ref().expect("calendar").ops;
+            assert!(ops.iter().any(|op| matches!(op, PaintOp::Text { rect, payload, .. }
+                if payload.text == "Today" && rect.x >= today.x && rect.x + rect.width <= right(today))));
+            let labels: Vec<_> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    PaintOp::Text { rect, payload, .. }
+                        if rect.width == 24.0 && rect.height == 30.0 =>
+                    {
+                        Some(payload.text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, weeks);
+        }
     }
 }

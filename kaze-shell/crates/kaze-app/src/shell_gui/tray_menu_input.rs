@@ -14,6 +14,7 @@ impl ShellGuiState {
         self.dock_context_menu = None;
         self.tray_menu_hovered = None;
         self.tray_menu_scroll = 0.0;
+        self.motion.clear_tray_scrolls_from(0);
         self.tray_submenu_path.clear();
         self.tray_submenu_hovered.clear();
         self.tray_submenu_scroll.clear();
@@ -91,7 +92,19 @@ impl ShellGuiState {
                 .copied()
                 .unwrap_or(0.0)
         };
-        let menu = TrayMenu::level_with_interaction(items, 220, &self.style, hovered, scroll);
+        let offset = match &event {
+            InputEvent::Move(_) | InputEvent::Press { .. } | InputEvent::Release { .. } => self
+                .motion
+                .rendered_tray_scroll(&active_menu.item_id, effective_depth)
+                .unwrap_or(scroll),
+            _ => scroll,
+        };
+        let menu = TrayMenu::level_with_interaction(items, 220, &self.style, hovered, offset);
+        let hit_at = |p| {
+            self.motion
+                .tray_source_point(&active_menu.item_id, effective_depth, p)
+                .and_then(|point| menu.hit_entry(point.x, point.y))
+        };
         let set_hovered = |state: &mut Self, next: Option<usize>| {
             if effective_depth == 0 {
                 state.tray_menu_hovered = next;
@@ -115,15 +128,22 @@ impl ShellGuiState {
         let open_child = |state: &mut Self, idx: usize, select_first_enabled: bool| {
             let changed = state.tray_submenu_path.get(effective_depth).copied() != Some(idx)
                 || state.tray_submenu_path.len() != effective_depth + 1;
-            let first_child = if select_first_enabled {
-                TrayMenu::children_at(items, idx).and_then(|children| {
-                    TrayMenu::level_with_interaction(children, 220, &state.style, None, 0.0)
-                        .enabled_entries()
-                        .first()
-                        .map(|(child_idx, _)| *child_idx)
-                })
+            let (first_child, child_scroll) = if select_first_enabled {
+                TrayMenu::children_at(items, idx)
+                    .and_then(|children| {
+                        let menu = TrayMenu::level_with_interaction(
+                            children,
+                            220,
+                            &state.style,
+                            None,
+                            0.0,
+                        );
+                        let &(first, _) = menu.enabled_entries().first()?;
+                        Some((Some(first), menu.scroll_to_entry(first)))
+                    })
+                    .unwrap_or_default()
             } else {
-                None
+                (None, 0.0)
             };
             if changed {
                 if let Some(
@@ -155,12 +175,16 @@ impl ShellGuiState {
                 state.tray_submenu_hovered.truncate(effective_depth);
                 state.tray_submenu_hovered.push(first_child);
                 state.tray_submenu_scroll.truncate(effective_depth);
-                state.tray_submenu_scroll.push(0.0);
+                state.tray_submenu_scroll.push(child_scroll);
+                state.motion.clear_tray_scrolls_from(effective_depth + 1);
                 state.mark_tray_dirty();
             } else if select_first_enabled {
                 if let Some(slot) = state.tray_submenu_hovered.get_mut(effective_depth) {
                     if slot.is_none() {
                         *slot = first_child;
+                        if let Some(scroll) = state.tray_submenu_scroll.get_mut(effective_depth) {
+                            *scroll = child_scroll;
+                        }
                         state.mark_tray_dirty();
                     }
                 }
@@ -168,7 +192,7 @@ impl ShellGuiState {
         };
         match event {
             InputEvent::Move(position) => {
-                let next = menu.hovered_index(position.x, position.y);
+                let next = hit_at(position).and_then(|(idx, _, enabled)| enabled.then_some(idx));
                 let mut changed = next != hovered;
                 if changed {
                     set_hovered(self, next);
@@ -306,7 +330,7 @@ impl ShellGuiState {
                 position,
                 button: 0x110 | 1,
             } => {
-                if let Some((idx, menu_item_id, enabled)) = menu.hit_entry(position.x, position.y) {
+                if let Some((idx, menu_item_id, enabled)) = hit_at(position) {
                     if !enabled {
                         return true;
                     }
@@ -316,6 +340,7 @@ impl ShellGuiState {
                     }
                     if self.click_on_release {
                         self.pressed_target = Some(PressedTarget {
+                            panel_item: None,
                             surface_id: surface_id.to_owned(),
                             button: 0x110,
                             hit_id: format!("{menu_item_id}"),
@@ -342,7 +367,7 @@ impl ShellGuiState {
                 let Some(target) = pressed.filter(|t| t.surface_id == surface_id) else {
                     return false;
                 };
-                if let Some((idx, menu_item_id, enabled)) = menu.hit_entry(position.x, position.y) {
+                if let Some((idx, menu_item_id, enabled)) = hit_at(position) {
                     if !enabled {
                         return true;
                     }
@@ -415,6 +440,202 @@ mod cycle5c_tests {
         state
     }
 
+    fn menu_entry(id: i32, enabled: bool, children: Vec<TrayMenuItem>) -> TrayMenuItem {
+        TrayMenuItem::Entry {
+            id,
+            label: format!("Item {id}"),
+            enabled,
+            checked: None,
+            children,
+        }
+    }
+
+    fn menu_state(items: Vec<TrayMenuItem>) -> ShellGuiState {
+        let mut state = ShellGuiState::new();
+        state.apply_tray_menu_loaded("demo".into(), "/menu".into(), 0, 0, None, Some(1), items);
+        state.motion.enable_live(1.0);
+        state.motion.sync_config(true, 1.0, false);
+        state
+    }
+
+    #[test]
+    fn tray_pointer_follows_rendered_row_not_scroll_target() {
+        let position = Point { x: 84.0, y: 81.0 };
+        for depth in [0, 1] {
+            let rows = (1..=30).map(|id| menu_entry(id, true, vec![])).collect();
+            let mut state = menu_state(if depth == 0 {
+                rows
+            } else {
+                vec![menu_entry(31, true, rows)]
+            });
+            let surface = if depth == 0 {
+                "kaze-tray-menu"
+            } else {
+                state.tray_submenu_path.push(0);
+                state.tray_submenu_scroll.push(0.0);
+                "kaze-tray-submenu-1"
+            };
+            state.click_on_release = true;
+            state.motion.sync_tray_menu(Some("demo"), "top", depth);
+            state.motion.sync_tray_scroll(depth, 0.0);
+            let wheel = InputEvent::Scroll {
+                position,
+                dx: 0.0,
+                dy: 1.0,
+            };
+            assert!(state.handle_tray_menu_input(surface, depth, wheel.clone(), None));
+            assert_eq!(state.motion.sync_tray_scroll(depth, 30.0), 0.0);
+            assert!(state.handle_tray_menu_input(surface, depth, InputEvent::Move(position), None));
+            assert_eq!(
+                if depth == 0 {
+                    state.tray_menu_hovered
+                } else {
+                    state.tray_submenu_hovered[0]
+                },
+                Some(2)
+            );
+            assert!(state.handle_tray_menu_input(
+                surface,
+                depth,
+                InputEvent::Press {
+                    position,
+                    button: 1
+                },
+                None
+            ));
+            assert_eq!(
+                state
+                    .pressed_target
+                    .as_ref()
+                    .expect("pressed tray entry")
+                    .hit_id,
+                "3"
+            );
+            assert!(state.handle_tray_menu_input(surface, depth, wheel, None));
+            assert_eq!(
+                if depth == 0 {
+                    state.tray_menu_scroll
+                } else {
+                    state.tray_submenu_scroll[0]
+                },
+                60.0
+            );
+            assert!(state.handle_tray_menu_input(
+                surface,
+                depth,
+                InputEvent::Release {
+                    position,
+                    button: 1
+                },
+                None
+            ));
+            assert!(matches!(
+                state.pending_tray_commands.first(),
+                Some(LiveTrayCommand::ClickMenuItem {
+                    menu_item_id: 3,
+                    ..
+                })
+            ));
+            assert!(state.motion.rendered_tray_scroll("demo", depth).is_none());
+        }
+    }
+
+    #[test]
+    fn tray_opening_gates_hidden_presses_and_maps_move_and_release() {
+        let mut state = menu_state((1..=4).map(|id| menu_entry(id, true, vec![])).collect());
+        state.click_on_release = true;
+        state.motion.sync_tray_menu(Some("demo"), "top", 0);
+        state.motion.sync_tray_scroll(0, 0.0);
+        let scene =
+            kaze_render::Scene::new(220, 132).with_transition(kaze_render::SurfaceTransition {
+                pivot_x: 110.0,
+                scale_x: 0.94,
+                scale_y: 0.94,
+                translate_y: -7.0,
+                clip_rect: Some(kaze_render::Rect::new(64.15, -7.0, 91.7, 73.04)),
+                clip_radii: [12.0; 4],
+                ..Default::default()
+            });
+        state.motion.record_tray_pose(0, &scene);
+        let surface = "kaze-tray-menu";
+        let p = Point { x: 110.0, y: 32.4 };
+        let hidden = Point { x: 12.0, y: 12.0 };
+        let press = |position| InputEvent::Press {
+            position,
+            button: 1,
+        };
+        let release = |position| InputEvent::Release {
+            position,
+            button: 1,
+        };
+        assert!(!state.handle_tray_menu_input(surface, 0, press(hidden), None));
+        assert!(state.handle_tray_menu_input(surface, 0, InputEvent::Move(p), None));
+        assert_eq!(state.tray_menu_hovered, Some(1));
+        assert!(state.handle_tray_menu_input(surface, 0, press(p), None));
+        assert!(!state.handle_tray_menu_input(surface, 0, release(hidden), None));
+        assert!(state.pressed_target.is_none());
+        assert!(state.pending_tray_commands.is_empty());
+        assert!(state.handle_tray_menu_input(surface, 0, press(p), None));
+        assert!(state.handle_tray_menu_input(surface, 0, release(p), None));
+        assert!(matches!(
+            state.pending_tray_commands.first(),
+            Some(LiveTrayCommand::ClickMenuItem {
+                menu_item_id: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tray_pointer_without_matching_render_uses_current_menu_scroll() {
+        let mut state = menu_state((1..=30).map(|id| menu_entry(id, true, vec![])).collect());
+        state.tray_menu_scroll = 30.0;
+        state.motion.sync_tray_menu(Some("previous"), "top", 0);
+        state.motion.sync_tray_scroll(0, 0.0);
+        let p = Point { x: 84.0, y: 81.0 };
+        assert!(state.handle_tray_menu_input("kaze-tray-menu", 0, InputEvent::Move(p), None));
+        assert_eq!(state.tray_menu_hovered, Some(3));
+        state.motion.sync_tray_menu(Some("demo"), "top", 0);
+        assert_eq!(
+            state.motion.sync_tray_scroll(0, state.tray_menu_scroll),
+            30.0
+        );
+    }
+
+    #[test]
+    fn tray_keyboard_open_reveals_first_enabled_child_without_activation() {
+        let key = |k: &str| InputEvent::KeyPress {
+            key: k.into(),
+            modifiers: Modifiers::default(),
+        };
+        for open in ["ArrowRight", "Return", "space"] {
+            let rows: Vec<_> = (1..=30)
+                .map(|id| menu_entry(id, id >= 25, vec![]))
+                .collect();
+            let mut state = menu_state(vec![menu_entry(31, true, rows.clone())]);
+            for k in ["Home", open] {
+                assert!(state.handle_tray_menu_input("kaze-tray-menu", 0, key(k), None));
+            }
+            assert_eq!(state.tray_submenu_hovered, [Some(24)]);
+            let menu = TrayMenu::level_with_interaction(
+                &rows,
+                220,
+                &state.style,
+                Some(24),
+                state.tray_submenu_scroll[0],
+            );
+            let (y, h) = menu.entry_visual_band(24).expect("visible tray entry");
+            assert!(y >= 0.0 && y + h <= menu.size.1 as f32);
+            assert!(!state
+                .pending_tray_commands
+                .iter()
+                .any(|cmd| matches!(cmd, LiveTrayCommand::ClickMenuItem { .. })));
+            assert!(state.handle_tray_menu_input("kaze-tray-menu", 0, key("Escape"), None));
+            assert!(state.tray_submenu_path.is_empty());
+            assert_eq!(state.tray_menu_hovered, Some(0));
+        }
+    }
+
     #[test]
     fn dock_context_menu_return_executes_action_and_closes() {
         let mut state = dock_menu_state(DockMenuEntryId::CloseAllWindows);
@@ -476,6 +697,7 @@ mod cycle5c_tests {
         let mut press_state = dock_menu_state(DockMenuEntryId::TogglePin);
         press_state.click_on_release = false;
         press_state.pressed_target = Some(PressedTarget {
+            panel_item: None,
             surface_id: "kaze-tray-submenu-1".to_owned(),
             button: 0x110,
             hit_id: "1".to_owned(),

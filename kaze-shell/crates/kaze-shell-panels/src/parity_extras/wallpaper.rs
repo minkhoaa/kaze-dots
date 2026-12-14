@@ -41,6 +41,7 @@ pub struct WallpaperState<'a> {
     pub favorites_only: bool,
     pub show_names: bool,
     pub scroll_offset: f32,
+    pub grid_pointer: Option<Point>,
     pub monitor_menu_open: bool,
     pub monitor_options: &'a [&'a str],
     pub palette_menu_open: bool,
@@ -73,6 +74,7 @@ impl Default for WallpaperState<'_> {
             favorites_only: false,
             show_names: true,
             scroll_offset: 0.0,
+            grid_pointer: None,
             monitor_menu_open: false,
             monitor_options: &[],
             palette_menu_open: false,
@@ -836,6 +838,10 @@ fn paint_grid(
                     tile,
                     state.selected == Some(index),
                     state.show_names,
+                    state.grid_pointer.map(|p| Point {
+                        x: view.x + p.x,
+                        y: view.y + p.y,
+                    }),
                 );
             }
         },
@@ -861,12 +867,31 @@ fn paint_tile(
     tile: &WallpaperTile<'_>,
     selected: bool,
     show_names: bool,
+    pointer: Option<Point>,
 ) {
     use ColorRole::*;
     let expressive = draw.expressive();
     let px = |n| draw.px(n);
     let id = format!("wallpaper:{index}");
-    let control = draw.input.control(&id);
+    let size = px(if expressive {
+        28.0
+    } else {
+        Style::CONTROL_HEIGHT_SM
+    });
+    let star_pad = if expressive { px(6.0) } else { 0.0 };
+    let star_hit = |frame: Rect| {
+        rect(
+            right(frame) - size - star_pad,
+            frame.y + star_pad,
+            size,
+            size,
+        )
+    };
+    let mut control = draw.input.control(&id);
+    if let Some(point) = pointer {
+        control.hovered =
+            cell.contains(point) && (tile.directory || !star_hit(photo).contains(point));
+    }
     canvas.hit(&id, cell, control);
     let active = tile.active || selected || control.focused;
     let highlighted = active || control.hovered;
@@ -973,19 +998,11 @@ fn paint_tile(
     }
     if !tile.directory {
         let star_id = format!("favorite:{index}");
-        let state = draw.input.control(&star_id);
-        let size = px(if expressive {
-            28.0
-        } else {
-            Style::CONTROL_HEIGHT_SM
-        });
-        let star_pad = if expressive { px(6.0) } else { 0.0 };
-        let hit = rect(
-            right(frame) - size - star_pad,
-            frame.y + star_pad,
-            size,
-            size,
-        );
+        let hit = star_hit(if active { frame } else { photo });
+        let mut state = draw.input.control(&star_id);
+        if let Some(point) = pointer {
+            state.hovered = hit.contains(point);
+        }
         let glyph = if tile.favorite { "star-filled" } else { "star" };
         let fg = if tile.favorite || state.hovered {
             canvas.color(Primary)
@@ -1057,6 +1074,41 @@ mod tests {
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+    }
+
+    #[test]
+    fn wallpaper_favorite_hit_stays_anchored_during_tile_hover() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let tiles = [WallpaperTile {
+            path: "color:#203040",
+            name: "Sample",
+            ..WallpaperTile::default()
+        }];
+        for selected in [None, Some(0)] {
+            let slot = |hovered| {
+                let (_, hits) = render_wallpaper_parity(
+                    &palette,
+                    &style,
+                    &WallpaperState {
+                        tiles: &tiles,
+                        selected,
+                        interaction: Interaction {
+                            hovered,
+                            ..Interaction::default()
+                        },
+                        ..WallpaperState::default()
+                    },
+                );
+                hits.iter()
+                    .find(|hit| hit.id == "favorite:0")
+                    .expect("favorite")
+                    .rect
+            };
+            let resting = slot(None);
+            assert_eq!(slot(Some("wallpaper:0")), resting);
+            assert_eq!(slot(Some("favorite:0")), resting);
+        }
     }
 
     #[test]

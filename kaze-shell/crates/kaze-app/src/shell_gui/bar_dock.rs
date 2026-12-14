@@ -35,6 +35,7 @@ pub(super) fn render_cached_bar_entry(
     snapshot: &BarSnapshot,
     style: &ThemeStyle,
     motion: BarMotion,
+    groups: &[(usize, kaze_render::animation::SpringAnimation)],
     tray_meta: &[LiveTrayItem],
     icon_paths: &HashMap<String, String>,
     live_mode: bool,
@@ -114,7 +115,7 @@ pub(super) fn render_cached_bar_entry(
         font_family,
         icon: Some(&icon_lookup),
     };
-    let (scene, hits, _) = paint_configured_bar_scene_cached(
+    let (scene, hits, _) = paint_configured_bar_scene_cached_with_accordions(
         &mut entry.layout_cache,
         &entry.config,
         entry.size,
@@ -127,6 +128,7 @@ pub(super) fn render_cached_bar_entry(
         &entry.widget_configs,
         &resources,
         motion,
+        groups,
     );
     entry.hits = hits;
     scene
@@ -687,12 +689,14 @@ impl ShellGuiState {
     }
 
     pub(super) fn prune_bar_instances(&mut self) {
+        self.prune_dock_outputs();
         let keys: HashSet<_> = self
             .bar_instances()
             .into_iter()
             .map(|(key, _, _)| key)
             .collect();
         self.bar_caches.retain(|key, _| keys.contains(key));
+        self.motion.retain_bar_groups(|key| keys.contains(key));
         self.bar_hover_by_output.retain(|key, _| keys.contains(key));
         self.bar_auto_hide_by_output
             .retain(|key, _| keys.contains(key));
@@ -864,6 +868,7 @@ impl ShellGuiState {
             None => true,
         };
         if rebuild {
+            self.motion.retain_bar_groups(|key| key != cache_key);
             let bar = build_configured_bar_with_context(
                 bar_cfg,
                 widget_configs,
@@ -895,24 +900,6 @@ impl ShellGuiState {
                     .map(|hit| (hit.widget, hit.sub_item.clone()))
             })
         });
-        let accordion_hovered = next_hovered.as_ref().is_some_and(|(w_idx, _)| {
-            self.bar_caches.get(cache_key).is_some_and(|entry| {
-                entry
-                    .bar
-                    .start
-                    .iter()
-                    .chain(&entry.bar.center)
-                    .chain(&entry.bar.end)
-                    .nth(*w_idx)
-                    .is_some_and(|w| {
-                        bar_cfg
-                            .widget_capsule_groups
-                            .iter()
-                            .any(|g| g.accordion && g.members.iter().any(|m| m == w.config_name()))
-                    })
-            })
-        });
-        self.motion.notify_bar_accordion(accordion_hovered);
         let mut motion = self.motion.bar_motion();
         motion.bar_outer = bar_outer;
         motion.shadow = shadow;
@@ -920,6 +907,15 @@ impl ShellGuiState {
             .bar_caches
             .get_mut(cache_key)
             .expect("cached bar entry inserted");
+        let layout = entry.layout_cache.as_ref();
+        let selected = next_hovered
+            .as_ref()
+            .and_then(|(idx, _)| layout?.accordion_for(*idx));
+        let groups = self.motion.sync_bar_groups(
+            cache_key,
+            selected,
+            layout.and_then(ParityBarCache::instant_accordion),
+        );
         entry.bar.set_motion(motion);
         entry.hovered = next_hovered;
         render_cached_bar_entry(
@@ -927,6 +923,7 @@ impl ShellGuiState {
             &snapshot,
             &self.style,
             motion,
+            groups,
             &self.tray_meta,
             &self.icon_paths,
             self.live_mode,
@@ -1160,14 +1157,29 @@ impl ShellGuiState {
     }
 
     pub(super) fn build_overview_workspaces(&self) -> Vec<OverviewWorkspace> {
+        self.overview_workspaces_for("")
+    }
+
+    pub(super) fn overview_workspaces_for(&self, search: &str) -> Vec<OverviewWorkspace> {
+        let query = search.trim().to_lowercase();
         let alerted: HashSet<&str> = self.workspace_alerts.iter().map(String::as_str).collect();
         self.workspaces
             .iter()
-            .map(|ws| {
+            .filter_map(|ws| {
                 let windows = self
                     .running_windows
                     .iter()
-                    .filter(|w| ws.contains(&w.workspace))
+                    .filter(|w| ws.contains(&w.workspace));
+                if !kaze_shell_panels::overview::overview_workspace_matches(
+                    &query,
+                    &ws.name,
+                    windows
+                        .clone()
+                        .map(|w| (w.title.as_str(), w.app_id.as_str())),
+                ) {
+                    return None;
+                }
+                let windows = windows
                     .map(|w| OverviewWindow {
                         id: w.id.clone(),
                         title: w.title.clone(),
@@ -1176,15 +1188,36 @@ impl ShellGuiState {
                     .collect();
                 let urgent = alerted.contains(ws.name.as_str())
                     || alerted.contains(ws.id.to_string().as_str());
-                OverviewWorkspace {
+                Some(OverviewWorkspace {
                     id: ws.id,
                     name: ws.name.clone(),
                     active: ws.active,
                     urgent,
                     windows,
-                }
+                })
             })
             .collect()
+    }
+
+    pub(super) fn dock_motion_output<'a>(
+        name: Option<&'a str>,
+        outputs: &'a HashMap<String, (u32, u32)>,
+    ) -> Option<&'a str> {
+        if name.is_none() && outputs.len() == 1 {
+            outputs.keys().next().map(String::as_str)
+        } else {
+            name
+        }
+    }
+
+    fn prune_dock_outputs(&mut self) {
+        let outputs = &self.output_sizes;
+        self.motion.retain_dock_outputs(|out| {
+            out.map_or(outputs.is_empty(), |key| outputs.contains_key(key))
+        });
+        self.dock_hover_by_output.retain(|key, _| {
+            outputs.contains_key(key) || (key == "__primary__" && outputs.len() <= 1)
+        });
     }
 
     pub(super) fn build_dock(&self) -> Dock {
@@ -1355,7 +1388,8 @@ impl ShellGuiState {
             dock.set_pointer_pos(Some(position));
         }
         if dock_cfg.magnification {
-            let (ptr_main, strength) = self.motion.dock_motion();
+            let output = Self::dock_motion_output(out_name, &self.output_sizes);
+            let (ptr_main, strength) = self.motion.dock_motion_for_output(output);
             if hover_pos.is_some() || (ptr_main.is_some() && strength > 0.01) {
                 dock.set_magnification_motion(ptr_main, strength);
             }
@@ -1374,6 +1408,161 @@ mod cycle5c_tests {
     use kaze_config::config_types::{BarCapsuleGroupStyle, BarConfig, WidgetConfig};
     use kaze_config::widget_setting_value::WidgetSettingValue;
     use kaze_shell_bar::widget_factory::build_configured_bar;
+
+    #[test]
+    fn bar_accordions_follow_the_rendered_group_and_retire_with_the_bar() {
+        let mut state = ShellGuiState::new();
+        for key in ["a", "b", "c", "d", "e", "f"] {
+            let mut widget = WidgetConfig {
+                r#type: "custom_button".into(),
+                ..Default::default()
+            };
+            widget
+                .settings
+                .insert("glyph".into(), WidgetSettingValue::String("search".into()));
+            state.settings.config.widgets.insert(key.into(), widget);
+        }
+        let group = |id: &str, members: [&str; 3]| BarCapsuleGroupStyle {
+            id: id.to_owned(),
+            members: members.into_iter().map(str::to_owned).collect(),
+            accordion: true,
+            ..Default::default()
+        };
+        let bar = BarConfig {
+            start_widgets: vec!["group:first".into(), "group:second".into()],
+            center_widgets: vec![],
+            end_widgets: vec![],
+            widget_capsule_groups: vec![
+                group("first", ["a", "b", "c"]),
+                group("second", ["d", "e", "f"]),
+            ],
+            ..Default::default()
+        };
+        state.settings.config.bars = vec![
+            bar.clone(),
+            BarConfig {
+                position: "bottom".into(),
+                ..bar
+            },
+        ];
+        state.output_sizes = HashMap::from([("A".into(), (1920, 1080)), ("B".into(), (1280, 720))]);
+        state.motion.enable_live(1.0);
+        let paint = |s: &mut ShellGuiState, out: &str| {
+            let (w, h) = s.output_sizes[out];
+            s.append_bars_for_output(Some(out), w, h, false, None, &mut Vec::new());
+        };
+        let ids = |s: &ShellGuiState, key: &str| {
+            s.bar_caches[key]
+                .hits
+                .iter()
+                .map(|h| h.widget)
+                .collect::<Vec<_>>()
+        };
+        paint(&mut state, "A");
+        paint(&mut state, "B");
+        assert_eq!(ids(&state, "A"), [0, 3]);
+        let r = state.bar_caches["A"].hits[0].rect;
+        let pos = Point {
+            x: r.x + r.width * 0.5,
+            y: r.y + r.height * 0.5,
+        };
+        state.handle_input("kaze-bar:A", InputEvent::Move(pos));
+        paint(&mut state, "A");
+        paint(&mut state, "B");
+        let t = Instant::now();
+        for i in 1..=60 {
+            state.motion.tick(t + Duration::from_millis(i * 16));
+        }
+        paint(&mut state, "A");
+        paint(&mut state, "B");
+        assert_eq!(ids(&state, "A"), [0, 1, 2, 3]);
+        for key in ["A:1", "B", "B:1"] {
+            assert_eq!(ids(&state, key), [0, 3]);
+        }
+        state.handle_input("kaze-bar:A", InputEvent::Leave);
+        paint(&mut state, "A");
+        assert!(state.motion.has_bar_animations());
+        state.output_sizes.remove("A");
+        state.prune_bar_instances();
+        assert!(!state.motion.has_bar_animations());
+
+        state.motion.sync_config(true, 1.0, true);
+        state.handle_input("kaze-bar:B", InputEvent::Move(pos));
+        paint(&mut state, "B");
+        assert_eq!(ids(&state, "B"), [0, 1, 2, 3]);
+        state.motion.sync_config(true, 1.0, false);
+        paint(&mut state, "B");
+        assert_eq!(ids(&state, "B"), [0, 1, 2, 3]);
+        assert!(!state.motion.has_bar_animations());
+        state.handle_input("kaze-bar:B", InputEvent::Leave);
+        paint(&mut state, "B");
+        assert!(state.motion.has_bar_animations());
+        state.settings.config.bars[0].auto_hide = true;
+        state
+            .bar_auto_hide_by_output
+            .insert("B".into(), AutoHideController::new(false));
+        paint(&mut state, "B");
+        assert!(!state.bar_caches.contains_key("B"));
+        assert!(!state.motion.has_bar_animations());
+
+        state.handle_input("kaze-bar:B:1", InputEvent::Move(pos));
+        paint(&mut state, "B");
+        assert!(state.motion.has_bar_animations());
+        state.apply_config(state.settings.config.clone(), None);
+        assert!(!state.motion.has_bar_animations());
+        assert!(state.bar_caches.is_empty());
+    }
+
+    #[test]
+    fn dock_hover_magnifies_only_its_output_and_prunes_disconnected_tracks() {
+        use kaze_config::config_types::{DockConfig, DockEdge, DockLauncherPosition};
+        let mut state = ShellGuiState::new();
+        state.settings.config.dock = DockConfig {
+            enabled: true,
+            position: DockEdge::Bottom,
+            launcher_position: DockLauncherPosition::None,
+            magnification: true,
+            ..Default::default()
+        };
+        state.motion.enable_live(1.0);
+        state.motion.sync_config(true, 1.0, false);
+        state.output_sizes = HashMap::from([("A".into(), (1920, 1080)), ("B".into(), (1280, 720))]);
+        state.desktop_entries.clear();
+        state.pinned_apps.clear();
+        state.running_windows = ["alpha", "beta", "beta"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| LiveWindow {
+                id: i.to_string(),
+                focused: false,
+                urgent: false,
+                title: name.into(),
+                app_id: name.into(),
+                workspace: "1".into(),
+            })
+            .collect();
+        let p = Point { x: 123.0, y: 58.0 };
+        let hover = |state: &mut ShellGuiState, id: &str| {
+            state.handle_input(id, InputEvent::Move(p));
+            let t = Instant::now();
+            for i in 1..=90 {
+                state.motion.tick(t + Duration::from_millis(i * 16));
+            }
+        };
+        hover(&mut state, "kaze-dock:A");
+        let scales = state.build_dock_for_output(Some("A")).item_scales();
+        assert!(scales[1] > 1.4);
+        assert_eq!(
+            state.build_dock_for_output(Some("B")).item_scales(),
+            [1.0, 1.0]
+        );
+        state.output_sizes.remove("A");
+        state.prune_dock_outputs();
+        assert_eq!(state.motion.dock_motion_for_output(Some("A")), (None, 0.0));
+        assert!(!state.dock_hover_by_output.contains_key("A"));
+        hover(&mut state, "kaze-dock");
+        assert_eq!(state.build_dock_for_output(Some("B")).item_scales(), scales);
+    }
 
     #[test]
     fn multi_bar_auto_hide_settles_without_infinite_loop_and_bar_peek_slides_to_one() {

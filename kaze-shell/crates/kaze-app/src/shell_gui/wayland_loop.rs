@@ -931,7 +931,7 @@ pub fn run_live_wayland_shell_with_ready(
             {
                 timeout_ms = timeout_ms.min(1000);
             }
-            animating = state.motion.has_active_animations();
+            animating = state.motion.prepare_animation_frame();
             if !state.pending_clipboard_ops.is_empty()
                 || state.pending_config_reload
                 || state.pending_theme_templates.is_some()
@@ -1259,7 +1259,7 @@ pub fn run_live_wayland_shell_with_ready(
                 }
             }
             let _ = presenter.poll_key_repeat();
-            let events = presenter.drain_input_events_with_meta();
+            let events = presenter.drain_input_events_with_origin();
             let input_serial = presenter.last_input_serial();
             let mods = presenter.modifiers();
             let mod_bits = (u32::from(mods.control) << 1)
@@ -1346,8 +1346,8 @@ pub fn run_live_wayland_shell_with_ready(
                         } else {
                             events
                         };
-                    for (surface_id, event, scroll_meta) in events {
-                        let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
+                    for (surface_id, event, meta) in events {
+                        let handled = state.handle_input_with_origin(&surface_id, event, meta);
                         if handled && surface_id == "kaze-panel" {
                             state.mark_panel_dirty();
                         } else if handled
@@ -1417,11 +1417,11 @@ pub fn run_live_wayland_shell_with_ready(
                 presenter.set_cursor_shape(shape);
             }
         } else if presenter.poll_key_repeat() {
-            let repeated = presenter.drain_input_events_with_meta();
+            let repeated = presenter.drain_input_events_with_origin();
             if !repeated.is_empty() {
                 if let Ok(mut state) = gui.lock() {
-                    for (surface_id, event, scroll_meta) in repeated {
-                        let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
+                    for (surface_id, event, meta) in repeated {
+                        let handled = state.handle_input_with_origin(&surface_id, event, meta);
                         if handled && surface_id == "kaze-panel" {
                             state.mark_panel_dirty();
                         } else if handled
@@ -2507,8 +2507,7 @@ pub fn run_live_wayland_shell_with_ready(
                                 &state.settings.config,
                                 state.wallpaper_path.as_deref(),
                             );
-                        state.style = style;
-                        state.dark_mode = dark;
+                        apply_community_palette(&mut state, style, dark);
                         let app_dark = LiveFeatures::resolve_app_theme_dark(&state.settings.config);
                         state.trigger_theme_templates(generated, app_dark);
                         state
@@ -3650,6 +3649,14 @@ pub fn run_live_wayland_shell_with_ready(
 const CLIPBOARD_HISTORY_MAX_BYTES: usize = 48 * 1024 * 1024;
 const CLIPBOARD_IMAGE_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+fn apply_community_palette(state: &mut ShellGuiState, style: ThemeStyle, dark: bool) {
+    if state.style != style || state.dark_mode != dark {
+        state.motion.invalidate_panel_cache();
+    }
+    state.style = style;
+    state.dark_mode = dark;
+}
+
 fn notification_wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4527,6 +4534,16 @@ fn capture_switcher_thumbnails(
     out
 }
 
+fn is_toast_layer(spec: &SurfaceSpec) -> bool {
+    spec.namespace == "kaze-toast"
+}
+
+fn layer_marked_dirty(spec: &SurfaceSpec, dirty: &HashSet<String>) -> bool {
+    dirty.contains(&spec.id)
+        || ((spec.namespace == "kaze-bar" || is_toast_layer(spec))
+            && dirty.contains(&spec.namespace))
+}
+
 pub(super) fn has_active_osd_surface(active_ids: &HashSet<String>) -> bool {
     active_ids.contains("kaze-osd") || active_ids.iter().any(|id| id.starts_with("kaze-osd:"))
 }
@@ -4550,14 +4567,14 @@ pub(super) fn osd_poll_timeout_ms(
     }
 }
 
-pub(super) fn coalesce_pointer_moves<M>(
+pub(super) fn coalesce_pointer_moves<M: PartialEq>(
     events: Vec<(String, InputEvent, M)>,
 ) -> Vec<(String, InputEvent, M)> {
     let mut out: Vec<(String, InputEvent, M)> = Vec::with_capacity(events.len());
     for item in events {
         if matches!(item.1, InputEvent::Move(_)) {
             if let Some(last) = out.last_mut() {
-                if last.0 == item.0 && matches!(last.1, InputEvent::Move(_)) {
+                if last.0 == item.0 && last.2 == item.2 && matches!(last.1, InputEvent::Move(_)) {
                     *last = item;
                     continue;
                 }
@@ -4960,7 +4977,7 @@ fn reconcile_surfaces(
     };
     if let Some((updates, dragging)) = fast_region_updates {
         for (spec, output_name, scene) in updates {
-            let damage = Some((0, 0, spec.width as i32, spec.height as i32));
+            let damage = configured_surface_damage(presenter.surface_configured_size(&spec.id));
             presenter.upsert_surface_with_frame(
                 spec,
                 output_name.as_deref(),
@@ -5059,6 +5076,9 @@ fn reconcile_surfaces(
         if include_wallpaper {
             state.wallpaper_pending = false;
         }
+        if state.active_tray_menu.is_none() && !presenter.has_committed_tray_frame() {
+            state.motion.invalidate_tray_cache();
+        }
         let primary_surfaces = state.render_surfaces(
             target_w,
             target_h,
@@ -5096,12 +5116,7 @@ fn reconcile_surfaces(
                 }
             }
         }
-        let toast_ids = state.toast_hits.values().map(|(id, _)| *id).collect();
-        let mut exiting = Vec::new();
-        state
-            .motion
-            .collect_exiting_toasts(&toast_ids, &mut exiting);
-        for (spec, scene) in exiting {
+        for (spec, scene) in state.collect_exiting_toasts() {
             let output = spec
                 .id
                 .split_once(':')
@@ -5113,13 +5128,6 @@ fn reconcile_surfaces(
                     .is_none_or(|name| state.output_sizes.contains_key(name))
             {
                 desired.push((spec, output, scene));
-            }
-        }
-        if state.osd_content.is_some() {
-            for (spec, _, scene) in &mut desired {
-                if spec.namespace == "kaze-osd" {
-                    state.present_osd_content(spec, scene);
-                }
             }
         }
         let bar_cfg =
@@ -5237,6 +5245,10 @@ fn reconcile_surfaces(
                 snap.output.clone(),
                 snap.anchor_rect,
                 snap.edge.clone(),
+                state
+                    .tooltip_visible_bar
+                    .as_ref()
+                    .map_or(0, |(_, idx)| *idx),
             )
         });
         let anim_flags = (
@@ -5412,10 +5424,13 @@ fn reconcile_surfaces(
             let _ = tray_menu_size;
             tooltip_meta
                 .as_ref()
-                .and_then(|(from_dock, out_opt, rect, edge)| {
+                .and_then(|(from_dock, out_opt, rect, edge, bar_index)| {
                     let p_out = out_opt.as_deref().or(primary_output_name.as_deref());
                     let parent_prefix = if *from_dock { "kaze-dock" } else { "kaze-bar" };
                     let parent_id = match p_out {
+                        out if !from_dock && *bar_index > 0 => {
+                            format!("kaze-bar:{}:{bar_index}", out.unwrap_or_default())
+                        }
                         Some(o) if multi_output && !o.is_empty() => format!("{parent_prefix}:{o}"),
                         _ => parent_prefix.to_owned(),
                     };
@@ -5494,8 +5509,7 @@ fn reconcile_surfaces(
         let surface_id = spec.id.clone();
         let is_dirty = force_all
             || dirty_empty
-            || dirty_set.contains(&surface_id)
-            || (spec.namespace == "kaze-bar" && dirty_set.contains("kaze-bar"))
+            || layer_marked_dirty(&spec, &dirty_set)
             || !active_ids.contains(&surface_id)
             || cached_specs.get(&surface_id) != Some(&spec);
         let blur_rect_for_surface = if supports_blur {
@@ -5520,7 +5534,7 @@ fn reconcile_surfaces(
                 anim_flags.1
             } else if surface_id == "kaze-osd" || surface_id.starts_with("kaze-osd:") {
                 anim_flags.2
-            } else if surface_id == "kaze-toast" || surface_id.starts_with("kaze-toast-") {
+            } else if is_toast_layer(&spec) {
                 anim_flags.3
             } else if surface_id == "kaze-wallpaper" || surface_id.starts_with("kaze-wallpaper:") {
                 anim_flags.4
@@ -5536,18 +5550,15 @@ fn reconcile_surfaces(
             } else {
                 surface_id == "kaze-idle-grace" && anim_flags.6
             };
-            let mut full_damage = kaze_render::DamageRegion::new();
-            if active_ids.contains(&surface_id) && cached_specs.get(&surface_id) == Some(&spec) {
-                full_damage.add(kaze_render::Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: spec.width as f32,
-                    height: spec.height as f32,
-                });
-            }
-            let damage = full_damage
-                .bounds()
-                .map(|b| (b.x as i32, b.y as i32, b.width as i32, b.height as i32));
+            let damage = if active_ids.contains(&surface_id)
+                && cached_specs.get(&surface_id) == Some(&spec)
+                && spec.width > 0
+                && spec.height > 0
+            {
+                configured_surface_damage(presenter.surface_configured_size(&surface_id))
+            } else {
+                None
+            };
             presenter.upsert_surface_with_frame(
                 spec.clone(),
                 output_name.as_deref(),
@@ -5651,6 +5662,11 @@ pub(super) fn shield_exclusions(
         .collect()
 }
 
+fn configured_surface_damage(size: Option<(u32, u32)>) -> Option<(i32, i32, i32, i32)> {
+    let (w, h) = size?;
+    Some((0, 0, i32::try_from(w).ok()?, i32::try_from(h).ok()?))
+}
+
 pub(super) fn surface_input_bounds(spec: &SurfaceSpec, w: u32, h: u32) -> (i32, i32, i32, i32) {
     let (top, right, bottom, left) = spec.margins;
     let pos = |extent: i32, start: bool, end: bool, a: i32, b: i32| match (start, end) {
@@ -5684,6 +5700,63 @@ mod tests {
     use kaze_shell_panels::osd::{Osd, OsdKind};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn community_palette_refreshes_opening_panel_only_when_appearance_changes() {
+        use super::{
+            apply_community_palette, PanelId, Scene, ShellGuiState, SurfaceSpec, ThemeStyle,
+        };
+
+        let panel = PanelId::ControlCenter;
+        for gpu in [false, true] {
+            let mut state = ShellGuiState::new();
+            state.style = ThemeStyle::dark_default();
+            state.dark_mode = true;
+            state.motion.enable_live(1.25);
+            state.motion.sync_config(true, 1.0, false);
+            state.motion.set_gpu_transitions(gpu);
+            state.motion.notify_panel_change(Some(&panel), None, None);
+            let mut spec = SurfaceSpec {
+                id: "kaze-panel".into(),
+                width: 64,
+                height: 48,
+                ..Default::default()
+            };
+            for (next, dark, changed) in [
+                (ThemeStyle::dark_default(), true, false),
+                (ThemeStyle::light_default(), true, true),
+                (ThemeStyle::light_default(), false, true),
+                (ThemeStyle::light_default(), false, false),
+            ] {
+                let mut scene = Scene::new(spec.width, spec.height);
+                state
+                    .motion
+                    .apply_panel_transition(&panel, &mut spec, &mut scene);
+                assert!(state.motion.cached_panel_size(&panel).is_some());
+                apply_community_palette(&mut state, next, dark);
+                assert_eq!(state.motion.cached_panel_size(&panel).is_none(), changed);
+                assert!(state.motion.is_panel_opening());
+            }
+        }
+    }
+
+    #[test]
+    fn full_damage_covers_configured_buffer_after_layer_resize() {
+        for (logical, buffer) in [
+            ((280, 76), (350, 95)),
+            ((350, 95), (438, 119)),
+            ((308, 84), (462, 126)),
+            ((276, 72), (345, 90)),
+        ] {
+            let full = super::configured_surface_damage(Some(logical)).expect("configured");
+            assert_eq!(
+                kaze_shell_wayland::compute_buffer_damage_rect(full, logical, buffer),
+                Some((0, 0, buffer.0 as i32, buffer.1 as i32))
+            );
+        }
+        assert_eq!(super::configured_surface_damage(None), None);
+        assert_eq!(super::configured_surface_damage(Some((u32::MAX, 1))), None);
+    }
 
     #[test]
     fn termination_pipe_wakes_and_restores_handlers() -> std::io::Result<()> {
@@ -5933,6 +6006,64 @@ mod tests {
         assert!(!services.clipboard_archive_path().exists());
         assert_eq!(std::fs::read(services.clipboard_history_path())?, original);
         Ok(())
+    }
+
+    #[test]
+    fn toast_layer_updates_cover_configured_depth_and_output_aliases() {
+        use super::{is_toast_layer, layer_marked_dirty, Notification, ShellGuiState, SurfaceSpec};
+
+        let mut state = ShellGuiState::new();
+        let panel_dirty = HashSet::from(["kaze-panel".to_owned()]);
+        state.settings.config.notification.follow_focused_output = false;
+        state.settings.config.notification.group_by_app = false;
+        state.settings.config.notification.scale = 0.5;
+        state.notifications.items = (1..=20)
+            .map(|id| Notification {
+                id,
+                ..Default::default()
+            })
+            .collect();
+        state.dirty_surfaces.clear();
+        state.mark_toast_dirty();
+        assert_eq!(state.dirty_surfaces.len(), 1);
+        for count in [1, 10, 12, 20] {
+            state.settings.config.notification.max_visible = count;
+            for output in [None, Some("DP-1"), Some("HDMI-A-1")] {
+                let mut rows = Vec::new();
+                state.render_toasts_for(output, "top", 38, 0, &mut rows);
+                assert_eq!(rows.len(), count as usize);
+                for (spec, _) in rows {
+                    assert!(is_toast_layer(&spec));
+                    assert!(
+                        layer_marked_dirty(&spec, &state.dirty_surfaces),
+                        "{}",
+                        spec.id
+                    );
+                    assert!(!layer_marked_dirty(&spec, &panel_dirty));
+                }
+            }
+        }
+        let unrelated = SurfaceSpec {
+            id: "kaze-toast-lookalike".into(),
+            namespace: "plugin".into(),
+            ..Default::default()
+        };
+        assert!(!is_toast_layer(&unrelated));
+        assert!(!layer_marked_dirty(&unrelated, &state.dirty_surfaces));
+        assert!(layer_marked_dirty(
+            &unrelated,
+            &HashSet::from([unrelated.id.clone()])
+        ));
+        let bar = SurfaceSpec {
+            id: "kaze-bar:DP-1".into(),
+            namespace: "kaze-bar".into(),
+            ..Default::default()
+        };
+        assert!(!layer_marked_dirty(&bar, &state.dirty_surfaces));
+        assert!(layer_marked_dirty(
+            &bar,
+            &HashSet::from(["kaze-bar".to_owned()])
+        ));
     }
 
     #[test]

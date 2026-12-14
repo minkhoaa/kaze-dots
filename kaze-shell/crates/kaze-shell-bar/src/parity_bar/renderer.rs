@@ -6,6 +6,7 @@ use kaze_config::config_types::{
     resolve_widget_bar_capsule_spec, resolve_widget_content_scale, resolve_widget_font_scale,
     BarAccordionDirection, BarCapsuleGroupStyle, BarConfig, WidgetBarCapsuleSpec, WidgetConfig,
 };
+use kaze_render::animation::SpringAnimation;
 use kaze_render::core::styles::{
     ColorF, CornerShape, CornerShapes, FillStyle, ImageFitMode, ImageStyle, Mat3, Radii,
     RectCutout, RectInsets, RectStyle, ShadowStyle, SurfaceShadowBleed,
@@ -63,6 +64,20 @@ impl Default for BarMotion {
             bar_outer: None,
             shadow_exclusion: None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BarFrame<'a> {
+    motion: BarMotion,
+    accordions: &'a [(usize, SpringAnimation)],
+}
+
+impl BarFrame<'_> {
+    fn values(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
+        self.accordions
+            .iter()
+            .map(|(id, s)| (*id, s.value().clamp(0.0, 1.0)))
     }
 }
 
@@ -473,6 +488,8 @@ pub struct ParityBarCache {
     prev_workspace: Option<i32>,
     workspace_progress: f32,
     accordion_progress: Option<f32>,
+    accordion_values: Vec<(usize, f32)>,
+    accordion_members: Vec<(usize, usize)>,
     shadow: Option<ShadowStyle>,
     bar_outer: Option<Rect>,
     shadow_exclusion: Option<RectCutout>,
@@ -496,6 +513,19 @@ pub struct ParityBarCache {
 }
 
 impl ParityBarCache {
+    pub fn accordion_for(&self, widget: usize) -> Option<usize> {
+        self.accordion_members
+            .iter()
+            .find(|(i, _)| *i == widget)
+            .map(|(_, group)| *group)
+    }
+    pub fn instant_accordion(&self) -> Option<usize> {
+        if self.accordion_progress.is_some() {
+            return None;
+        }
+        self.accordion_for(self.hovered.as_ref()?.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn matches(
         &self,
@@ -609,7 +639,44 @@ pub fn paint_configured_bar_scene_cached(
     resources: &BarPaintResources<'_>,
     motion: BarMotion,
 ) -> (Scene, Vec<ParityBarHit>, bool) {
-    if let Some(cached) = cache.as_ref() {
+    paint_configured_bar_scene_cached_with_accordions(
+        cache,
+        config,
+        size,
+        start,
+        center,
+        end,
+        snapshot,
+        style,
+        hovered,
+        widget_configs,
+        resources,
+        motion,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_configured_bar_scene_cached_with_accordions(
+    cache: &mut Option<ParityBarCache>,
+    config: &BarConfig,
+    size: (u32, u32),
+    start: &[Box<dyn BarWidget>],
+    center: &[Box<dyn BarWidget>],
+    end: &[Box<dyn BarWidget>],
+    snapshot: &BarSnapshot,
+    style: &ThemeStyle,
+    hovered: Option<&(usize, Option<String>)>,
+    widget_configs: &BTreeMap<String, WidgetConfig>,
+    resources: &BarPaintResources<'_>,
+    motion: BarMotion,
+    accordions: &[(usize, SpringAnimation)],
+) -> (Scene, Vec<ParityBarHit>, bool) {
+    let frame = BarFrame { motion, accordions };
+    if let Some(cached) = cache
+        .as_ref()
+        .filter(|cache| frame.values().eq(cache.accordion_values.iter().copied()))
+    {
         if cached.matches(
             config,
             size,
@@ -636,12 +703,12 @@ pub fn paint_configured_bar_scene_cached(
         hovered,
         widget_configs,
         resources,
-        motion,
+        frame,
     );
     let (scene, hits) = if motion.hover_pill.is_some() {
         built.render_with_motion(hovered, motion, resources.palette)
     } else {
-        paint_configured_bar_scene_with_resources_and_motion(
+        paint_bar_frame(
             config,
             size,
             start,
@@ -652,7 +719,7 @@ pub fn paint_configured_bar_scene_cached(
             hovered,
             widget_configs,
             resources,
-            motion,
+            frame,
         )
     };
     *cache = Some(built);
@@ -671,8 +738,9 @@ fn build_cached_bar_layout(
     hovered: Option<&(usize, Option<String>)>,
     widget_configs: &BTreeMap<String, WidgetConfig>,
     resources: &BarPaintResources<'_>,
-    motion: BarMotion,
+    frame: BarFrame<'_>,
 ) -> ParityBarCache {
+    let motion = frame.motion;
     let mut bg_ops = Vec::new();
     let mut fg_ops = Vec::new();
     let mut hits = Vec::new();
@@ -707,6 +775,7 @@ fn build_cached_bar_layout(
         emit_bar_contact_shadow(&mut bg_ops, config, body);
     }
     let mut has_accordion = false;
+    let mut accordion_members = Vec::new();
     let mut has_hover_title_scroll = false;
     let mut member_hover_info = Vec::new();
     let mut marquees = Vec::new();
@@ -774,13 +843,7 @@ fn build_cached_bar_layout(
                     r,
                 ));
             }
-            Lane::new(
-                members,
-                spacing,
-                hovered,
-                motion.accordion_progress,
-                resources.palette,
-            )
+            Lane::new(members, spacing, hovered, frame, resources.palette)
         };
         let mut start_lane = build(start, &config.start_widgets, 0);
         let mut center_lane = build(center, &config.center_widgets, start.len());
@@ -862,6 +925,9 @@ fn build_cached_bar_layout(
 
             for (offset, run) in &lane.runs {
                 for (member_offset, member) in &run.members {
+                    if run.accordion {
+                        accordion_members.push((member.index, run.group_key));
+                    }
                     let start = main + offset.round() + run.padding + member_offset.round();
                     if !member.visible
                         || member.len <= 0.0
@@ -928,6 +994,8 @@ fn build_cached_bar_layout(
         prev_workspace: motion.prev_workspace,
         workspace_progress: motion.workspace_progress,
         accordion_progress: motion.accordion_progress,
+        accordion_values: frame.values().collect(),
+        accordion_members,
         shadow: motion.shadow,
         bar_outer: motion.bar_outer,
         shadow_exclusion: motion.shadow_exclusion,
@@ -1037,6 +1105,39 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
     resources: &BarPaintResources<'_>,
     motion: BarMotion,
 ) -> (Scene, Vec<ParityBarHit>) {
+    paint_bar_frame(
+        config,
+        (width, height),
+        start,
+        center,
+        end,
+        snapshot,
+        style,
+        hovered,
+        widget_configs,
+        resources,
+        BarFrame {
+            motion,
+            accordions: &[],
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bar_frame(
+    config: &BarConfig,
+    (width, height): (u32, u32),
+    start: &[Box<dyn BarWidget>],
+    center: &[Box<dyn BarWidget>],
+    end: &[Box<dyn BarWidget>],
+    snapshot: &BarSnapshot,
+    style: &ThemeStyle,
+    hovered: Option<&(usize, Option<String>)>,
+    widget_configs: &BTreeMap<String, WidgetConfig>,
+    resources: &BarPaintResources<'_>,
+    frame: BarFrame<'_>,
+) -> (Scene, Vec<ParityBarHit>) {
+    let motion = frame.motion;
     let mut scene = PaintScene {
         width: width.max(1),
         height: height.max(1),
@@ -1118,13 +1219,7 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
                 )
             })
             .collect();
-        Lane::new(
-            members,
-            spacing,
-            hovered,
-            motion.accordion_progress,
-            resources.palette,
-        )
+        Lane::new(members, spacing, hovered, frame, resources.palette)
     };
     let mut start_lane = build(start, &config.start_widgets, 0);
     let mut center_lane = build(center, &config.center_widgets, start.len());
@@ -2809,6 +2904,7 @@ struct Run<'a> {
     ink: bool,
     accordion: bool,
     accordion_expanded: bool,
+    group_key: usize,
     reveal_len: f32,
     content_offset: f32,
 }
@@ -2818,10 +2914,11 @@ impl<'a> Run<'a> {
         mut members: Vec<Member<'a>>,
         spacing: f32,
         hovered: Option<&(usize, Option<String>)>,
-        accordion_progress: Option<f32>,
+        frame: BarFrame<'_>,
         palette: &Palette,
     ) -> Option<Self> {
         let first = members.first()?;
+        let group_key = first.index;
         let cap = first.cap.clone();
         let scale = first.scale;
         let grouped = members.len() > 1;
@@ -2870,7 +2967,11 @@ impl<'a> Run<'a> {
                 0
             };
             let vis_main = laid_out[visible_idx].1.len;
-            let progress = accordion_progress
+            let progress = frame
+                .values()
+                .find(|(id, _)| *id == group_key)
+                .map(|(_, p)| p)
+                .or(frame.motion.accordion_progress)
                 .unwrap_or(if accordion_expanded { 1.0 } else { 0.0 })
                 .clamp(0.0, 1.0);
             let reveal = (vis_main + (full_main - vis_main) * progress).ceil();
@@ -2895,6 +2996,7 @@ impl<'a> Run<'a> {
             ink,
             accordion,
             accordion_expanded,
+            group_key,
             reveal_len,
             content_offset,
         })
@@ -2918,7 +3020,7 @@ impl<'a> Lane<'a> {
         members: Vec<Member<'a>>,
         spacing: f32,
         hovered: Option<&(usize, Option<String>)>,
-        accordion_progress: Option<f32>,
+        frame: BarFrame<'_>,
         palette: &Palette,
     ) -> Self {
         let mut members = members.into_iter().peekable();
@@ -2940,7 +3042,7 @@ impl<'a> Lane<'a> {
                     same.push(next);
                 }
             }
-            if let Some(run) = Run::new(same, spacing, hovered, accordion_progress, palette) {
+            if let Some(run) = Run::new(same, spacing, hovered, frame, palette) {
                 if runs
                     .last()
                     .is_some_and(|(_, last)| !last.no_gap() && !run.no_gap())

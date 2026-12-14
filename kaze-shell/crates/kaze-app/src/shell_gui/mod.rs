@@ -21,7 +21,8 @@ use kaze_shell_bar::dock::{
     DockDragState, DockState, DockWindowInfo,
 };
 use kaze_shell_bar::parity_bar::{
-    paint_configured_bar_scene_cached, BarMotion, BarPaintResources, ParityBarCache, ParityBarHit,
+    paint_configured_bar_scene_cached_with_accordions, BarMotion, BarPaintResources,
+    ParityBarCache, ParityBarHit,
 };
 use kaze_shell_bar::tooltip::{AnchorRect, Tooltip};
 use kaze_shell_bar::tray_menu::{
@@ -75,6 +76,7 @@ use kaze_shell_session::session_menu::{SessionAction, SessionMenu};
 use kaze_shell_session::settings_window::{SettingsPatch, SettingsTab, SettingsWindow};
 use kaze_shell_session::setup_wizard::SetupWizard;
 use kaze_shell_wayland::draw_bridge::ui_draw_list_to_scene;
+use kaze_shell_wayland::presenter::InputMeta;
 use kaze_shell_wayland::{
     Anchor, CursorShape, KeyboardMode, LayerRole, OutputInfo, PopupSpec, ScrollMeta, ScrollSource,
     SurfaceSpec, WaylandPresenter,
@@ -89,7 +91,9 @@ use kaze_ui::geometry::{Point, Rect};
 use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::kit_controls::SliderMetrics;
 use kaze_ui::kit_controls::{TextEditResult, TextInput, TextKey, TextModifiers};
-use kaze_ui::kit_layout::scroll::{continuous_scroll_delta, OverlayScrollbar, ScrollbarGeometry};
+use kaze_ui::kit_layout::scroll::{
+    continuous_scroll_delta, OverlayScrollbar, ScrollState, ScrollbarGeometry,
+};
 use kaze_ui::{Axis, HitRegion, Palette, ThemeStyle};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -126,11 +130,11 @@ use crate::parity_bridge::{
     self, BarGeometry, ControlCenterMetadata, RenderedPanel, SessionPanelState,
 };
 use kaze_shell_panels::parity_panels::{
-    render_control_center as render_control_center_raw, AudioDevice, AudioMenuTarget,
-    BluetoothPairingKind, BluetoothPairingPrompt, ControlCenterRenderConfig,
-    ControlCenterRenderState, DashboardProcess, HomeShortcutConfig, LauncherContextMenu,
-    LauncherProviderOverviewItem, NetworkPasswordPrompt, NotificationMeta, PanelRenderStyle,
-    PeripheralBattery, ScreenTimeApp, SidebarMode, SystemDisk, WeatherForecastRow,
+    render_control_center_measured, AudioDevice, AudioMenuTarget, BluetoothPairingKind,
+    BluetoothPairingPrompt, ControlCenterRenderConfig, ControlCenterRenderState, DashboardProcess,
+    HomeShortcutConfig, LauncherContextMenu, LauncherProviderOverviewItem, NetworkPasswordPrompt,
+    NotificationMeta, PanelRenderStyle, PeripheralBattery, ScreenTimeApp, SidebarMode, SystemDisk,
+    WeatherForecastRow,
 };
 use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
 use kaze_wayland::shell_wl::state::ShellWayland;
@@ -673,6 +677,7 @@ type EyedropperOverlayState = (
 pub(super) struct RegionOverlayState {
     pub(super) overlay: kaze_capture::ScreenshotRegionOverlay,
     pub(super) backdrop: Option<kaze_render::core::Texture>,
+    pub(super) drag_from_touch: bool,
     pub(super) hovered_action: Option<kaze_capture::RegionOverlayAction>,
 }
 type WallpaperPaletteRx = std::sync::mpsc::Receiver<(
@@ -776,8 +781,24 @@ struct ActiveScrollbarDrag {
     max_offset: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy)]
+struct PanelScrollHover {
+    position: Point,
+    in_view: Point,
+}
+
+#[derive(Clone)]
+enum PanelItemKey {
+    ThemeHub,
+    CalendarDay((i32, u8)),
+    Clipboard(u64, usize),
+    Wallpaper { path: String, favorite: bool },
+    Unavailable,
+}
+
+#[derive(Clone)]
 struct PressedTarget {
+    panel_item: Option<PanelItemKey>,
     surface_id: String,
     button: u32,
     hit_id: String,
@@ -892,13 +913,16 @@ pub struct ShellGuiState {
     workspace_alerts: Vec<String>,
     pending_power_commands: Vec<LivePowerCommand>,
     last_panel_hits: Vec<HitRegion>,
+    cc_sidebar_rect: Option<Rect>,
     rendered_panel: Option<PanelId>,
     panel_hover: Option<String>,
+    panel_scroll_hover: Option<PanelScrollHover>,
     panel_slider: Option<HitRegion>,
     settings_page: Option<(SettingsTab, usize)>,
     settings_subtab: usize,
     settings_scroll: f32,
     settings_sidebar_scroll: f32,
+    settings_rail_anchor: Option<(usize, u32)>,
     settings_focus: Option<String>,
     settings_advanced: Option<bool>,
     settings_overridden_only: bool,
@@ -1011,6 +1035,8 @@ pub struct ShellGuiState {
     tooltip_hide_deadline: Option<Instant>,
     tooltip_shown: Option<(String, Rect)>,
     tooltip_from_dock: bool,
+    tooltip_hover_bar: Option<(String, usize)>,
+    tooltip_visible_bar: Option<(String, usize)>,
     cc_scroll: f32,
     cc_sidebar_scroll: f32,
     desktop_entries_mtime: Option<SystemTime>,
@@ -1065,6 +1091,7 @@ pub struct ShellGuiState {
     pending_notif_actions: Vec<(u32, String, String, String)>,
     clipboard_editor: ClipboardEditorState,
     calendar_agenda_scroll: f32,
+    calendar_agenda_max: f32,
     last_date_key: String,
     audio_initialized: bool,
     live_mode: bool,
@@ -1339,8 +1366,10 @@ pub struct ShellGuiState {
     wallpaper_dirs: HashSet<String>,
     wallpaper_shuffle_state: WallpaperShuffleState,
     switcher_grid_row: usize,
+    switcher_hits_stale: bool,
     workspace_outputs: HashMap<i32, String>,
     launcher_context_menu_index: Option<usize>,
+    launcher_context_scroll: ScrollState,
     launcher_drag_source: Option<usize>,
     launcher_reorder_target: Option<usize>,
     cc_reply_state: Option<(u32, TextInput, String)>,
@@ -1574,13 +1603,16 @@ impl ShellGuiState {
             workspace_alerts: Vec::new(),
             pending_power_commands: Vec::new(),
             last_panel_hits: Vec::new(),
+            cc_sidebar_rect: None,
             rendered_panel: None,
             panel_hover: None,
+            panel_scroll_hover: None,
             panel_slider: None,
             settings_page: None,
             settings_subtab: 0,
             settings_scroll: 0.0,
             settings_sidebar_scroll: 0.0,
+            settings_rail_anchor: None,
             settings_focus: None,
             settings_advanced: None,
             settings_overridden_only: false,
@@ -1690,6 +1722,8 @@ impl ShellGuiState {
             tooltip_hide_deadline: None,
             tooltip_shown: None,
             tooltip_from_dock: false,
+            tooltip_hover_bar: None,
+            tooltip_visible_bar: None,
             cc_scroll: 0.0,
             cc_sidebar_scroll: 0.0,
             desktop_entries_mtime,
@@ -1744,6 +1778,7 @@ impl ShellGuiState {
             pending_notif_actions: Vec::new(),
             clipboard_editor: ClipboardEditorState::default(),
             calendar_agenda_scroll: 0.0,
+            calendar_agenda_max: 0.0,
             last_date_key: format_local_time("%Y-%m-%d"),
             audio_initialized: false,
             live_mode: false,
@@ -2017,8 +2052,10 @@ impl ShellGuiState {
             wallpaper_dirs: HashSet::new(),
             wallpaper_shuffle_state,
             switcher_grid_row: 0,
+            switcher_hits_stale: false,
             workspace_outputs: HashMap::new(),
             launcher_context_menu_index: None,
+            launcher_context_scroll: ScrollState::default(),
             launcher_drag_source: None,
             launcher_reorder_target: None,
             cc_reply_state: None,
@@ -2253,15 +2290,6 @@ impl ShellGuiState {
 
     fn mark_toast_dirty(&mut self) {
         self.mark_dirty("kaze-toast");
-        for i in 1..=10 {
-            self.mark_dirty(&format!("kaze-toast-{i}"));
-        }
-        for out in self.output_sizes.keys().cloned().collect::<Vec<_>>() {
-            self.mark_dirty(&format!("kaze-toast:{out}"));
-            for i in 1..=10 {
-                self.mark_dirty(&format!("kaze-toast-{i}:{out}"));
-            }
-        }
     }
 
     fn mark_tooltip_dirty(&mut self) {
@@ -2828,6 +2856,7 @@ impl ShellGuiState {
         self.pin_trim_pending = false;
         self.last_panel_scene = None;
         self.last_panel_spec = None;
+        self.panel_scroll_hover = None;
         self.last_panel_hits.clear();
         self.last_panel_hits.shrink_to_fit();
         self.last_wallpaper_scenes.clear();
@@ -3537,7 +3566,21 @@ impl ShellGuiState {
         self.mark_panel_dirty();
     }
 
+    fn cancel_panel_item_press(&mut self) {
+        if self
+            .pressed_target
+            .take_if(|target| target.panel_item.is_some())
+            .is_some()
+        {
+            self.motion.notify_panel_press(false);
+            self.mark_panel_dirty();
+        }
+    }
+
     fn clipboard_history_changed(&mut self) {
+        if self.panel_manager.active() == Some(&PanelId::Clipboard) {
+            self.cancel_panel_item_press();
+        }
         self.clipboard_generation = self.clipboard_generation.saturating_add(1);
         self.clipboard_confirm_delete = None;
         self.clipboard_confirm_clear = None;
@@ -3814,6 +3857,41 @@ impl ShellGuiState {
             .map(String::as_str)
     }
 
+    fn switcher_card_hit(id: &str) -> bool {
+        id.starts_with("window:") || id.starts_with("close:")
+    }
+
+    fn invalidate_switcher_cards(&mut self) {
+        if self.rendered_panel.as_ref() != Some(&PanelId::Switcher) {
+            return;
+        }
+        self.switcher_hits_stale = true;
+        self.motion.invalidate_panel_cache();
+        if self
+            .pressed_target
+            .take_if(|target| {
+                target.surface_id == "kaze-panel" && Self::switcher_card_hit(&target.hit_id)
+            })
+            .is_some()
+        {
+            self.motion.notify_panel_press(false);
+        }
+    }
+
+    fn set_switcher_windows(&mut self, windows: Vec<(String, String)>) {
+        if self.rendered_panel.as_ref() == Some(&PanelId::Switcher)
+            && self
+                .switcher
+                .windows
+                .iter()
+                .map(|(id, _)| id)
+                .ne(windows.iter().map(|(id, _)| id))
+        {
+            self.invalidate_switcher_cards();
+        }
+        self.switcher.set_windows(windows);
+    }
+
     fn rebuild_switcher_windows(&mut self) {
         let prev_selected = self.switcher.selected;
         let prev_selected_id = self
@@ -3826,7 +3904,7 @@ impl ShellGuiState {
         }
         if self.running_windows.is_empty() {
             if self.compositor_windows_synced {
-                self.switcher.set_windows(Vec::new());
+                self.set_switcher_windows(Vec::new());
                 self.switcher.selected = 0;
                 self.switcher_grid_row = 0;
             }
@@ -3887,7 +3965,7 @@ impl ShellGuiState {
         let len = ordered.len();
         let preserved = prev_selected_id
             .and_then(|target_id| ordered.iter().position(|(id, _)| id == &target_id));
-        self.switcher.set_windows(ordered);
+        self.set_switcher_windows(ordered);
         self.switcher.selected =
             preserved.unwrap_or_else(|| prev_selected.min(len.saturating_sub(1)));
         self.switcher_grid_row = 0;
@@ -3897,6 +3975,7 @@ impl ShellGuiState {
         if index >= self.switcher.windows.len() {
             return false;
         }
+        self.invalidate_switcher_cards();
         let (id, _) = self.switcher.windows.remove(index);
         self.pending_close_window = Some(id);
         if self.switcher.windows.is_empty() {
@@ -4841,6 +4920,7 @@ impl ShellGuiState {
         self.panel_slider = None;
         self.active_scrollbar = None;
         self.panel_hover = None;
+        self.panel_scroll_hover = None;
         self.slider_dirty_pending = false;
         self.settings_focus = None;
         self.settings_preedit.clear();
@@ -5026,6 +5106,7 @@ impl ShellGuiState {
     }
 
     fn clear_tooltip(&mut self) {
+        self.tooltip_hover_bar = None;
         self.tooltip_candidate = None;
         self.tooltip_hide_deadline = None;
         if self.tooltip_shown.take().is_some() {
@@ -5041,6 +5122,9 @@ impl ShellGuiState {
         match target {
             Some((text, rect)) if !text.is_empty() => {
                 self.tooltip_from_dock = from_dock;
+                if from_dock {
+                    self.tooltip_hover_bar = None;
+                }
                 self.tooltip_hide_deadline = None;
                 if let Some((shown_text, shown_rect)) = &self.tooltip_shown {
                     if shown_text != &text || *shown_rect != rect {
@@ -5398,6 +5482,8 @@ impl ShellGuiState {
         if prev == curr.as_ref() {
             return;
         }
+        self.cancel_panel_item_press();
+        self.panel_scroll_hover = None;
         if curr.is_some() {
             self.cancel_pending_screen_capture();
         }
@@ -5432,7 +5518,7 @@ impl ShellGuiState {
             self.active_dmenu_source_command = None;
             self.launcher.reset();
             self.launcher_section = 0;
-            self.launcher_context_menu_index = None;
+            self.set_launcher_context_menu(None);
             self.launcher_drag_source = None;
             self.launcher_reorder_target = None;
             self.pending_launcher_query = None;
@@ -5510,17 +5596,8 @@ impl ShellGuiState {
             self.keybinds_status.clear();
             self.keybinds_items.clear();
         }
-        if matches!(prev, Some(PanelId::Custom(name)) if name == "vm")
-            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "vm")
-        {
-            self.vm_hub_load_gen = self.vm_hub_load_gen.wrapping_add(1);
-            self.reset_vm_hub_snapshots();
-            self.vm_hub_scroll = 0.0;
-            self.vm_hub_status.clear();
-            self.vm_hub_armed_delete = None;
-            self.vm_hub_name_input.set_value("");
-            self.vm_hub_name_input.set_preedit("");
-            self.vm_hub_items.clear();
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "vm") && !self.vm_hub_open() {
+            self.clear_vm_hub();
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "annotate")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "annotate")
@@ -5568,8 +5645,14 @@ impl ShellGuiState {
             self.pending_settings_reset = None;
             self.storage_confirm = None;
             self.settings_menu_open = false;
+            self.settings_rail_anchor = None;
             self.avatar_file_dialog = None;
             self.optimizer.disarm_confirmations();
+            if self.active_settings_page_index() == parity_session::SETTINGS_VM_TAB {
+                self.clear_vm_hub();
+                self.settings_page = None;
+                self.settings_sidebar_scroll = 0.0;
+            }
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "color-picker") {
             self.color_picker_state.focused_field = None;
@@ -5595,7 +5678,7 @@ impl ShellGuiState {
                 kaze_config::config_types::LauncherDefaultView::Categories => "categories",
             }
             .to_owned();
-            self.launcher_context_menu_index = None;
+            self.set_launcher_context_menu(None);
             self.launcher_section = match self.settings.config.shell.launcher.default_view {
                 kaze_config::config_types::LauncherDefaultView::Categories => 1,
                 _ => 0,
@@ -5732,6 +5815,9 @@ impl ShellGuiState {
         mut config: kaze_config::config_types::Config,
         wallpaper_path: Option<String>,
     ) {
+        if self.panel_scroll_hover.take().is_some() {
+            self.panel_hover = None;
+        }
         if config.osd.enabled != self.settings.config.osd.enabled {
             self.osd_enabled_override = None;
             if !config.osd.enabled {
@@ -5840,7 +5926,17 @@ impl ShellGuiState {
             !config.shell.animation.enabled,
         );
         self.motion.invalidate_panel_cache();
+        let bar_changed = |(_, idx): &(String, usize)| {
+            self.settings.config.bars.get(*idx) != config.bars.get(*idx)
+        };
+        if self.tooltip_visible_bar.as_ref().is_some_and(bar_changed) {
+            self.tooltip_visible_bar = None;
+        }
+        if self.tooltip_hover_bar.as_ref().is_some_and(bar_changed) {
+            self.clear_tooltip();
+        }
         self.bar_caches.clear();
+        self.motion.retain_bar_groups(|_| false);
         self.wizard_wallpaper_colors =
             config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper;
         if config.shell.polkit_agent != self.polkit_agent_enabled {
@@ -6724,6 +6820,22 @@ impl ShellGuiState {
             self.panel_manager.context().anchor_y,
         );
         let id = parse_panel_id(target);
+        if matches!(&id, PanelId::Custom(name) if name == "vm") {
+            let create = page.is_some_and(|p| p.eq_ignore_ascii_case("create"));
+            let same_view =
+                page.is_none() || create == (self.vm_hub_tab == extras::VmHubTab::Create);
+            if toggle && same_view && self.vm_settings_visible() {
+                self.close_active_panel_with_cleanup();
+                return;
+            }
+            self.panel_manager.open(PanelId::Custom("settings".into()));
+            self.select_settings_page(parity_session::SETTINGS_VM_TAB);
+            if create {
+                self.vm_hub_tab = extras::VmHubTab::Create;
+            }
+            self.mark_panel_dirty();
+            return;
+        }
         let mut context = PanelContext::default();
         if let Some((x, y)) = anchor {
             context.anchor_x = Some(x);
@@ -6825,23 +6937,6 @@ impl ShellGuiState {
                     self.keybinds_selected = None;
                     self.keybinds_status.clear();
                     self.populate_keybinds();
-                }
-                PanelId::Custom(name) if name == "vm" => {
-                    if let Some(p) = page {
-                        if p.eq_ignore_ascii_case("create") {
-                            self.vm_hub_tab = extras::VmHubTab::Create;
-                        } else {
-                            self.vm_hub_tab = extras::VmHubTab::Instances;
-                        }
-                    } else {
-                        self.vm_hub_tab = extras::VmHubTab::Instances;
-                    }
-                    self.vm_hub_scroll = 0.0;
-                    self.vm_hub_status.clear();
-                    self.vm_hub_armed_delete = None;
-                    self.vm_hub_name_input.set_value("");
-                    self.vm_hub_name_input.set_preedit("");
-                    self.populate_vm_hub();
                 }
                 _ => {}
             }

@@ -93,7 +93,7 @@ extern "C" {
         occurrence: *mut IcalTime,
     ) -> c_int;
     fn icaltime_as_timet_with_zone(time: IcalTime, zone: *const c_void) -> i64;
-    fn icaltime_from_timet_with_zone(time: i64, is_date: c_int, zone: *const c_void) -> IcalTime;
+    fn kaze_ical_from_timet(time: i64, is_date: c_int, zone: *const c_void) -> IcalTime;
     fn icaltimezone_get_utc_timezone() -> *const c_void;
     fn icaltimezone_get_builtin_timezone(name: *const c_char) -> *const c_void;
     fn icaltimezone_get_builtin_timezone_from_tzid(name: *const c_char) -> *const c_void;
@@ -584,7 +584,7 @@ impl Occurrences<'_> {
             if time.local() {
                 let when = time.wall_unix().saturating_add(duration);
                 let mut wall = unsafe {
-                    icaltime_from_timet_with_zone(when, time.date, icaltimezone_get_utc_timezone())
+                    kaze_ical_from_timet(when, time.date, icaltimezone_get_utc_timezone())
                 };
                 wall.zone = ptr::null();
                 wall.unix().unwrap_or(start)
@@ -812,7 +812,7 @@ pub fn parse_ical_events(
             if start.local() {
                 kaze_ical_local_bound(window.start)
             } else {
-                icaltime_from_timet_with_zone(window.start, 0, start.zone)
+                kaze_ical_from_timet(window.start, 0, start.zone)
             }
         };
         if !lower.valid() {

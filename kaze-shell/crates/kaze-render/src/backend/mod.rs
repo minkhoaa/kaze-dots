@@ -59,11 +59,15 @@ impl SoftwareRenderer {
                 let source = if let Some(frame) = cached.as_ref() {
                     frame.as_ref()
                 } else {
-                    owned_source = self.render_base(scene, damage)?;
+                    owned_source = self.render_base(transition.source_scene(scene), damage)?;
                     &owned_source
                 };
                 let owned_prev;
-                let prev_frame = if let Some(prev) = transition.crossfade_from.as_ref() {
+                let prev_frame = if let Some(prev) = transition
+                    .crossfade_from
+                    .as_ref()
+                    .filter(|frame| frame.width() == width && frame.height() == height)
+                {
                     Some(prev.as_ref())
                 } else if let Some(prev_scene) = transition.crossfade_from_scene.as_ref() {
                     owned_prev = self.render_base(prev_scene, None)?;
@@ -136,6 +140,21 @@ impl SoftwareRenderer {
             .save_png(path)
             .map_err(|error| RenderError::Png(error.to_string()))
     }
+}
+
+fn transition_clip_geometry(viewport: Rect, mask: Rect, scale: f32) -> Option<(Rect, RectInsets)> {
+    viewport.intersect(mask)?;
+    let outer = viewport.union(mask);
+    if !(outer.width * scale).is_finite() || !(outer.height * scale).is_finite() {
+        return None;
+    }
+    let insets = RectInsets {
+        left: (mask.x - outer.x).clamp(0.0, outer.width),
+        top: (mask.y - outer.y).clamp(0.0, outer.height),
+        right: (outer.right() - mask.right()).clamp(0.0, outer.width),
+        bottom: (outer.bottom() - mask.bottom()).clamp(0.0, outer.height),
+    };
+    Some((outer, insets))
 }
 
 fn composite_transition(
@@ -240,11 +259,9 @@ fn composite_transition(
             br: nonneg_finite(transition.clip_radii[2]),
             bl: nonneg_finite(transition.clip_radii[3]),
         };
-        let insets = RectInsets {
-            left: mask.x.clamp(0.0, full_w),
-            top: mask.y.clamp(0.0, full_h),
-            right: (full_w - mask.right()).clamp(0.0, full_w),
-            bottom: (full_h - mask.bottom()).clamp(0.0, full_h),
+        let Some((clip, insets)) = transition_clip_geometry(full_rect, mask, safe_scale) else {
+            out.data_mut().fill(0);
+            return Ok(out);
         };
         let corners = CornerShapes::default();
         let data = out.data_mut();
@@ -252,7 +269,14 @@ fn composite_transition(
             let ly = (py as f32 + 0.5) / safe_scale;
             for px in 0..width {
                 let lx = (px as f32 + 0.5) / safe_scale;
-                let d = analytic::rounded_box_sdf(lx, ly, full_rect, radii, corners, insets);
+                let d = analytic::rounded_box_sdf(
+                    lx - clip.x,
+                    ly - clip.y,
+                    clip,
+                    radii,
+                    corners,
+                    insets,
+                );
                 let cov = (0.5 - d * safe_scale).clamp(0.0, 1.0);
                 if cov < 1.0 {
                     let off = ((py * width + px) * 4) as usize;
@@ -358,6 +382,87 @@ mod tests {
             })
         });
         assert!(!outside_lit);
+    }
+
+    #[test]
+    fn crossfade_uses_both_cached_layers_only_at_matching_size() {
+        let solid = |color| {
+            let mut scene = Scene::new(16, 12);
+            scene.push(RenderCommand::Rect {
+                rect: Rect::new(0.0, 0.0, 16.0, 12.0),
+                color,
+            });
+            scene
+        };
+        let cache = SoftwareRenderer::new(2.0);
+        let black = cache.render_frame(&solid(Color::BLACK)).expect("frame");
+        let white = Arc::new(solid(Color::WHITE));
+        let scene = Scene::new(16, 12).with_transition(SurfaceTransition {
+            cached_frame: Some(black.clone()),
+            cached_frame_scene: Some(white.clone()),
+            crossfade_from: Some(black),
+            crossfade_from_scene: Some(white),
+            crossfade_alpha: 1.0,
+            opacity: 0.5,
+            ..SurfaceTransition::default()
+        });
+        for (scale, expected) in [(1.25, 255), (2.0, 0)] {
+            let frame = SoftwareRenderer::new(scale)
+                .render(&scene, None)
+                .expect("crossfade");
+            let pixel = frame.pixel(10, 8).expect("inside frame");
+            assert_eq!(pixel.alpha(), 255);
+            assert_eq!(pixel.red(), expected);
+        }
+    }
+
+    #[test]
+    fn transition_rounded_clip_matches_padded_crop_on_all_edges() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let render = |clip: Rect, pad: f32| {
+                let size = ((40.0 + 2.0 * pad) * scale) as u32;
+                let mut src = Pixmap::new(size, size).expect("source");
+                src.fill(tiny_skia::Color::WHITE);
+                let tr = SurfaceTransition {
+                    clip_rect: Some(Rect::new(
+                        clip.x + pad,
+                        clip.y + pad,
+                        clip.width,
+                        clip.height,
+                    )),
+                    clip_radii: [12.0; 4],
+                    crossfade_alpha: 0.5,
+                    ..SurfaceTransition::default()
+                };
+                composite_transition(&src, Some(&src), size, size, scale, &tr).expect("clip")
+            };
+            for (x, y) in [(-6.5, 4.0), (4.0, -6.5), (14.5, 4.0), (4.0, 14.5)] {
+                let clip = Rect::new(x, y, 32.0, 32.0);
+                let native = render(clip, 0.0);
+                let padded = render(clip, 8.0);
+                let pad = (8.0 * scale) as u32;
+                for y in 0..native.height() {
+                    for x in 0..native.width() {
+                        let a = native.pixel(x, y).expect("native").alpha();
+                        let b = padded.pixel(x + pad, y + pad).expect("padded").alpha();
+                        assert!(a.abs_diff(b) <= 1, "{clip:?} @{scale} ({x},{y}) {a} != {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transition_clip_rejects_disjoint_and_overflowing_geometry() {
+        let viewport = Rect::new(0.0, 0.0, 64.0, 40.0);
+        for mask in [
+            Rect::new(-7.0, 13.0, 6.0, 9.0),
+            Rect::new(64.0, 1.0, 1.0, 2.0),
+            Rect::new(1.0, 1.0, 0.0, 2.0),
+            Rect::new(0.0, 0.0, f32::MAX, 20.0),
+        ] {
+            assert!(transition_clip_geometry(viewport, mask, 1.25).is_none());
+        }
     }
 
     #[test]

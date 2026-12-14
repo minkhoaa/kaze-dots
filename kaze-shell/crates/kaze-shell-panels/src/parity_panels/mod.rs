@@ -2,12 +2,12 @@ mod control_center;
 mod launcher;
 
 pub use self::control_center::{
-    render_control_center, slider_fraction_for_x, AudioDevice, AudioMenuTarget, AudioStream,
-    BluetoothDevice, BluetoothDeviceState, BluetoothPairingKind, BluetoothPairingPrompt,
-    ControlCenterRenderConfig, ControlCenterRenderState, DashboardProcess, HomeShortcutConfig,
-    ModemInfo, MonitorDisplay, NetworkAccessPoint, NetworkPasswordPrompt, NotificationEntry,
-    NotificationMeta, NotificationPeriod, PeripheralBattery, ScreenTimeApp, SidebarMode,
-    SystemDisk, VpnConnection, WeatherForecastRow,
+    render_control_center, render_control_center_measured, slider_fraction_for_x, AudioDevice,
+    AudioMenuTarget, AudioStream, BluetoothDevice, BluetoothDeviceState, BluetoothPairingKind,
+    BluetoothPairingPrompt, ControlCenterRenderConfig, ControlCenterRenderState, DashboardProcess,
+    HomeShortcutConfig, ModemInfo, MonitorDisplay, NetworkAccessPoint, NetworkPasswordPrompt,
+    NotificationEntry, NotificationMeta, NotificationPeriod, PeripheralBattery, ScreenTimeApp,
+    SidebarMode, SystemDisk, VpnConnection, WeatherForecastRow,
 };
 pub use self::launcher::{
     launcher_layout_metrics, render_launcher, LauncherContextMenu, LauncherLayout,
@@ -1295,6 +1295,67 @@ mod tests {
     }
 
     #[test]
+    fn constrained_control_center_keeps_shortcuts_and_audio_controls_usable() {
+        let palette = Palette::dark_default();
+        for (width, height, scale, sidebar) in [
+            (320.0, 240.0, 1.0, SidebarMode::Full),
+            (340.0, 520.0, 1.25, SidebarMode::Compact),
+            (400.0, 520.0, 1.5, SidebarMode::Full),
+            (510.0, 520.0, 1.0, SidebarMode::Compact),
+        ] {
+            let config = ControlCenterRenderConfig {
+                width,
+                height,
+                sidebar,
+                style: PanelRenderStyle {
+                    content_scale: scale,
+                    ..PanelRenderStyle::default()
+                },
+                ..ControlCenterRenderConfig::default()
+            };
+            let mut state = ControlCenterRenderState {
+                output_device: Some("Speakers"),
+                input_device: Some("Mic"),
+                ..ControlCenterRenderState::default()
+            };
+            let (scene, hits) = render_control_center(&config, &state, &palette);
+            verify_inside(&hits, config.content_bounds());
+            let ops = &scene.paint_scene.as_ref().expect("home scene").ops;
+            for index in 0..6 {
+                let tile = hit(&hits, &format!("toggle:{index}")).rect;
+                let inside = |x: f32, y: f32, w: f32, h: f32| {
+                    x >= tile.x && y >= tile.y && x + w <= right(tile) && y + h <= bottom(tile)
+                };
+                assert!(ops.iter().any(|op| matches!(op, PaintOp::Glyph { rect, .. }
+                    if inside(rect.x, rect.y, rect.width, rect.height))));
+                if height == 520.0 {
+                    assert!(ops.iter().any(|op| matches!(op, PaintOp::Text { rect, .. }
+                        if inside(rect.x, rect.y, rect.width, rect.height))));
+                }
+            }
+            state.model.active_tab = ControlCenterTab::Audio;
+            state.model.volume = 0.65;
+            state.model.mic_volume = 0.42;
+            let (scene, hits) = render_control_center(&config, &state, &palette);
+            verify_inside(&hits, config.content_bounds());
+            let ops = &scene.paint_scene.as_ref().expect("audio scene").ops;
+            for (slider, mute, value) in [
+                ("slider:volume", "audio-mute", "65%"),
+                ("slider:mic", "mic-mute", "42%"),
+            ] {
+                let track = hit(&hits, slider).rect;
+                let button = hit(&hits, mute).rect;
+                assert!(track.width >= 18.0 * scale && right(track) <= button.x);
+                assert!(ops
+                    .iter()
+                    .any(|op| matches!(op, PaintOp::Text { rect, payload, .. }
+                    if payload.text == value && (rect.y + rect.height <= button.y ||
+                        (rect.x >= right(track) && rect.x + rect.width <= button.x)))));
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_modes_and_disabled_shadow() {
         let palette = Palette::dark_default();
         let state = ControlCenterRenderState::default();
@@ -2044,6 +2105,86 @@ mod tests {
                             )
                 )
             }));
+        }
+    }
+
+    #[test]
+    fn notification_actions_fit_their_hits_and_resolve_reply_icons() {
+        use crate::parity_extras::{render_toast_parity, ExtraStyle, ToastAction, ToastState};
+
+        let palette = Palette::dark_default();
+        let actions = [
+            ("reply", "Reply"),
+            ("read", "Mark as read"),
+            ("archive", "Archive"),
+        ];
+        let check = |(scene, hits): (Scene, Vec<HitRegion>),
+                     prefix: &str,
+                     send: &str,
+                     full: bool| {
+            let ops = &scene.paint_scene.as_ref().expect("notifications scene").ops;
+            let contains = |area: Rect, r: &kaze_render::Rect| {
+                r.x >= area.x - 0.01
+                    && r.y >= area.y - 0.01
+                    && r.x + r.width <= right(area) + 0.01
+                    && r.y + r.height <= bottom(area) + 0.01
+            };
+            for (key, label) in actions {
+                let area = hit(&hits, &format!("{prefix}{key}")).rect;
+                assert!(area.width >= 24.0);
+                assert!(ops.iter().any(|op| matches!(op, PaintOp::Text { rect, payload, .. }
+                    if contains(area, rect) && !payload.text.is_empty() && (!full || payload.text == label))));
+            }
+            let send = hit(&hits, send).rect;
+            assert!(ops
+                .iter()
+                .any(|op| matches!(op, PaintOp::Glyph { rect, payload, .. }
+                if contains(send, rect) && kaze_render::has_icon_glyph(&payload.name))));
+        };
+        for (width, sidebar) in [(525.0, SidebarMode::None), (340.0, SidebarMode::Compact)] {
+            let config = ControlCenterRenderConfig {
+                width,
+                sidebar,
+                ..Default::default()
+            };
+            let state = ControlCenterRenderState {
+                model: ControlCenter {
+                    active_tab: ControlCenterTab::Notifications,
+                    ..Default::default()
+                },
+                notifications: &[NotificationEntry {
+                    id: "17",
+                    title: "Message",
+                    ..Default::default()
+                }],
+                notification_meta: &[NotificationMeta {
+                    id: "17",
+                    actions: &actions,
+                    ..Default::default()
+                }],
+                replying_notification_id: Some(17),
+                ..Default::default()
+            };
+            check(
+                render_control_center(&config, &state, &palette),
+                "notification-action:17:",
+                "notification-reply-send:17",
+                width == 525.0,
+            );
+        }
+        for width in [340.0, 280.0] {
+            let toast = ToastState {
+                width,
+                actions: &actions.map(|(key, label)| ToastAction { key, label }),
+                reply_active: true,
+                ..Default::default()
+            };
+            check(
+                render_toast_parity(&palette, &ExtraStyle::default(), &toast),
+                "action:",
+                "reply-send",
+                true,
+            );
         }
     }
 

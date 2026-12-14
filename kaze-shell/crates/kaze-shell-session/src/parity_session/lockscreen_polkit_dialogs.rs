@@ -9,7 +9,7 @@ use kaze_render::PaintOp;
 use kaze_ui::input::InputEvent;
 use kaze_ui::kit_controls::{
     Button, ButtonVariant, ColorSwatchPreview, ControlCanvas, ControlPalette, ControlState,
-    ControlTheme, Image, Label, Slider, SliderMetrics, Spinner, TextInput, TextInputStyle, Toggle,
+    ControlTheme, Image, Slider, SliderMetrics, Spinner, TextInput, TextInputStyle, Toggle,
     ToggleSize, ValueRange,
 };
 use kaze_ui::kit_layout::{OverlayScrollbar, PopupChrome};
@@ -1658,13 +1658,6 @@ fn wrap_long_runs(text: &str) -> String {
     result
 }
 
-fn block_height(canvas: &mut ControlCanvas<'_>, label: &Label<'_>, width: f32, lines: u32) -> f32 {
-    label
-        .measure(canvas, Some(width))
-        .height
-        .min(lines as f32 * (label.size + 6.0))
-}
-
 fn popup_with_theme(width: f32, height: f32, theme: ControlTheme) -> PopupChrome {
     let runtime = runtime_style_from_theme(theme);
     PopupChrome::new(
@@ -1698,35 +1691,59 @@ pub fn render_polkit_parity_with_theme(
         .supplementary
         .filter(|text| !text.is_empty())
         .map(wrap_long_runs);
-    let (message_height, prompt_height, detail_height) = kaze_render::with_exact_text(|engine| {
-        let mut ops = Vec::new();
-        let mut hits = Vec::new();
-        let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
-        let mut measure = |text: &str, width, size, lines| {
-            let text = Label {
-                family: ORACLE_FONT,
-                size,
-                ..Label::new(text)
-            }
-            .multiline(TextWrap::Word, lines, true);
-            if text.text.is_empty() {
-                0.0
+    let (title, title_height, message_height, prompt_height, detail_height) =
+        kaze_render::with_exact_text(|engine| {
+            let mut ops = Vec::new();
+            let mut hits = Vec::new();
+            let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
+            let mut title = label(
+                state.title,
+                if m3 { 17.0 } else { 16.0 },
+                canvas.color(if m3 { OnSurface } else { Primary }),
+                700,
+                TextAlign::Start,
+            );
+            title.ellipsis = true;
+            let title_height = title
+                .measure(&mut canvas, Some(message_width))
+                .height
+                .max(22.0);
+            let mut measure = |text: &str, width, size, weight, lines| {
+                if text.is_empty() {
+                    return 0.0;
+                }
+                label(
+                    text,
+                    size,
+                    canvas.color(OnSurface),
+                    weight,
+                    TextAlign::Start,
+                )
+                .multiline(TextWrap::Word, lines, true)
+                .measure(&mut canvas, Some(width))
+                .height
+            };
+            let detail_w = if m3 {
+                (text_width - 24.0).max(16.0)
             } else {
-                block_height(&mut canvas, &text, width, lines)
-            }
-        };
-        let detail_w = if m3 {
-            (text_width - 24.0).max(1.0)
-        } else {
-            text_width
-        };
-        (
-            measure(&message, message_width, 14.0, 6),
-            measure(&prompt, text_width, 14.0, 3),
-            measure(detail.as_deref().unwrap_or_default(), detail_w, 13.0, 4),
-        )
-    });
-    let head_height = (26.0 + message_height).max(48.0);
+                text_width
+            };
+            (
+                title,
+                title_height,
+                measure(&message, message_width, 14.0, 400, 6),
+                measure(&prompt, text_width, 14.0, if m3 { 600 } else { 400 }, 3),
+                measure(
+                    detail.as_deref().unwrap_or_default(),
+                    detail_w,
+                    13.0,
+                    400,
+                    4,
+                ),
+            )
+        });
+    let message_top = title_height + 4.0;
+    let head_height = (message_top + message_height).max(48.0);
     let field_block = if state.response_required {
         if m3 {
             54.0
@@ -1809,14 +1826,7 @@ pub fn render_polkit_parity_with_theme(
             } else {
                 canvas.glyph(icon, "shield-lock", 31.0, canvas.color(OnSurfaceVariant));
             }
-            label(
-                state.title,
-                if m3 { 17.0 } else { 16.0 },
-                canvas.color(if m3 { OnSurface } else { Primary }),
-                700,
-                TextAlign::Start,
-            )
-            .draw(canvas, rect(x + 60.0, y, message_width, 22.0));
+            title.draw(canvas, rect(x + 60.0, y, message_width, title_height));
             label(
                 &message,
                 14.0,
@@ -1827,7 +1837,7 @@ pub fn render_polkit_parity_with_theme(
             .multiline(TextWrap::Word, 6, true)
             .draw(
                 canvas,
-                rect(x + 60.0, y + 26.0, message_width, message_height),
+                rect(x + 60.0, y + message_top, message_width, message_height),
             );
             let mut top = y + head_height + if m3 { 16.0 } else { 12.0 };
             if prompt_height > 0.0 {
@@ -2271,10 +2281,26 @@ pub fn render_dialog_parity_with_theme(
 fn footer(canvas: &mut ControlCanvas<'_>, area: Rect, caption: &str, enabled: bool) {
     let right = area.x + area.width;
     let y = area.y + area.height - 38.0;
+    footer_buttons(
+        canvas,
+        rect(right - 194.0, y, 86.0, 38.0),
+        rect(right - 100.0, y, 100.0, 38.0),
+        caption,
+        enabled,
+    );
+}
+
+fn footer_buttons(
+    canvas: &mut ControlCanvas<'_>,
+    cancel: Rect,
+    apply: Rect,
+    caption: &str,
+    enabled: bool,
+) {
     if is_m3_expressive(canvas.theme) {
         m3_tonal_pill_button(
             canvas,
-            rect(right - 194.0, y, 86.0, 38.0),
+            cancel,
             "cancel",
             "Cancel",
             None,
@@ -2284,7 +2310,7 @@ fn footer(canvas: &mut ControlCanvas<'_>, area: Rect, caption: &str, enabled: bo
         );
         m3_tonal_pill_button(
             canvas,
-            rect(right - 100.0, y, 100.0, 38.0),
+            apply,
             "apply",
             caption,
             None,
@@ -2295,7 +2321,7 @@ fn footer(canvas: &mut ControlCanvas<'_>, area: Rect, caption: &str, enabled: bo
     } else {
         button(
             canvas,
-            rect(right - 194.0, y, 86.0, 38.0),
+            cancel,
             "cancel",
             "Cancel",
             None,
@@ -2304,7 +2330,7 @@ fn footer(canvas: &mut ControlCanvas<'_>, area: Rect, caption: &str, enabled: bo
         );
         button(
             canvas,
-            rect(right - 100.0, y, 100.0, 38.0),
+            apply,
             "apply",
             caption,
             None,
@@ -3446,7 +3472,9 @@ fn color_picker_with_state(
         scaled_radius(canvas.theme, 6.0)
     };
     let white = ColorF::rgba(1.0, 1.0, 1.0, 1.0);
-    let hue = if hue.is_finite() {
+    let hue = if hue == 1.0 {
+        1.0
+    } else if hue.is_finite() {
         hue.rem_euclid(1.0)
     } else {
         0.0
@@ -3476,6 +3504,14 @@ fn color_picker_with_state(
     let bar = rect(x, y + 230.0, area.width, 16.0);
     let bar_clip_r = if m3 { 8.0 } else { 0.0 };
     canvas.clipped(bar, bar_clip_r, |canvas| {
+        canvas.sdf_rect(
+            rect(bar.x + bar.width * 0.5 - 0.5, bar.y, 1.0, bar.height),
+            RectStyle {
+                fill: FillStyle::Solid(hue_color(0.5)),
+                hard_edges: true,
+                ..RectStyle::default()
+            },
+        );
         for group in 0..2 {
             let half = rect(
                 bar.x + group as f32 * bar.width / 2.0,
@@ -3796,6 +3832,62 @@ impl Default for SetupWizardParity<'_> {
     }
 }
 
+struct WizardLayout {
+    chrome: PopupChrome,
+    content: Rect,
+    modal: Rect,
+    inner: Rect,
+    list_bounds: Rect,
+    cols: usize,
+    row_h: f32,
+    extent: f32,
+}
+
+impl WizardLayout {
+    fn new(theme: ControlTheme, grid: bool, count: usize) -> Self {
+        let chrome = popup_with_theme(640.0, 650.0, theme);
+        let panel = chrome.content_rect();
+        let pad = if is_m3_expressive(theme) { 16.0 } else { 12.0 };
+        let content = rect(
+            panel.x + pad,
+            panel.y + pad,
+            panel.width - 2.0 * pad,
+            panel.height - 2.0 * pad,
+        );
+        let modal = rect(
+            content.x + 16.0,
+            content.y + 36.0,
+            content.width - 32.0,
+            content.height - 64.0,
+        );
+        let inner = rect(
+            modal.x + 12.0,
+            modal.y + 12.0,
+            modal.width - 24.0,
+            modal.height - 24.0,
+        );
+        let list_bounds = rect(inner.x, inner.y + 40.0, inner.width, inner.height - 88.0);
+        let (cols, row_h) = if grid { (3, 114.0) } else { (1, 34.0) };
+        Self {
+            chrome,
+            content,
+            modal,
+            inner,
+            list_bounds,
+            cols,
+            row_h,
+            extent: count.div_ceil(cols) as f32 * row_h,
+        }
+    }
+}
+
+impl SetupWizardParity<'_> {
+    pub fn file_scroll_geometry(theme: ControlTheme, grid: bool, count: usize) -> (Rect, f32) {
+        let layout = WizardLayout::new(theme, grid, count);
+        (layout.list_bounds, layout.extent)
+    }
+}
+
 pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palette) -> Surface {
     render_setup_wizard_parity_with_theme(state, palette, state.control_theme)
 }
@@ -3806,8 +3898,16 @@ pub fn render_setup_wizard_parity_with_theme(
     theme: ControlTheme,
 ) -> Surface {
     let m3 = is_m3_expressive(theme);
-    let (width, height) = (640.0, 650.0);
-    let chrome = popup_with_theme(width, height, theme);
+    let WizardLayout {
+        chrome,
+        content,
+        modal,
+        inner,
+        list_bounds,
+        cols,
+        row_h,
+        extent,
+    } = WizardLayout::new(theme, state.file_grid, state.entries.len());
     let panel = chrome.content_rect();
     let panel_r = if m3 {
         (24.0 * safe_radius_scale(theme)).min(32.0)
@@ -3824,13 +3924,6 @@ pub fn render_setup_wizard_parity_with_theme(
     );
     surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
         popup_frame(canvas, panel, panel_r, ColorRole::Surface);
-        let pad = if m3 { 16.0 } else { 12.0 };
-        let content = rect(
-            panel.x + pad,
-            panel.y + pad,
-            width - 2.0 * pad,
-            height - 2.0 * pad,
-        );
         if m3 {
             m3_tonal_pill_button(
                 canvas,
@@ -3864,12 +3957,6 @@ pub fn render_setup_wizard_parity_with_theme(
             state.wallpaper_scheme,
         );
         if state.file_dialog_open {
-            let modal = rect(
-                content.x + 16.0,
-                content.y + 36.0,
-                content.width - 32.0,
-                content.height - 64.0,
-            );
             canvas.rect(
                 panel,
                 panel_r,
@@ -3891,12 +3978,6 @@ pub fn render_setup_wizard_parity_with_theme(
             }
             popup_frame(canvas, modal, modal_r, ColorRole::Surface);
             canvas.hit("file-dialog:scrim", panel, ControlState::default());
-            let inner = rect(
-                modal.x + 12.0,
-                modal.y + 12.0,
-                modal.width - 24.0,
-                modal.height - 24.0,
-            );
             label(
                 "Select Wallpaper",
                 15.0,
@@ -3955,10 +4036,6 @@ pub fn render_setup_wizard_parity_with_theme(
                     true,
                 );
             }
-            let list_bounds = rect(inner.x, inner.y + 40.0, inner.width, inner.height - 88.0);
-            let cols = if state.file_grid { 3 } else { 1 };
-            let row_h = if state.file_grid { 114.0 } else { 34.0 };
-            let extent = state.entries.len().div_ceil(cols) as f32 * row_h;
             let offset = state
                 .file_scroll
                 .clamp(0.0, (extent - list_bounds.height).max(0.0));
@@ -4243,7 +4320,37 @@ fn setup_wizard_with_palette(
     let mut row_cursor_y = y + 64.0;
     for &index in visible_indices {
         let (title, description) = all_rows[index];
-        let row_h = if index == 2 || (index == 3 && wallpaper_colors) {
+        let heading = label(title, 14.0, canvas.color(OnSurface), 700, TextAlign::Start);
+        let mut hint = label(
+            description,
+            12.0,
+            canvas.color(OnSurfaceVariant),
+            400,
+            TextAlign::Start,
+        );
+        hint.ellipsis = true;
+        let modes = [("dark", "Dark"), ("light", "Light"), ("auto", "Auto")];
+        let mut mode_width = 72.0_f32;
+        let mut mode_height = 38.0_f32;
+        let mut heading_h = 22.0_f32;
+        let mut hint_h = 22.0_f32;
+        if index == 1 && step == SetupStep::Welcome {
+            for (id, text) in modes {
+                let size = Button::new(id, text, ButtonVariant::Outline).measure(canvas);
+                mode_width = mode_width.max(size.width.ceil());
+                mode_height = mode_height.max(size.height.ceil());
+            }
+            heading_h = heading_h.max(heading.measure(canvas, None).height);
+            hint_h = hint_h.max(hint.measure(canvas, None).height);
+        }
+        let mode_span = mode_width * 3.0 + 4.0;
+        let stack_modes = index == 1 && mode_span + 270.0 + 8.0 > width - 32.0;
+        let text_h = heading_h + hint_h + 20.0;
+        let row_h = if stack_modes {
+            text_h + mode_height + 8.0
+        } else if index == 1 {
+            text_h.max(70.0)
+        } else if index == 2 || (index == 3 && wallpaper_colors) {
             if m3 {
                 94.0
             } else {
@@ -4255,17 +4362,11 @@ fn setup_wizard_with_palette(
         let row = rect(x, row_cursor_y, width, row_h);
         row_cursor_y += row_h + 10.0;
         card_frame(canvas, row, card_r, SurfaceContainer);
-        label(title, 14.0, canvas.color(OnSurface), 700, TextAlign::Start)
-            .draw(canvas, rect(row.x + 16.0, row.y + 10.0, 270.0, 22.0));
-        let mut hint = label(
-            description,
-            12.0,
-            canvas.color(OnSurfaceVariant),
-            400,
-            TextAlign::Start,
+        heading.draw(canvas, rect(row.x + 16.0, row.y + 10.0, 270.0, heading_h));
+        hint.draw(
+            canvas,
+            rect(row.x + 16.0, row.y + 10.0 + heading_h, 270.0, hint_h),
         );
-        hint.ellipsis = true;
-        hint.draw(canvas, rect(row.x + 16.0, row.y + 32.0, 270.0, 22.0));
         let right = row.x + row.width - 16.0;
         match index {
             0 => dialog_button(
@@ -4278,17 +4379,19 @@ fn setup_wizard_with_palette(
                 true,
             ),
             1 => {
-                for (index, (id, text)) in [("dark", "Dark"), ("light", "Light"), ("auto", "Auto")]
-                    .into_iter()
-                    .enumerate()
-                {
+                let y = if stack_modes {
+                    row.y + text_h
+                } else {
+                    row.y + ((row.height - mode_height) * 0.5).floor()
+                };
+                for (index, (id, text)) in modes.into_iter().enumerate() {
                     dialog_button(
                         canvas,
                         rect(
-                            right - 220.0 + index as f32 * 74.0,
-                            row.y + 16.0,
-                            72.0,
-                            38.0,
+                            right - mode_span + index as f32 * (mode_width + 2.0),
+                            y,
+                            mode_width,
+                            mode_height,
                         ),
                         &format!("mode:{id}"),
                         text,
@@ -4464,9 +4567,21 @@ fn setup_wizard_with_palette(
             }
         }
     }
-    footer(
+    let footer_area = rect(x, area.y, width, area.height - 12.0);
+    if step != SetupStep::Welcome {
+        return footer(canvas, footer_area, "Finish", true);
+    }
+    let cancel = Button::new("cancel", "Cancel", ButtonVariant::Outline).measure(canvas);
+    let apply = Button::new("apply", "Finish", ButtonVariant::Primary).measure(canvas);
+    let cancel_w = cancel.width.ceil().max(86.0);
+    let apply_w = apply.width.ceil().max(100.0);
+    let height = cancel.height.max(apply.height).ceil().max(38.0);
+    let right = x + width;
+    let y = footer_area.y + footer_area.height - height;
+    footer_buttons(
         canvas,
-        rect(x, area.y, width, area.height - 12.0),
+        rect(right - apply_w - 8.0 - cancel_w, y, cancel_w, height),
+        rect(right - apply_w, y, apply_w, height),
         "Finish",
         true,
     );

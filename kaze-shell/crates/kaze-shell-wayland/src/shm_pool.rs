@@ -128,6 +128,13 @@ impl ShmSlot {
                 self.file.write_all_at(&row[..row_bytes], offset as u64)?;
             }
         }
+        if let Some(handoff) = scene
+            .transition
+            .as_ref()
+            .and_then(|tr| tr.shm_handoff.upgrade())
+        {
+            handoff.replace_bgra((pixmap.data().len() <= Self::MAX_BYTES).then_some(pixmap));
+        }
         Ok(())
     }
     pub fn render_fitted(&mut self, scene: &Scene, scale: f32) -> Result<(), ShmPoolError> {
@@ -195,6 +202,32 @@ mod tests {
             assert_eq!(bytes[left + 3], 0);
             assert_eq!(bytes[inside + 3], 255);
         }
+    }
+
+    #[test]
+    fn handoff_keeps_full_rgba_raster_when_the_shm_stride_is_fitted() -> Result<(), ShmPoolError> {
+        use kaze_render::{scene::ShmHandoff, Color, Rect, RenderCommand, SurfaceTransition};
+        use std::sync::Arc;
+
+        let handoff = Arc::new(ShmHandoff::default());
+        let mut scene = Scene::new(37, 10).with_transition(SurfaceTransition {
+            shm_handoff: Arc::downgrade(&handoff),
+            opacity: 0.61,
+            ..Default::default()
+        });
+        scene.push(RenderCommand::Rect {
+            rect: Rect::new(0.0, 0.0, 37.0, 10.0),
+            color: Color::rgba(19, 73, 91, 173),
+        });
+        let original = SoftwareRenderer::new(1.25).render(&scene, None)?;
+        for (w, h) in [(46, 13), (49, 14)] {
+            let mut slot = ShmSlot::new(w, h)?;
+            slot.render_fitted(&scene, 1.25)?;
+            let frame = handoff.take_rgba().expect("completed software frame");
+            assert!(frame.data() == original.data());
+            assert!(handoff.take_rgba().is_none());
+        }
+        Ok(())
     }
 
     #[test]

@@ -76,24 +76,6 @@ impl ShellGuiState {
         }
     }
 
-    pub(super) fn present_osd_content(&self, spec: &mut SurfaceSpec, scene: &mut Scene) {
-        let Some(content) = self.osd_content.as_ref() else {
-            return;
-        };
-        let model = extras::OsdState {
-            kind: extras::OsdKind::Custom {
-                icon: &content.icon,
-                text: &content.text,
-                progress: content.progress,
-                inactive: content.inactive,
-            },
-            vertical: self.settings.config.osd.orientation == "vertical" && content.text.is_empty(),
-            opacity: self.settings.config.osd.background_opacity,
-        };
-        (spec.width, spec.height, *scene) =
-            parity_bridge::render_osd_scene_parity(&self.settings.config, &self.style, &model);
-    }
-
     pub(super) fn brightness_command(&mut self, verb: &str, args: &str) -> Result<(), String> {
         use crate::application_ipc::normalized_or_percent;
         let set = verb == "brightness-set";

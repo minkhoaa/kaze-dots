@@ -122,12 +122,11 @@ pub fn render_overview_parity(
                 .workspaces
                 .iter()
                 .filter(|ws| {
-                    query.is_empty()
-                        || ws.name.to_lowercase().contains(&query)
-                        || ws.windows.iter().any(|w| {
-                            w.title.to_lowercase().contains(&query)
-                                || w.app_id.to_lowercase().contains(&query)
-                        })
+                    crate::overview::overview_workspace_matches(
+                        &query,
+                        ws.name,
+                        ws.windows.iter().map(|w| (w.title, w.app_id)),
+                    )
                 })
                 .collect();
             if filtered.is_empty() {

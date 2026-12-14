@@ -196,6 +196,37 @@ impl ShellGuiState {
         self.theme_hub_palettes = palettes;
     }
 
+    pub(super) fn vm_settings_selected(&self) -> bool {
+        matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "settings")
+            && self.active_settings_page_index() == parity_session::SETTINGS_VM_TAB
+    }
+
+    pub(super) fn vm_settings_visible(&self) -> bool {
+        self.vm_settings_selected()
+            && self.settings_subview == 0
+            && self.settings.query().trim().is_empty()
+    }
+
+    pub(super) fn settings_owns_vm_keyboard(&self) -> bool {
+        self.vm_settings_visible() && (self.settings_focus.is_some() || self.settings_menu_open)
+    }
+
+    pub(super) fn vm_hub_open(&self) -> bool {
+        self.vm_settings_selected()
+            || matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "vm")
+    }
+
+    pub(super) fn clear_vm_hub(&mut self) {
+        self.vm_hub_load_gen = self.vm_hub_load_gen.wrapping_add(1);
+        self.reset_vm_hub_snapshots();
+        self.vm_hub_scroll = 0.0;
+        self.vm_hub_status.clear();
+        self.vm_hub_armed_delete = None;
+        self.vm_hub_name_input.set_value("");
+        self.vm_hub_name_input.set_preedit("");
+        self.vm_hub_items.clear();
+    }
+
     pub(super) fn apply_vm_hub_snapshot(
         &mut self,
         cli_ok: bool,
@@ -227,7 +258,7 @@ impl ShellGuiState {
             self.vm_hub_status.clear();
         }
         self.mark_bar_dirty();
-        if matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "vm") {
+        if self.vm_hub_open() {
             self.mark_panel_dirty();
         }
     }
@@ -364,9 +395,20 @@ impl ShellGuiState {
     }
 
     pub(super) fn vm_hub_max_scroll(&self) -> f32 {
-        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let (panel_w, panel_h, scale) = if self.vm_settings_selected() {
+            let (w, h) = self.settings_window_dims();
+            let rect = parity_session::settings_body_rect(w, h);
+            (rect.width, rect.height, 1.0)
+        } else {
+            let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+            (
+                (820.0 * scale).min(1040.0),
+                (580.0 * scale).min(640.0),
+                scale,
+            )
+        };
+        let layout = extras::VmHubLayout::new(panel_w, scale);
         let px = |n: f32| n * scale;
-        let panel_h = px(580.0).min(640.0);
         let pad = px(14.0);
         let gap = px(8.0);
         let toolbar = px(32.0);
@@ -383,19 +425,24 @@ impl ShellGuiState {
                         .any(|item| item.state != "running" && item.name == vm_name)
                         .then_some((self.vm_hub_snaps_loading, self.vm_hub_snaps.len()))
                 });
-                let extent =
-                    extras::vm_hub_instances_extent(self.vm_hub_items.len(), expanded, scale);
+                let extent = layout.instances_extent(self.vm_hub_items.len(), expanded, scale);
                 (extent - body_h).max(0.0)
             }
             extras::VmHubTab::Create => {
                 let search_h = px(38.0);
-                let preset_h = px(32.0);
+                let preset_h = if self.vm_settings_selected() {
+                    let cfg = &self.settings.config;
+                    layout.settings_preset_height(
+                        panel_w,
+                        parity_session::control_theme_from_config(cfg).font_scale,
+                        &cfg.shell.font_family,
+                    )
+                } else {
+                    px(32.0)
+                };
                 let grid_y = body_top + search_h + gap + preset_h + gap;
                 let body_h = (body_bottom - grid_y).max(1.0);
-                let card_h = px(124.0);
-                let col_gap = px(12.0);
-                let rows = extras::DEFAULT_VM_DISTROS.len().div_ceil(2);
-                let extent = rows as f32 * card_h + rows.saturating_sub(1) as f32 * col_gap;
+                let extent = layout.create_extent(extras::DEFAULT_VM_DISTROS.len(), scale);
                 (extent - body_h).max(0.0)
             }
         }

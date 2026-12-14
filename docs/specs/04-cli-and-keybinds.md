@@ -56,6 +56,7 @@ All 14 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX 
 
 ### `kaze-vm <up|create|start|ssh|exec|stop|rm|list|images|snapshot|sandbox|doctor|ssh-window|up-window|doctor-window|--menu>`
 - Lightweight QEMU/KVM fast VM provisioner & manager (`lua/kaze/vm.lua`) with multi-distro cloud images (`alpine`, `arch`, `debian`, `ubuntu`, `fedora`, `custom`), repeatable `--forward <host>:<guest>` localhost TCP forwarding, offline qcow2 `snapshot <save|restore|list|rm> <vm> [name] [--json]`, ephemeral `sandbox [distro]` (auto-cleaned on exit unless `--keep`), `kaze-shell` VM Hub (`Super + Alt + V`), and `/vm` launcher integration.
+- Open **Settings > Virtual Machines** from the System group, or choose **Control Center > Dashboard > Quick Tools > VMs**. `kaze-shell msg settings-open vm` opens Instances; `kaze-shell msg panel-open vm create` opens Quick Create in the same window.
 
 ### `kaze-mirror [--dry-run|--apply] [--fast] [--bench] [--rollback] [--menu|--tui|--tui-window] [--json] [--force]`
 - Pure-Lua + `curl`/`bsdtar`/`pacman` Arch & CachyOS mirror optimizer (`lua/kaze/mirror.lua`, `lua/kaze/mirror_tui.lua`, `0` Python, `0` AUR, `0` background daemons).

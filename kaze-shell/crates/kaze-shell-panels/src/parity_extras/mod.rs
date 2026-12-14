@@ -17,10 +17,10 @@ pub use keybinds::{
     KeybindItem, KeybindsState,
 };
 pub use osd_toast_cal_switcher::{
-    render_calendar_parity, render_osd_parity, render_osd_parity_configured,
-    render_switcher_parity, render_toast_parity, CalendarEvent, CalendarState, LockKey, OsdConfig,
-    OsdKind, OsdState, PrivacyDevice, SwitcherItem, SwitcherMode, SwitcherState, ToastAction,
-    ToastState, ToastUrgency,
+    render_calendar_measured, render_calendar_parity, render_osd_parity,
+    render_osd_parity_configured, render_switcher_parity, render_toast_parity, CalendarEvent,
+    CalendarState, LockKey, OsdConfig, OsdKind, OsdState, PrivacyDevice, SwitcherItem,
+    SwitcherMode, SwitcherState, ToastAction, ToastState, ToastUrgency,
 };
 pub use overview::{
     render_overview_parity, OverviewState, OverviewWindowCard, OverviewWorkspaceCard,
@@ -31,7 +31,7 @@ pub use theme_hub::{
 };
 pub use vm_hub::{
     render_vm_hub_parity, vm_hub_drawer_height, vm_hub_instances_extent, VmHubDistro, VmHubItem,
-    VmHubSnapshotItem, VmHubState, VmHubTab, VmSizePreset, DEFAULT_VM_DISTROS,
+    VmHubLayout, VmHubSnapshotItem, VmHubState, VmHubTab, VmSizePreset, DEFAULT_VM_DISTROS,
 };
 pub use wallpaper::{render_wallpaper_parity, WallpaperState, WallpaperTile};
 

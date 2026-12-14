@@ -138,6 +138,21 @@ pub struct ScrollMeta {
     pub stop: (bool, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMeta {
+    Scroll(ScrollMeta),
+    Touch,
+}
+
+impl InputMeta {
+    pub fn scroll(self) -> Option<ScrollMeta> {
+        match self {
+            Self::Scroll(meta) => Some(meta),
+            Self::Touch => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PopupSpec {
     pub id: String,
@@ -719,8 +734,15 @@ struct LiveSurface {
     wants_frame: bool,
 }
 
+struct TrayFrame {
+    root: ObjectId,
+    output: ObjectId,
+    committed: bool,
+}
+
 #[derive(Default)]
 struct WaylandState {
+    tray_frame: Option<TrayFrame>,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
@@ -777,7 +799,7 @@ struct WaylandState {
     cursor_shape: Option<CursorShape>,
     pending_scroll: PendingScroll,
     keyboard_focus: Option<String>,
-    input_events: Vec<(String, InputEvent, Option<ScrollMeta>)>,
+    input_events: Vec<(String, InputEvent, Option<InputMeta>)>,
     xkb_context: Option<xkb::Context>,
     xkb_keymap: Option<xkb::Keymap>,
     xkb_state: Option<xkb::State>,
@@ -813,6 +835,13 @@ struct WaylandState {
 }
 
 impl WaylandState {
+    fn cancel_active_touch(&mut self) {
+        if let Some((_, surface_id, _)) = self.active_touch.take() {
+            self.input_events
+                .push((surface_id, InputEvent::TouchCancel, Some(InputMeta::Touch)));
+        }
+    }
+
     fn queue_deferred_redraws(&mut self) {
         for (id, live) in &self.surfaces {
             if live.pending_redraw && !live.pending_configure && !self.pending_redraws.contains(id)
@@ -951,6 +980,36 @@ impl WaylandState {
         if !self.pending_lock_redraws.contains(&global_name) {
             self.pending_lock_redraws.push(global_name);
         }
+    }
+
+    fn bind_tray_root(&mut self, id: &str, surface: &WlSurface, output_id: Option<u32>) {
+        if id == "kaze-tray-menu" {
+            self.tray_frame = output_id
+                .and_then(|id| self.outputs.get(&id))
+                .map(|out| TrayFrame {
+                    root: surface.id(),
+                    output: out.proxy.id(),
+                    committed: false,
+                });
+        }
+    }
+
+    fn record_tray_commit(&mut self, id: &str) {
+        if id == "kaze-tray-menu" {
+            if let Some(frame) = &mut self.tray_frame {
+                frame.committed = self
+                    .surfaces
+                    .get(id)
+                    .is_some_and(|s| s.surface.id() == frame.root);
+            }
+        }
+    }
+
+    fn committed_tray_output(&self) -> Option<u32> {
+        let frame = self.tray_frame.as_ref().filter(|f| f.committed)?;
+        let id = frame.output.protocol_id();
+        let output = self.outputs.get(&id)?;
+        (output.proxy.id() == frame.output).then_some(id)
     }
 
     fn record_frame_time(&mut self, duration: Duration) {
@@ -1454,6 +1513,9 @@ impl WaylandPresenter {
     }
     pub fn keyboard_focus_surface(&self) -> Option<&str> {
         self.state.keyboard_focus.as_deref()
+    }
+    pub fn has_committed_tray_frame(&self) -> bool {
+        self.state.committed_tray_output().is_some()
     }
     pub fn focused_output_name(&self) -> Option<String> {
         let focus_id = self
@@ -1987,12 +2049,23 @@ impl WaylandPresenter {
         spec.validate()
             .map_err(|error| format!("invalid layer surface: {error:?}"))?;
         let use_toplevel = spec.role == LayerRole::Toplevel && self.state.xdg_wm_base.is_some();
-        let target_output_id = output_name
-            .and_then(|name| {
-                self.state
-                    .outputs
-                    .iter()
-                    .find_map(|(&id, out)| (out.info.name == name).then_some(id))
+        let tray_output = if spec.id == "kaze-tray-menu-closing" {
+            let Some(owner) = self.state.committed_tray_output() else {
+                self.remove_surface(&spec.id);
+                return Ok(());
+            };
+            Some(owner)
+        } else {
+            None
+        };
+        let target_output_id = tray_output
+            .or_else(|| {
+                output_name.and_then(|name| {
+                    self.state
+                        .outputs
+                        .iter()
+                        .find_map(|(&id, out)| (out.info.name == name).then_some(id))
+                })
             })
             .or_else(|| self.state.outputs.keys().next().copied());
         let recreate = self.state.surfaces.get(&spec.id).is_some_and(|surface| {
@@ -2001,7 +2074,8 @@ impl WaylandPresenter {
                 (SurfaceRole::Layer(layer), false) => {
                     let role_layer_changed =
                         to_layer_shell_layer(surface.spec.role) != to_layer_shell_layer(spec.role);
-                    (output_name.is_some() && surface.output_id != target_output_id)
+                    ((tray_output.is_some() || output_name.is_some())
+                        && surface.output_id != target_output_id)
                         || surface.spec.namespace != spec.namespace
                         || (role_layer_changed && layer.version() < 2)
                 }
@@ -2119,9 +2193,13 @@ impl WaylandPresenter {
             .map(|output| output.info.clone())
             .collect();
         let selected = output_name.and_then(|name| output_index_by_name(&output_infos, name));
-        let target_output = selected
-            .and_then(|index| self.state.outputs.values().nth(index))
-            .or_else(|| self.state.outputs.values().next());
+        let target_output = if let Some(id) = tray_output {
+            self.state.outputs.get(&id)
+        } else {
+            selected
+                .and_then(|index| self.state.outputs.values().nth(index))
+                .or_else(|| self.state.outputs.values().next())
+        };
         let scale = target_output.map_or(1, |output| output.info.scale.max(1));
         let viewport = self
             .state
@@ -2197,6 +2275,7 @@ impl WaylandPresenter {
             .surface_ids_by_object
             .insert(surface.id(), spec.id.clone());
         let output_id = target_output.map(|output| output.proxy.id().protocol_id());
+        self.state.bind_tray_root(&spec.id, &surface, output_id);
         self.state.surfaces.insert(
             spec.id.clone(),
             LiveSurface {
@@ -2419,6 +2498,8 @@ impl WaylandPresenter {
         self.state
             .surface_ids_by_object
             .insert(surface.id(), spec.id.clone());
+        self.state
+            .bind_tray_root(&spec.id, &surface, parent_output_id);
         let synthetic_spec = SurfaceSpec {
             id: spec.id.clone(),
             namespace: spec.id.clone(),
@@ -2867,10 +2948,18 @@ impl WaylandPresenter {
             .map(|(id, ev, _)| (id, ev))
             .collect()
     }
+    pub fn drain_input_events_with_origin(
+        &mut self,
+    ) -> Vec<(String, InputEvent, Option<InputMeta>)> {
+        std::mem::take(&mut self.state.input_events)
+    }
     pub fn drain_input_events_with_meta(
         &mut self,
     ) -> Vec<(String, InputEvent, Option<ScrollMeta>)> {
-        std::mem::take(&mut self.state.input_events)
+        self.drain_input_events_with_origin()
+            .into_iter()
+            .map(|(id, event, meta)| (id, event, meta.and_then(InputMeta::scroll)))
+            .collect()
     }
 }
 
@@ -3442,6 +3531,7 @@ fn render_surface_with_damage_state(
                 match gpu_result {
                     Ok(()) => {
                         state.gpu_swaps = state.gpu_swaps.saturating_add(1);
+                        state.record_tray_commit(id);
                         state.record_frame_time(t0.elapsed());
                         return Ok(());
                     }
@@ -3485,6 +3575,7 @@ fn render_surface_with_damage_state(
     if res.is_ok() {
         live.pending_redraw = false;
         state.shm_commits = state.shm_commits.saturating_add(1);
+        state.record_tray_commit(id);
         state.record_frame_time(t0.elapsed());
     }
     res
@@ -4004,11 +4095,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     }
                 }
                 state.held_key = None;
-                if let Some((_, surface_id, _)) = state.active_touch.take() {
-                    state
-                        .input_events
-                        .push((surface_id, InputEvent::Leave, None));
-                }
+                state.cancel_active_touch();
                 state.repeat_rate = 0;
                 state.repeat_delay = 0;
                 state.compose_preedit_active = false;
@@ -4402,11 +4489,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 if let Some(touch) = state.touch.take() {
                     touch.release();
                 }
-                if let Some((_, surface_id, _)) = state.active_touch.take() {
-                    state
-                        .input_events
-                        .push((surface_id, InputEvent::Leave, None));
-                }
+                state.cancel_active_touch();
             } else if state.touch.is_none() {
                 state.touch = Some(seat.get_touch(queue, ()));
             }
@@ -4591,7 +4674,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                                 dx,
                                 dy,
                             },
-                            Some(meta),
+                            Some(InputMeta::Scroll(meta)),
                         ));
                     }
                 }
@@ -5244,6 +5327,21 @@ mod unit_tests {
 
     const WALLPAPER: &str = "kaze-wallpaper";
     const OUTPUT: u32 = 5;
+
+    #[test]
+    fn touch_cancel_is_delivered_once_without_a_release() {
+        let mut state = WaylandState {
+            active_touch: Some((5, "kaze-panel".to_owned(), Point::default())),
+            ..WaylandState::default()
+        };
+        state.cancel_active_touch();
+        state.cancel_active_touch();
+        assert!(state.active_touch.is_none());
+        assert!(matches!(
+            state.input_events.as_slice(),
+            [(id, InputEvent::TouchCancel, Some(InputMeta::Touch))] if id == "kaze-panel"
+        ));
+    }
 
     #[test]
     fn presenter_polls_for_writes_only_while_flush_is_blocked() {
@@ -6063,16 +6161,18 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                             y: y as f32,
                         };
                         state.active_touch = Some((touch_id, surface_id.clone(), pos));
-                        state
-                            .input_events
-                            .push((surface_id.clone(), InputEvent::Move(pos), None));
+                        state.input_events.push((
+                            surface_id.clone(),
+                            InputEvent::Move(pos),
+                            Some(InputMeta::Touch),
+                        ));
                         state.input_events.push((
                             surface_id,
                             InputEvent::Press {
                                 position: pos,
                                 button: 0x110,
                             },
-                            None,
+                            Some(InputMeta::Touch),
                         ));
                     }
                 }
@@ -6086,9 +6186,11 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                             x: x as f32,
                             y: y as f32,
                         };
-                        state
-                            .input_events
-                            .push((surface_id.clone(), InputEvent::Move(*pos), None));
+                        state.input_events.push((
+                            surface_id.clone(),
+                            InputEvent::Move(*pos),
+                            Some(InputMeta::Touch),
+                        ));
                     }
                 }
             }
@@ -6105,20 +6207,18 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                                 position: pos,
                                 button: 0x110,
                             },
-                            None,
+                            Some(InputMeta::Touch),
                         ));
-                        state
-                            .input_events
-                            .push((surface_id, InputEvent::Leave, None));
+                        state.input_events.push((
+                            surface_id,
+                            InputEvent::Leave,
+                            Some(InputMeta::Touch),
+                        ));
                     }
                 }
             }
             wl_touch::Event::Cancel => {
-                if let Some((_, surface_id, _)) = state.active_touch.take() {
-                    state
-                        .input_events
-                        .push((surface_id, InputEvent::Leave, None));
-                }
+                state.cancel_active_touch();
             }
             _ => {}
         }

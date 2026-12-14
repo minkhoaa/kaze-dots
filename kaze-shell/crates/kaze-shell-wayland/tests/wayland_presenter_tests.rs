@@ -1160,6 +1160,79 @@ fn blur_rect_tessellates_rounded_corners_and_sends_null_when_off_surface() {
 }
 
 #[test]
+fn touch_origin_survives_mixed_pointer_events_and_legacy_drain() {
+    use kaze_shell_wayland::presenter::InputMeta;
+    let (mut presenter, server) = MockServer::start();
+    presenter
+        .upsert_surface(spec(), &non_empty_scene(1920, 36))
+        .expect("surface");
+    server.sync(&mut presenter);
+    let pointer = server.find_object("wl_pointer").expect("pointer");
+    let touch = server.find_object("wl_touch").expect("touch");
+    let surface = server.find_object("wl_surface").expect("surface");
+    let words = |items: &[u32]| {
+        items
+            .iter()
+            .copied()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    };
+    server.send_event(pointer, 0, &words(&[1, surface, 32 << 8, 10 << 8]));
+    server.sync(&mut presenter);
+    let _ = presenter.drain_input_events();
+    let down = |serial| {
+        server.send_event(
+            touch,
+            0,
+            &words(&[serial, 10, surface, 3, 64 << 8, 10 << 8]),
+        )
+    };
+    down(2);
+    server.send_event(pointer, 2, &words(&[11, 60 << 8, 11 << 8]));
+    server.send_event(pointer, 3, &words(&[3, 12, 0x110, 1]));
+    server.send_event(touch, 2, &words(&[13, 3, 85 << 8, 15 << 8]));
+    server.send_event(touch, 4, &[]);
+    server.send_event(touch, 4, &[]);
+    server.send_event(pointer, 3, &words(&[4, 14, 0x110, 0]));
+    server.sync(&mut presenter);
+    let batch = presenter.drain_input_events_with_origin();
+    assert!(
+        matches!(
+            batch.as_slice(),
+            [
+                (_, InputEvent::Move(_), Some(InputMeta::Touch)),
+                (_, InputEvent::Press { .. }, Some(InputMeta::Touch)),
+                (_, InputEvent::Move(_), None),
+                (_, InputEvent::Press { .. }, None),
+                (_, InputEvent::Move(_), Some(InputMeta::Touch)),
+                (_, InputEvent::TouchCancel, Some(InputMeta::Touch)),
+                (_, InputEvent::Release { .. }, None),
+            ]
+        ),
+        "{batch:?}"
+    );
+    down(5);
+    server.send_event(touch, 1, &words(&[6, 15, 3]));
+    server.sync(&mut presenter);
+    let events = presenter.drain_input_events_with_origin();
+    assert_eq!(events.len(), 4);
+    assert!(events.iter().all(|(_, _, m)| *m == Some(InputMeta::Touch)));
+    assert!(matches!(events[2].1, InputEvent::Release { .. }));
+    down(7);
+    server.send_event(touch, 4, &[]);
+    server.sync(&mut presenter);
+    let legacy = presenter.drain_input_events_with_meta();
+    assert!(matches!(
+        legacy.as_slice(),
+        [
+            (_, InputEvent::Move(_), None),
+            (_, InputEvent::Press { .. }, None),
+            (_, InputEvent::TouchCancel, None),
+        ]
+    ));
+}
+
+#[test]
 fn pointer_scroll_tracks_axis_source_and_axis_stop() {
     let (mut presenter, server) = MockServer::start();
     let mut bar_spec = spec();
@@ -3179,4 +3252,133 @@ fn integer_scale_cycle_one_two_one_commits_matching_buffer_scale_atomically() {
         assert!(commit_pos.is_some());
         assert!(scale_pos < commit_pos && attach_pos < commit_pos);
     }
+}
+
+#[test]
+fn tray_exit_stays_on_the_last_presented_root_across_focus_and_popup_done() {
+    let (mut presenter, server) = MockServer::start_with_options(false, true);
+    let outputs = server.find_objects("wl_output");
+    assert_eq!(outputs.len(), 2);
+    let layer_outputs = || {
+        server
+            .take_log()
+            .into_iter()
+            .filter(|m| m.iface == "zwlr_layer_shell_v1" && m.opcode == 0)
+            .map(|m| wire_words(&m.body)[2])
+            .collect::<Vec<_>>()
+    };
+    let scene = non_empty_scene(220, 128);
+    let tray = SurfaceSpec {
+        id: "kaze-tray-menu".into(),
+        namespace: "kaze-panel".into(),
+        role: LayerRole::Overlay,
+        width: 220,
+        height: 128,
+        ..SurfaceSpec::default()
+    };
+    let closing = SurfaceSpec {
+        id: "kaze-tray-menu-closing".into(),
+        input_rect: Some((0, 0, 0, 0)),
+        ..tray.clone()
+    };
+    let bar = SurfaceSpec {
+        id: "kaze-bar:DP-1".into(),
+        ..spec()
+    };
+    let popup = PopupSpec {
+        id: tray.id.clone(),
+        parent_id: bar.id.clone(),
+        anchor_rect: (100, 0, 24, 36),
+        size: (220, 128),
+        ..PopupSpec::default()
+    };
+    presenter
+        .upsert_surface_on_output(bar, Some("DP-1"), &non_empty_scene(1920, 36))
+        .expect("parent");
+    server.sync(&mut presenter);
+    assert_eq!(layer_outputs(), vec![outputs[0]]);
+    presenter
+        .upsert_popup(popup.clone(), &scene)
+        .expect("open on DP-1");
+    server.sync(&mut presenter);
+    let root = server.find_object("xdg_popup").expect("root");
+    server.send_event(root, 1, &[]);
+    server.sync(&mut presenter);
+    assert_eq!(presenter.drain_dismissed_popups(), vec![tray.id.clone()]);
+    presenter
+        .upsert_surface_on_output(closing.clone(), Some("DP-2"), &scene)
+        .expect("exit after focus switches");
+    server.sync(&mut presenter);
+    assert_eq!(layer_outputs(), vec![outputs[0]]);
+    for out in ["DP-1", "DP-2"] {
+        presenter
+            .upsert_surface_on_output(closing.clone(), Some(out), &scene)
+            .expect("same exit");
+        server.sync(&mut presenter);
+        assert!(layer_outputs().is_empty());
+    }
+    presenter.remove_surface(&closing.id);
+    presenter
+        .upsert_surface_on_output(tray.clone(), Some("DP-2"), &scene)
+        .expect("layer fallback");
+    server.sync(&mut presenter);
+    assert_eq!(layer_outputs(), vec![outputs[1]]);
+    presenter
+        .upsert_surface_on_output(tray.clone(), Some("DP-2"), &scene)
+        .expect("same root");
+    presenter.remove_surface(&tray.id);
+    presenter
+        .upsert_surface_on_output(closing.clone(), Some("DP-1"), &scene)
+        .expect("exit after fallback");
+    server.sync(&mut presenter);
+    assert_eq!(layer_outputs(), vec![outputs[1]]);
+    presenter.remove_surface(&closing.id);
+    presenter.upsert_popup(popup, &scene).expect("replacement");
+    presenter.remove_popup(&tray.id);
+    presenter
+        .upsert_surface_on_output(closing, Some("DP-2"), &scene)
+        .expect("uncommitted generation");
+    server.sync(&mut presenter);
+    assert!(layer_outputs().is_empty());
+}
+
+#[test]
+fn detached_tray_output_cannot_rehome_a_cached_exit() {
+    let (mut presenter, server) = MockServer::start_with_options(false, true);
+    let scene = non_empty_scene(220, 128);
+    let mut tray = SurfaceSpec {
+        id: "kaze-tray-menu".into(),
+        namespace: "kaze-panel".into(),
+        role: LayerRole::Overlay,
+        width: 220,
+        height: 128,
+        ..SurfaceSpec::default()
+    };
+    presenter
+        .upsert_surface_on_output(tray.clone(), Some("DP-1"), &scene)
+        .expect("open");
+    server.sync(&mut presenter);
+    presenter.remove_surface(&tray.id);
+    tray.id = "kaze-tray-menu-closing".into();
+    presenter
+        .upsert_surface_on_output(tray.clone(), Some("DP-1"), &scene)
+        .expect("close on same output");
+    server.sync(&mut presenter);
+    assert_eq!(
+        presenter.surface_configured_size(&tray.id),
+        Some((220, 128))
+    );
+    let registry = server.find_object("wl_registry").expect("registry");
+    server.send_event(registry, 1, &13u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    let _ = server.take_log();
+    presenter
+        .upsert_surface_on_output(tray.clone(), Some("DP-2"), &scene)
+        .expect("last tick");
+    server.sync(&mut presenter);
+    assert_eq!(presenter.surface_configured_size(&tray.id), None);
+    assert!(!server
+        .take_log()
+        .iter()
+        .any(|m| m.iface == "zwlr_layer_shell_v1" && m.opcode == 0));
 }

@@ -366,6 +366,22 @@ impl GlesPaintRenderer {
             (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
 
+        let clip = if let Some(mask) = transition.clip_rect.filter(|m| rect_finite(*m)) {
+            let viewport = Rect::new(
+                0.0,
+                0.0,
+                viewport_w as f32 / scale,
+                viewport_h as f32 / scale,
+            );
+            let Some((outer, insets)) =
+                crate::backend::transition_clip_geometry(viewport, mask, scale)
+            else {
+                return Ok(());
+            };
+            Some((mask, outer, insets))
+        } else {
+            None
+        };
         let prev_alpha = clamp01(transition.crossfade_alpha);
         if prev_alpha > 0.001 {
             if let Some(prev_pm) = transition
@@ -454,7 +470,7 @@ impl GlesPaintRenderer {
                     frame, dx, dy, dw, dh, opacity, true, viewport_w, viewport_h,
                 )?;
             } else {
-                let paint = resolve_scene_paint(scene, scale)?;
+                let paint = resolve_scene_paint(transition.source_scene(scene), scale)?;
                 let mut direct_done = false;
                 if transition.reveal.is_none() && paint.ops.len() == 1 {
                     let dst_rect = Rect::new(dx / scale, dy / scale, dw / scale, dh / scale);
@@ -581,20 +597,12 @@ impl GlesPaintRenderer {
                 }
             }
         }
-        if let Some(mask) = transition.clip_rect.filter(|m| rect_finite(*m)) {
-            let full_w = viewport_w as f32 / scale;
-            let full_h = viewport_h as f32 / scale;
+        if let Some((mask, outer, insets)) = clip {
             let radii = Radii {
                 tl: finite_nonneg(transition.clip_radii[0]),
                 tr: finite_nonneg(transition.clip_radii[1]),
                 br: finite_nonneg(transition.clip_radii[2]),
                 bl: finite_nonneg(transition.clip_radii[3]),
-            };
-            let insets = RectInsets {
-                left: mask.x.clamp(0.0, full_w),
-                top: mask.y.clamp(0.0, full_h),
-                right: (full_w - mask.right()).clamp(0.0, full_w),
-                bottom: (full_h - mask.bottom()).clamp(0.0, full_h),
             };
             unsafe {
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
@@ -604,7 +612,7 @@ impl GlesPaintRenderer {
                 (self.gl.blend_func)(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
             }
             self.draw_rect(
-                Rect::new(0.0, 0.0, full_w, full_h),
+                outer,
                 RectStyle {
                     fill: FillStyle::Inverted(ColorF::white()),
                     radii,
@@ -2297,6 +2305,51 @@ impl GlesPaintRenderer {
 mod tests {
     use super::super::loader::mock;
     use super::*;
+
+    #[test]
+    fn reported_gles_transition_renders_logical_cache_when_scale_changes() {
+        let _guard = mock::TEST_GL_LOCK.lock().expect("mock GL lock");
+        for (cached_size, opacity, translate_x, expected_draws) in [
+            (32, 0.5, 0.0, 2),
+            (32, 1.0, 4.0, 2),
+            (32, 1.0, 0.0, 2),
+            (20, 0.5, 0.0, 1),
+            (0, 1.0, 0.0, 2),
+        ] {
+            mock::reset(false);
+            let mut renderer = GlesPaintRenderer::new(mock::api()).expect("mock renderer");
+            let mut logical = Scene::new(16, 12);
+            logical.push(crate::scene::RenderCommand::Rect {
+                rect: Rect::new(0.0, 0.0, 12.0, 8.0),
+                color: crate::core::Color::WHITE,
+            });
+            let scene = Scene::new(16, 12).with_transition(SurfaceTransition {
+                cached_frame: (cached_size > 0).then(|| {
+                    std::sync::Arc::new(
+                        tiny_skia::Pixmap::new(cached_size, cached_size * 3 / 4).expect("cache"),
+                    )
+                }),
+                cached_frame_scene: Some(std::sync::Arc::new(logical)),
+                opacity,
+                translate_x,
+                ..SurfaceTransition::default()
+            });
+            renderer
+                .render_scene(&scene, 20, 15, 1.25)
+                .expect("transition");
+            assert_eq!(
+                mock::draw_calls(),
+                expected_draws,
+                "{cached_size} {opacity} {translate_x}"
+            );
+            let software = crate::backend::SoftwareRenderer::new(1.25)
+                .render(&scene, None)
+                .expect("software reference");
+            let alpha = software.pixel(8, 6).expect("source pixel").alpha();
+            assert_eq!(alpha > 0, cached_size != 20);
+            renderer.destroy();
+        }
+    }
 
     #[test]
     fn failed_framebuffer_copies_abort_before_drawing_and_release_resources() {

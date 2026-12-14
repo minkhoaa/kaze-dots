@@ -9,6 +9,10 @@ int64_t kaze_ical_local(int year, int month, int day, int hour, int minute, int 
     return mktime(&t);
 }
 
+struct icaltimetype kaze_ical_from_timet(int64_t when, int is_date, const icaltimezone *zone) {
+    return icaltime_from_timet_with_zone(when, is_date != 0, zone);
+}
+
 struct icaltimetype kaze_ical_local_bound(int64_t when) {
     time_t instant = when;
     struct tm t;

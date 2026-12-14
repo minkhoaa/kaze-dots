@@ -104,6 +104,7 @@ pub(super) fn resolve_settings_context(raw: &str) -> Option<(usize, usize)> {
         | "calendar" | "privacy" | "security" => Some((9, 0)),
         "hooks" | "hook" => Some((parity_session::SETTINGS_HOOKS_TAB, 0)),
         "plugins" | "plugin" => Some((parity_session::SETTINGS_PLUGINS_TAB, 0)),
+        "vm" | "virtualmachines" => Some((parity_session::SETTINGS_VM_TAB, 0)),
         "optimizer" | "optimize" | "mirror" | "mirrors" | "tune" | "tuner" => {
             Some((parity_session::SETTINGS_OPTIMIZER_TAB, 0))
         }

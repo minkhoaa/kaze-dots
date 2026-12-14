@@ -61,6 +61,7 @@ pub struct ScreenshotRegionOverlay {
     desktop: Rect,
     selection: Option<Rect>,
     drag: Option<RegionDrag>,
+    drag_had_selection: bool,
     require_confirmation: bool,
     fullscreen: bool,
     active: bool,
@@ -79,6 +80,7 @@ impl ScreenshotRegionOverlay {
                 .and_then(|r| r.intersection(desktop))
                 .map(LogicalRect::as_rect),
             drag: None,
+            drag_had_selection: false,
             require_confirmation,
             fullscreen,
             active: desktop.width > 0 && desktop.height > 0,
@@ -329,6 +331,7 @@ impl ScreenshotRegionOverlay {
             margin: REGION_HANDLE_MARGIN,
         });
         if mode != DragMode::None {
+            self.drag_had_selection = self.selection.is_some();
             self.drag = Some(RegionDrag {
                 mode,
                 start: p,
@@ -374,6 +377,14 @@ impl ScreenshotRegionOverlay {
             let global = self.global_point(output_rect, local);
             self.motion(global);
         }
+    }
+
+    pub fn cancel_drag(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        self.selection = self.drag_had_selection.then_some(drag.original);
+        true
     }
 
     pub fn release(&mut self) -> Option<RegionOutcome> {

@@ -196,20 +196,143 @@ pub fn render_vm_hub_parity(
     style: &ExtraStyle,
     state: &VmHubState<'_>,
 ) -> ParitySurface {
-    let draw = Draw {
-        style,
-        input: state.interaction,
-    };
-    let px = |n| draw.px(n);
-    let panel_w = px(820.0).min(1040.0);
-    let panel_h = px(580.0).min(640.0);
+    let panel_w = (820.0 * positive(style.ui_scale)).min(1040.0);
+    let panel_h = (580.0 * positive(style.ui_scale)).min(640.0);
     render_popup(
         palette,
         style,
         panel_w,
         panel_h,
         panel_frame(style),
-        |canvas, bounds| {
+        |canvas, bounds| state.draw(canvas, style, bounds, false),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub struct VmHubLayout {
+    compact: bool,
+    columns: usize,
+}
+
+struct PresetGrid {
+    columns: usize,
+    label_width: f32,
+    label_above: bool,
+}
+
+impl PresetGrid {
+    const GAP: f32 = 6.0;
+
+    fn height(&self) -> f32 {
+        let rows = VmSizePreset::ALL.len().div_ceil(self.columns) + usize::from(self.label_above);
+        rows as f32 * Style::CONTROL_HEIGHT_SM + rows.saturating_sub(1) as f32 * Self::GAP
+    }
+}
+
+impl VmHubLayout {
+    fn preset_padding(self) -> f32 {
+        if self.compact {
+            2.0
+        } else {
+            Style::SPACE_SM
+        }
+    }
+
+    fn preset_grid(
+        self,
+        panel_w: f32,
+        font_scale: f32,
+        family: &str,
+        engine: &mut kaze_render::text::exact::ExactTextEngine,
+    ) -> PresetGrid {
+        let mut grid = PresetGrid {
+            columns: VmSizePreset::ALL.len(),
+            label_width: 44.0,
+            label_above: false,
+        };
+        if font_scale <= 1.0 {
+            return grid;
+        }
+        let mut measure = |text, size, weight| {
+            let label = Label {
+                family,
+                size: size * font_scale,
+                weight,
+                ..Label::new(text)
+            };
+            engine.measure_text(&label.spec(1.0, None)).width.ceil()
+        };
+        grid.label_width = grid
+            .label_width
+            .max(measure("Size", Style::FONT_SIZE_CAPTION, 800));
+        let min_w = VmSizePreset::ALL
+            .into_iter()
+            .map(|p| measure(p.label(), Style::FONT_SIZE_MINI, 700))
+            .fold(0.0, f32::max)
+            + 2.0 * self.preset_padding();
+        let room = panel_w - 2.0 * Style::PANEL_PADDING;
+        let inline = room - grid.label_width - Style::SPACE_SM;
+        let fits = |n: usize, w: f32| n as f32 * min_w + (n - 1) as f32 * PresetGrid::GAP <= w;
+        if !fits(grid.columns, inline) {
+            grid.columns = if fits(2, room) { 2 } else { 1 };
+            grid.label_above = !fits(grid.columns, inline);
+        }
+        grid
+    }
+
+    pub fn settings_preset_height(self, panel_w: f32, font_scale: f32, family: &str) -> f32 {
+        if font_scale <= 1.0 {
+            return Style::CONTROL_HEIGHT_SM;
+        }
+        with_exact_text(|engine| {
+            self.preset_grid(panel_w, font_scale, family, engine)
+                .height()
+        })
+    }
+
+    pub fn new(width: f32, scale: f32) -> Self {
+        let width = width / positive(scale);
+        Self {
+            compact: width < 560.0,
+            columns: if width < 640.0 { 1 } else { 2 },
+        }
+    }
+
+    pub fn instances_extent(self, count: usize, drawer: Option<(bool, usize)>, scale: f32) -> f32 {
+        vm_hub_instances_extent(count, drawer, scale)
+            + (self.card_height() - 78.0) * count as f32 * scale
+    }
+
+    fn card_height(self) -> f32 {
+        if self.compact {
+            114.0
+        } else {
+            78.0
+        }
+    }
+
+    pub fn create_extent(self, count: usize, scale: f32) -> f32 {
+        let rows = count.div_ceil(self.columns);
+        (rows as f32 * 124.0 + rows.saturating_sub(1) as f32 * Style::SPACE_MD) * scale
+    }
+}
+
+impl VmHubState<'_> {
+    pub fn draw(
+        &self,
+        canvas: &mut ControlCanvas<'_>,
+        style: &ExtraStyle,
+        bounds: Rect,
+        embedded: bool,
+    ) {
+        let state = self;
+        let draw = Draw {
+            style,
+            input: self.interaction,
+        };
+        let px = |n| draw.px(n);
+        let layout = VmHubLayout::new(bounds.width, style.ui_scale);
+        canvas.clipped(bounds, 0.0, |canvas| {
             let pad = px(Style::PANEL_PADDING);
             let gap = px(Style::SPACE_SM);
             let inner = inset(bounds, pad, pad);
@@ -232,7 +355,9 @@ pub fn render_vm_hub_parity(
                 );
                 *edge = x - gap;
             };
-            icon_btn(canvas, &mut right_edge, "close", "x", ButtonVariant::Tonal);
+            if !embedded {
+                icon_btn(canvas, &mut right_edge, "close", "x", ButtonVariant::Tonal);
+            }
             icon_btn(
                 canvas,
                 &mut right_edge,
@@ -248,7 +373,7 @@ pub fn render_vm_hub_parity(
                 ButtonVariant::Tonal,
             );
 
-            let tab_w = px(152.0);
+            let tab_w = px(152.0).min((right_edge - inner.x - gap) * 0.5);
             let create_x = right_edge - tab_w;
             let inst_x = create_x - gap - tab_w;
             let inst_lbl = format!("Instances ({})", state.items.len());
@@ -291,14 +416,16 @@ pub fn render_vm_hub_parity(
             );
 
             let title_w = (inst_x - inner.x - gap).max(1.0);
-            draw.label(
-                canvas,
-                "Virtual Machines",
-                Style::FONT_SIZE_TITLE,
-                700,
-                ColorRole::Primary,
-            )
-            .draw(canvas, rect(inner.x, inner.y, title_w, toolbar));
+            if title_w > px(44.0) {
+                draw.label(
+                    canvas,
+                    if title_w < px(180.0) { "VM" } else { "Virtual Machines" },
+                    Style::FONT_SIZE_TITLE,
+                    700,
+                    ColorRole::Primary,
+                )
+                .draw(canvas, rect(inner.x, inner.y, title_w, toolbar));
+            }
 
             let sub_h = px(20.0);
             let sub_y = inner.y + toolbar + px(4.0);
@@ -388,7 +515,7 @@ pub fn render_vm_hub_parity(
                             ),
                         );
                     } else {
-                        let card_h = px(78.0);
+                        let card_h = px(layout.card_height());
                         let row_gap = px(10.0);
                         let drawer_gap = px(6.0);
                         let list_w = (body.width - gutter).max(1.0);
@@ -404,7 +531,7 @@ pub fn render_vm_hub_parity(
                         } else {
                             0.0
                         };
-                        let extent = vm_hub_instances_extent(
+                        let extent = layout.instances_extent(
                             state.items.len(),
                             has_expanded
                                 .then_some((state.snapshots_loading, state.snapshots.len())),
@@ -456,6 +583,11 @@ pub fn render_vm_hub_parity(
                                         let btn_h = px(Style::CONTROL_HEIGHT_SM);
                                         let btn_gap = px(6.0);
                                         let mut act_x = right(ci);
+                                        let act_y = if layout.compact {
+                                            bottom(ci) - btn_h
+                                        } else {
+                                            ci.y + (ci.height - btn_h) * 0.5
+                                        };
                                         if running {
                                             let stop_w = px(82.0);
                                             let ssh_w = px(82.0);
@@ -475,7 +607,7 @@ pub fn render_vm_hub_parity(
                                                 },
                                                 rect(
                                                     act_x,
-                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    act_y,
                                                     stop_w,
                                                     btn_h,
                                                 ),
@@ -496,7 +628,7 @@ pub fn render_vm_hub_parity(
                                                 },
                                                 rect(
                                                     act_x,
-                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    act_y,
                                                     ssh_w,
                                                     btn_h,
                                                 ),
@@ -527,7 +659,7 @@ pub fn render_vm_hub_parity(
                                                 },
                                                 rect(
                                                     act_x,
-                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    act_y,
                                                     rm_w,
                                                     btn_h,
                                                 ),
@@ -552,7 +684,7 @@ pub fn render_vm_hub_parity(
                                                 },
                                                 rect(
                                                     act_x,
-                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    act_y,
                                                     snaps_w,
                                                     btn_h,
                                                 ),
@@ -573,7 +705,7 @@ pub fn render_vm_hub_parity(
                                                 },
                                                 rect(
                                                     act_x,
-                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    act_y,
                                                     ssh_w,
                                                     btn_h,
                                                 ),
@@ -594,14 +726,14 @@ pub fn render_vm_hub_parity(
                                                 },
                                                 rect(
                                                     act_x,
-                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    act_y,
                                                     start_w,
                                                     btn_h,
                                                 ),
                                             );
                                         }
 
-                                        let text_w = (act_x - ci.x - gap).max(1.0);
+                                        let text_w = if layout.compact { ci.width } else { (act_x - ci.x - gap).max(1.0) };
                                         let head_h = px(26.0);
                                         let pill_w = px(68.0);
                                         let name_w = (text_w - pill_w - gap).max(1.0);
@@ -896,7 +1028,15 @@ pub fn render_vm_hub_parity(
 
                     let preset_y = bottom(search) + gap;
                     let preset_h = px(Style::CONTROL_HEIGHT_SM);
-                    let lbl_w = px(44.0);
+                    let presets = layout.preset_grid(
+                        bounds.width,
+                        if embedded { canvas.theme.font_scale } else { 1.0 },
+                        &style.font_family,
+                        canvas.text_engine,
+                    );
+                    let lbl_w = px(presets.label_width);
+                    let p_gap = px(PresetGrid::GAP);
+                    let preset_area_h = px(presets.height());
                     draw.label(
                         canvas,
                         "Size",
@@ -904,18 +1044,30 @@ pub fn render_vm_hub_parity(
                         700,
                         ColorRole::OnSurfaceVariant,
                     )
-                    .draw(canvas, rect(inner.x, preset_y, lbl_w, preset_h));
-                    let p_gap = px(6.0);
-                    let p_area_w = (inner.width - lbl_w - gap).max(1.0);
-                    let p_btn_w = ((p_area_w - p_gap * (VmSizePreset::ALL.len() - 1) as f32)
-                        / VmSizePreset::ALL.len() as f32)
+                    .draw(
+                        canvas,
+                        rect(
+                            inner.x,
+                            preset_y,
+                            lbl_w,
+                            if presets.label_above { preset_h } else { preset_area_h },
+                        ),
+                    );
+                    let (offset_x, offset_y) = if presets.label_above {
+                        (0.0, preset_h + p_gap)
+                    } else {
+                        (lbl_w + gap, 0.0)
+                    };
+                    let p_area_w = (inner.width - offset_x).max(1.0);
+                    let p_btn_w = ((p_area_w - p_gap * (presets.columns - 1) as f32)
+                        / presets.columns as f32)
                         .max(1.0);
                     for (idx, preset) in VmSizePreset::ALL.into_iter().enumerate() {
                         draw.button(
                             canvas,
                             Button {
                                 font_size: Some(px(Style::FONT_SIZE_MINI)),
-                                padding_x: Some(px(Style::SPACE_SM)),
+                                padding_x: Some(px(layout.preset_padding())),
                                 ..Button::new(
                                     &format!("vm-preset:{}", preset.id()),
                                     preset.label(),
@@ -927,15 +1079,15 @@ pub fn render_vm_hub_parity(
                                 )
                             },
                             rect(
-                                inner.x + lbl_w + gap + idx as f32 * (p_btn_w + p_gap),
-                                preset_y,
+                                inner.x + offset_x + (idx % presets.columns) as f32 * (p_btn_w + p_gap),
+                                preset_y + offset_y + (idx / presets.columns) as f32 * (preset_h + p_gap),
                                 p_btn_w,
                                 preset_h,
                             ),
                         );
                     }
 
-                    let grid_y = preset_y + preset_h + gap;
+                    let grid_y = preset_y + preset_area_h + gap;
                     let body = rect(
                         inner.x,
                         grid_y,
@@ -944,10 +1096,9 @@ pub fn render_vm_hub_parity(
                     );
                     let col_gap = px(Style::SPACE_MD);
                     let grid_w = (body.width - gutter).max(1.0);
-                    let col_w = ((grid_w - col_gap) * 0.5).floor().max(1.0);
+                    let col_w = if layout.columns == 1 { grid_w } else { ((grid_w - col_gap) * 0.5).floor().max(1.0) };
                     let card_h = px(124.0);
-                    let rows = state.distros.len().div_ceil(2);
-                    let extent = rows as f32 * card_h + rows.saturating_sub(1) as f32 * col_gap;
+                    let extent = layout.create_extent(state.distros.len(), style.ui_scale);
                     draw.scroll(
                         canvas,
                         "vm-hub-scrollbar",
@@ -956,8 +1107,8 @@ pub fn render_vm_hub_parity(
                         state.scroll_offset,
                         |canvas, offset| {
                             for (idx, distro) in state.distros.iter().enumerate() {
-                                let row = idx / 2;
-                                let col = idx % 2;
+                                let row = idx / layout.columns;
+                                let col = idx % layout.columns;
                                 let cy = body.y + row as f32 * (card_h + col_gap) - offset;
                                 if cy + card_h < body.y || cy > bottom(body) {
                                     continue;
@@ -1113,13 +1264,78 @@ pub fn render_vm_hub_parity(
                 canvas,
                 rect(inner.x, bottom(inner) - footer_h, inner.width, footer_h),
             );
-        },
-    )
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_vm_quick_create_keeps_size_presets_identifiable() {
+        for font_scale in [2.0, 2.5, 1.5, 1.0] {
+            let style = ExtraStyle {
+                font_scale,
+                ..Default::default()
+            };
+            let size = Size {
+                width: 414.0,
+                height: 418.0,
+            };
+            let vm = VmHubState {
+                tab: VmHubTab::Create,
+                distros: DEFAULT_VM_DISTROS,
+                selected_preset: VmSizePreset::Tiny,
+                ..Default::default()
+            };
+            let (scene, hits) = render_surface(&Palette::dark_default(), &style, size, |canvas| {
+                vm.draw(
+                    canvas,
+                    &style,
+                    rect(0.0, 0.0, size.width, size.height),
+                    true,
+                )
+            });
+            let paint = scene.paint_scene.expect("quick create");
+            let label = |title: &str| {
+                paint
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        kaze_render::PaintOp::Text { rect, payload, .. }
+                            if payload.text == title =>
+                        {
+                            Some(Point {
+                                x: rect.x + rect.width * 0.5,
+                                y: rect.y + rect.height * 0.5,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {title} at {font_scale}x"))
+            };
+            for (i, preset) in VmSizePreset::ALL.into_iter().enumerate() {
+                let id = format!("vm-preset:{}", preset.id());
+                if font_scale == 1.0 {
+                    let hit = hits
+                        .iter()
+                        .find(|h| h.id == id)
+                        .expect("baseline preset hit");
+                    assert_eq!(hit.rect, rect(66.0 + 85.0 * i as f32, 124.0, 79.0, 32.0));
+                    continue;
+                }
+                let pos = label(preset.label());
+                let hit = hits
+                    .iter()
+                    .rev()
+                    .find(|h| h.rect.contains(pos))
+                    .expect("preset hit");
+                assert_eq!(hit.id, id);
+            }
+            let _ = label("Size");
+        }
+    }
 
     #[test]
     fn vm_hub_renders_empty_populated_and_create_views_within_bounds() {
