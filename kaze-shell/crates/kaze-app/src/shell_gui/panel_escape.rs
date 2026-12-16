@@ -44,6 +44,7 @@ impl ShellGuiState {
         self.cancel_pending_screen_capture();
         self.switcher_suppress_ctrl_release = false;
         self.setup_file_dialog_open = false;
+        self.reset_setup_wizard_body();
         self.avatar_file_dialog = None;
         self.active_dmenu_source_command = None;
         self.set_launcher_context_menu(None);
@@ -104,6 +105,7 @@ impl ShellGuiState {
             }
             Some(PanelId::Custom(name)) if name == "setup-wizard" => {
                 self.setup_file_dialog_open = false;
+                self.reset_setup_wizard_body();
             }
             Some(PanelId::Custom(name)) if name == "wallpaper" => {
                 self.wallpaper_monitor_menu_open = false;
@@ -330,14 +332,14 @@ impl ShellGuiState {
                 self.clipboard_preedit.clear();
                 self.clipboard_editor.reset();
                 self.clipboard_cursor = 0;
-                self.clipboard_scroll = 0.0;
+                self.reset_clipboard_scroll();
                 self.dirty = true;
                 self.mark_panel_dirty();
                 return true;
             }
             if self.clipboard_filter != extras::ClipboardFilter::All {
                 self.clipboard_filter = extras::ClipboardFilter::All;
-                self.clipboard_scroll = 0.0;
+                self.reset_clipboard_scroll();
                 self.clipboard_preview_scroll = 0.0;
                 if let Some(&first) = self.clipboard_indices().first() {
                     self.clipboard.selected = first;

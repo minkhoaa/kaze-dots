@@ -18,6 +18,8 @@ pub struct WallpaperTile<'a> {
 
 const WALLPAPER_PANEL_WIDTH: f32 = 980.0;
 const WALLPAPER_PANEL_HEIGHT: f32 = 700.0;
+const COLUMNS: usize = 5;
+const TILE_CAPTION: f32 = Style::SPACE_XS + Style::FONT_SIZE_CAPTION * 1.4;
 const UNFAVORITED_STAR_COLOR: ColorF = ColorF::rgba(1.0, 1.0, 1.0, 0.94);
 
 #[derive(Clone, Debug)]
@@ -50,6 +52,48 @@ pub struct WallpaperState<'a> {
     pub color_presets: &'a [&'a str],
     pub popup_progress: Option<f32>,
     pub interaction: Interaction<'a>,
+}
+
+impl WallpaperState<'_> {
+    pub fn row_stride(ui_scale: f32, show_names: bool) -> f32 {
+        let scale = positive(ui_scale);
+        let caption = if show_names {
+            0.0
+        } else {
+            scale * TILE_CAPTION
+        };
+        scale * (180.0 * 0.78) - caption + scale * Style::SPACE_MD
+    }
+
+    pub fn content_extent(count: usize, ui_scale: f32, show_names: bool) -> f32 {
+        let stride = Self::row_stride(ui_scale, show_names);
+        let gap = positive(ui_scale) * Style::SPACE_MD;
+        (count.div_ceil(COLUMNS) as f32 * stride - gap).max(0.0)
+    }
+
+    pub fn last_wheel_row(
+        count: usize,
+        ui_scale: f32,
+        show_names: bool,
+        viewport_height: f32,
+    ) -> usize {
+        let extent = Self::content_extent(count, ui_scale, show_names);
+        let stride = Self::row_stride(ui_scale, show_names);
+        ((extent - viewport_height).max(0.0) / stride).ceil() as usize
+    }
+
+    pub fn complete_caption_rows(
+        style: &ExtraStyle,
+        show_names: bool,
+        viewport_height: f32,
+    ) -> Option<usize> {
+        if !show_names {
+            return None;
+        }
+        let gap = positive(style.ui_scale) * Style::SPACE_MD;
+        let stride = Self::row_stride(style.ui_scale, true);
+        Some(((viewport_height + gap) / stride).floor().max(1.0) as usize)
+    }
 }
 
 impl Default for WallpaperState<'_> {
@@ -764,7 +808,6 @@ fn paint_grid(
     view: Rect,
     state: &WallpaperState<'_>,
 ) {
-    const COLUMNS: usize = 5;
     let px = |n| draw.px(n);
     let query = state.filter.to_lowercase();
     let list: Vec<_> = state
@@ -800,16 +843,16 @@ fn paint_grid(
         return;
     }
     let gap = px(Style::SPACE_MD);
-    let caption = px(Style::SPACE_XS + Style::FONT_SIZE_CAPTION * 1.4);
+    let caption = px(TILE_CAPTION);
     let w = (view.width - gap * (COLUMNS - 1) as f32) / COLUMNS as f32;
-    let h = px(180.0 * 0.78) - if state.show_names { 0.0 } else { caption };
-    let stride = h + gap;
-    let extent = list.len().div_ceil(COLUMNS) as f32 * stride - gap;
+    let stride = WallpaperState::row_stride(draw.style.ui_scale, state.show_names);
+    let h = stride - gap;
+    let extent = WallpaperState::content_extent(list.len(), draw.style.ui_scale, state.show_names);
     draw.scroll(
         canvas,
         "wallpaper-scrollbar",
         view,
-        extent.max(0.0),
+        extent,
         state.scroll_offset,
         |canvas, offset| {
             canvas.hit("wallpaper-grid", view, ControlState::default());

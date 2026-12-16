@@ -310,7 +310,7 @@ fn all_dialog_variants_rasterize_and_publish_apply_state() {
                 directory: "/home/Pictures",
                 entries: &files,
                 mode: FilePickerMode::Open,
-                query: "",
+                query: FilePickerQuery::Plain(""),
                 selected: Some(0),
                 grid: true,
                 show_hidden: false,
@@ -681,6 +681,19 @@ fn setup_wizard_mode_labels_fit_accessibility_scale() {
         };
         let (scene, hits) = render_setup_wizard_parity(&state, &palette());
         let paint = scene.paint_scene.expect("wizard paint");
+        let palette_y = hits
+            .iter()
+            .find(|h| h.id == "palette:Ayu")
+            .map(|h| h.rect.y)
+            .unwrap_or_else(|| {
+                let scroll = SetupWizardParity {
+                    body_scroll: f32::MAX,
+                    ..state
+                };
+                let ((_, end_hits), body) =
+                    render_setup_wizard_measured(&scroll, &palette(), scroll.control_theme);
+                hit(&end_hits, "palette:Ayu").rect.y + body.offset
+            });
         let mut right = 0.0;
         for (id, name) in [
             ("mode:dark", "Dark"),
@@ -688,7 +701,7 @@ fn setup_wizard_mode_labels_fit_accessibility_scale() {
             ("mode:auto", "Auto"),
         ] {
             let slot = hit(&hits, id).rect;
-            assert!(slot.x >= right && slot.y + slot.height < hit(&hits, "palette:Ayu").rect.y);
+            assert!(slot.x >= right && slot.y + slot.height < palette_y);
             right = slot.x + slot.width;
             assert!(paint.ops.iter().any(|op| matches!(
                 op, PaintOp::Text { payload, rect, .. }
@@ -1040,7 +1053,7 @@ fn color_picker_rgb_hsl_hex_drag_opacity_preservation_and_eyedropper() {
     picker.handle_input(
         &InputEvent::Press {
             position: Point {
-                x: hex_rect.x + 10.0,
+                x: hex_rect.x + hex_rect.width - 2.0,
                 y: hex_rect.y + 10.0,
             },
             button: 1,
@@ -1116,7 +1129,7 @@ fn color_picker_rgb_hsl_hex_drag_opacity_preservation_and_eyedropper() {
     picker.handle_input(
         &InputEvent::Press {
             position: Point {
-                x: hsl_h.x + 8.0,
+                x: hsl_h.x + hsl_h.width - 2.0,
                 y: hsl_h.y + 8.0,
             },
             button: 1,
@@ -1144,7 +1157,7 @@ fn color_picker_rgb_hsl_hex_drag_opacity_preservation_and_eyedropper() {
     picker.handle_input(
         &InputEvent::Press {
             position: Point {
-                x: rgb_r.x + 8.0,
+                x: rgb_r.x + rgb_r.width - 2.0,
                 y: rgb_r.y + 8.0,
             },
             button: 1,
@@ -1592,7 +1605,7 @@ fn caelestia_polkit_greeter_dialogs_and_settings_use_borderless_m3_and_preserve_
             directory: "/home/khoa/Pictures",
             entries: &files,
             mode: FilePickerMode::Open,
-            query: "",
+            query: FilePickerQuery::Plain(""),
             selected: Some(0),
             grid: true,
             show_hidden: false,
@@ -2416,4 +2429,541 @@ fn sharp_settings_active_tab_focus_ring_and_optimizer_stay_square() {
         }),
         "M3 keyboard-focused sidebar tab must use pill focus ring radius"
     );
+}
+
+fn lockbadge_is_clock_ink(op: &PaintOp, clock: &str) -> bool {
+    match op {
+        PaintOp::Text { payload, .. } => {
+            payload.text == clock
+                || clock
+                    .split_once(':')
+                    .is_some_and(|(hour, minute)| payload.text == hour || payload.text == minute)
+        }
+        _ => false,
+    }
+}
+
+fn lockbadge_skip_chip(op: &PaintOp, chip: Rect) -> bool {
+    matches!(op, PaintOp::Rect { rect, .. }
+        if (rect.x - chip.x).abs() < 0.01 && (rect.y - chip.y).abs() < 0.01
+        && (rect.width - chip.width).abs() < 0.01 && (rect.height - chip.height).abs() < 0.01)
+}
+
+fn lockbadge_overlap_mask(scene: &Scene, badge: Rect, clock: &str, display_scale: f32) -> usize {
+    let original = scene.paint_scene.as_ref().expect("lockscreen paint");
+    let renderer = kaze_render::SoftwareRenderer::new(display_scale);
+    let mut masks = vec![];
+    for use_chip in [false, true] {
+        let mut paint = original.clone();
+        paint.ops.retain(|op| {
+            matches!(op, PaintOp::PushClip { .. } | PaintOp::PopClip)
+                || if use_chip {
+                    matches!(op, PaintOp::Rect { .. }) && lockbadge_skip_chip(op, badge)
+                } else {
+                    lockbadge_is_clock_ink(op, clock)
+                }
+        });
+        let raster = renderer
+            .render(&Scene::from_paint_scene(paint), None)
+            .expect("ink mask");
+        masks.push(raster);
+    }
+    let physical_size = (
+        (scene.width as f32 * display_scale).round() as u32,
+        (scene.height as f32 * display_scale).round() as u32,
+    );
+    assert!(masks
+        .iter()
+        .all(|mask| (mask.width(), mask.height()) == physical_size));
+    assert!(masks.iter().all(|mask| mask
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] > 0)));
+    masks[0]
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(masks[1].data().as_chunks::<4>().0.iter())
+        .filter(|(clock, chip)| clock[3] > 0 && chip[3] > 0)
+        .count()
+}
+
+#[test]
+fn lockbadge_fractional_output_and_height_limit() {
+    let layout = "English (US, intl., with dead keys)";
+    let base = LockscreenParity {
+        clock: "13:58",
+        date: "Tuesday, December 15",
+        keyboard_layout: Some(layout),
+        keyboard_layout_switchable: true,
+        password_chars: 4,
+        caps_lock: true,
+        pam_error: Some("Fixture status"),
+        fingerprint_status: Some("Fixture fingerprint prompt"),
+        media_title: Some("Fixture audio track"),
+        theme: ControlTheme {
+            corner_radius_scale: 1.45,
+            font_scale: 2.0,
+            card_borders: false,
+            button_borders: false,
+            popup_borders: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (scale, width, height, font_scale, clock) in [
+        (1.0, 1920, 1080, 1.3, "13:58"),
+        (1.0, 1920, 1080, 1.5, "13:58"),
+        (1.25, 1536, 864, 1.25, "1:58 PM"),
+        (1.5, 1280, 720, 2.0, "13:58"),
+        (1.0, 1920, 1080, 2.5, "13:58"),
+    ] {
+        let state = LockscreenParity {
+            width,
+            height,
+            clock,
+            theme: ControlTheme {
+                font_scale,
+                ..base.theme
+            },
+            ..base.clone()
+        };
+        let (scene, hits) = render_lockscreen_parity(&state, &palette());
+        let badge = hit(&hits, "keyboard-layout").rect;
+        let overlap = lockbadge_overlap_mask(&scene, badge, clock, scale);
+        assert_eq!(overlap, 0, "fractional display {scale} {clock}");
+        for id in [
+            "password",
+            "reveal",
+            "unlock",
+            "media:prev",
+            "media:toggle",
+            "media:next",
+            "session:0",
+            "session:1",
+            "session:2",
+        ] {
+            hit(&hits, id);
+        }
+        let (_, without) = render_lockscreen_parity(
+            &LockscreenParity {
+                keyboard_layout: None,
+                ..state
+            },
+            &palette(),
+        );
+        let for_badge: Vec<_> = hits
+            .iter()
+            .filter(|h| h.id != "keyboard-layout")
+            .map(|h| (&h.id, h.rect))
+            .collect();
+        let no_badge: Vec<_> = without.iter().map(|h| (&h.id, h.rect)).collect();
+        assert_eq!(
+            for_badge, no_badge,
+            "non-badge target changed at {scale} {clock}"
+        );
+    }
+    let short = LockscreenParity {
+        height: 426,
+        ..base
+    };
+    let (_, with_badge) = render_lockscreen_parity(&short, &palette());
+    let (_, without_badge) = render_lockscreen_parity(
+        &LockscreenParity {
+            keyboard_layout: None,
+            ..short
+        },
+        &palette(),
+    );
+    assert_eq!(
+        with_badge
+            .iter()
+            .filter(|h| h.id != "keyboard-layout")
+            .map(|h| (&h.id, h.rect))
+            .collect::<Vec<_>>(),
+        without_badge
+            .iter()
+            .map(|h| (&h.id, h.rect))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn setup_wizard_browse_label_stays_within_its_click_target() {
+    for m3 in [false, true] {
+        for font_scale in [0.5, 1.0, 1.25, 1.5, 2.0, 2.5] {
+            let mut config = Config::default();
+            config.accessibility.font_scale = font_scale;
+            config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+            config.shell.card_borders = !m3;
+            config.shell.button_borders = !m3;
+            config.shell.popup_borders = !m3;
+            let (scene, hits) = render_setup_wizard_parity(
+                &SetupWizardParity {
+                    wallpaper: "Snowy Mountain Lake Long Name.png",
+                    control_theme: control_theme_from_config(&config),
+                    ..SetupWizardParity::default()
+                },
+                &palette(),
+            );
+            let slot = hit(&hits, "browse").rect;
+            let heading = hit(&hits, "close").rect;
+            let next = hit(&hits, "mode:auto").rect;
+            assert!(slot.y > heading.y + heading.height);
+            assert!(slot.y + slot.height < next.y);
+            assert!(slot.x + slot.width <= heading.x + heading.width);
+            assert!(slot.width >= 112.0 && slot.height >= 38.0);
+            let ops = &scene.paint_scene.as_ref().expect("wizard paint").ops;
+            assert!(
+                ops.iter().any(|op| matches!(
+                    op, PaintOp::Text { payload, rect, .. }
+                        if payload.text == "Browse" && rect.x >= slot.x
+                            && rect.x + rect.width <= slot.x + slot.width
+                            && rect.y >= slot.y && rect.y + rect.height <= slot.y + slot.height
+                )),
+                "Browse label was shortened (M3={m3}, scale={font_scale})",
+            );
+            assert!(ops.iter().any(|op| matches!(
+                op, PaintOp::Glyph { payload, rect, .. }
+                    if payload.name == "folder" && rect.x >= slot.x
+                        && rect.x + rect.width <= slot.x + slot.width
+                        && rect.y >= slot.y && rect.y + rect.height <= slot.y + slot.height
+            )));
+            paint(&scene, None);
+        }
+    }
+}
+
+#[test]
+fn setup_wizard_body_measures_full_labels_and_keeps_finish_sticky() {
+    for m3 in [false, true] {
+        for fs in [1.0, 2.0, 2.5] {
+            let mut config = Config::default();
+            config.accessibility.font_scale = fs;
+            config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+            config.shell.button_borders = !m3;
+            config.shell.card_borders = !m3;
+            config.shell.popup_borders = !m3;
+            let theme = control_theme_from_config(&config);
+            let state = SetupWizardParity {
+                use_wallpaper_colors: true,
+                control_theme: theme,
+                ..SetupWizardParity::default()
+            };
+            let ((top, hits), body) = render_setup_wizard_measured(&state, &palette(), theme);
+            let state = SetupWizardParity {
+                body_scroll: f32::MAX,
+                ..state
+            };
+            let ((bottom, end_hits), end) = render_setup_wizard_measured(&state, &palette(), theme);
+            assert_eq!((top.width, top.height), (bottom.width, bottom.height));
+            assert_eq!(hit(&hits, "apply").rect, hit(&end_hits, "apply").rect);
+            assert_eq!(hit(&hits, "close").rect, hit(&end_hits, "close").rect);
+            assert_eq!(end.offset, body.max_offset());
+            let texts = |scene: &Scene| {
+                scene
+                    .paint_scene
+                    .as_ref()
+                    .expect("wizard text and paint are present")
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        PaintOp::Text { payload, rect, .. } => Some((payload.text.clone(), *rect)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let top_texts = texts(&top);
+            let end_texts = texts(&bottom);
+            let title = top_texts
+                .iter()
+                .find(|(s, _)| s == "Welcome to Kaze Shell")
+                .expect("wizard text and paint are present")
+                .1;
+            let hint = top_texts
+                .iter()
+                .find(|(s, _)| s == "Make the shell your own before getting started.")
+                .expect("wizard text and paint are present")
+                .1;
+            assert!(title.y + title.height <= hint.y);
+            assert!(hint.y + hint.height < body.viewport.y);
+            for title in ["Ayu", "Catppuccin", "Dracula", "Kanagawa"] {
+                assert!(top_texts.iter().any(|(s, _)| s == title), "{title} fs={fs}");
+            }
+            for (key, title) in settings::WALLPAPER_SCHEMES.iter().take(5) {
+                let slot = hit(&end_hits, &format!("scheme:{key}")).rect;
+                assert!(
+                    slot.y >= end.viewport.y
+                        && slot.y + slot.height < hit(&end_hits, "apply").rect.y
+                );
+                assert!(
+                    end_texts.iter().any(|(s, r)| s == title
+                        && r.x >= slot.x
+                        && r.x + r.width <= slot.x + slot.width
+                        && r.y >= slot.y
+                        && r.y + r.height <= slot.y + slot.height),
+                    "{title} fs={fs}"
+                );
+            }
+            paint(&top, None);
+            paint(&bottom, None);
+        }
+    }
+}
+
+#[test]
+fn settings_mirror_tui_label_fits_without_moving_its_controls() {
+    for m3 in [false, true] {
+        for (w, h) in [(640, 480), (1080, 918)] {
+            for fs in [1.0, 1.5, 2.0, 2.5] {
+                let mut config = Config::default();
+                config.accessibility.font_scale = fs;
+                config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+                config.shell.button_borders = !m3;
+                config.shell.card_borders = !m3;
+                config.shell.popup_borders = !m3;
+                let (scene, hits) = render_settings_parity_with_extras(
+                    &config,
+                    &SettingsParity {
+                        tab: SETTINGS_OPTIMIZER_TAB,
+                        ..SettingsParity::default()
+                    },
+                    &SettingsParityExtras::default(),
+                    &palette(),
+                    w,
+                    h,
+                );
+                let tui = hit(&hits, "opt:mirror:tui").rect;
+                let refresh = hit(&hits, "opt:mirror:refresh").rect;
+                assert_eq!(
+                    (tui.width, tui.height, refresh.width, refresh.height),
+                    (62.0, 32.0, 34.0, 32.0)
+                );
+                assert_eq!(tui.y, refresh.y);
+                assert_eq!(tui.x + tui.width + 7.0, refresh.x);
+                let ops = &scene
+                    .paint_scene
+                    .as_ref()
+                    .expect("optimizer command panel")
+                    .ops;
+                assert!(ops.iter().any(|op| matches!(
+                    op, PaintOp::Text{payload,rect,..}
+                        if payload.text=="TUI" && rect.x>=tui.x && rect.x+rect.width<=tui.x+tui.width
+                            && rect.y>=tui.y && rect.y+rect.height<=tui.y+tui.height
+                )), "TUI label truncated at {w}x{h}, font={fs}, M3={m3}");
+                assert!(ops.iter().any(|op| matches!(
+                    op, PaintOp::Glyph{payload,rect,..}
+                        if payload.name=="refresh" && rect.x>=refresh.x && rect.x+rect.width<=refresh.x+refresh.width
+                            && rect.y>=refresh.y && rect.y+rect.height<=refresh.y+refresh.height
+                )));
+            }
+        }
+    }
+}
+
+fn lockbadge_short_fixture(width: u32, height: u32) -> LockscreenParity<'static> {
+    LockscreenParity {
+        width,
+        height,
+        clock: "13:58",
+        date: "Tuesday, December 15",
+        keyboard_layout: Some("English (US, intl., with dead keys)"),
+        keyboard_layout_switchable: true,
+        password_chars: 4,
+        caps_lock: true,
+        pam_error: Some("Fixture status"),
+        fingerprint_status: Some("Fixture fingerprint prompt"),
+        media_title: Some("Fixture audio track"),
+        theme: ControlTheme {
+            corner_radius_scale: 1.45,
+            font_scale: 2.0,
+            card_borders: false,
+            button_borders: false,
+            popup_borders: false,
+            ..ControlTheme::default()
+        },
+        ..LockscreenParity::default()
+    }
+}
+
+#[test]
+fn lockbadge_short_surface_keeps_clock_and_badge_separate_when_side_fits() {
+    for (scale, width, height, time) in [
+        (1.0, 1920, 426, "13:58"),
+        (1.5, 1280, 426, "13:58"),
+        (1.0, 1000, 426, "1:58 PM"),
+    ] {
+        let state = LockscreenParity {
+            clock: time,
+            ..lockbadge_short_fixture(width, height)
+        };
+        let (scene, hits) = render_lockscreen_parity(&state, &palette());
+        let badge = hit(&hits, "keyboard-layout").rect;
+        let overlap = lockbadge_overlap_mask(&scene, badge, time, scale);
+        assert_eq!(
+            overlap, 0,
+            "layout badge overlaps clock ink at {width}x{height}"
+        );
+        assert!(
+            badge.x >= 8.0
+                && badge.y >= 8.0
+                && badge.x + badge.width <= width as f32 - 8.0
+                && badge.y + badge.height <= height as f32 - 8.0
+        );
+        let (_, without) = render_lockscreen_parity(
+            &LockscreenParity {
+                keyboard_layout: None,
+                ..state
+            },
+            &palette(),
+        );
+        let controls = hits
+            .iter()
+            .filter(|h| h.id != "keyboard-layout")
+            .map(|h| (&h.id, h.rect))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            controls,
+            without.iter().map(|h| (&h.id, h.rect)).collect::<Vec<_>>()
+        );
+        assert!(!controls.iter().any(|(_, r)| r.x < badge.x + badge.width
+            && r.x + r.width > badge.x
+            && r.y < badge.y + badge.height
+            && r.y + r.height > badge.y));
+    }
+}
+
+#[test]
+fn color_picker_opacity_ink_does_not_activate_the_slider() {
+    use kaze_ui::{input::InputEvent, Point};
+    let pal = palette();
+    for m3 in [false, true] {
+        let mut conf = Config::default();
+        conf.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+        conf.shell.card_borders = !m3;
+        conf.shell.button_borders = !m3;
+        conf.shell.popup_borders = !m3;
+        let mut picker = ColorPickerState::from_color(ColorF::rgba(0.20, 0.40, 0.80, 0.50));
+        picker.theme = control_theme_from_config(&conf);
+        let (_, control_hits) = render_color_picker_state(&picker, &pal);
+        for font_scale in [1.0, 1.5, 2.0, 2.5] {
+            picker.alpha = 0.50;
+            picker.theme.font_scale = font_scale;
+            let (scene, hits) = render_color_picker_state(&picker, &pal);
+            assert_eq!(
+                hits.iter()
+                    .filter(|h| h.id != "opacity")
+                    .collect::<Vec<_>>(),
+                control_hits
+                    .iter()
+                    .filter(|h| h.id != "opacity")
+                    .collect::<Vec<_>>(),
+                "unrelated picker target changed"
+            );
+            let slider = hit(&hits, "opacity").rect;
+            assert!(slider.width >= 160.0);
+            if font_scale <= 1.5 {
+                assert_eq!(slider, hit(&control_hits, "opacity").rect);
+            }
+            let mut ink_scene = scene.paint_scene.expect("picker paint");
+            ink_scene
+                .ops
+                .retain(|op| matches!(op,PaintOp::Text{payload,..} if payload.text=="Opacity"));
+            let raster = render_paint_scene(&ink_scene).expect("render Opacity label");
+            let mut rightmost = Point::default();
+            let mut ink = 0;
+            for (i, _) in raster
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, px)| px[3] > 0)
+            {
+                let p = Point {
+                    x: (i % scene.width as usize) as f32 + 0.5,
+                    y: (i / scene.width as usize) as f32 + 0.5,
+                };
+                ink += 1;
+                assert!(
+                    p.x < slider.x,
+                    "label ink enters opacity slider for M3={m3}, fs={font_scale}"
+                );
+                if p.x > rightmost.x {
+                    rightmost = p;
+                }
+                assert!(!slider.contains(p));
+            }
+            assert!(ink > 200 && rightmost.x > 0.0);
+            assert_eq!(
+                picker.handle_input(
+                    &InputEvent::Press {
+                        position: rightmost,
+                        button: 1
+                    },
+                    &pal
+                ),
+                None
+            );
+            assert_eq!(picker.alpha, 0.5);
+            assert!(picker.dragging.is_none());
+            let point = |fraction: f32| Point {
+                x: slider.x + slider.width * fraction,
+                y: slider.y + slider.height * 0.5,
+            };
+            let (h, s, v) = (picker.hue, picker.saturation, picker.value);
+            assert!(picker
+                .handle_input(
+                    &InputEvent::Press {
+                        position: point(0.5),
+                        button: 1
+                    },
+                    &pal
+                )
+                .is_some());
+            assert_eq!(picker.dragging, Some(ColorPickerDrag::Opacity));
+            for fraction in [-0.1, 0.5, 1.05] {
+                assert!(picker
+                    .handle_input(&InputEvent::Move(point(fraction)), &pal)
+                    .is_some());
+                assert!((picker.alpha - fraction.clamp(0.0, 1.0)).abs() < 0.001);
+                assert_eq!((picker.hue, picker.saturation, picker.value), (h, s, v));
+            }
+            let _ = picker.handle_input(
+                &InputEvent::Release {
+                    position: point(1.05),
+                    button: 1,
+                },
+                &pal,
+            );
+            assert!(picker.dragging.is_none());
+        }
+    }
+}
+
+#[test]
+fn click_file_picker_search_ignores_long_preedit_scroll() {
+    use kaze_ui::kit_controls::TextInput;
+    use kaze_ui::Point;
+    let pal = palette();
+    let theme = ControlTheme::default();
+    let bounds = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 260.0,
+        height: 38.0,
+    };
+    let click = Point { x: 24.0, y: 19.0 };
+    let mut plain = TextInput::new("abcdef");
+    plain.set_selection(2, 2);
+    plain.focus(true, 0);
+    let mut composing = plain.clone();
+    composing.set_preedit(&"W".repeat(60));
+    click_file_picker_search(&mut plain, bounds, click, &pal, theme, 1);
+    click_file_picker_search(&mut composing, bounds, click, &pal, theme, 1);
+    assert_eq!(composing.cursor(), plain.cursor());
+    assert!(composing.cursor() < composing.value().len());
 }

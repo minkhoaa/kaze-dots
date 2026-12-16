@@ -2435,6 +2435,13 @@ impl<'a> Member<'a> {
             let is_widget_hovered = state.hovered.is_some_and(|(i, _)| *i == index);
             let scrolling_active = matches!(kind, "active_window" | "media")
                 && (title_scroll == "always" || (title_scroll == "on_hover" && is_widget_hovered));
+            let marquee_time_ms = if title_scroll == "on_hover" {
+                snapshot
+                    .marquee_hover_time_ms
+                    .unwrap_or(snapshot.marquee_time_ms)
+            } else {
+                snapshot.marquee_time_ms
+            };
             let configured_max_len = config
                 .and_then(|c| c.find_setting("max_length"))
                 .and_then(|v| v.as_f64())
@@ -2508,7 +2515,7 @@ impl<'a> Member<'a> {
                         let visible_len = max_text_len.map_or(full_len, |m| full_len.min(m));
                         let overflow = (full_len - visible_len).max(0.0);
                         let offset_px = if scrolling_active && overflow > 0.5 {
-                            marquee_offset_px(snapshot.marquee_time_ms, overflow)
+                            marquee_offset_px(marquee_time_ms, overflow)
                         } else {
                             0.0
                         };
@@ -2548,7 +2555,7 @@ impl<'a> Member<'a> {
                             if scrolling_active {
                                 let overflow = (text.size.0 - max_w).max(0.0);
                                 let offset_px = if overflow > 0.5 {
-                                    marquee_offset_px(snapshot.marquee_time_ms, overflow)
+                                    marquee_offset_px(marquee_time_ms, overflow)
                                 } else {
                                     0.0
                                 };

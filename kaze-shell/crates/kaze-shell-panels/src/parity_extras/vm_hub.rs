@@ -191,6 +191,65 @@ pub fn vm_hub_instances_extent(
     }
 }
 
+pub fn place_vm_name_caret(
+    input: &mut TextInput,
+    field: Rect,
+    pointer: Point,
+    style: &ExtraStyle,
+    embedded_theme: Option<ControlTheme>,
+    palette: &Palette,
+    now_ms: u64,
+) -> bool {
+    if !field.contains(pointer) {
+        return false;
+    }
+    let draw = Draw {
+        style,
+        input: Interaction::default(),
+    };
+    let embedded = embedded_theme.is_some();
+    let theme = embedded_theme.unwrap_or_else(|| style.control_theme());
+    with_exact_text(|text| {
+        let mut ops = Vec::new();
+        let mut hits = Vec::new();
+        let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, text);
+        canvas.font_family.clone_from(&style.font_family);
+        if !embedded {
+            canvas.text_scale = positive(style.buffer_scale);
+            canvas.rtl = style.runtime.rtl;
+        }
+        let (bounds, _) = draw.search_field_layout(field, canvas.rtl);
+        let text_style = draw.search_field_text_style(true, false);
+        let mut laid_out = input.clone();
+        laid_out.set_preedit("");
+        laid_out.draw(
+            &mut canvas,
+            "",
+            bounds,
+            text_style,
+            ControlState {
+                focused: true,
+                ..Default::default()
+            },
+            now_ms,
+        );
+        let pointer = Point {
+            x: pointer
+                .x
+                .clamp(bounds.x, (right(bounds) - 0.02).max(bounds.x)),
+            y: pointer.y,
+        };
+        if laid_out.pointer_select(&mut canvas, bounds, text_style, pointer, false, 1, now_ms) {
+            input.set_preedit("");
+            let cursor = laid_out.cursor();
+            input.set_selection(cursor, cursor);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 pub fn render_vm_hub_parity(
     palette: &Palette,
     style: &ExtraStyle,
@@ -317,6 +376,55 @@ impl VmHubLayout {
     }
 }
 
+fn draw_vm_tab<'a>(
+    draw: Draw<'_>,
+    canvas: &mut ControlCanvas<'_>,
+    bounds: Rect,
+    mut button: Button<'a>,
+    alternatives: &[&'a str],
+) {
+    let expressive = draw.expressive();
+    let px = |n| {
+        if expressive {
+            draw.px(n)
+        } else {
+            canvas.theme.px(n)
+        }
+    };
+    let regular_pad = px(Style::SPACE_MD).min(bounds.width * 0.35);
+    let gap = px(Style::SPACE_XS);
+    let compact_pad = px(Style::SPACE_XS).min(bounds.width * 0.35);
+    let size = draw.px(Style::FONT_SIZE_CAPTION);
+    let glyph = draw.px(14.0);
+    let label_width = |canvas: &mut ControlCanvas<'_>, text| {
+        Label {
+            family: &draw.style.font_family,
+            size,
+            weight: 700,
+            ..Label::new(text)
+        }
+        .measure(canvas, None)
+        .width
+    };
+
+    button.glyph_size = Some(glyph);
+    button.font_size = Some(size);
+    let full_width = label_width(canvas, button.label);
+    if full_width > bounds.width - 2.0 * regular_pad - glyph.round() - gap {
+        button.leading = None;
+        button.padding_x = Some(compact_pad);
+        let compact_width = bounds.width - 2.0 * compact_pad;
+        if full_width > compact_width {
+            button.label = alternatives
+                .iter()
+                .copied()
+                .find(|label| label_width(canvas, label) <= compact_width)
+                .unwrap_or_else(|| alternatives.last().copied().unwrap_or(button.label));
+        }
+    }
+    draw.button(canvas, button, bounds);
+}
+
 impl VmHubState<'_> {
     pub fn draw(
         &self,
@@ -377,13 +485,14 @@ impl VmHubState<'_> {
             let create_x = right_edge - tab_w;
             let inst_x = create_x - gap - tab_w;
             let inst_lbl = format!("Instances ({})", state.items.len());
-            let create_lbl = format!("Quick Create ({})", state.distros.len());
-            draw.button(
+            let compact_create = format!("Create ({})", state.distros.len());
+            let create_lbl = format!("Quick {compact_create}");
+            draw_vm_tab(
+                draw,
                 canvas,
+                rect(inst_x, inner.y, tab_w, toolbar),
                 Button {
                     leading: Some("cpu"),
-                    glyph_size: Some(px(14.0)),
-                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
                     ..Button::new(
                         "vm-tab:instances",
                         &inst_lbl,
@@ -394,14 +503,14 @@ impl VmHubState<'_> {
                         },
                     )
                 },
-                rect(inst_x, inner.y, tab_w, toolbar),
+                &["Instances", "VMs"],
             );
-            draw.button(
+            draw_vm_tab(
+                draw,
                 canvas,
+                rect(create_x, inner.y, tab_w, toolbar),
                 Button {
                     leading: Some("plus"),
-                    glyph_size: Some(px(14.0)),
-                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
                     ..Button::new(
                         "vm-tab:create",
                         &create_lbl,
@@ -412,7 +521,7 @@ impl VmHubState<'_> {
                         },
                     )
                 },
-                rect(create_x, inner.y, tab_w, toolbar),
+                &[&compact_create, "Quick Create", "Create"],
             );
 
             let title_w = (inst_x - inner.x - gap).max(1.0);

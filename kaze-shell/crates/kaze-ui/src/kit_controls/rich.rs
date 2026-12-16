@@ -1013,16 +1013,29 @@ impl TextInput {
             };
             let text = &layout.text[line.clone()];
             let width = input_width(canvas, style, &layout, text);
+            if !self.multiline {
+                let reveal = canvas.theme.px(INPUT_REVEAL_PAD);
+                self.scroll_x = self
+                    .scroll_x
+                    .min((width - layout.viewport.width + reveal).max(0.0));
+            }
             let offset = align_offset(style.align, layout.viewport.width, width);
             let x = pointer.x - layout.viewport.x + self.scroll_x - offset;
-            let at = stops(text)
-                .into_iter()
-                .min_by(|&a, &b| {
-                    let a = (cursor_x(canvas, style, &layout, text, a) - x).abs();
-                    let b = (cursor_x(canvas, style, &layout, text, b) - x).abs();
-                    a.total_cmp(&b)
-                })
-                .unwrap_or(0);
+            let caret_stops = stops(text);
+            let at = if layout.mask_width > 0.0 {
+                caret_stops
+                    .into_iter()
+                    .enumerate()
+                    .min_by(|(a, _), (b, _)| {
+                        let a = (*a as f32 * layout.mask_width - x).abs();
+                        let b = (*b as f32 * layout.mask_width - x).abs();
+                        a.total_cmp(&b)
+                    })
+                    .map_or(0, |(_, stop)| stop)
+            } else {
+                let spec = style.label(text, layout.font).canvas_spec(canvas, None);
+                canvas.text_engine.nearest_cursor_x(&spec, caret_stops, x)
+            };
             line.start + at
         };
         if click_count >= 3 {

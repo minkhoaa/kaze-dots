@@ -154,14 +154,20 @@ impl DesktopWidgetsHost {
             InputEvent::Press { position, button }
                 if self.editing && (*button == 1 || *button == 0x110) =>
             {
-                if let Some(card) = self
-                    .cards
-                    .iter()
-                    .rev()
-                    .find(|card| card.rect.contains(*position))
+                if !bounds.x.is_finite()
+                    || !bounds.y.is_finite()
+                    || !bounds.width.is_finite()
+                    || !bounds.height.is_finite()
                 {
-                    self.dragging =
-                        Some((card.id, position.x - card.rect.x, position.y - card.rect.y));
+                    return false;
+                }
+                let hit = self.cards.iter().rev().find_map(|card| {
+                    let rect = Self::visible_card_rect(card.rect, bounds);
+                    (rect.width > 0.0 && rect.height > 0.0 && rect.contains(*position))
+                        .then_some((card.id, rect))
+                });
+                if let Some((id, rect)) = hit {
+                    self.dragging = Some((id, position.x - rect.x, position.y - rect.y));
                     true
                 } else {
                     false
@@ -180,10 +186,10 @@ impl DesktopWidgetsHost {
                 if let Some((id, offset_x, offset_y)) = self.dragging {
                     let mut updated_rect = None;
                     if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
-                        let x = ((position.x - offset_x) / DESKTOP_GRID_SIZE).round()
-                            * DESKTOP_GRID_SIZE;
-                        let y = ((position.y - offset_y) / DESKTOP_GRID_SIZE).round()
-                            * DESKTOP_GRID_SIZE;
+                        let target_x = position.x - offset_x;
+                        let target_y = position.y - offset_y;
+                        let x = (target_x / DESKTOP_GRID_SIZE).round() * DESKTOP_GRID_SIZE;
+                        let y = (target_y / DESKTOP_GRID_SIZE).round() * DESKTOP_GRID_SIZE;
                         let max_x = (bounds.x + bounds.width - card.rect.width).max(bounds.x);
                         let max_y = (bounds.y + bounds.height - card.rect.height).max(bounds.y);
                         if !x.is_finite()
@@ -193,8 +199,17 @@ impl DesktopWidgetsHost {
                         {
                             return false;
                         }
-                        card.rect.x = x.clamp(bounds.x, max_x);
-                        card.rect.y = y.clamp(bounds.y, max_y);
+                        let displayed = Self::visible_card_rect(card.rect, bounds);
+                        let x = x.clamp(bounds.x, max_x);
+                        let y = y.clamp(bounds.y, max_y);
+                        if ((target_x - displayed.x).abs() < 0.01
+                            && (target_y - displayed.y).abs() < 0.01)
+                            || (x == displayed.x && y == displayed.y)
+                        {
+                            return true;
+                        }
+                        card.rect.x = x;
+                        card.rect.y = y;
                         updated_rect = Some(card.rect);
                     }
                     if let Some(new_rect) = updated_rect {
@@ -237,34 +252,7 @@ impl DesktopWidgetsHost {
         };
         let mut draw = DrawList::new();
         for card in &self.cards {
-            let card_w = if card.rect.width.is_finite() {
-                card.rect.width.max(0.0).min(bounds.width)
-            } else {
-                0.0
-            };
-            let card_h = if card.rect.height.is_finite() {
-                card.rect.height.max(0.0).min(bounds.height)
-            } else {
-                0.0
-            };
-            let rect = Rect {
-                x: if card.rect.x.is_finite() {
-                    card.rect
-                        .x
-                        .clamp(bounds.x, (bounds.x + bounds.width - card_w).max(bounds.x))
-                } else {
-                    bounds.x
-                },
-                y: if card.rect.y.is_finite() {
-                    card.rect
-                        .y
-                        .clamp(bounds.y, (bounds.y + bounds.height - card_h).max(bounds.y))
-                } else {
-                    bounds.y
-                },
-                width: card_w,
-                height: card_h,
-            };
+            let rect = Self::visible_card_rect(card.rect, bounds);
             draw.push(DrawCommand::FillRect {
                 rect,
                 color: style.surface,
@@ -372,6 +360,35 @@ impl DesktopWidgetsHost {
         self.dragging = None;
         self.root = UiRoot::new();
     }
+    fn visible_card_rect(rect: Rect, bounds: Rect) -> Rect {
+        let card_w = if rect.width.is_finite() {
+            rect.width.max(0.0).min(bounds.width)
+        } else {
+            0.0
+        };
+        let card_h = if rect.height.is_finite() {
+            rect.height.max(0.0).min(bounds.height)
+        } else {
+            0.0
+        };
+        Rect {
+            x: if rect.x.is_finite() {
+                rect.x
+                    .clamp(bounds.x, (bounds.x + bounds.width - card_w).max(bounds.x))
+            } else {
+                bounds.x
+            },
+            y: if rect.y.is_finite() {
+                rect.y
+                    .clamp(bounds.y, (bounds.y + bounds.height - card_h).max(bounds.y))
+            } else {
+                bounds.y
+            },
+            width: card_w,
+            height: card_h,
+        }
+    }
+
     fn snap_rect(rect: Rect) -> Rect {
         let snap = |value: f32| {
             if value.is_finite() {

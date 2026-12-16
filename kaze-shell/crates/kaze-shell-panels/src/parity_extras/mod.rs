@@ -13,8 +13,8 @@ pub use clipboard::{
     ClipboardMetrics, ClipboardPane, ClipboardState,
 };
 pub use keybinds::{
-    keybinds_content_extent, keybinds_filtered_indices, keybinds_groups, render_keybinds_parity,
-    KeybindItem, KeybindsState,
+    keybinds_content_extent, keybinds_filtered_indices, keybinds_groups, keybinds_scroll_state,
+    render_keybinds_parity, KeybindItem, KeybindsState,
 };
 pub use osd_toast_cal_switcher::{
     render_calendar_measured, render_calendar_parity, render_osd_parity,
@@ -30,8 +30,9 @@ pub use theme_hub::{
     ThemeHubPalette, ThemeHubPreset, ThemeHubState, ThemeHubTab,
 };
 pub use vm_hub::{
-    render_vm_hub_parity, vm_hub_drawer_height, vm_hub_instances_extent, VmHubDistro, VmHubItem,
-    VmHubLayout, VmHubSnapshotItem, VmHubState, VmHubTab, VmSizePreset, DEFAULT_VM_DISTROS,
+    place_vm_name_caret, render_vm_hub_parity, vm_hub_drawer_height, vm_hub_instances_extent,
+    VmHubDistro, VmHubItem, VmHubLayout, VmHubSnapshotItem, VmHubState, VmHubTab, VmSizePreset,
+    DEFAULT_VM_DISTROS,
 };
 pub use wallpaper::{render_wallpaper_parity, WallpaperState, WallpaperTile};
 
@@ -77,6 +78,20 @@ impl Default for ExtraStyle {
     }
 }
 
+impl ExtraStyle {
+    fn control_theme(&self) -> ControlTheme {
+        ControlTheme {
+            button_borders: self.runtime.button_borders,
+            card_borders: self.runtime.card_borders,
+            input_borders: self.runtime.input_borders,
+            popup_borders: self.runtime.popup_borders,
+            corner_radius_scale: self.runtime.corner_radius_scale(),
+            content_scale: positive(self.ui_scale),
+            font_scale: positive(self.font_scale),
+        }
+    }
+}
+
 pub fn vertical_scrollbar_geometry(
     viewport: Rect,
     content_extent: f32,
@@ -118,7 +133,7 @@ struct Draw<'a> {
     input: Interaction<'a>,
 }
 
-impl Draw<'_> {
+impl<'style> Draw<'style> {
     fn expressive(self) -> bool {
         is_expressive_tonal(self.style)
     }
@@ -423,6 +438,44 @@ impl Draw<'_> {
         );
     }
 
+    fn search_field_layout(self, bounds: Rect, rtl: bool) -> (Rect, Option<Rect>) {
+        if !self.expressive() || bounds.width < self.px(120.0) {
+            return (bounds, None);
+        }
+        let icon_pad = self.px(Style::SPACE_MD);
+        let icon_size = self.px(Style::FONT_SIZE_BODY);
+        let icon_x = if rtl {
+            right(bounds) - icon_pad - icon_size
+        } else {
+            bounds.x + icon_pad
+        };
+        let shift = icon_pad + icon_size - self.px(Style::SPACE_XS);
+        (
+            rect(
+                bounds.x + if rtl { 0.0 } else { shift },
+                bounds.y,
+                (bounds.width - shift).max(1.0),
+                bounds.height,
+            ),
+            Some(rect(icon_x, bounds.y, icon_size, bounds.height)),
+        )
+    }
+
+    fn search_field_text_style(
+        self,
+        clear_button: bool,
+        clear_hovered: bool,
+    ) -> TextInputStyle<'style> {
+        TextInputStyle {
+            font_family: &self.style.font_family,
+            clear_button,
+            clear_hovered,
+            frame_visible: !self.expressive(),
+            surface_opacity: self.style.card_opacity,
+            ..TextInputStyle::default()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn search_field(
         self,
@@ -486,58 +539,25 @@ impl Draw<'_> {
                     .multiply_alpha(self.style.card_opacity),
                 border,
             );
-            let show_icon = bounds.width >= self.px(120.0);
-            let text_bounds = if show_icon {
-                let icon_pad = self.px(Style::SPACE_MD);
-                let icon_size = self.px(Style::FONT_SIZE_BODY);
-                let icon_x = if canvas.rtl {
-                    right(bounds) - icon_pad - icon_size
-                } else {
-                    bounds.x + icon_pad
-                };
-                let icon_rect = rect(icon_x, bounds.y, icon_size, bounds.height);
+            let (text_bounds, icon) = self.search_field_layout(bounds, canvas.rtl);
+            if let Some(icon) = icon {
                 canvas.glyph(
-                    icon_rect,
+                    icon,
                     "search",
-                    icon_size,
+                    icon.width,
                     canvas.color(if state.focused {
                         ColorRole::Primary
                     } else {
                         ColorRole::OnSurfaceVariant
                     }),
                 );
-                let shift = icon_pad + icon_size - self.px(Style::SPACE_XS);
-                if canvas.rtl {
-                    rect(
-                        bounds.x,
-                        bounds.y,
-                        (bounds.width - shift).max(1.0),
-                        bounds.height,
-                    )
-                } else {
-                    rect(
-                        bounds.x + shift,
-                        bounds.y,
-                        (bounds.width - shift).max(1.0),
-                        bounds.height,
-                    )
-                }
-            } else {
-                bounds
-            };
+            }
             let hit_start = canvas.hits.len();
             input.draw(
                 canvas,
                 id,
                 text_bounds,
-                TextInputStyle {
-                    font_family: &self.style.font_family,
-                    clear_button,
-                    clear_hovered,
-                    frame_visible: false,
-                    surface_opacity: self.style.card_opacity,
-                    ..TextInputStyle::default()
-                },
+                self.search_field_text_style(clear_button, clear_hovered),
                 state,
                 now_ms,
             );
@@ -553,13 +573,7 @@ impl Draw<'_> {
             canvas,
             id,
             bounds,
-            TextInputStyle {
-                font_family: &self.style.font_family,
-                clear_button,
-                clear_hovered,
-                surface_opacity: self.style.card_opacity,
-                ..TextInputStyle::default()
-            },
+            self.search_field_text_style(clear_button, clear_hovered),
             state,
             now_ms,
         );
@@ -642,15 +656,7 @@ fn render_surface(
     let mut ops = Vec::new();
     let mut hits = Vec::new();
     let scale = positive(style.buffer_scale);
-    let theme = ControlTheme {
-        button_borders: style.runtime.button_borders,
-        card_borders: style.runtime.card_borders,
-        input_borders: style.runtime.input_borders,
-        popup_borders: style.runtime.popup_borders,
-        corner_radius_scale: style.runtime.corner_radius_scale(),
-        content_scale: positive(style.ui_scale),
-        font_scale: positive(style.font_scale),
-    };
+    let theme = style.control_theme();
     with_exact_text(|engine| {
         let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
         canvas.text_scale = scale;

@@ -28,6 +28,7 @@ pub struct SwitcherState<'a> {
     pub selected: usize,
     pub selection_glide: Option<f32>,
     pub grid_first_row: usize,
+    pub scroll_pointer: Option<Point>,
     pub show_count: bool,
     pub show_caption: bool,
     pub scope_label: Option<&'a str>,
@@ -44,6 +45,7 @@ impl Default for SwitcherState<'_> {
             selected: 0,
             selection_glide: None,
             grid_first_row: 0,
+            scroll_pointer: None,
             show_count: true,
             show_caption: true,
             scope_label: None,
@@ -581,12 +583,40 @@ pub fn render_switcher_parity(
                     }
                     diff.clamp(-1.5, 1.5) * 22.0 * layout.px
                 });
+            let clip_strip = state.mode == SwitcherMode::Grid || strip_glide_dx.abs() > 0.05;
+            let mut card_draw = draw;
+            let hovered;
+            if let Some(position) = state.scroll_pointer {
+                let mut point = Point {
+                    x: position.x - host.x,
+                    y: position.y - host.y,
+                };
+                let in_strip = !clip_strip || layout.strip.contains(point);
+                if strip_glide_dx.abs() > 0.01 {
+                    point.x -= strip_glide_dx;
+                }
+                hovered = layout.cards.iter().rev().find_map(|card| {
+                    let areas = card_areas(draw, state.mode, *card);
+                    if !in_strip || !(areas.frame.contains(point) || areas.caption.contains(point))
+                    {
+                        return None;
+                    }
+                    let target = if areas.close.contains(point) && state.mode != SwitcherMode::Icons
+                    {
+                        "close"
+                    } else {
+                        "window"
+                    };
+                    Some(format!("{target}:{}", card.index))
+                });
+                card_draw.input.hovered = hovered.as_deref();
+            }
             let paint = |canvas: &mut ControlCanvas<'_>| {
                 canvas.translated(strip_glide_dx, 0.0, |canvas| {
                     for card in layout.cards {
                         paint_switcher_card(
                             canvas,
-                            draw,
+                            card_draw,
                             state.mode,
                             Card {
                                 bounds: translate(card.bounds, host),
@@ -597,7 +627,7 @@ pub fn render_switcher_parity(
                     }
                 });
             };
-            if state.mode == SwitcherMode::Grid || strip_glide_dx.abs() > 0.05 {
+            if clip_strip {
                 canvas.clipped(translate(layout.strip, host), 0.0, paint);
             } else {
                 paint(canvas);
@@ -622,19 +652,15 @@ pub fn render_switcher_parity(
     })
 }
 
-fn paint_switcher_card(
-    canvas: &mut ControlCanvas<'_>,
-    draw: Draw<'_>,
-    mode: SwitcherMode,
-    card: Card,
-    item: &SwitcherItem<'_>,
-) {
-    use ColorRole::*;
+struct CardAreas {
+    frame: Rect,
+    preview: Rect,
+    caption: Rect,
+    close: Rect,
+}
+
+fn card_areas(draw: Draw<'_>, mode: SwitcherMode, card: Card) -> CardAreas {
     let px = |n| draw.px(n);
-    let id = format!("window:{}", card.index);
-    let control = draw.input.control(&id);
-    let selected = card.depth == 0;
-    let icons = mode == SwitcherMode::Icons;
     let integrated = mode == SwitcherMode::Grid;
     let gap = if card.caption && !integrated {
         px(Style::SPACE_MD)
@@ -657,6 +683,51 @@ fn paint_switcher_card(
             preview_h
         },
     );
+    let inset_c = px(Style::SPACE_XS);
+    let preview = inset(
+        rect(frame.x, frame.y, frame.width, preview_h),
+        inset_c,
+        inset_c,
+    );
+    let size = px(28.0).min(preview.width.min(preview.height));
+    let box_ = rect(
+        if card.side < 0 {
+            preview.x + inset_c
+        } else {
+            right(preview) - size - inset_c
+        },
+        preview.y + inset_c,
+        size,
+        size,
+    );
+    CardAreas {
+        frame,
+        preview,
+        caption: rect(frame.x, frame.y + preview_h + gap, frame.width, caption_h),
+        close: box_,
+    }
+}
+
+fn paint_switcher_card(
+    canvas: &mut ControlCanvas<'_>,
+    draw: Draw<'_>,
+    mode: SwitcherMode,
+    card: Card,
+    item: &SwitcherItem<'_>,
+) {
+    use ColorRole::*;
+    let px = |n| draw.px(n);
+    let id = format!("window:{}", card.index);
+    let control = draw.input.control(&id);
+    let selected = card.depth == 0;
+    let icons = mode == SwitcherMode::Icons;
+    let integrated = mode == SwitcherMode::Grid;
+    let CardAreas {
+        frame,
+        preview,
+        caption: badge,
+        close: box_,
+    } = card_areas(draw, mode, card);
     let expressive = draw.expressive();
     let card_radius_token = if expressive {
         Style::RADIUS_XL + Style::SPACE_XS
@@ -713,7 +784,6 @@ fn paint_switcher_card(
         frame_border,
     );
     let pad = px(Style::SPACE_XS);
-    let preview = inset(rect(frame.x, frame.y, frame.width, preview_h), pad, pad);
     let preview_r = (radius - pad).max(0.0);
     let thumb = if icons { None } else { item.thumbnail };
     canvas.rect(preview, preview_r, canvas.color(SurfaceContainer));
@@ -764,15 +834,20 @@ fn paint_switcher_card(
     } else {
         canvas.glyph(icon_box, "app-window", side, canvas.color(OnSurfaceVariant));
     }
+    let close_id = format!("close:{}", card.index);
+    let close_visible =
+        (control.hovered || draw.input.hovered == Some(close_id.as_str())) && !icons;
+    let close_size = box_.width;
+    let inset_c = px(Style::SPACE_XS);
+    let mut badge_x = preview.x + inset_c;
+    if close_visible && card.side < 0 {
+        badge_x += close_size + inset_c;
+    }
     if item.minimized {
         let badge_w = px(40.0);
         let badge_h = px(22.0);
-        let badge_rect = rect(
-            preview.x + px(Style::SPACE_XS),
-            preview.y + px(Style::SPACE_XS),
-            badge_w,
-            badge_h,
-        );
+        let badge_rect = rect(badge_x, preview.y + inset_c, badge_w, badge_h);
+        badge_x += badge_w + inset_c;
         if expressive {
             canvas.rect(
                 badge_rect,
@@ -816,21 +891,10 @@ fn paint_switcher_card(
         );
         canvas.rect(mark, mark_h * 0.5, canvas.color(Secondary));
     }
-    let close_id = format!("close:{}", card.index);
-    let close_visible =
-        (control.hovered || draw.input.hovered == Some(close_id.as_str())) && !icons;
     if card.index < 9 && !icons {
         let num_s = px(20.0);
-        let inset_c = px(Style::SPACE_XS);
-        let mut nx = preview.x + inset_c;
-        if item.minimized {
-            nx += px(44.0);
-        }
-        if close_visible && card.side < 0 {
-            nx += px(32.0);
-        }
-        if nx + num_s <= right(preview) - inset_c && preview.height >= num_s + inset_c {
-            let num_rect = rect(nx, preview.y + inset_c, num_s, num_s);
+        if badge_x + num_s <= right(preview) - inset_c && preview.height >= num_s + inset_c {
+            let num_rect = rect(badge_x, preview.y + inset_c, num_s, num_s);
             if expressive {
                 canvas.rect(
                     num_rect,
@@ -888,18 +952,7 @@ fn paint_switcher_card(
     }
     canvas.hit(&id, frame, control);
     if close_visible {
-        let size = px(28.0).min(preview.width.min(preview.height));
-        let inset_c = px(Style::SPACE_XS);
-        let box_ = rect(
-            if card.side < 0 {
-                preview.x + inset_c
-            } else {
-                right(preview) - size - inset_c
-            },
-            preview.y + inset_c,
-            size,
-            size,
-        );
+        let size = close_size;
         if expressive {
             let close_ctrl = draw.input.control(&close_id);
             let (bg, fg) = if close_ctrl.hovered || close_ctrl.pressed {
@@ -924,8 +977,7 @@ fn paint_switcher_card(
             );
         }
     }
-    if caption_h > 0.0 {
-        let badge = rect(frame.x, frame.y + preview_h + gap, frame.width, caption_h);
+    if badge.height > 0.0 {
         if !integrated {
             if expressive {
                 canvas.rect(
@@ -988,6 +1040,57 @@ fn paint_switcher_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switcher_left_close_does_not_cover_minimized_or_index_badges() {
+        let mut items = vec![SwitcherItem::default(); 5];
+        items[1].minimized = true;
+        for mode in [SwitcherMode::Compact, SwitcherMode::Carousel] {
+            let (scene, hits) = render_switcher_parity(
+                &Palette::dark_default(),
+                &ExtraStyle {
+                    ui_scale: 1.5,
+                    ..Default::default()
+                },
+                &SwitcherState {
+                    mode,
+                    items: &items,
+                    selected: 2,
+                    interaction: Interaction {
+                        hovered: Some("window:1"),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let close = hits
+                .iter()
+                .find(|hit| hit.id == "close:1")
+                .expect("close button")
+                .rect;
+            let text_rect = |label: &str| {
+                scene
+                    .paint_scene
+                    .as_ref()
+                    .expect("scene")
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        kaze_render::PaintOp::Text { rect, payload, .. }
+                            if payload.text == label =>
+                        {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("badge")
+            };
+            let minimized = text_rect("MIN");
+            let index = text_rect("2");
+            assert!(close.x + close.width <= minimized.x);
+            assert!(minimized.x + minimized.width <= index.x);
+        }
+    }
 
     #[test]
     fn switcher_renders_scope_pill_and_index_badges_in_empty_and_non_empty_states() {

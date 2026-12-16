@@ -227,6 +227,7 @@ pub struct BarSnapshot {
     pub taskbar_pinned_apps: Vec<String>,
     pub app_icon_paths: BTreeMap<String, String>,
     pub marquee_time_ms: u64,
+    pub marquee_hover_time_ms: Option<u64>,
     pub passive_tray_ids: Vec<String>,
     pub vm_running_count: u32,
     pub vm_status_detail: String,

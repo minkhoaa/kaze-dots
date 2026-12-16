@@ -1317,6 +1317,7 @@ mod cycle5c_tests {
         let root = tempfile::tempdir().expect("temp");
         let mut services = BackendServices::new_headless(root.path()).expect("services");
         let mut state = ShellGuiState::new();
+        state.settings.config = Default::default();
         services.notifications.set_filters(vec![
             kaze_notification::notification_filter::FilterRule {
                 enabled: true,
@@ -1335,7 +1336,7 @@ mod cycle5c_tests {
                     summary: summary.into(),
                     transient,
                     dnd_policy: kaze_notification::DndPolicy::Bypass,
-                    timeout: 5000,
+                    timeout: 300_000,
                     ..Default::default()
                 },
                 Instant::now(),
@@ -1389,6 +1390,7 @@ mod cycle5c_tests {
             BackendServices::new_headless(root.path()).map_err(std::io::Error::other)?;
         services.ensure_storage_key_provider();
         let mut state = ShellGuiState::new();
+        state.settings.config = Default::default();
         state.settings.config.notification.max_visible = 1;
         let mut dbus_to_mgr = HashMap::new();
 
@@ -1410,7 +1412,7 @@ mod cycle5c_tests {
                 category: String::new(),
                 desktop_entry: String::new(),
                 sender: ":1.10".into(),
-                timeout_ms: 5000,
+                timeout_ms: 60_000,
             }],
             Some(&mut services),
             &mut dbus_to_mgr,
@@ -1430,7 +1432,7 @@ mod cycle5c_tests {
                 app_name: "Mail".into(),
                 summary: "Second".into(),
                 body: "Queued".into(),
-                timeout: 5000,
+                timeout: 60_000,
                 ..Default::default()
             },
             now,
@@ -1455,7 +1457,7 @@ mod cycle5c_tests {
             .and_then(|n| n.expiry_time)
             .is_none());
 
-        services.notifications.expire(now + Duration::from_secs(10));
+        services.notifications.expire(now + Duration::from_secs(70));
         assert!(services
             .notifications
             .all()
@@ -1464,7 +1466,7 @@ mod cycle5c_tests {
 
         state.sync_notifications_from_backend(&services);
         state.render_surface_specs(1280, 720);
-        state.sync_toast_deadlines(&mut services, now + Duration::from_secs(10));
+        state.sync_toast_deadlines(&mut services, now + Duration::from_secs(70));
         assert!(services
             .notifications
             .all()

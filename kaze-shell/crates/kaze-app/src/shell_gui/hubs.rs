@@ -626,6 +626,7 @@ impl ShellGuiState {
         let filtered = self.keybinds_filtered_indices();
         if let Some(sel) = self.keybinds_selected {
             if filtered.contains(&sel) {
+                self.keybinds_scroll = self.keybinds_scroll_for(Some(sel)).offset();
                 return;
             }
         }
@@ -659,16 +660,24 @@ impl ShellGuiState {
         self.mark_panel_dirty();
     }
 
+    pub(super) fn keybinds_scroll_for(&self, selected_index: Option<usize>) -> ScrollState {
+        let style =
+            parity_bridge::extra_style(parity_bridge::detached_panel_style(&self.settings.config));
+        extras::keybinds_scroll_state(
+            &style,
+            &extras::KeybindsState {
+                items: &self.keybinds_as_items(),
+                query: self.keybinds_input.value(),
+                active_group: self.keybinds_group.as_deref(),
+                selected_index,
+                scroll_offset: self.keybinds_scroll,
+                ..Default::default()
+            },
+        )
+    }
+
     pub(super) fn keybinds_max_scroll(&self) -> f32 {
-        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
-        let items = self.keybinds_as_items();
-        let (extent, body_h) = extras::keybinds_content_extent(
-            &items,
-            self.keybinds_input.value(),
-            self.keybinds_group.as_deref(),
-            scale,
-        );
-        (extent - body_h).max(0.0)
+        self.keybinds_scroll_for(None).max_offset()
     }
 }
 

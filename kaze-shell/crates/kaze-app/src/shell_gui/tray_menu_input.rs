@@ -1,5 +1,7 @@
 use super::*;
 
+const TRAY_MENU_WIDTH: u32 = 220;
+
 impl ShellGuiState {
     pub(super) fn close_tray_menu(&mut self) {
         self.tray_bar = None;
@@ -13,6 +15,7 @@ impl ShellGuiState {
         }
         self.dock_context_menu = None;
         self.tray_menu_hovered = None;
+        self.tray_menu_keyboard_focus = false;
         self.tray_menu_scroll = 0.0;
         self.motion.clear_tray_scrolls_from(0);
         self.tray_submenu_path.clear();
@@ -46,6 +49,56 @@ impl ShellGuiState {
             items = TrayMenu::children_at(items, idx)?;
         }
         Some(items)
+    }
+
+    pub(super) fn tray_level_width(&self, menu: &ActiveTrayMenu, depth: usize) -> u32 {
+        if depth == 0 && menu.item_id == "__tray_drawer__" {
+            let cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(
+                self.settings.config.widgets.get("tray"),
+            );
+            kaze_shell_bar::widgets_rich::compute_tray_drawer_layout(&cfg, menu.view.items.len())
+                .width
+                .ceil()
+                .max(180.0) as u32
+        } else {
+            TRAY_MENU_WIDTH
+        }
+    }
+
+    pub(super) fn reveal_tray_keyboard_focus(&mut self) {
+        if !self.tray_menu_keyboard_focus {
+            return;
+        }
+        let Some(active) = &self.active_tray_menu else {
+            return;
+        };
+        let mut entries = active.view.items.as_slice();
+        for depth in 0..=self.tray_submenu_path.len() {
+            let child = self.tray_submenu_path.get(depth).copied();
+            let hover = if depth == 0 {
+                self.tray_menu_hovered
+            } else {
+                self.tray_submenu_hovered.get(depth - 1).copied().flatten()
+            };
+            let width = self.tray_level_width(active, depth);
+            let scroll = if depth == 0 {
+                &mut self.tray_menu_scroll
+            } else {
+                &mut self.tray_submenu_scroll[depth - 1]
+            };
+            if let Some(index) = child.or(hover) {
+                let menu =
+                    TrayMenu::level_with_interaction(entries, width, &self.style, hover, *scroll);
+                if menu.enabled_entries().iter().any(|&(i, _)| i == index) {
+                    *scroll = menu.scroll_to_entry(index);
+                }
+            }
+            let Some(children) = child.and_then(|index| TrayMenu::children_at(entries, index))
+            else {
+                break;
+            };
+            entries = children;
+        }
     }
 
     pub(super) fn handle_tray_menu_input(
@@ -99,7 +152,11 @@ impl ShellGuiState {
                 .unwrap_or(scroll),
             _ => scroll,
         };
-        let menu = TrayMenu::level_with_interaction(items, 220, &self.style, hovered, offset);
+        let width = self
+            .motion
+            .rendered_tray_width(&active_menu.item_id, effective_depth)
+            .unwrap_or_else(|| self.tray_level_width(&active_menu, effective_depth));
+        let menu = TrayMenu::level_with_interaction(items, width, &self.style, hovered, offset);
         let hit_at = |p| {
             self.motion
                 .tray_source_point(&active_menu.item_id, effective_depth, p)
@@ -133,7 +190,7 @@ impl ShellGuiState {
                     .and_then(|children| {
                         let menu = TrayMenu::level_with_interaction(
                             children,
-                            220,
+                            TRAY_MENU_WIDTH,
                             &state.style,
                             None,
                             0.0,
@@ -192,6 +249,7 @@ impl ShellGuiState {
         };
         match event {
             InputEvent::Move(position) => {
+                self.tray_menu_keyboard_focus = false;
                 let next = hit_at(position).and_then(|(idx, _, enabled)| enabled.then_some(idx));
                 let mut changed = next != hovered;
                 if changed {
@@ -225,6 +283,7 @@ impl ShellGuiState {
                 let delta = Self::scroll_step_px(dy, scroll_meta, 30.0);
                 let next = (scroll + delta).clamp(0.0, menu.max_scroll());
                 if (next - scroll).abs() > 0.1 {
+                    self.tray_menu_keyboard_focus = false;
                     set_scroll(self, next);
                     self.mark_tray_dirty();
                     return true;
@@ -260,6 +319,7 @@ impl ShellGuiState {
                 }
                 "Right" | "ArrowRight" => {
                     if let Some(idx) = hovered.filter(|&i| menu.entry_has_children(i)) {
+                        self.tray_menu_keyboard_focus = true;
                         open_child(self, idx, true);
                         self.mark_tray_dirty();
                         return true;
@@ -276,6 +336,7 @@ impl ShellGuiState {
                     } else {
                         enabled[enabled.len() - 1].0
                     };
+                    self.tray_menu_keyboard_focus = true;
                     set_hovered(self, Some(next_idx));
                     let next_scroll = menu.scroll_to_entry(next_idx);
                     set_scroll(self, next_scroll);
@@ -296,6 +357,7 @@ impl ShellGuiState {
                         })
                     };
                     let next_idx = enabled[next_pos].0;
+                    self.tray_menu_keyboard_focus = true;
                     set_hovered(self, Some(next_idx));
                     let next_scroll = menu.scroll_to_entry(next_idx);
                     set_scroll(self, next_scroll);
@@ -314,6 +376,7 @@ impl ShellGuiState {
                         .or_else(|| enabled.first().copied());
                     if let Some((idx, menu_item_id)) = chosen {
                         if menu.entry_has_children(idx) {
+                            self.tray_menu_keyboard_focus = true;
                             open_child(self, idx, true);
                             self.mark_tray_dirty();
                             return true;
@@ -334,6 +397,7 @@ impl ShellGuiState {
                     if !enabled {
                         return true;
                     }
+                    self.tray_menu_keyboard_focus = false;
                     if menu.entry_has_children(idx) {
                         open_child(self, idx, false);
                         return true;
@@ -347,7 +411,7 @@ impl ShellGuiState {
                             rect: Rect {
                                 x: 0.0,
                                 y: 0.0,
-                                width: 220.0,
+                                width: width as f32,
                                 height: 10_000.0,
                             },
                         });

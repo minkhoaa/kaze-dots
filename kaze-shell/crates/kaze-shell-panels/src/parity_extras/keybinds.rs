@@ -88,14 +88,42 @@ pub fn keybinds_content_extent(
     active_group: Option<&str>,
     ui_scale: f32,
 ) -> (f32, f32) {
-    let scale = positive(ui_scale);
-    let px = |n: f32| n * scale;
+    let style = ExtraStyle {
+        ui_scale,
+        ..ExtraStyle::default()
+    };
+    let state = KeybindsState {
+        items,
+        query,
+        active_group,
+        ..KeybindsState::default()
+    };
+    let scroll = keybinds_scroll_state(&style, &state);
+    (scroll.content_extent(), scroll.viewport_extent())
+}
+
+fn keybinds_spacing(draw: Draw<'_>) -> (f32, f32) {
+    let expressive = draw.expressive();
+    let pad = draw.px(if expressive {
+        Style::PANEL_PADDING + Style::SPACE_XS
+    } else {
+        Style::PANEL_PADDING
+    });
+    let gap = draw.px(if expressive { 10.0 } else { Style::SPACE_SM });
+    (pad, gap)
+}
+
+pub fn keybinds_scroll_state(style: &ExtraStyle, state: &KeybindsState<'_>) -> ScrollState {
+    let draw = Draw {
+        style,
+        input: state.interaction,
+    };
+    let px = |n| draw.px(n);
     let panel_h = px(620.0).min(640.0);
-    let pad = px(Style::PANEL_PADDING);
-    let gap = px(Style::SPACE_SM);
+    let (pad, gap) = keybinds_spacing(draw);
     let toolbar = px(Style::CONTROL_HEIGHT_SM);
     let search_h = px(Style::CONTROL_HEIGHT);
-    let chips_h = if items.is_empty() {
+    let chips_h = if state.items.is_empty() {
         0.0
     } else {
         px(26.0) + gap
@@ -104,10 +132,9 @@ pub fn keybinds_content_extent(
     let body_h =
         (panel_h - 2.0 * pad - toolbar - gap - search_h - chips_h - gap - footer_h - px(6.0))
             .max(1.0);
-    let groups = grouped_filtered(items, query, active_group);
-    if groups.is_empty() {
-        return (0.0, body_h);
-    }
+    let groups = grouped_filtered(state.items, state.query, state.active_group);
+    let mut scroll = ScrollState::default();
+    scroll.request_offset(state.scroll_offset);
     let col_gap = px(Style::SPACE_MD);
     let card_pad = px(10.0);
     let head_h = px(22.0);
@@ -121,10 +148,19 @@ pub fn keybinds_content_extent(
             + list.len() as f32 * row_h
             + list.len().saturating_sub(1) as f32 * row_gap;
         let col = usize::from(col_heights[1] < col_heights[0]);
+        if let Some(row) = state
+            .selected_index
+            .and_then(|id| list.iter().position(|(idx, _)| *idx == id))
+        {
+            let top =
+                col_heights[col] + card_pad + head_h + px(6.0) + row as f32 * (row_h + row_gap);
+            scroll.request_scroll_into_view(top, row_h, card_pad);
+        }
         col_heights[col] += h + col_gap;
     }
     let extent = (col_heights[0].max(col_heights[1]) - col_gap).max(0.0);
-    (extent, body_h)
+    scroll.set_extents(body_h, extent);
+    scroll
 }
 
 pub fn render_keybinds_parity(
@@ -147,12 +183,7 @@ pub fn render_keybinds_parity(
         panel_frame(style),
         |canvas, bounds| {
             let expressive = draw.expressive();
-            let pad = px(if expressive {
-                Style::PANEL_PADDING + Style::SPACE_XS
-            } else {
-                Style::PANEL_PADDING
-            });
-            let gap = px(if expressive { 10.0 } else { Style::SPACE_SM });
+            let (pad, gap) = keybinds_spacing(draw);
             let inner = inset(bounds, pad, pad);
             let toolbar = px(Style::CONTROL_HEIGHT_SM);
 

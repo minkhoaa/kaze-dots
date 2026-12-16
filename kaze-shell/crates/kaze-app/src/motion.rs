@@ -486,7 +486,15 @@ fn anchor_toast_transform(
     }
 }
 
-fn anchor_osd_transform(spec: &SurfaceSpec, p: f32, exiting: bool) -> SurfaceTransition {
+fn osd_phase_opacity(p: f32, exiting: bool) -> f32 {
+    if exiting {
+        p.powf(0.85).clamp(0.0, 1.0)
+    } else {
+        Easing::ExpressiveFastEffects.sample(p).clamp(0.0, 1.0)
+    }
+}
+
+fn anchor_osd_transform(spec: &SurfaceSpec, p: f32, opacity: f32) -> SurfaceTransition {
     let p = p.clamp(0.0, 1.0);
     let w = spec.width.max(1) as f32;
     let h = spec.height.max(1) as f32;
@@ -507,11 +515,6 @@ fn anchor_osd_transform(spec: &SurfaceSpec, p: f32, exiting: bool) -> SurfaceTra
     };
     let sx = (0.92 + 0.08 * p).min(1.0);
     let sy = (0.92 + 0.08 * p).min(1.0);
-    let opacity = if exiting {
-        p.powf(0.85).clamp(0.0, 1.0)
-    } else {
-        Easing::ExpressiveFastEffects.sample(p).clamp(0.0, 1.0)
-    };
     SurfaceTransition {
         translate_x: tx,
         translate_y: ty,
@@ -539,6 +542,7 @@ struct HandoffClosingPanel {
     bar_edge: String,
 }
 
+#[derive(Clone)]
 struct SurfacePose {
     size: Point,
     offset: Point,
@@ -610,6 +614,7 @@ impl SurfacePose {
 
 struct TrayScrollTrack {
     pose: Option<SurfacePose>,
+    rendered_width: Option<u32>,
     spring: SpringAnimation,
     rendered: f32,
 }
@@ -637,6 +642,7 @@ struct ToastTrack {
 struct ToastView {
     output: Option<String>,
     top: SpringAnimation,
+    pose: Option<SurfacePose>,
     spec: SurfaceSpec,
     last_frame: Option<CachedTransitionSource>,
     seen: bool,
@@ -901,6 +907,7 @@ pub struct ShellMotion {
     osd_presence: SpringAnimation,
     osd_level: SpringAnimation,
     osd_active_last: bool,
+    osd_opacity_anchor: Option<(f32, f32)>,
     osd_last_spec: Option<SurfaceSpec>,
     osd_last_frame: Option<CachedTransitionSource>,
 
@@ -1069,6 +1076,7 @@ impl ShellMotion {
             osd_presence: SpringAnimation::new(0.0, osd_k, osd_c),
             osd_level: SpringAnimation::new(0.0, glide_k, glide_c),
             osd_active_last: false,
+            osd_opacity_anchor: None,
             osd_last_spec: None,
             osd_last_frame: None,
             toasts: HashMap::new(),
@@ -1420,6 +1428,7 @@ impl ShellMotion {
         }
         self.osd_presence
             .snap(if self.osd_active_last { 1.0 } else { 0.0 });
+        self.osd_opacity_anchor = None;
         self.osd_level.snap(self.osd_level.target());
         self.osd_last_frame = None;
         self.osd_last_spec = None;
@@ -2088,6 +2097,7 @@ impl ShellMotion {
         while self.tray_scrolls.len() <= depth {
             self.tray_scrolls.push(TrayScrollTrack {
                 pose: None,
+                rendered_width: None,
                 spring: px_spring(target_scroll, crit_k, crit_c),
                 rendered: target_scroll,
             });
@@ -2104,7 +2114,8 @@ impl ShellMotion {
                 if matches!(
                     panel,
                     PanelId::ControlCenter | PanelId::Launcher | PanelId::Calendar
-                ) || panel_buttons_only(panel) =>
+                ) || panel_buttons_only(panel)
+                    || matches!(panel, PanelId::Custom(name) if name == "avatar-picker") =>
             {
                 SurfacePose::from_scene(scene)
             }
@@ -2139,6 +2150,7 @@ impl ShellMotion {
     pub(crate) fn record_tray_pose(&mut self, depth: usize, scene: &Scene) {
         if let Some(track) = self.tray_scrolls.get_mut(depth) {
             track.pose = SurfacePose::from_scene(scene);
+            track.rendered_width = Some(scene.width);
         }
     }
 
@@ -2150,6 +2162,13 @@ impl ShellMotion {
             .get(depth)
             .and_then(|t| t.pose.as_ref())
             .map_or(Some(p), |pose| pose.source_point(p))
+    }
+
+    pub(crate) fn rendered_tray_width(&self, key: &str, depth: usize) -> Option<u32> {
+        if self.tray_active_key.as_deref() != Some(key) {
+            return None;
+        }
+        self.tray_scrolls.get(depth)?.rendered_width
     }
 
     pub(crate) fn rendered_tray_scroll(&self, key: &str, depth: usize) -> Option<f32> {
@@ -2700,6 +2719,7 @@ impl ShellMotion {
         if !active {
             self.osd_active_last = false;
             self.osd_presence.snap(0.0);
+            self.osd_opacity_anchor = None;
             self.osd_level.snap(self.osd_level.target());
         }
     }
@@ -2708,15 +2728,40 @@ impl ShellMotion {
         self.osd_level.snap(level);
     }
 
+    fn osd_fade_opacity(&self, p: f32, exiting: bool) -> f32 {
+        let p = p.clamp(0.0, 1.0);
+        let curve = osd_phase_opacity(p, exiting);
+        let Some((start, opacity)) = self.osd_opacity_anchor else {
+            return curve;
+        };
+        let curve_start = osd_phase_opacity(start, exiting);
+        if exiting {
+            opacity * (curve / curve_start.max(f32::EPSILON)).clamp(0.0, 1.0)
+        } else {
+            let t = if 1.0 - curve_start > f32::EPSILON {
+                (curve - curve_start) / (1.0 - curve_start)
+            } else {
+                (p - start) / (1.0 - start).max(f32::EPSILON)
+            };
+            opacity + (1.0 - opacity) * t.clamp(0.0, 1.0)
+        }
+    }
+
     pub fn sync_osd(&mut self, active: bool, target_value: f32) -> (bool, f32) {
         if !self.is_active_mode() {
             self.osd_active_last = active;
+            self.osd_opacity_anchor = None;
             self.osd_presence.snap(if active { 1.0 } else { 0.0 });
             self.osd_level.snap(target_value);
             return (active, target_value);
         }
         if !active && self.osd_active_last && self.osd_last_frame.is_none() {
             self.retire_osd_surface(false);
+        }
+        if active != self.osd_active_last {
+            let p = self.osd_presence.value();
+            self.osd_opacity_anchor = (p > 0.015 && p < 1.0)
+                .then(|| (p, self.osd_fade_opacity(p, !self.osd_active_last)));
         }
         if active && !self.osd_active_last {
             self.osd_presence.set_target(1.0);
@@ -2768,7 +2813,7 @@ impl ShellMotion {
             self.osd_last_frame = captured.clone();
             captured
         };
-        let mut tr = anchor_osd_transform(spec, p, !active);
+        let mut tr = anchor_osd_transform(spec, p, self.osd_fade_opacity(p, !active));
         if let Some(CachedTransitionSource::Pixmap(f, _)) = cached_source {
             tr.cached_frame = Some(f);
         }
@@ -2785,7 +2830,7 @@ impl ShellMotion {
         }
         let spec = self.osd_last_spec.clone()?;
         let source = self.osd_last_frame.clone()?;
-        let tr = anchor_osd_transform(&spec, p, true);
+        let tr = anchor_osd_transform(&spec, p, self.osd_fade_opacity(p, true));
         let scene = build_transition_scene(&source, spec.width, spec.height, tr);
         Some((spec, scene))
     }
@@ -2855,6 +2900,7 @@ impl ShellMotion {
                 track.views.push(ToastView {
                     output: output.map(str::to_owned),
                     top: px_spring(top, glide_k, glide_c),
+                    pose: None,
                     spec: spec.clone(),
                     last_frame: None,
                     seen: true,
@@ -2869,6 +2915,7 @@ impl ShellMotion {
         if !self.enabled {
             track.slide.snap(1.0);
             view.top.snap(top);
+            view.pose = None;
             return;
         }
         if self.frame_origin.is_none() && (track.slide.target() != 1.0 || view.top.target() != top)
@@ -2908,6 +2955,15 @@ impl ShellMotion {
         } else {
             view.last_frame = Some(CachedTransitionSource::Scene(strip_transition(scene)));
         }
+        view.pose = SurfacePose::from_scene(scene);
+    }
+
+    pub(crate) fn toast_source_point(&self, id: u32, surface: &str, point: Point) -> Option<Point> {
+        self.toasts
+            .get(&id)
+            .and_then(|track| track.views.iter().find(|view| view.spec.id == surface))
+            .and_then(|view| view.pose.as_ref())
+            .map_or(Some(point), |pose| pose.source_point(point))
     }
 
     pub fn set_toast_drag_x(&mut self, id: u32, dx: f32) {
@@ -3192,6 +3248,10 @@ impl ShellMotion {
         })
     }
 
+    pub(crate) fn reset_clipboard_scroll(&mut self) {
+        self.clipboard_scroll.snap(0.0);
+    }
+
     pub fn sync_clipboard_scroll(&mut self, target_scroll: f32) -> f32 {
         sync_scroll_spring(
             self.is_active_mode(),
@@ -3199,6 +3259,10 @@ impl ShellMotion {
             &mut self.last_tick,
             target_scroll,
         )
+    }
+
+    pub(crate) fn snap_settings_content_scroll(&mut self, offset: f32) {
+        self.settings_scroll.snap(offset);
     }
 
     pub fn sync_settings_scroll(&mut self, target_scroll: f32) -> f32 {
@@ -3217,6 +3281,10 @@ impl ShellMotion {
             &mut self.last_tick,
             target_scroll,
         )
+    }
+
+    pub(crate) fn snap_cc_scroll(&mut self, offset: f32) {
+        self.cc_scroll.snap(offset);
     }
 
     pub fn sync_cc_scroll(&mut self, target_scroll: f32) -> f32 {
@@ -3467,8 +3535,9 @@ impl ShellMotion {
 
     pub fn sync_theme_hub(&mut self, tab_idx: u8, scroll: f32) -> (f32, f32, f32) {
         let live = self.is_active_mode();
+        let animate_scroll = live && self.theme_hub_tab_last.is_none_or(|prev| prev == tab_idx);
         let smooth_scroll = sync_scroll_spring(
-            live,
+            animate_scroll,
             &mut self.theme_hub_scroll,
             &mut self.last_tick,
             scroll,
@@ -3502,6 +3571,10 @@ impl ShellMotion {
             (0.0, 0.0)
         };
         (ox, fade, smooth_scroll)
+    }
+
+    pub(crate) fn reset_calendar_agenda_scroll(&mut self) {
+        self.calendar_scroll.snap(0.0);
     }
 
     pub(crate) fn rendered_calendar_month(&self) -> Option<(i32, u8)> {
@@ -4151,7 +4224,11 @@ impl ShellMotion {
 
         self.osd_presence.advance(dt);
         self.osd_level.advance(dt);
+        if self.osd_presence.is_idle() {
+            self.osd_opacity_anchor = None;
+        }
         if !self.osd_active_last && self.osd_presence.value() <= 0.015 {
+            self.osd_opacity_anchor = None;
             self.osd_presence.snap(0.0);
             self.osd_last_frame = None;
             self.osd_last_spec = None;
@@ -4803,7 +4880,7 @@ mod tests {
                 assert!(tr.scale_y <= 1.0 && tr.scale_y >= 0.80);
                 let toast_tr = anchor_toast_transform(&spec, p, 0.0, 0.0, 0.0, 0.0, false);
                 assert!(toast_tr.scale_x <= 1.0 && toast_tr.scale_y <= 1.0);
-                let osd_tr = anchor_osd_transform(&spec, p, false);
+                let osd_tr = anchor_osd_transform(&spec, p, osd_phase_opacity(p, false));
                 assert!(osd_tr.scale_x <= 1.0 && osd_tr.scale_y <= 1.0);
             }
         }
@@ -4828,6 +4905,27 @@ mod tests {
             assert!(x < 0.0 && fade > 0.0);
             assert_eq!(offset, 56.0);
         }
+    }
+
+    #[test]
+    fn theme_hub_tab_switch_keeps_slide_but_drops_old_scroll() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.0, false);
+        let _ = motion.sync_theme_hub(0, 0.0);
+        assert_eq!(motion.sync_theme_hub(0, 528.0).2, 0.0);
+        motion.tick(Instant::now() + Duration::from_millis(16));
+        let offset = motion.sync_theme_hub(0, 528.0).2;
+        assert!(offset > 0.0 && offset < 528.0);
+        let (x, fade, offset) = motion.sync_theme_hub(1, 0.0);
+        assert!(x > 0.0 && fade > 0.0);
+        assert_eq!(offset, 0.0);
+        assert_eq!(motion.sync_theme_hub(1, 240.0).2, 0.0);
+        let (x, fade, offset) = motion.sync_theme_hub(0, 56.0);
+        assert!(x < 0.0 && fade > 0.0);
+        assert_eq!(offset, 56.0);
+        motion.sync_config(true, 1.0, true);
+        assert_eq!(motion.sync_theme_hub(1, 120.0), (0.0, 0.0, 120.0));
     }
 
     #[test]

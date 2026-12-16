@@ -380,6 +380,12 @@ pub fn render_osd_parity_configured(
     )
 }
 
+fn horizontal_osd_widths(available: f32, label_width: f32, min_track: f32) -> (f32, f32) {
+    let available = available.max(0.0);
+    let label_width = label_width.min((available - min_track).max(0.0));
+    (available - label_width, label_width)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_osd_expressive(
     canvas: &mut ControlCanvas<'_>,
@@ -487,11 +493,14 @@ fn paint_osd_expressive(
             .label(canvas, "100%", Style::FONT_SIZE_BODY, 700, value_role)
             .measure(canvas, None)
             .width;
-        let value_w = reserve.max(value.measure(canvas, None).width);
         let gap = px(Style::SPACE_MD);
         let track_h = px(20.0).min(inner.height);
         let track_x = right(badge) + gap;
-        let track_w = (right(inner) - value_w - gap - track_x).max(px(24.0));
+        let (track_w, value_w) = horizontal_osd_widths(
+            right(inner) - gap - track_x,
+            reserve.max(value.measure(canvas, None).width),
+            px(48.0),
+        );
         let track = rect(
             track_x,
             inner.y + (inner.height - track_h) * 0.5,
@@ -626,13 +635,13 @@ fn paint_osd_inner(
             .label(canvas, "100%", Style::FONT_SIZE_BODY, 700, value_role)
             .measure(canvas, None)
             .width;
-        let value_w = reserve.max(value.measure(canvas, None).width);
-        let bar_area = rect(
-            inner.x + icon + gap,
-            inner.y,
-            inner.width - icon - 2.0 * gap - value_w,
-            inner.height,
+        let track_x = inner.x + icon + gap;
+        let (track_w, value_w) = horizontal_osd_widths(
+            right(inner) - gap - track_x,
+            reserve.max(value.measure(canvas, None).width),
+            px(48.0),
         );
+        let bar_area = rect(track_x, inner.y, track_w, inner.height);
         canvas.glyph(
             rect(inner.x, inner.y, icon, inner.height),
             glyph,

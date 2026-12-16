@@ -161,6 +161,46 @@ impl SessionParity {
     }
 }
 
+fn keep_session_stack_clear_of_badge(
+    mut stack: Rect,
+    card: Rect,
+    icon_width: f32,
+    circular_icon: bool,
+    badge: Option<Rect>,
+) -> Rect {
+    let icon_x = stack.x + (stack.width - icon_width) * 0.5;
+    if let Some(badge) = badge.filter(|badge| {
+        if circular_icon {
+            let icon_radius = icon_width * 0.5;
+            let badge_radius = badge.height * 0.5;
+            let left = badge.x + badge_radius;
+            let right = badge.x + badge.width - badge_radius;
+            let nearest_x = (icon_x + icon_radius).clamp(left, right.max(left));
+            let dx = icon_x + icon_radius - nearest_x;
+            let dy = stack.y + icon_radius - badge.y - badge_radius;
+            let combined_radius = icon_radius + badge_radius;
+            dx * dx + dy * dy < combined_radius * combined_radius
+        } else {
+            badge.x < icon_x + icon_width
+                && badge.x + badge.width > icon_x
+                && badge.y + badge.height > stack.y
+        }
+    }) {
+        let bottom_pad = if circular_icon {
+            Style::SPACE_SM
+        } else {
+            Style::SPACE_XS
+        };
+        let below_badge = (badge.y + badge.height + 1.0).ceil();
+        let available = card.y + card.height - bottom_pad - below_badge;
+        let gap_reduction = (stack.height - available).clamp(0.0, Style::SPACE_SM);
+        stack.height -= gap_reduction;
+        let last_top = card.y + card.height - stack.height - bottom_pad;
+        stack.y = stack.y.max(below_badge.min(last_top));
+    }
+    stack
+}
+
 fn draw_entry(
     canvas: &mut ControlCanvas<'_>,
     panel: &SessionParity,
@@ -204,7 +244,47 @@ fn draw_entry(
             .ceil()
             .max(card.width - 2.0 * Style::SPACE_MD)
             .min(max_width);
-        let stack = centered(card, text_width, glyph_size + Style::SPACE_SM + text_height);
+        let pending = panel.confirming.filter(|countdown| countdown.entry == i);
+        let shortcut = entry
+            .shortcut
+            .as_ref()
+            .filter(|s| pending.is_none() && panel.show_shortcuts && !s.key.is_empty())
+            .map(ToString::to_string);
+        let badge = shortcut.as_deref().map(|shortcut| {
+            let margin = Style::SPACE_XS;
+            let ink = canvas
+                .color(ColorRole::Surface)
+                .lerp_srgb(colors.fill, colors.fill.a)
+                .with_alpha(1.0);
+            let mut badge_text = label(
+                shortcut,
+                Style::FONT_SIZE_CAPTION * 0.85,
+                ink,
+                400,
+                TextAlign::Start,
+            );
+            badge_text.ellipsis = true;
+            let measured = badge_text.measure(canvas, None);
+            let height = (measured.height.ceil() + 2.0 * Style::SPACE_XS).max(22.0);
+            let width = (measured.width.ceil() + 2.0 * (margin + 2.0))
+                .clamp(height.max(22.0), card.width - 2.0 * margin);
+            let badge = rect(
+                card.x + card.width - width - margin,
+                card.y + margin,
+                width,
+                height,
+            );
+            let mut text_bounds = centered(badge, measured.width.min(width - 2.0 * margin), height);
+            text_bounds.x = text_bounds.x.floor();
+            (badge, badge_text, text_bounds)
+        });
+        let stack = keep_session_stack_clear_of_badge(
+            centered(card, text_width, glyph_size + Style::SPACE_SM + text_height),
+            card,
+            glyph_size,
+            false,
+            badge.as_ref().map(|(bounds, _, _)| *bounds),
+        );
         let glyph = centered(
             rect(stack.x, stack.y, stack.width, glyph_size),
             glyph_size,
@@ -215,12 +295,11 @@ fn draw_entry(
             canvas,
             rect(
                 stack.x,
-                stack.y + glyph_size + Style::SPACE_SM,
+                stack.y + stack.height - text_height,
                 stack.width,
                 text_height,
             ),
         );
-        let pending = panel.confirming.filter(|countdown| countdown.entry == i);
         if let Some(countdown) = pending {
             let pressed = entry.variant.colors(
                 canvas.palette,
@@ -261,42 +340,12 @@ fn draw_entry(
             let cancel = rect(card.x + card.width - 24.0, card.y + 4.0, 20.0, 20.0);
             canvas.glyph(cancel, "x", 12.0, pressed.content);
             canvas.hit("confirm-cancel", cancel, state);
-        } else if let Some(shortcut) = entry
-            .shortcut
-            .as_ref()
-            .filter(|s| panel.show_shortcuts && !s.key.is_empty())
-        {
-            let margin = Style::SPACE_XS;
-            let ink = canvas
-                .color(ColorRole::Surface)
-                .lerp_srgb(colors.fill, colors.fill.a)
-                .with_alpha(1.0);
-            let shortcut = shortcut.to_string();
-            let mut badge_text = label(
-                &shortcut,
-                Style::FONT_SIZE_CAPTION * 0.85,
-                ink,
-                400,
-                TextAlign::Start,
-            );
-            badge_text.ellipsis = true;
-            let measured = badge_text.measure(canvas, None);
-            let height = (measured.height.ceil() + 2.0 * Style::SPACE_XS).max(22.0);
-            let width = (measured.width.ceil() + 2.0 * (margin + 2.0))
-                .clamp(height.max(22.0), card.width - 2.0 * margin);
-            let badge = rect(
-                card.x + card.width - width - margin,
-                card.y + margin,
-                width,
-                height,
-            );
+        } else if let Some((badge, badge_text, text_bounds)) = badge {
             canvas.rect(
                 badge,
                 scaled_radius(canvas.theme, Style::RADIUS_SM),
                 colors.content.multiply_alpha(0.85),
             );
-            let mut text_bounds = centered(badge, measured.width.min(width - 2.0 * margin), height);
-            text_bounds.x = text_bounds.x.floor();
             badge_text.draw(canvas, text_bounds);
         }
     });
@@ -475,32 +524,12 @@ fn draw_entry_m3(
         text.ellipsis = true;
         let text_height = 22.0;
         let max_width = (card.width - 20.0).max(20.0);
-        let stack = centered(
-            card,
-            max_width,
-            medallion_size + Style::SPACE_SM + text_height,
-        );
-        let medallion = centered(
-            rect(stack.x, stack.y, stack.width, medallion_size),
-            medallion_size,
-            medallion_size,
-        );
-        canvas.rect(medallion, medallion_size * 0.5, medallion_fill);
-        canvas.glyph(medallion, &entry.glyph, glyph_size, glyph_color);
-        text.draw(
-            canvas,
-            rect(
-                stack.x,
-                stack.y + medallion_size + Style::SPACE_SM,
-                stack.width,
-                text_height,
-            ),
-        );
-        if let Some(shortcut) = entry
+        let shortcut = entry
             .shortcut
             .as_ref()
             .filter(|s| panel.show_shortcuts && !s.key.is_empty())
-        {
+            .map(ToString::to_string);
+        let badge = shortcut.as_deref().map(|shortcut| {
             let margin = 8.0;
             let tinted_tile = hovered
                 || selected
@@ -518,9 +547,8 @@ fn draw_entry_m3(
             } else {
                 canvas.color(ColorRole::OnSurfaceVariant)
             };
-            let shortcut = shortcut.to_string();
             let mut badge_text = label(
-                &shortcut,
+                shortcut,
                 Style::FONT_SIZE_CAPTION * 0.85,
                 badge_ink,
                 600,
@@ -536,7 +564,37 @@ fn draw_entry_m3(
                 width,
                 height,
             );
-            canvas.rect(badge, height * 0.5, badge_fill);
+            (badge, badge_text, badge_fill)
+        });
+        let stack = keep_session_stack_clear_of_badge(
+            centered(
+                card,
+                max_width,
+                medallion_size + Style::SPACE_SM + text_height,
+            ),
+            card,
+            medallion_size,
+            true,
+            badge.as_ref().map(|(bounds, _, _)| *bounds),
+        );
+        let medallion = centered(
+            rect(stack.x, stack.y, stack.width, medallion_size),
+            medallion_size,
+            medallion_size,
+        );
+        canvas.rect(medallion, medallion_size * 0.5, medallion_fill);
+        canvas.glyph(medallion, &entry.glyph, glyph_size, glyph_color);
+        text.draw(
+            canvas,
+            rect(
+                stack.x,
+                stack.y + stack.height - text_height,
+                stack.width,
+                text_height,
+            ),
+        );
+        if let Some((badge, badge_text, fill)) = badge {
+            canvas.rect(badge, badge.height * 0.5, fill);
             badge_text.draw(canvas, badge);
         }
     });

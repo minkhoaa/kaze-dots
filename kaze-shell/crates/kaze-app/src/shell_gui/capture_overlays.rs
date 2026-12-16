@@ -234,11 +234,28 @@ impl ShellGuiState {
             },
         );
         self.annotation_overlay = Some(overlay);
+        self.annotation_touch_capture = false;
         self.annotation_preview = None;
         self.annotation_preview_dirty = true;
         self.open_panel_and_sync(PanelId::Custom("annotate".to_owned()));
         self.dirty = true;
         self.mark_panel_dirty();
+    }
+
+    const ANNOTATION_TOOLBAR_HIT: &str = "annotate:toolbar";
+    const ANNOTATION_TOOLBAR_RADIUS: f32 = 13.0;
+
+    fn annotation_toolbar_contains(rect: Rect, position: Point) -> bool {
+        let radius = Self::ANNOTATION_TOOLBAR_RADIUS;
+        let dx = position.x
+            - position
+                .x
+                .clamp(rect.x + radius, rect.x + rect.width - radius);
+        let dy = position.y
+            - position
+                .y
+                .clamp(rect.y + radius, rect.y + rect.height - radius);
+        dx * dx + dy * dy <= radius * radius
     }
 
     const ANNOTATION_SWATCHES: [[u8; 4]; 6] = [
@@ -348,7 +365,26 @@ impl ShellGuiState {
         }
     }
 
-    pub(super) fn handle_annotation_input(&mut self, event: &InputEvent) -> bool {
+    pub(super) fn cancel_annotation_touch_gesture(&mut self) -> bool {
+        if !std::mem::take(&mut self.annotation_touch_capture) {
+            return false;
+        }
+        let Some(overlay) = self
+            .annotation_overlay
+            .as_mut()
+            .filter(|overlay| overlay.has_active_gesture())
+        else {
+            return false;
+        };
+        overlay.cancel_gesture();
+        self.annotation_preview_dirty = true;
+        self.panel_hover = None;
+        self.motion.notify_panel_press(false);
+        self.mark_panel_dirty();
+        true
+    }
+
+    pub(super) fn handle_annotation_input(&mut self, event: &InputEvent, from_touch: bool) -> bool {
         use kaze_capture::annotation_document::{AnnotationColor, AnnotationPoint, AnnotationTool};
 
         match event {
@@ -562,6 +598,11 @@ impl ShellGuiState {
                         return true;
                     }
                     match hit.id.as_str() {
+                        Self::ANNOTATION_TOOLBAR_HIT
+                            if Self::annotation_toolbar_contains(hit.rect, *position) =>
+                        {
+                            return true;
+                        }
                         "annotate:fill" => {
                             if let Some(overlay) = self.annotation_overlay.as_mut() {
                                 overlay.tools.fill = overlay.tools.fill.cycle(true);
@@ -634,6 +675,7 @@ impl ShellGuiState {
                         AnnotationPoint::new(f64::from(position.x), f64::from(position.y)),
                         false,
                     );
+                    self.annotation_touch_capture = from_touch && overlay.has_active_gesture();
                     self.annotation_preview_dirty = true;
                     self.dirty = true;
                     self.mark_panel_dirty();
@@ -657,6 +699,9 @@ impl ShellGuiState {
                 false
             }
             InputEvent::Release { .. } => {
+                if from_touch {
+                    self.annotation_touch_capture = false;
+                }
                 if let Some(overlay) = self.annotation_overlay.as_mut() {
                     if overlay.has_active_gesture() {
                         overlay.release();
@@ -867,24 +912,33 @@ impl ShellGuiState {
         let top_bar_x = ((w as f32 - top_bar_w) * 0.5).max(8.0);
         let top_bar_y = (bot_bar_y - 6.0 - top_bar_h).max(8.0);
 
+        let mut hits = Vec::with_capacity(buttons.len() + 13);
         for (rx, ry, rw, rh) in [
             (top_bar_x, top_bar_y, top_bar_w, top_bar_h),
             (bot_bar_x, bot_bar_y, bot_bar_w, bot_bar_h),
         ] {
+            hits.push(HitRegion {
+                id: Self::ANNOTATION_TOOLBAR_HIT.to_owned(),
+                rect: Rect {
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                },
+            });
             paint.ops.push(PaintOp::Rect {
                 rect: RenderRect::new(rx, ry, rw, rh),
                 style: RectStyle {
                     fill: FillStyle::Solid(ColorF::rgba(surface.r, surface.g, surface.b, 0.95)),
                     border_color: ColorF::rgba(border.r, border.g, border.b, border.a),
                     border_width: 1.0,
-                    radii: Radii::uniform(13.0),
+                    radii: Radii::uniform(Self::ANNOTATION_TOOLBAR_RADIUS),
                     ..RectStyle::default()
                 },
                 transform: Mat3::identity(),
             });
         }
 
-        let mut hits = Vec::with_capacity(buttons.len() + 11);
         let mut cx = top_bar_x + pad;
         let swatch_y = top_bar_y + (top_bar_h - swatch_s) * 0.5;
         let ctrl_y = top_bar_y + (top_bar_h - ctrl_h) * 0.5;

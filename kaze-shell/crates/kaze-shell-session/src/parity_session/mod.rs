@@ -3,16 +3,17 @@ mod session;
 mod settings;
 
 pub use self::lockscreen_polkit_dialogs::{
-    color_picker_opacity_for_x, format_color_for_mode, format_hex_color, hsl_to_rgb, hsv_to_rgba,
-    lockscreen_can_cycle_layout, parse_hex_color, render_color_picker_parity,
-    render_color_picker_parity_with_theme, render_color_picker_state,
+    click_file_picker_search, color_picker_opacity_for_x, format_color_for_mode, format_hex_color,
+    hsl_to_rgb, hsv_to_rgba, lockscreen_can_cycle_layout, parse_hex_color,
+    render_color_picker_parity, render_color_picker_parity_with_theme, render_color_picker_state,
     render_color_picker_state_with_theme, render_dialog_parity, render_dialog_parity_with_theme,
     render_greeter_parity, render_greeter_parity_with_theme, render_lockscreen_parity,
     render_lockscreen_parity_with_theme, render_polkit_parity, render_polkit_parity_with_theme,
-    render_setup_wizard_parity, render_setup_wizard_parity_with_theme, rgb_to_hsl, rgba_to_hsv,
-    ColorPickerDrag, ColorPickerField, ColorPickerFormat, ColorPickerOutcome, ColorPickerState,
-    DialogParity, FileEntry, FilePickerMode, GreeterParity, LockscreenParity, PolkitParity,
-    SetupWizardParity,
+    render_setup_wizard_measured, render_setup_wizard_parity,
+    render_setup_wizard_parity_with_theme, rgb_to_hsl, rgba_to_hsv, ColorPickerDrag,
+    ColorPickerField, ColorPickerFormat, ColorPickerOutcome, ColorPickerState, DialogParity,
+    FileEntry, FilePickerMode, FilePickerQuery, GreeterParity, LockscreenParity, PolkitParity,
+    SetupWizardBodyScroll, SetupWizardParity,
 };
 pub use self::session::{render_session_parity, Countdown, SessionEntry, SessionParity};
 pub use self::settings::{

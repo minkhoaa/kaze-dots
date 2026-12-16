@@ -159,13 +159,17 @@ impl WallpaperPanel {
     }
 
     pub fn sync_scroll_to_selection(&mut self) {
+        self.sync_scroll_to_selection_in_rows(4);
+    }
+
+    pub fn sync_scroll_to_selection_in_rows(&mut self, visible_rows: usize) {
         const COLS: usize = 5;
-        const VISIBLE_ROWS: usize = 4;
+        let visible_rows = visible_rows.max(1);
         let sel_row = self.selected / COLS;
         if sel_row < self.scroll_offset {
             self.scroll_offset = sel_row;
-        } else if sel_row >= self.scroll_offset.saturating_add(VISIBLE_ROWS) {
-            self.scroll_offset = sel_row.saturating_add(1).saturating_sub(VISIBLE_ROWS);
+        } else if sel_row >= self.scroll_offset.saturating_add(visible_rows) {
+            self.scroll_offset = sel_row.saturating_add(1).saturating_sub(visible_rows);
         }
     }
 

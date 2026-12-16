@@ -667,6 +667,45 @@ impl ExactTextEngine {
         x / normalize_scale(spec.scale)
     }
 
+    pub fn nearest_cursor_x(
+        &mut self,
+        spec: &TextSpec,
+        stops: impl IntoIterator<Item = usize>,
+        pointer_x: f32,
+    ) -> usize {
+        let buffer = self.shape(spec, None);
+        let mut glyphs: Vec<_> = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .enumerate()
+            .map(|(order, glyph)| (glyph.end, order, glyph.x + glyph.w))
+            .collect();
+        glyphs.sort_unstable_by_key(|&(end, _, _)| end);
+
+        let scale = normalize_scale(spec.scale);
+        let mut next = 0;
+        let mut last_order = None;
+        let mut x = 0.0;
+        stops
+            .into_iter()
+            .map(|stop| {
+                let target = stop.min(spec.text.len());
+                while let Some(&(end, order, glyph_x)) = glyphs.get(next) {
+                    if end > target {
+                        break;
+                    }
+                    if last_order.is_none_or(|last| order > last) {
+                        last_order = Some(order);
+                        x = glyph_x;
+                    }
+                    next += 1;
+                }
+                (stop, (x / scale - pointer_x).abs())
+            })
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(stop, _)| stop)
+    }
+
     pub fn rasterize_text(
         &mut self,
         spec: &TextSpec,
@@ -1013,6 +1052,55 @@ fn font_key(size: f32, scale: f32) -> FontKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_cursor_hit_matches_individually_measured_stops() {
+        let mut engine = ExactTextEngine::new();
+        for text in [
+            "",
+            "Office ffi + fi",
+            "\u{110}\u{e3} s\u{1eed}a r\u{1ed3}i",
+            "a\u{0301} \u{1f388} \u{754c}",
+            "abc \u{5d0}\u{5d1}\u{5d2} def",
+            "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+        ] {
+            for scale in [1.0, 1.25, 2.0] {
+                let spec = TextSpec {
+                    text: text.into(),
+                    font_family: "DejaVu Sans".into(),
+                    scale,
+                    ..TextSpec::default()
+                };
+                let stops: Vec<_> = text
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+                let xs: Vec<_> = stops
+                    .iter()
+                    .map(|&stop| engine.measure_cursor_x(&spec, stop))
+                    .collect();
+                let probes = [-10.0, 15.75, 1200.0]
+                    .into_iter()
+                    .chain(xs.iter().copied())
+                    .chain(xs.windows(2).map(|p| (p[0] + p[1]) * 0.5));
+                for x in probes {
+                    let expected = stops
+                        .iter()
+                        .copied()
+                        .zip(&xs)
+                        .min_by(|(_, a), (_, b)| (**a - x).abs().total_cmp(&(**b - x).abs()))
+                        .expect("at least the zero stop")
+                        .0;
+                    assert_eq!(
+                        engine.nearest_cursor_x(&spec, stops.iter().copied(), x),
+                        expected,
+                        "{text:?}, {scale}x, pointer {x}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn pua_scalar_ranges() {

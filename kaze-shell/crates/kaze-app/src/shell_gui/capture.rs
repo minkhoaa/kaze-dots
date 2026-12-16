@@ -535,14 +535,12 @@ impl ShellGuiState {
             });
         }
 
-        if !layout.action_hits.is_empty() {
-            let first = layout.action_hits[0].rect;
-            let last = layout.action_hits[layout.action_hits.len() - 1].rect;
+        if let Some(bounds) = layout.action_bar_bounds() {
             let bar_rect = kaze_render::Rect::new(
-                (first.x as f32 - 8.0) * sx,
-                (first.y as f32 - 6.0) * sy,
-                (last.right() - first.x + 16.0) as f32 * sx,
-                (first.height + 12.0) as f32 * sy,
+                bounds.x as f32 * sx,
+                bounds.y as f32 * sy,
+                bounds.width as f32 * sx,
+                bounds.height as f32 * sy,
             );
             ops.push(kaze_render::PaintOp::Rect {
                 rect: bar_rect,
@@ -1351,15 +1349,32 @@ impl ShellGuiState {
         let (ox, oy, ow, oh) =
             self.output_rect_for_name(output_name, self.monitor_w, self.monitor_h);
         let (handled_outcome, key_changed) = if let Some(ref mut region) = self.region_overlay {
+            let owner_for_button = |button| {
+                if from_touch {
+                    RegionDragOwner::Touch
+                } else {
+                    RegionDragOwner::Mouse(match button {
+                        1 => 0x110,
+                        2 => 0x112,
+                        3 => 0x111,
+                        button => button,
+                    })
+                }
+            };
             let dragging = region.overlay.drag_mode() != DragMode::None;
-            if dragging
-                && from_touch != region.drag_from_touch
-                && matches!(
-                    event,
-                    InputEvent::Move(_) | InputEvent::Press { .. } | InputEvent::Release { .. }
-                )
-            {
-                return false;
+            if dragging {
+                let foreign_pointer = match event {
+                    InputEvent::Press { button, .. } | InputEvent::Release { button, .. } => {
+                        region.drag_owner != Some(owner_for_button(*button))
+                    }
+                    InputEvent::Move(_) => {
+                        (region.drag_owner == Some(RegionDragOwner::Touch)) != from_touch
+                    }
+                    _ => false,
+                };
+                if foreign_pointer {
+                    return false;
+                }
             }
             let overlay = &mut region.overlay;
             let out_rect = CapRect {
@@ -1389,7 +1404,7 @@ impl ShellGuiState {
                         )
                     };
                     if !dragging && overlay.drag_mode() != DragMode::None {
-                        region.drag_from_touch = from_touch;
+                        region.drag_owner = Some(owner_for_button(*button));
                     }
                     (outcome, false)
                 }
@@ -1416,13 +1431,22 @@ impl ShellGuiState {
                     }
                     return false;
                 }
-                InputEvent::Release { .. } => (overlay.release(), false),
-                InputEvent::KeyPress { key, modifiers } => overlay.handle_key_with_modifiers(
-                    key,
-                    modifiers.control,
-                    modifiers.shift,
-                    false,
-                ),
+                InputEvent::Release { .. } => {
+                    region.drag_owner = None;
+                    (overlay.release(), false)
+                }
+                InputEvent::KeyPress { key, modifiers } => {
+                    let result = overlay.handle_key_with_modifiers(
+                        key,
+                        modifiers.control,
+                        modifiers.shift,
+                        false,
+                    );
+                    if overlay.drag_mode() == DragMode::None {
+                        region.drag_owner = None;
+                    }
+                    result
+                }
                 _ => (None, false),
             }
         } else {
@@ -1798,7 +1822,7 @@ impl ShellGuiState {
                     kaze_render::core::Texture::new(w, h, img.into_raw())
                 });
                 self.region_overlay = Some(RegionOverlayState {
-                    drag_from_touch: false,
+                    drag_owner: None,
                     overlay,
                     backdrop,
                     hovered_action: None,

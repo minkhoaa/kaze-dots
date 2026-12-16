@@ -57,7 +57,43 @@ impl Default for GreeterParity<'_> {
     }
 }
 
-fn draw_expressive_clock(canvas: &mut ControlCanvas<'_>, bounds: Rect, clock: &str, size: f32) {
+fn clock_badge_headroom(
+    canvas: &mut ControlCanvas<'_>,
+    label: &kaze_ui::kit_controls::Label<'_>,
+    bounds: Rect,
+    badge: Option<Rect>,
+) -> f32 {
+    let Some(badge) = badge else { return 0.0 };
+    let metrics = label.metrics(canvas, None);
+    if metrics.ink_width <= 0.0 || metrics.ink_height <= 0.0 {
+        return 0.0;
+    }
+    let ink_x = bounds.x + (bounds.width - metrics.width) * 0.5 + metrics.ink_left;
+    let ink_y = bounds.y
+        + kaze_render::text::exact::cap_centered_baseline(
+            bounds.height,
+            metrics.cap_height,
+            metrics.ascent,
+        )
+        + metrics.ink_top;
+    let bleeds_into_badge = ink_x < badge.x + badge.width + 1.0
+        && ink_x + metrics.ink_width + 1.0 > badge.x
+        && ink_y < badge.y + badge.height + 1.0
+        && ink_y + metrics.ink_height + 1.0 > badge.y;
+    if bleeds_into_badge {
+        (badge.y + badge.height - ink_y + 2.0).ceil().max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn draw_expressive_clock(
+    canvas: &mut ControlCanvas<'_>,
+    bounds: Rect,
+    clock: &str,
+    size: f32,
+    badge: Option<Rect>,
+) -> f32 {
     let mut parts = clock.split(':');
     let split = match (parts.next(), parts.next(), parts.next()) {
         (Some(hour), Some(minute), None) if !hour.is_empty() && !minute.is_empty() => {
@@ -87,7 +123,8 @@ fn draw_expressive_clock(canvas: &mut ControlCanvas<'_>, bounds: Rect, clock: &s
         let total = hw + sw + mw;
         if total <= bounds.width {
             let start_x = bounds.x + ((bounds.width - total) * 0.5).floor();
-            h_lbl.draw(canvas, rect(start_x, bounds.y, hw, bounds.height));
+            let hour_bounds = rect(start_x, bounds.y, hw, bounds.height);
+            h_lbl.draw(canvas, hour_bounds);
             let dot_x = start_x + hw + ((sw - dot_d) * 0.5).floor();
             let mid_y = bounds.y + bounds.height * 0.5;
             let dot_offset = (size * 0.15).clamp(6.0, 12.0).round();
@@ -104,18 +141,21 @@ fn draw_expressive_clock(canvas: &mut ControlCanvas<'_>, bounds: Rect, clock: &s
                 dot_d * 0.5,
                 dot_color,
             );
-            m_lbl.draw(canvas, rect(start_x + hw + sw, bounds.y, mw, bounds.height));
-            return;
+            let minute_bounds = rect(start_x + hw + sw, bounds.y, mw, bounds.height);
+            m_lbl.draw(canvas, minute_bounds);
+            return clock_badge_headroom(canvas, &h_lbl, hour_bounds, badge)
+                .max(clock_badge_headroom(canvas, &m_lbl, minute_bounds, badge));
         }
     }
-    label(
+    let clock_label = label(
         clock,
         size,
         canvas.color(ColorRole::Primary),
         800,
         TextAlign::Center,
-    )
-    .draw(canvas, bounds);
+    );
+    clock_label.draw(canvas, bounds);
+    clock_badge_headroom(canvas, &clock_label, bounds, badge)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,7 +284,7 @@ pub fn render_greeter_parity_with_theme(
                         h,
                     )
                 };
-                draw_expressive_clock(canvas, region(22.0, 62.0), state.clock, 56.0);
+                draw_expressive_clock(canvas, region(22.0, 62.0), state.clock, 56.0, None);
                 let date_upper = state.date.to_uppercase();
                 label(
                     &date_upper,
@@ -713,33 +753,30 @@ fn field(
 ) {
     let mut input = TextInput::new(value);
     input.placeholder = placeholder.to_owned();
-    if is_m3_expressive(canvas.theme) {
-        m3_input_frame(canvas, bounds, state.focused, false);
-        input.draw(
-            canvas,
-            id,
-            bounds,
-            TextInputStyle {
-                font_family: ORACLE_FONT,
-                frame_visible: false,
-                ..TextInputStyle::default()
-            },
-            state,
-            0,
-        );
-    } else {
-        input.draw(
-            canvas,
-            id,
-            bounds,
-            TextInputStyle {
-                font_family: ORACLE_FONT,
-                ..TextInputStyle::default()
-            },
-            state,
-            0,
-        );
+    draw_dialog_field(canvas, bounds, id, &mut input, state, 0);
+}
+
+fn dialog_field_style(theme: ControlTheme) -> TextInputStyle<'static> {
+    TextInputStyle {
+        font_family: ORACLE_FONT,
+        frame_visible: !is_m3_expressive(theme),
+        ..TextInputStyle::default()
     }
+}
+
+fn draw_dialog_field(
+    canvas: &mut ControlCanvas<'_>,
+    bounds: Rect,
+    id: &str,
+    input: &mut TextInput,
+    state: ControlState,
+    now_ms: u64,
+) {
+    let style = dialog_field_style(canvas.theme);
+    if !style.frame_visible {
+        m3_input_frame(canvas, bounds, state.focused, false);
+    }
+    input.draw(canvas, id, bounds, style, state, now_ms);
 }
 
 fn password_with_placeholder(
@@ -778,6 +815,43 @@ fn image(
     let mut image = Image::new(texture, fit);
     image.style.radius = radius;
     image.draw(canvas, bounds);
+}
+
+fn draw_m3_lockscreen_layout_badge(
+    canvas: &mut ControlCanvas<'_>,
+    state: &LockscreenParity<'_>,
+    layout: &str,
+    chip: Rect,
+) {
+    use ColorRole::*;
+    let chip_state = ControlState {
+        hovered: state.keyboard_layout_hovered,
+        disabled: !state.keyboard_layout_switchable && state.authenticating,
+        ..ControlState::default()
+    };
+    let fill = if state.keyboard_layout_switchable && state.keyboard_layout_hovered {
+        canvas.color(SecondaryContainer)
+    } else {
+        canvas.color(SurfaceContainerHigh)
+    };
+    let ink = if state.keyboard_layout_switchable && state.keyboard_layout_hovered {
+        canvas.color(OnSecondaryContainer)
+    } else {
+        canvas.color(OnSurfaceVariant)
+    };
+    canvas.rect(chip, 15.0, fill);
+    let mut chip_lbl = label(layout, 11.0, ink, 600, TextAlign::Center);
+    chip_lbl.ellipsis = true;
+    chip_lbl.draw(
+        canvas,
+        rect(
+            chip.x + 10.0,
+            chip.y,
+            (chip.width - 20.0).max(16.0),
+            chip.height,
+        ),
+    );
+    canvas.hit("keyboard-layout", chip, chip_state);
 }
 
 pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette) -> Surface {
@@ -880,10 +954,59 @@ pub fn render_lockscreen_parity_with_theme(
             );
         }
         if m3 {
+            let pad_x = 28.0;
+            let region = |y, h| {
+                rect(
+                    card.x + pad_x,
+                    card.y + y,
+                    (card.width - 2.0 * pad_x).max(1.0),
+                    h,
+                )
+            };
+            let clock_h = if state.compact { 52.0 } else { 68.0 };
+            let clock_size = if state.compact { 50.0 } else { 68.0 };
+            let mut top = 24.0 + layout_top_offset;
+            let layout_badge =
+                state
+                    .keyboard_layout
+                    .filter(|text| !text.is_empty())
+                    .map(|layout| {
+                        let width = (layout.chars().count() as f32 * 7.5 + 28.0)
+                            .clamp(62.0, (card.width - 36.0).clamp(62.0, 148.0));
+                        (
+                            layout,
+                            rect(
+                                card.x + card.width - width - 18.0,
+                                card.y + 18.0,
+                                width,
+                                30.0,
+                            ),
+                        )
+                    });
+            let clock_start = canvas.ops.len();
+            let needed_top = draw_expressive_clock(
+                canvas,
+                region(top, clock_h),
+                state.clock,
+                clock_size,
+                layout_badge.map(|(_, bounds)| bounds),
+            );
+            let extra_top = needed_top.min((card.y - 8.0).max(0.0));
+            let layout_badge_on_side = needed_top > extra_top
+                && layout_badge.is_some_and(|(_, bounds)| {
+                    card.x + card.width + 12.0 + bounds.width <= screen.width - 8.0
+                });
+            let clock_ops = canvas.ops.split_off(clock_start);
+            let painted_card = rect(
+                card.x,
+                card.y - extra_top,
+                card.width,
+                card.height + extra_top,
+            );
             let card_r = (28.0 * safe_radius_scale(canvas.theme)).min(40.0);
             canvas.ops.extend(shadow(
                 palette,
-                card,
+                painted_card,
                 card_r,
                 ShadowStyle::default(),
                 m3_shadow_opacity(palette),
@@ -893,22 +1016,10 @@ pub fn render_lockscreen_parity_with_theme(
             } else {
                 canvas.color(Surface)
             };
-            canvas.rect(card, card_r, card_fill);
-            canvas.clipped(card, card_r, |canvas| {
-                let pad_x = 28.0;
-                let region = |y, h| {
-                    rect(
-                        card.x + pad_x,
-                        card.y + y,
-                        (card.width - 2.0 * pad_x).max(1.0),
-                        h,
-                    )
-                };
-                let clock_h = if state.compact { 52.0 } else { 68.0 };
-                let clock_size = if state.compact { 50.0 } else { 68.0 };
+            canvas.rect(painted_card, card_r, card_fill);
+            canvas.clipped(painted_card, card_r, |canvas| {
                 let avatar_d = if state.compact { 58.0 } else { 76.0 };
-                let mut top = 24.0 + layout_top_offset;
-                draw_expressive_clock(canvas, region(top, clock_h), state.clock, clock_size);
+                canvas.ops.extend(clock_ops);
                 top += clock_h + 6.0;
                 let date_upper = state.date.to_uppercase();
                 label(
@@ -1210,46 +1321,20 @@ pub fn render_lockscreen_parity_with_theme(
                         );
                     }
                 }
-                if let Some(layout) = state.keyboard_layout.filter(|text| !text.is_empty()) {
-                    let chip_w = (layout.chars().count() as f32 * 7.5 + 28.0)
-                        .clamp(62.0, (card.width - 36.0).clamp(62.0, 148.0));
-                    let chip = rect(
-                        card.x + card.width - chip_w - 18.0,
-                        card.y + 18.0,
-                        chip_w,
-                        30.0,
-                    );
-                    let chip_state = ControlState {
-                        hovered: state.keyboard_layout_hovered,
-                        disabled: !state.keyboard_layout_switchable && state.authenticating,
-                        ..ControlState::default()
-                    };
-                    let fill = if state.keyboard_layout_switchable && state.keyboard_layout_hovered
-                    {
-                        canvas.color(SecondaryContainer)
-                    } else {
-                        canvas.color(SurfaceContainerHigh)
-                    };
-                    let ink = if state.keyboard_layout_switchable && state.keyboard_layout_hovered {
-                        canvas.color(OnSecondaryContainer)
-                    } else {
-                        canvas.color(OnSurfaceVariant)
-                    };
-                    canvas.rect(chip, 15.0, fill);
-                    let mut chip_lbl = label(layout, 11.0, ink, 600, TextAlign::Center);
-                    chip_lbl.ellipsis = true;
-                    chip_lbl.draw(
-                        canvas,
-                        rect(
-                            chip.x + 10.0,
-                            chip.y,
-                            (chip.width - 20.0).max(16.0),
-                            chip.height,
-                        ),
-                    );
-                    canvas.hit("keyboard-layout", chip, chip_state);
+                if !layout_badge_on_side {
+                    if let Some((layout, mut chip)) = layout_badge {
+                        chip.y -= extra_top;
+                        draw_m3_lockscreen_layout_badge(canvas, state, layout, chip);
+                    }
                 }
             });
+            if layout_badge_on_side {
+                if let Some((layout, mut chip)) = layout_badge {
+                    chip.x = card.x + card.width + 12.0;
+                    chip.y -= extra_top;
+                    draw_m3_lockscreen_layout_badge(canvas, state, layout, chip);
+                }
+            }
             return;
         }
         let card_r = scaled_radius(canvas.theme, 12.0);
@@ -2099,13 +2184,19 @@ pub struct FileEntry<'a> {
     pub thumbnail: Option<&'a Texture>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum FilePickerQuery<'a> {
+    Plain(&'a str),
+    Editing { input: &'a TextInput, now_ms: u64 },
+}
+
 #[derive(Clone, Debug)]
 pub enum DialogParity<'a> {
     File {
         directory: &'a str,
         entries: &'a [FileEntry<'a>],
         mode: FilePickerMode,
-        query: &'a str,
+        query: FilePickerQuery<'a>,
         selected: Option<usize>,
         grid: bool,
         show_hidden: bool,
@@ -2132,6 +2223,79 @@ pub enum DialogParity<'a> {
     },
 }
 
+const FILE_PICKER_SIZE: (f32, f32) = (720.0, 506.0);
+
+fn dialog_content_rect(
+    panel: Rect,
+    width: f32,
+    height: f32,
+    theme: ControlTheme,
+    color_picker: bool,
+) -> Rect {
+    let pad = if is_m3_expressive(theme) && !color_picker {
+        16.0
+    } else {
+        12.0
+    };
+    rect(
+        panel.x + pad,
+        panel.y + pad,
+        width - 2.0 * pad,
+        height - 2.0 * pad,
+    )
+}
+
+struct FilePickerRows {
+    bounds: Rect,
+    row_height: f32,
+    cols: usize,
+    extent: f32,
+}
+
+impl FilePickerRows {
+    fn new(content: Rect, grid: bool, count: usize) -> Self {
+        let row_height = if grid { 122.0 } else { 32.0 };
+        let cols = if grid { 4 } else { 1 };
+        Self {
+            bounds: rect(
+                content.x,
+                content.y + 126.0,
+                content.width,
+                content.height - 178.0,
+            ),
+            row_height,
+            cols,
+            extent: count.div_ceil(cols) as f32 * row_height,
+        }
+    }
+}
+
+fn file_picker_matches(name: &str, query: &str, show_hidden: bool) -> bool {
+    (show_hidden || !name.starts_with('.'))
+        && (query.is_empty() || name.to_lowercase().contains(query))
+}
+
+impl DialogParity<'_> {
+    pub fn file_scroll_geometry<'a>(
+        theme: ControlTheme,
+        grid: bool,
+        query: &str,
+        show_hidden: bool,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> (Rect, f32) {
+        let (width, height) = FILE_PICKER_SIZE;
+        let chrome = popup_with_theme(width, height, theme);
+        let content = dialog_content_rect(chrome.content_rect(), width, height, theme, false);
+        let query = query.to_lowercase();
+        let count = names
+            .into_iter()
+            .filter(|name| file_picker_matches(name, &query, show_hidden))
+            .count();
+        let rows = FilePickerRows::new(content, grid, count);
+        (rows.bounds, rows.extent)
+    }
+}
+
 pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surface {
     render_dialog_parity_with_theme(state, palette, ControlTheme::default())
 }
@@ -2144,8 +2308,8 @@ pub fn render_dialog_parity_with_theme(
     let m3 = is_m3_expressive(theme);
     let (width, height, title) = match state {
         DialogParity::File { mode, .. } => (
-            720.0,
-            506.0,
+            FILE_PICKER_SIZE.0,
+            FILE_PICKER_SIZE.1,
             match mode {
                 FilePickerMode::Open => "Open File",
                 FilePickerMode::Save => "Save File",
@@ -2173,16 +2337,12 @@ pub fn render_dialog_parity_with_theme(
     );
     surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
         popup_frame(canvas, panel, panel_r, ColorRole::Surface);
-        let pad = if m3 && !matches!(state, DialogParity::ColorPicker { .. }) {
-            16.0
-        } else {
-            12.0
-        };
-        let content = rect(
-            panel.x + pad,
-            panel.y + pad,
-            width - 2.0 * pad,
-            height - 2.0 * pad,
+        let content = dialog_content_rect(
+            panel,
+            width,
+            height,
+            theme,
+            matches!(state, DialogParity::ColorPicker { .. }),
         );
         if !matches!(state, DialogParity::SetupWizard { .. }) {
             label(
@@ -2236,7 +2396,7 @@ pub fn render_dialog_parity_with_theme(
                 directory,
                 entries,
                 *mode,
-                query,
+                *query,
                 *selected,
                 *grid,
                 *show_hidden,
@@ -2269,16 +2429,19 @@ pub fn render_dialog_parity_with_theme(
                 theme,
                 use_wallpaper_colors,
                 selected_palette,
-            } => setup_wizard_with_palette(
-                canvas,
-                content,
-                SetupStep::Welcome,
-                wallpaper,
-                theme,
-                *use_wallpaper_colors,
-                selected_palette,
-                "m3-tonal-spot",
-            ),
+            } => {
+                setup_wizard_with_palette(
+                    canvas,
+                    content,
+                    &SetupWizardParity {
+                        wallpaper,
+                        theme,
+                        use_wallpaper_colors: *use_wallpaper_colors,
+                        selected_palette,
+                        ..SetupWizardParity::default()
+                    },
+                );
+            }
         }
     })
 }
@@ -2345,6 +2508,53 @@ fn footer_buttons(
     }
 }
 
+fn file_picker_search_style(theme: ControlTheme) -> TextInputStyle<'static> {
+    TextInputStyle {
+        clear_button: true,
+        ..dialog_field_style(theme)
+    }
+}
+
+pub fn click_file_picker_search(
+    input: &mut TextInput,
+    bounds: Rect,
+    position: Point,
+    palette: &Palette,
+    theme: ControlTheme,
+    now_ms: u64,
+) -> bool {
+    let mut field = input.clone();
+    field.set_preedit("");
+    field.placeholder = "Filter files...".to_owned();
+    let style = file_picker_search_style(theme);
+    let handled = kaze_render::with_exact_text(|engine| {
+        let mut ops = Vec::new();
+        let mut hits = Vec::new();
+        let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
+        if field.focused() {
+            field.draw(
+                &mut canvas,
+                "",
+                bounds,
+                style,
+                ControlState::default(),
+                now_ms,
+            );
+        }
+        field.pointer_select(&mut canvas, bounds, style, position, false, 1, now_ms)
+    });
+    if !handled {
+        return false;
+    }
+    input.set_preedit("");
+    input.focus(field.focused(), now_ms);
+    if field.value() != input.value() {
+        return input.clear(now_ms);
+    }
+    input.set_selection(field.cursor(), field.cursor());
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn file_picker(
     canvas: &mut ControlCanvas<'_>,
@@ -2352,7 +2562,7 @@ fn file_picker(
     directory: &str,
     entries: &[FileEntry<'_>],
     mode: FilePickerMode,
-    query: &str,
+    query: FilePickerQuery<'_>,
     selected: Option<usize>,
     grid: bool,
     hidden: bool,
@@ -2392,14 +2602,37 @@ fn file_picker(
             left += width + 2.0;
         }
     });
-    field(
-        canvas,
-        rect(x, y + 80.0, 320.0, 38.0),
-        "search",
-        query,
-        "Filter files...",
-        ControlState::default(),
-    );
+    let search = rect(x, y + 80.0, 320.0, 38.0);
+    let query = match query {
+        FilePickerQuery::Plain(query) => {
+            field(
+                canvas,
+                search,
+                "search",
+                query,
+                "Filter files...",
+                ControlState::default(),
+            );
+            query
+        }
+        FilePickerQuery::Editing { input, now_ms } => {
+            let mut field = input.clone();
+            field.placeholder = "Filter files...".to_owned();
+            let style = file_picker_search_style(canvas.theme);
+            if !style.frame_visible {
+                m3_input_frame(canvas, search, input.focused(), false);
+            }
+            field.draw(
+                canvas,
+                "search",
+                search,
+                style,
+                ControlState::default(),
+                now_ms,
+            );
+            input.value()
+        }
+    };
     for (id, glyph, checked, left) in [
         ("list", "list", !grid, area.width - 130.0),
         ("grid", "grid-dots", grid, area.width - 86.0),
@@ -2419,19 +2652,19 @@ fn file_picker(
             true,
         );
     }
-    let bounds = rect(x, y + 126.0, area.width, area.height - 178.0);
     let query = query.to_lowercase();
     let rows: Vec<_> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            (hidden || !e.name.starts_with('.')) && e.name.to_lowercase().contains(&query)
-        })
+        .filter(|(_, e)| file_picker_matches(e.name, &query, hidden))
         .collect();
-    let row_height = if grid { 122.0 } else { 32.0 };
-    let cols = if grid { 4 } else { 1 };
-    let height = rows.len().div_ceil(cols) as f32 * row_height;
-    let offset = scroll.clamp(0.0, (height - bounds.height).max(0.0));
+    let FilePickerRows {
+        bounds,
+        row_height,
+        cols,
+        extent,
+    } = FilePickerRows::new(area, grid, rows.len());
+    let offset = scroll.clamp(0.0, (extent - bounds.height).max(0.0));
     canvas.clipped(bounds, 0.0, |canvas| {
         let cell_width = bounds.width / cols as f32;
         for (slot, (index, entry)) in rows.iter().copied().enumerate() {
@@ -2520,7 +2753,7 @@ fn file_picker(
             .draw(canvas, bounds);
         }
     });
-    overlay_scroll(canvas, bounds, height, offset);
+    overlay_scroll(canvas, bounds, extent, offset);
     if mode == FilePickerMode::Save {
         field(
             canvas,
@@ -3041,6 +3274,43 @@ impl ColorPickerState {
         }
     }
 
+    fn place_field_caret(
+        &mut self,
+        field: ColorPickerField,
+        bounds: Rect,
+        position: Point,
+        palette: &Palette,
+    ) {
+        let focused = self.focused_field == Some(field);
+        let theme = self.theme;
+        let now_ms = self.now_ms;
+        let buffer = self.active_buffer_mut(field);
+        let mut input = TextInput::new(buffer.text.as_str());
+        input.set_selection(buffer.caret, buffer.caret);
+        let style = color_picker_input_style(theme);
+        kaze_render::with_exact_text(|engine| {
+            let mut ops = Vec::new();
+            let mut hits = Vec::new();
+            let mut canvas = ControlCanvas::new(&mut ops, &mut hits, palette, theme, engine);
+            if focused {
+                input.draw(
+                    &mut canvas,
+                    "",
+                    bounds,
+                    style,
+                    ControlState {
+                        focused,
+                        ..ControlState::default()
+                    },
+                    now_ms,
+                );
+            }
+            input.pointer_select(&mut canvas, bounds, style, position, false, 1, now_ms);
+        });
+        buffer.caret = input.cursor();
+        buffer.blink_since_ms = now_ms;
+    }
+
     pub fn handle_input(
         &mut self,
         event: &InputEvent,
@@ -3050,11 +3320,8 @@ impl ColorPickerState {
         let find_hit = |id: &str| hits.iter().find(|h| h.id == id).map(|h| h.rect);
         match event {
             InputEvent::Press { position, button } if *button == 1 || *button == 0x110 => {
-                let hit_id = hits
-                    .iter()
-                    .rev()
-                    .find(|h| h.rect.contains(*position))
-                    .map(|h| h.id.as_str());
+                let hit = hits.iter().rev().find(|h| h.rect.contains(*position));
+                let hit_id = hit.map(|h| h.id.as_str());
                 let next_field = match hit_id {
                     Some("hex") => Some(ColorPickerField::Hex),
                     Some("rgb-r") => Some(ColorPickerField::RgbR),
@@ -3065,13 +3332,10 @@ impl ColorPickerState {
                     Some("hsl-l") => Some(ColorPickerField::HslL),
                     _ => None,
                 };
-                if next_field != self.focused_field {
-                    self.focused_field = next_field;
-                    if let Some(field) = next_field {
-                        let now_ms = self.now_ms;
-                        self.active_buffer_mut(field).move_end(now_ms);
-                    }
+                if let (Some(field), Some(hit)) = (next_field, hit) {
+                    self.place_field_caret(field, hit.rect, *position, palette);
                 }
+                self.focused_field = next_field;
                 match hit_id {
                     Some("close" | "cancel" | "apply" | "eyedropper" | "format-toggle") => {
                         self.dragging = None;
@@ -3405,6 +3669,14 @@ fn color_picker(
     );
 }
 
+fn color_picker_input_style(theme: ControlTheme) -> TextInputStyle<'static> {
+    TextInputStyle {
+        font_family: ORACLE_FONT,
+        frame_visible: !is_m3_expressive(theme),
+        ..TextInputStyle::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn color_picker_field(
     canvas: &mut ControlCanvas<'_>,
@@ -3426,33 +3698,11 @@ fn color_picker_field(
         focused,
         ..ControlState::default()
     };
-    if is_m3_expressive(canvas.theme) {
+    let style = color_picker_input_style(canvas.theme);
+    if !style.frame_visible {
         m3_input_frame(canvas, bounds, focused, false);
-        input.draw(
-            canvas,
-            id,
-            bounds,
-            TextInputStyle {
-                font_family: ORACLE_FONT,
-                frame_visible: false,
-                ..TextInputStyle::default()
-            },
-            state,
-            now_ms,
-        );
-    } else {
-        input.draw(
-            canvas,
-            id,
-            bounds,
-            TextInputStyle {
-                font_family: ORACLE_FONT,
-                ..TextInputStyle::default()
-            },
-            state,
-            now_ms,
-        );
     }
+    input.draw(canvas, id, bounds, style, state, now_ms);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3700,18 +3950,22 @@ fn color_picker_with_state(
     }
 
     let opacity_y = y + 398.0;
-    label(
+    let mut opacity_label = label(
         "Opacity",
         13.0,
         canvas.color(ColorRole::OnSurface),
         400,
         TextAlign::Start,
-    )
-    .draw(canvas, rect(x, opacity_y, 78.0, 32.0));
+    );
+    let measured = opacity_label.measure(canvas, None).width;
+    let label_width = measured.max(78.0).min((area.width - 162.0).max(78.0));
+    opacity_label.ellipsis = measured > label_width;
+    opacity_label.draw(canvas, rect(x, opacity_y, label_width, 32.0));
+    let slider_x = label_width + 2.0;
     Slider::new(ValueRange::new(0.0, 1.0, 0.01), f64::from(color.a)).draw(
         canvas,
         "opacity",
-        rect(x + 80.0, opacity_y, area.width - 80.0, 32.0),
+        rect(x + slider_x, opacity_y, area.width - slider_x, 32.0),
         ControlState::default(),
     );
     let format = picker_state.map_or(ColorPickerFormat::Hex, |s| s.format);
@@ -3814,6 +4068,7 @@ pub struct SetupWizardParity<'a> {
     pub entries: &'a [FileEntry<'a>],
     pub selected_file: Option<usize>,
     pub file_scroll: f32,
+    pub body_scroll: f32,
     pub control_theme: ControlTheme,
 }
 
@@ -3832,6 +4087,7 @@ impl Default for SetupWizardParity<'_> {
             entries: &[],
             selected_file: None,
             file_scroll: 0.0,
+            body_scroll: 0.0,
             control_theme: ControlTheme::default(),
         }
     }
@@ -3902,6 +4158,27 @@ pub fn render_setup_wizard_parity_with_theme(
     palette: &Palette,
     theme: ControlTheme,
 ) -> Surface {
+    render_setup_wizard_measured(state, palette, theme).0
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetupWizardBodyScroll {
+    pub viewport: Rect,
+    pub extent: f32,
+    pub offset: f32,
+}
+
+impl SetupWizardBodyScroll {
+    pub fn max_offset(self) -> f32 {
+        (self.extent - self.viewport.height).max(0.0)
+    }
+}
+
+pub fn render_setup_wizard_measured(
+    state: &SetupWizardParity<'_>,
+    palette: &Palette,
+    theme: ControlTheme,
+) -> (Surface, SetupWizardBodyScroll) {
     let m3 = is_m3_expressive(theme);
     let WizardLayout {
         chrome,
@@ -3927,7 +4204,8 @@ pub fn render_setup_wizard_parity_with_theme(
         ShadowStyle::default(),
         shadow_opacity,
     );
-    surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
+    let mut body = SetupWizardBodyScroll::default();
+    let surface = surface_with_theme(chrome.surface_size(), palette, theme, ops, |canvas| {
         popup_frame(canvas, panel, panel_r, ColorRole::Surface);
         if m3 {
             m3_tonal_pill_button(
@@ -3951,16 +4229,7 @@ pub fn render_setup_wizard_parity_with_theme(
                 true,
             );
         }
-        setup_wizard_with_palette(
-            canvas,
-            content,
-            state.step,
-            state.wallpaper,
-            state.theme,
-            state.use_wallpaper_colors,
-            state.selected_palette,
-            state.wallpaper_scheme,
-        );
+        body = setup_wizard_with_palette(canvas, content, state);
         if state.file_dialog_open {
             canvas.rect(
                 panel,
@@ -4179,31 +4448,20 @@ pub fn render_setup_wizard_parity_with_theme(
                 );
             }
         }
-    })
+    });
+    (surface, body)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn setup_wizard_with_palette(
     canvas: &mut ControlCanvas<'_>,
     area: Rect,
-    step: SetupStep,
-    wallpaper: &str,
-    theme: &str,
-    wallpaper_colors: bool,
-    selected_palette: &str,
-    wallpaper_scheme: &str,
-) {
-    use ColorRole::*;
+    state: &SetupWizardParity<'_>,
+) -> SetupWizardBodyScroll {
     let m3 = is_m3_expressive(canvas.theme);
-    let card_r = if m3 {
-        20.0
-    } else {
-        scaled_radius(canvas.theme, 9.0)
-    };
     let x = area.x + 16.0;
     let y = area.y + 12.0;
     let width = area.width - 32.0;
-    let (heading, subheading) = match step {
+    let (heading, subheading) = match state.step {
         SetupStep::Welcome => (
             "Welcome to Kaze Shell",
             "Make the shell your own before getting started.",
@@ -4216,46 +4474,203 @@ fn setup_wizard_with_palette(
         SetupStep::Plugins => ("Extensions", "Manage local extensions in Settings."),
         SetupStep::Complete => ("Setup Complete", "Kaze Shell is ready to use."),
     };
+    let ink = canvas.color(ColorRole::OnSurface);
+    let muted = canvas.color(ColorRole::OnSurfaceVariant);
     if m3 {
         let medallion = rect(x, y, 48.0, 48.0);
-        canvas.rect(medallion, 24.0, canvas.color(PrimaryContainer));
+        canvas.rect(medallion, 24.0, canvas.color(ColorRole::PrimaryContainer));
         canvas.glyph(
             medallion,
             "moon-stars",
             28.0,
-            canvas.color(OnPrimaryContainer),
+            canvas.color(ColorRole::OnPrimaryContainer),
         );
     } else {
         canvas.glyph(
             rect(x, y, 44.0, 44.0),
             "moon-stars",
             38.0,
-            canvas.color(Primary),
+            canvas.color(ColorRole::Primary),
         );
     }
-    label(
-        heading,
-        18.0,
-        canvas.color(OnSurface),
-        700,
-        TextAlign::Start,
-    )
-    .draw(canvas, rect(x + 56.0, y, width - 56.0, 26.0));
-    label(
-        subheading,
-        14.0,
-        canvas.color(OnSurfaceVariant),
-        400,
-        TextAlign::Start,
-    )
-    .draw(canvas, rect(x + 56.0, y + 26.0, width - 56.0, 24.0));
+    let mut title = label(heading, 18.0, ink, 700, TextAlign::Start);
+    let mut subtitle = label(subheading, 14.0, muted, 400, TextAlign::Start);
+    let label_x = x + 56.0;
+    let title_width = if title.measure(canvas, None).width > width - 80.0 {
+        title = title.multiline(TextWrap::Word, 0, false);
+        width - 80.0
+    } else {
+        width - 56.0
+    };
+    if subtitle.measure(canvas, None).width > width - 56.0 {
+        subtitle = subtitle.multiline(TextWrap::Word, 0, false);
+    }
+    let title_h = title
+        .measure(canvas, Some(title_width))
+        .height
+        .ceil()
+        .max(26.0);
+    let subtitle_h = subtitle
+        .measure(canvas, Some(width - 56.0))
+        .height
+        .ceil()
+        .max(24.0);
+    title.draw(canvas, rect(label_x, y, title_width, title_h));
+    subtitle.draw(canvas, rect(label_x, y + title_h, width - 56.0, subtitle_h));
+    let body_top = y + 64.0_f32.max(title_h + subtitle_h + 12.0);
+    let footer_area = rect(x, area.y, width, area.height - 12.0);
+    let measure_footer = |canvas: &mut ControlCanvas<'_>| {
+        if state.step == SetupStep::Welcome {
+            let cancel = Button::new("cancel", "Cancel", ButtonVariant::Outline).measure(canvas);
+            let apply = Button::new("apply", "Finish", ButtonVariant::Primary).measure(canvas);
+            (
+                cancel.width.ceil().max(86.0),
+                apply.width.ceil().max(100.0),
+                cancel.height.max(apply.height).ceil().max(38.0),
+            )
+        } else {
+            (86.0, 100.0, 38.0)
+        }
+    };
+    let (cancel_w, apply_w, footer_h) = measure_footer(canvas);
+    let footer_y = footer_area.y + footer_area.height - footer_h;
+    let viewport = rect(
+        area.x,
+        body_top - 1.0,
+        area.width,
+        (footer_y - body_top - 7.0).max(1.0),
+    );
+
+    let (mut body_ops, mut body_hits) = (Vec::new(), Vec::new());
+    let bottom = {
+        let mut body = ControlCanvas::new(
+            &mut body_ops,
+            &mut body_hits,
+            canvas.palette.0,
+            canvas.theme,
+            canvas.text_engine,
+        );
+        body.rtl = canvas.rtl;
+        body.text_scale = canvas.text_scale;
+        body.font_family.clone_from(&canvas.font_family);
+        setup_wizard_cards(&mut body, rect(x, body_top, width, viewport.height), state)
+    };
+    let extent = (bottom - viewport.y + 1.0).max(0.0);
+    let max = (extent - viewport.height).max(0.0);
+    let offset = if state.body_scroll.is_finite() {
+        state.body_scroll.clamp(0.0, max)
+    } else {
+        0.0
+    };
+    if max > 0.0 {
+        canvas.clipped(viewport, 0.0, |canvas| {
+            canvas.translated(0.0, -offset, |canvas| {
+                canvas.ops.extend(body_ops);
+                for hit in body_hits {
+                    canvas.hit(&hit.id, hit.rect, ControlState::default());
+                }
+            });
+        });
+        let sb = OverlayScrollbar::default();
+        if let Some(bar) =
+            sb.track_and_thumb_rects(viewport, extent, offset, Axis::Vertical, canvas.rtl, 1.0)
+        {
+            canvas.rect(
+                bar.track,
+                bar.radius,
+                canvas.color(ColorRole::OutlineVariant).multiply_alpha(0.35),
+            );
+            canvas.rect(
+                bar.thumb,
+                bar.radius,
+                canvas
+                    .color(ColorRole::OnSurfaceVariant)
+                    .multiply_alpha(0.65),
+            );
+            canvas.hit(
+                "wizard-body-scrollbar:track",
+                bar.track_hit,
+                ControlState::default(),
+            );
+            canvas.hit(
+                "wizard-body-scrollbar",
+                bar.thumb_hit,
+                ControlState::default(),
+            );
+        }
+    } else {
+        canvas.ops.extend(body_ops);
+        canvas.hits.extend(body_hits);
+    }
+    let right = x + width;
+    footer_buttons(
+        canvas,
+        rect(
+            right - apply_w - 8.0 - cancel_w,
+            footer_y,
+            cancel_w,
+            footer_h,
+        ),
+        rect(right - apply_w, footer_y, apply_w, footer_h),
+        "Finish",
+        true,
+    );
+    SetupWizardBodyScroll {
+        viewport,
+        extent,
+        offset,
+    }
+}
+
+fn wizard_flow(sizes: impl IntoIterator<Item = Size>, width: f32, gap: f32) -> (Vec<Rect>, f32) {
+    let mut rects = Vec::new();
+    let (mut x, mut y, mut row_height) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for size in sizes {
+        let size = Size {
+            width: size.width.min(width),
+            ..size
+        };
+        if x > 0.0 && x + size.width > width {
+            x = 0.0;
+            y += row_height + gap;
+            row_height = 0.0;
+        }
+        rects.push(rect(x, y, size.width, size.height));
+        row_height = row_height.max(size.height);
+        x += size.width + gap;
+    }
+    (rects, y + row_height)
+}
+
+fn setup_wizard_cards(
+    canvas: &mut ControlCanvas<'_>,
+    area: Rect,
+    state: &SetupWizardParity<'_>,
+) -> f32 {
+    let SetupWizardParity {
+        step,
+        wallpaper,
+        theme,
+        use_wallpaper_colors: wallpaper_colors,
+        selected_palette,
+        wallpaper_scheme,
+        ..
+    } = *state;
+    use ColorRole::*;
+    let m3 = is_m3_expressive(canvas.theme);
+    let card_r = if m3 {
+        20.0
+    } else {
+        scaled_radius(canvas.theme, 9.0)
+    };
+    let Rect { x, y, width, .. } = area;
     let visible_indices: &[usize] = match step {
         SetupStep::Welcome | SetupStep::Appearance => &[0, 1, 2, 3],
         SetupStep::Bar => &[1, 2],
         SetupStep::Plugins | SetupStep::Complete => &[],
     };
     if visible_indices.is_empty() {
-        let card = rect(x, y + 64.0, width, 136.0);
+        let card = rect(x, y, width, 136.0);
         card_frame(canvas, card, card_r, SurfaceContainer);
         label(
             "Configuration Summary",
@@ -4305,6 +4720,7 @@ fn setup_wizard_with_palette(
                 ),
             );
         }
+        return card.y + card.height;
     }
     let all_rows = [
         (
@@ -4322,7 +4738,7 @@ fn setup_wizard_with_palette(
             "Generate the palette from your wallpaper",
         ),
     ];
-    let mut row_cursor_y = y + 64.0;
+    let mut row_cursor_y = y;
     for &index in visible_indices {
         let (title, description) = all_rows[index];
         let heading = label(title, 14.0, canvas.color(OnSurface), 700, TextAlign::Start);
@@ -4337,17 +4753,97 @@ fn setup_wizard_with_palette(
         let modes = [("dark", "Dark"), ("light", "Light"), ("auto", "Auto")];
         let mut mode_width = 72.0_f32;
         let mut mode_height = 38.0_f32;
-        let mut heading_h = 22.0_f32;
-        let mut hint_h = 22.0_f32;
+        let heading_h = heading.measure(canvas, None).height.ceil().max(22.0);
+        let hint_h = hint.measure(canvas, None).height.ceil().max(22.0);
         if index == 1 && step == SetupStep::Welcome {
             for (id, text) in modes {
                 let size = Button::new(id, text, ButtonVariant::Outline).measure(canvas);
                 mode_width = mode_width.max(size.width.ceil());
                 mode_height = mode_height.max(size.height.ceil());
             }
-            heading_h = heading_h.max(heading.measure(canvas, None).height);
-            hint_h = hint_h.max(hint.measure(canvas, None).height);
         }
+        let palettes = kaze_theme::builtin_palettes::builtin_palettes();
+        let mut chosen: Vec<_> = if index == 2 {
+            palettes.iter().take(4).collect()
+        } else {
+            Vec::new()
+        };
+        if index == 2
+            && !selected_palette.is_empty()
+            && !chosen
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(selected_palette))
+        {
+            if let Some(active_preset) = palettes
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(selected_palette))
+            {
+                if let Some(last) = chosen.get_mut(3) {
+                    *last = active_preset;
+                } else {
+                    chosen.push(active_preset);
+                }
+            }
+        }
+        let swatch_span = ColorSwatchPreview::new(&[canvas.color(Primary); 3], 9.0)
+            .measure()
+            .width;
+        let (palette_rects, palette_h) = wizard_flow(
+            chosen.iter().map(|preset| {
+                let name = label(
+                    preset.name,
+                    11.0,
+                    canvas.color(OnSurface),
+                    600,
+                    TextAlign::Start,
+                )
+                .measure(canvas, None);
+                Size {
+                    width: (name.width + swatch_span + 18.0).ceil().max(128.0),
+                    height: (name.height + 4.0).ceil().max(30.0),
+                }
+            }),
+            width - 32.0,
+            6.0,
+        );
+        let schemes = super::settings::WALLPAPER_SCHEMES;
+        let mut selected: Vec<_> = if index == 3 && wallpaper_colors {
+            schemes.iter().copied().take(5).collect()
+        } else {
+            Vec::new()
+        };
+        if !selected.is_empty()
+            && !wallpaper_scheme.is_empty()
+            && !selected
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(wallpaper_scheme))
+        {
+            if let Some(scheme) = schemes
+                .iter()
+                .copied()
+                .find(|(key, _)| key.eq_ignore_ascii_case(wallpaper_scheme))
+            {
+                if let Some(last) = selected.last_mut() {
+                    *last = scheme;
+                }
+            }
+        }
+        let (scheme_rects, scheme_h) = wizard_flow(
+            selected.iter().map(|(key, name)| {
+                let sz = Button::new(key, name, ButtonVariant::Outline).measure(canvas);
+                Size {
+                    width: sz.width.ceil().max(104.0),
+                    height: sz.height.ceil().max(28.0),
+                }
+            }),
+            width - 32.0,
+            6.0,
+        );
+        let chip_top = if heading_h > 22.0 || hint_h > 22.0 {
+            14.0 + heading_h + hint_h
+        } else {
+            52.0
+        };
         let mode_span = mode_width * 3.0 + 4.0;
         let stack_modes = index == 1 && mode_span + 270.0 + 8.0 > width - 32.0;
         let text_h = heading_h + hint_h + 20.0;
@@ -4356,13 +4852,10 @@ fn setup_wizard_with_palette(
         } else if index == 1 {
             text_h.max(70.0)
         } else if index == 2 || (index == 3 && wallpaper_colors) {
-            if m3 {
-                94.0
-            } else {
-                86.0
-            }
+            let base_h = if m3 { 94.0_f32 } else { 86.0_f32 };
+            base_h.max(chip_top + if index == 2 { palette_h } else { scheme_h } + 4.0)
         } else {
-            70.0
+            text_h.max(70.0)
         };
         let row = rect(x, row_cursor_y, width, row_h);
         row_cursor_y += row_h + 10.0;
@@ -4374,15 +4867,29 @@ fn setup_wizard_with_palette(
         );
         let right = row.x + row.width - 16.0;
         match index {
-            0 => dialog_button(
-                canvas,
-                rect(right - 112.0, row.y + 16.0, 112.0, 38.0),
-                "browse",
-                "Browse",
-                Some("folder"),
-                ButtonVariant::Outline,
-                true,
-            ),
+            0 => {
+                let browse = Button {
+                    leading: Some("folder"),
+                    ..Button::new("browse", "Browse", ButtonVariant::Outline)
+                }
+                .measure(canvas);
+                let width = browse.width.ceil().max(112.0);
+                let height = browse.height.ceil().max(38.0);
+                dialog_button(
+                    canvas,
+                    rect(
+                        right - width,
+                        row.y + ((row.height - height) * 0.5).floor(),
+                        width,
+                        height,
+                    ),
+                    "browse",
+                    "Browse",
+                    Some("folder"),
+                    ButtonVariant::Outline,
+                    true,
+                );
+            }
             1 => {
                 let y = if stack_modes {
                     row.y + text_h
@@ -4411,34 +4918,12 @@ fn setup_wizard_with_palette(
                 }
             }
             2 => {
-                let palettes = kaze_theme::builtin_palettes::builtin_palettes();
-                let mut chosen: Vec<_> = palettes.iter().take(4).collect();
-                if !selected_palette.is_empty()
-                    && !chosen
-                        .iter()
-                        .any(|p| p.name.eq_ignore_ascii_case(selected_palette))
-                {
-                    if let Some(active_preset) = palettes
-                        .iter()
-                        .find(|p| p.name.eq_ignore_ascii_case(selected_palette))
-                    {
-                        if chosen.len() == 4 {
-                            chosen[3] = active_preset;
-                        } else {
-                            chosen.push(active_preset);
-                        }
-                    }
-                }
-                let chip_w = 128.0;
-                let gap = 6.0;
-                let start_x = row.x + 16.0;
-                let chip_y = row.y + 52.0;
-                for (p_idx, preset) in chosen.into_iter().enumerate() {
+                for (preset, pos) in chosen.into_iter().zip(palette_rects) {
                     let chip = rect(
-                        start_x + p_idx as f32 * (chip_w + gap),
-                        chip_y,
-                        chip_w,
-                        30.0,
+                        row.x + 16.0 + pos.x,
+                        row.y + chip_top + pos.y,
+                        pos.width,
+                        pos.height,
                     );
                     let active =
                         !wallpaper_colors && selected_palette.eq_ignore_ascii_case(preset.name);
@@ -4527,31 +5012,12 @@ fn setup_wizard_with_palette(
                     ControlState::default(),
                 );
                 if wallpaper_colors {
-                    let schemes = super::settings::WALLPAPER_SCHEMES;
-                    let mut chosen: Vec<(&str, &str)> = schemes.iter().copied().take(5).collect();
-                    if !wallpaper_scheme.is_empty()
-                        && !chosen
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case(wallpaper_scheme))
-                    {
-                        if let Some(found) = schemes
-                            .iter()
-                            .copied()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(wallpaper_scheme))
-                        {
-                            chosen[4] = found;
-                        }
-                    }
-                    let chip_w = 104.0;
-                    let gap = 6.0;
-                    let start_x = row.x + 16.0;
-                    let chip_y = row.y + 52.0;
-                    for (s_idx, (key, title)) in chosen.into_iter().enumerate() {
+                    for ((key, title), pos) in selected.into_iter().zip(scheme_rects) {
                         let chip = rect(
-                            start_x + s_idx as f32 * (chip_w + gap),
-                            chip_y,
-                            chip_w,
-                            28.0,
+                            row.x + 16.0 + pos.x,
+                            row.y + chip_top + pos.y,
+                            pos.width,
+                            pos.height,
                         );
                         let active = wallpaper_scheme.eq_ignore_ascii_case(key);
                         dialog_button(
@@ -4572,22 +5038,5 @@ fn setup_wizard_with_palette(
             }
         }
     }
-    let footer_area = rect(x, area.y, width, area.height - 12.0);
-    if step != SetupStep::Welcome {
-        return footer(canvas, footer_area, "Finish", true);
-    }
-    let cancel = Button::new("cancel", "Cancel", ButtonVariant::Outline).measure(canvas);
-    let apply = Button::new("apply", "Finish", ButtonVariant::Primary).measure(canvas);
-    let cancel_w = cancel.width.ceil().max(86.0);
-    let apply_w = apply.width.ceil().max(100.0);
-    let height = cancel.height.max(apply.height).ceil().max(38.0);
-    let right = x + width;
-    let y = footer_area.y + footer_area.height - height;
-    footer_buttons(
-        canvas,
-        rect(right - apply_w - 8.0 - cancel_w, y, cancel_w, height),
-        rect(right - apply_w, y, apply_w, height),
-        "Finish",
-        true,
-    );
+    row_cursor_y - 10.0
 }

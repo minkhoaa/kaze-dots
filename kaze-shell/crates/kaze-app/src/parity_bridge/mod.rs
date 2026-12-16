@@ -20,10 +20,10 @@ use kaze_shell_panels::parity_extras::{
     OsdState, ParitySurface, SwitcherState, ThemeHubState, ToastState, VmHubState, WallpaperState,
 };
 use kaze_shell_panels::parity_panels::{
-    launcher_layout_metrics, render_control_center_measured,
-    render_launcher as render_launcher_parity, ControlCenterRenderConfig, ControlCenterRenderState,
-    LauncherLayout, LauncherLayoutMetrics, LauncherRenderConfig, LauncherRenderState,
-    PanelRenderStyle, SearchPosition, SidebarMode,
+    launcher_layout_metrics, render_control_center_with_metrics,
+    render_launcher as render_launcher_parity, ControlCenterMetrics, ControlCenterRenderConfig,
+    ControlCenterRenderState, LauncherLayout, LauncherLayoutMetrics, LauncherRenderConfig,
+    LauncherRenderState, PanelRenderStyle, SearchPosition, SidebarMode,
 };
 use kaze_shell_session::parity_session::{
     self, Countdown, DialogParity, LockscreenParity, PolkitParity, SessionParity, SettingsParity,
@@ -365,7 +365,7 @@ pub(crate) fn render_control_center_panel_measured(
     state: &ControlCenterRenderState<'_>,
     metadata: ControlCenterMetadata<'_>,
     max_body_size: Option<(f32, f32)>,
-) -> (RenderedPanel, Option<kaze_ui::Rect>) {
+) -> (RenderedPanel, ControlCenterMetrics) {
     let control_center = &config.control_center;
     let (sidebar, width_factor) = match control_center.sidebar_mode {
         ControlCenterSidebarMode::Compact => (SidebarMode::Compact, 0.85),
@@ -422,12 +422,15 @@ pub(crate) fn render_control_center_panel_measured(
         style: panel_style,
         ..ControlCenterRenderConfig::default()
     };
-    let (scene, hits, rail) =
-        render_control_center_measured(&render_config, state, &Palette::from_theme_style(style));
+    let (scene, hits, metrics) = render_control_center_with_metrics(
+        &render_config,
+        state,
+        &Palette::from_theme_style(style),
+    );
     let panel = detached_panel((scene, hits), config, render_config.style.shadow, |_| {
         bar.body_top_y(config)
     });
-    (panel, rail)
+    (panel, metrics)
 }
 
 pub fn render_clipboard_panel_parity(

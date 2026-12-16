@@ -2919,19 +2919,66 @@ fn segment_width(text: &str) -> f32 {
     24.0 + text.chars().count() as f32 * 8.0
 }
 
+#[derive(Clone, Copy)]
+struct SegmentFlow {
+    columns: usize,
+    rows: usize,
+}
+
+const SEGMENT_STEP: f32 = 42.0;
+
+fn segment_flow(options: Choices, available: f32, config: &Config) -> Option<SegmentFlow> {
+    let theme = control_theme_from_config(config);
+    let mut fits = row_width(Segmented(options)) <= available;
+    let mut cell = 1.0_f32;
+    kaze_render::with_exact_text(|engine| {
+        for &(_, title) in options {
+            let mut t = label(
+                title,
+                theme.font_px(13.0),
+                ColorF::transparent(),
+                500,
+                TextAlign::Center,
+            );
+            t.family = &config.shell.font_family;
+            let width = engine.measure_text(&t.spec(1.0, None)).width;
+            let normal = segment_width(title);
+            fits &= width + 8.0 <= normal;
+            cell = cell.max(normal).max(width + 16.0);
+        }
+    });
+    if fits || options.is_empty() {
+        return None;
+    }
+    let capacity = ((available + 1.0) / (cell + 1.0)).floor().max(1.0) as usize;
+    let rows = options.len().div_ceil(capacity);
+    Some(SegmentFlow {
+        columns: options.len().div_ceil(rows),
+        rows,
+    })
+}
+
+struct SegmentLine {
+    options: Choices,
+    first: usize,
+    selected: usize,
+    uniform: bool,
+}
+
 fn segmented(
     canvas: &mut ControlCanvas<'_>,
     config: &Config,
     id: &str,
     bounds: Rect,
-    options: Choices,
-    value: &str,
+    line: SegmentLine,
     state: &SettingsParity<'_>,
 ) {
-    let selected = options
-        .iter()
-        .position(|(option, _)| *option == value)
-        .unwrap_or(0);
+    let SegmentLine {
+        options,
+        first,
+        selected,
+        uniform,
+    } = line;
     let m3 = is_m3_expressive(canvas.theme);
     let r = if m3 {
         (bounds.height * 0.5).max(0.0)
@@ -2947,35 +2994,40 @@ fn segmented(
             ColorRole::SurfaceContainer
         }),
     );
-    canvas.hit(id, bounds, ControlState::default());
+    if first == 0 {
+        canvas.hit(id, bounds, ControlState::default());
+    }
     let rule = Separator::new(Axis::Vertical);
     let rule_w = if m3 { 0.0 } else { rule.thickness };
-    let scale = (bounds.width - rule_w * options.len().saturating_sub(1) as f32)
+    let usable = bounds.width - rule_w * options.len().saturating_sub(1) as f32;
+    let scale = usable
         / options
             .iter()
             .map(|(_, title)| segment_width(title))
             .sum::<f32>();
     let mut x = bounds.x;
     for (index, &(_, title)) in options.iter().enumerate() {
-        let id = format!("{id}:{index}");
+        let id = format!("{id}:{}", first + index);
         let last = index + 1 == options.len();
         let width = if last {
             bounds.x + bounds.width - x
+        } else if uniform {
+            (usable / options.len() as f32).round()
         } else {
             (scale * segment_width(title)).round()
         };
         let area = rect(x, bounds.y, width, bounds.height);
-        let left = if index == 0 || (m3 && selected == index) {
+        let left = if index == 0 || (m3 && selected == first + index) {
             r
         } else {
             0.0
         };
-        let right = if last || (m3 && selected == index) {
+        let right = if last || (m3 && selected == first + index) {
             r
         } else {
             0.0
         };
-        let variant = if selected == index {
+        let variant = if selected == first + index {
             ButtonVariant::TabActive
         } else {
             ButtonVariant::Tab
@@ -3076,6 +3128,7 @@ fn row_width(kind: Kind) -> f32 {
 #[derive(Clone, Copy)]
 struct RowLayout {
     stacked: bool,
+    flow: Option<SegmentFlow>,
     wrap_title: bool,
     wrap_hint: bool,
     title_h: f32,
@@ -3083,23 +3136,24 @@ struct RowLayout {
 }
 
 impl RowLayout {
+    fn control_slot(&self) -> f32 {
+        46.0 + self
+            .flow
+            .map_or(0.0, |f| (f.rows - 1) as f32 * SEGMENT_STEP)
+    }
     fn height(&self) -> f32 {
-        18.0 + self.title_h + self.hint_h + if self.stacked { 46.0 } else { 0.0 }
+        18.0 + self.title_h
+            + self.hint_h
+            + if self.stacked {
+                self.control_slot()
+            } else {
+                0.0
+            }
     }
 }
 
 fn row_layout(row: &Descriptor, width: f32, config: &Config, overridden: bool) -> RowLayout {
     let theme = control_theme_from_config(config);
-    if row.tab != SETTINGS_SYSTEM_TAB || theme.font_scale <= 1.25 {
-        let wrap_hint = row.description.len() as f32 * 6.8 > width - 56.0 - row_width(row.kind);
-        return RowLayout {
-            stacked: false,
-            wrap_title: false,
-            wrap_hint,
-            title_h: 22.0,
-            hint_h: if wrap_hint { 36.0 } else { 20.0 },
-        };
-    }
     let (title, hint) = kaze_render::with_exact_text(|engine| {
         let mut measure = |text, size, weight| {
             let mut t = label(
@@ -3118,25 +3172,47 @@ fn row_layout(row: &Descriptor, width: f32, config: &Config, overridden: bool) -
         )
     });
     let mark = if overridden { 12.0 } else { 0.0 };
-    let available = width - 32.0 - row_width(row.kind) - if overridden { 34.0 } else { 0.0 };
-    let stacked = matches!(row.kind, Text(_) | StringList(_)) && title.width > available - mark;
-    let text_w = if stacked {
-        width - 32.0
-    } else {
-        available - 14.0
+    let reset = if overridden { 34.0 } else { 0.0 };
+    let available = width - 32.0 - row_width(row.kind) - reset - 14.0;
+    let flow = match row.kind {
+        Segmented(options) => segment_flow(options, width - 32.0 - reset, config),
+        _ => None,
     };
+    let stacked = flow.is_some() || available < 80.0 || title.width > available - mark;
+    let text_w = if stacked { width - 32.0 } else { available };
     let wrap_title = title.width > text_w - mark;
-    let wrap_hint = hint.width > text_w;
+    let title_h = if wrap_title {
+        kaze_render::with_exact_text(|engine| {
+            let mut t = label(
+                row.title,
+                theme.font_px(14.0),
+                ColorF::transparent(),
+                600,
+                TextAlign::Start,
+            )
+            .multiline(TextWrap::Word, 0, false);
+            t.family = &config.shell.font_family;
+            engine
+                .measure_text(&t.spec(1.0, Some(text_w - mark)))
+                .height
+        })
+    } else {
+        title.height
+    };
+    let regular = theme.font_scale <= 1.25;
+    let wrap_hint = hint.width > text_w
+        || (regular
+            && !stacked
+            && row.description.len() as f32 * 6.8 > width - 56.0 - row_width(row.kind));
     RowLayout {
         stacked,
+        flow,
         wrap_title,
         wrap_hint,
-        title_h: (title.height * if wrap_title { 2.0 } else { 1.0 })
-            .ceil()
-            .max(22.0),
+        title_h: title_h.ceil().max(22.0),
         hint_h: (hint.height * if wrap_hint { 2.0 } else { 1.0 })
             .ceil()
-            .max(20.0),
+            .max(if regular && wrap_hint { 36.0 } else { 20.0 }),
     }
 }
 
@@ -3171,14 +3247,15 @@ fn draw_row(
     let is_overridden =
         !resolved_path.is_empty() && state.overridden_paths.iter().any(|p| *p == resolved_path);
     let reset_w = if is_overridden { 34.0 } else { 0.0 };
-    let width = if row.stacked {
-        area.width - reset_w
-    } else {
-        row_width(desc.kind)
-    };
+    let width =
+        if row.flow.is_some() || (row.stacked && matches!(desc.kind, Text(_) | StringList(_))) {
+            area.width - reset_w
+        } else {
+            row_width(desc.kind)
+        };
     let right = area.x + area.width - width - reset_w;
     let control_y = if row.stacked {
-        area.y + area.height - 46.0
+        area.y + area.height - row.control_slot()
     } else {
         area.y + ((area.height - 38.0) / 2.0).floor()
     };
@@ -3219,10 +3296,8 @@ fn draw_row(
         600,
         TextAlign::Start,
     );
-    let large = desc.tab == SETTINGS_SYSTEM_TAB && canvas.theme.font_scale > 1.25;
-    title.ellipsis = large;
     if row.wrap_title {
-        title = title.multiline(TextWrap::Word, 2, true);
+        title = title.multiline(TextWrap::Word, 0, false);
     }
     title.draw(canvas, rect(title_x, area.y + 8.0, title_w, row.title_h));
     let hint = label(
@@ -3244,11 +3319,30 @@ fn draw_row(
         hint.multiline(TextWrap::Word, 2, true).draw(canvas, bounds);
     } else {
         let mut hint = hint;
-        hint.ellipsis = large;
+        hint.ellipsis = true;
         hint.draw(canvas, bounds);
     }
     match desc.kind {
-        Segmented(options) => segmented(canvas, config_raw, &id, control, options, text, state),
+        Segmented(options) => {
+            let selected = options
+                .iter()
+                .position(|(key, _)| *key == text)
+                .unwrap_or(0);
+            let columns = row.flow.map_or(options.len(), |f| f.columns).max(1);
+            for (n, part) in options.chunks(columns).enumerate() {
+                let line = SegmentLine {
+                    options: part,
+                    first: n * columns,
+                    selected,
+                    uniform: row.flow.is_some(),
+                };
+                let bounds = Rect {
+                    y: control.y + n as f32 * SEGMENT_STEP,
+                    ..control
+                };
+                segmented(canvas, config_raw, &id, bounds, line, state);
+            }
+        }
         Palette => {
             let preview = palette_preview(canvas, config, text);
             select(
@@ -5822,14 +5916,28 @@ fn draw_optimizer_tab(
             fg_role,
             badge_r,
         );
+        let tui = Button {
+            radii: Some(Radii::uniform(btn_r)),
+            border: m3.then_some(false),
+            state: state.control_state("opt:mirror:tui"),
+            ..Button::new("opt:mirror:tui", "TUI", ButtonVariant::Tonal)
+        };
+        let text_width = Button {
+            padding_x: Some(0.0),
+            ..tui
+        }
+        .measure(canvas)
+        .width;
+        let padding = ((tui_w - text_width) * 0.5).clamp(
+            0.0,
+            canvas.theme.px(kaze_ui::kit_controls::tokens::SPACE_MD),
+        );
         button(
             canvas,
             rect(badge_x + badge_w + 7.0, cy, tui_w, 32.0),
             Button {
-                radii: Some(Radii::uniform(btn_r)),
-                border: m3.then_some(false),
-                state: state.control_state("opt:mirror:tui"),
-                ..Button::new("opt:mirror:tui", "TUI", ButtonVariant::Tonal)
+                padding_x: Some(padding),
+                ..tui
             },
         );
         button(
@@ -6731,6 +6839,111 @@ fn wave2b_settings_tab_order_contains_controls_without_scroll_tracks() {
     extras.menu_open = true;
     let menu = targets(&extras);
     assert!(!menu.is_empty() && menu.iter().all(|(hit, _)| hit.id.starts_with("menu:")));
+}
+
+#[test]
+fn setting_titles_reflow_without_shrinking_controls_or_losing_reset() {
+    for (path, scale, overridden) in [
+        ("hot_corners.bottom_right.action", 1.0, false),
+        ("hot_corners.bottom_right.action", 2.5, true),
+        ("dock.launcher_custom_image", 1.25, false),
+        ("dock.pinned", 2.0, true),
+    ] {
+        let mut config = Config::default();
+        config.accessibility.font_scale = scale;
+        let i = DESCRIPTORS
+            .iter()
+            .position(|d| d.path == path)
+            .expect("setting");
+        let row = &DESCRIPTORS[i];
+        let paths = [path];
+        let state = SettingsParity {
+            tab: row.tab,
+            query: path,
+            advanced: Some(true),
+            overridden_paths: if overridden { &paths } else { &[] },
+            ..SettingsParity::default()
+        };
+        let (scene, hits) =
+            render_settings_parity_sized(&config, &state, &Palette::dark_default(), 640, 480);
+        let hit = |id: &str| hits.iter().find(|h| h.id == id).expect("control").rect;
+        let control = hit(&format!("setting:{i}"));
+        let title = scene
+            .paint_scene
+            .expect("paint")
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                PaintOp::Text { rect, payload, .. } if payload.text == row.title => Some(*rect),
+                _ => None,
+            })
+            .expect("full title");
+        assert!(
+            title.y + title.height <= control.y,
+            "{path}: {title:?} vs {control:?}"
+        );
+        assert!(control.width >= row_width(row.kind));
+        assert_eq!(control.height, 38.);
+        if overridden {
+            let reset = hit(&format!("reset:{i}"));
+            assert!(control.x + control.width <= reset.x);
+            assert_eq!(reset.width, 32.);
+        }
+    }
+}
+
+#[test]
+fn segmented_settings_keep_complete_options_and_focus_order_across_wrapped_rows() {
+    let idx = DESCRIPTORS
+        .iter()
+        .position(|d| d.path == "theme.source")
+        .expect("source");
+    let mut config = Config::default();
+    for (width, scale) in [(640, 1.0), (640, 2.5), (1080, 1.0)] {
+        config.accessibility.font_scale = scale;
+        config.theme.source = kaze_config::config_types::PaletteSource::Custom;
+        let state = SettingsParity {
+            query: "theme.source",
+            overridden_paths: &["theme.source"],
+            ..SettingsParity::default()
+        };
+        let targets = settings_focus_targets(
+            &config,
+            &state,
+            &SettingsParityExtras::default(),
+            width,
+            480,
+        );
+        let prefix = format!("setting:{idx}:");
+        let options: Vec<_> = targets
+            .iter()
+            .filter(|(hit, _)| hit.id.starts_with(&prefix))
+            .collect();
+        assert_eq!(options.len(), SOURCE.len());
+        let reset = targets
+            .iter()
+            .find(|(hit, _)| hit.id == format!("reset:{idx}"))
+            .expect("reset")
+            .0
+            .rect;
+        for (i, (hit, view)) in options.iter().copied().enumerate() {
+            let view = view.expect("content");
+            assert_eq!(hit.id, format!("{prefix}{i}"));
+            assert!(hit.rect.x >= view.x + 16.0);
+            assert!(hit.rect.x + hit.rect.width <= reset.x);
+            assert!(hit.rect.width >= segment_width(SOURCE[i].1) - 2.0);
+            assert_eq!(hit.rect.height, 38.0);
+            if i > 0 {
+                let previous = options[i - 1].0.rect;
+                assert!(
+                    hit.rect.y >= previous.y + previous.height
+                        || (hit.rect.y == previous.y && hit.rect.x >= previous.x + previous.width)
+                );
+            }
+        }
+        let wraps = options[0].0.rect.y != options[3].0.rect.y;
+        assert_eq!(wraps, width == 640);
+    }
 }
 
 #[test]

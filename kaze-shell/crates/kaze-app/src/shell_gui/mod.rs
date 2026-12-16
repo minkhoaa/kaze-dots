@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_calendar::calendar_types::CalendarEvent;
 use kaze_config::{ConfigPaths, ConfigService};
 use kaze_core::time::time_format::{format_local_time, format_local_unix_time};
 use kaze_ipc::resolve_socket_path;
@@ -130,11 +131,11 @@ use crate::parity_bridge::{
     self, BarGeometry, ControlCenterMetadata, RenderedPanel, SessionPanelState,
 };
 use kaze_shell_panels::parity_panels::{
-    render_control_center_measured, AudioDevice, AudioMenuTarget, BluetoothPairingKind,
-    BluetoothPairingPrompt, ControlCenterRenderConfig, ControlCenterRenderState, DashboardProcess,
-    HomeShortcutConfig, LauncherContextMenu, LauncherProviderOverviewItem, NetworkPasswordPrompt,
-    NotificationMeta, PanelRenderStyle, PeripheralBattery, ScreenTimeApp, SidebarMode, SystemDisk,
-    WeatherForecastRow,
+    render_control_center_with_metrics, AudioDevice, AudioMenuTarget, BluetoothPairingKind,
+    BluetoothPairingPrompt, ControlCenterMetrics, ControlCenterRenderConfig,
+    ControlCenterRenderState, DashboardProcess, HomeShortcutConfig, LauncherContextMenu,
+    LauncherProviderOverviewItem, NetworkPasswordPrompt, NotificationMeta, PanelRenderStyle,
+    PeripheralBattery, ScreenTimeApp, SidebarMode, SystemDisk, WeatherForecastRow,
 };
 use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
 use kaze_wayland::shell_wl::state::ShellWayland;
@@ -674,10 +675,16 @@ type EyedropperOverlayState = (
     Vec<(String, u64, u32, u32)>,
     bool,
 );
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegionDragOwner {
+    Mouse(u32),
+    Touch,
+}
+
 pub(super) struct RegionOverlayState {
     pub(super) overlay: kaze_capture::ScreenshotRegionOverlay,
     pub(super) backdrop: Option<kaze_render::core::Texture>,
-    pub(super) drag_from_touch: bool,
+    pub(super) drag_owner: Option<RegionDragOwner>,
     pub(super) hovered_action: Option<kaze_capture::RegionOverlayAction>,
 }
 type WallpaperPaletteRx = std::sync::mpsc::Receiver<(
@@ -693,6 +700,12 @@ struct PendingClipboardDelete {
     index: usize,
     entry: ClipboardEntry,
     meta: Option<ClipboardItemMeta>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ClipboardPreviewIdentity {
+    Mirrored(ClipboardId, String),
+    Text(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -773,6 +786,13 @@ struct ActiveTrayMenu {
     view: TrayMenuView,
 }
 
+#[derive(Default)]
+struct BarScrollAccum {
+    target: Option<(usize, Option<String>)>,
+    source: ScrollSource,
+    delta: f32,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveScrollbarDrag {
     thumb_id: String,
@@ -787,13 +807,67 @@ struct PanelScrollHover {
     in_view: Point,
 }
 
+#[derive(PartialEq, Eq)]
+struct CalendarLinkTarget {
+    date: (i32, u8, u8),
+    source: String,
+    id: String,
+    start: i64,
+    end: i64,
+    title: String,
+    location: String,
+    url: String,
+}
+
+impl CalendarLinkTarget {
+    fn url(event: &CalendarEvent) -> &str {
+        if event.url.trim().is_empty() {
+            event.web_url.trim()
+        } else {
+            event.url.trim()
+        }
+    }
+
+    fn matches(&self, date: (i32, u8, u8), event: &CalendarEvent) -> bool {
+        self.date == date
+            && self.source == event.source_id
+            && self.id == event.id
+            && self.start == event.start
+            && self.end == event.end
+            && self.title == event.title
+            && self.location == event.location
+            && self.url == Self::url(event)
+    }
+
+    fn new(date: (i32, u8, u8), event: &CalendarEvent) -> Self {
+        Self {
+            date,
+            source: event.source_id.clone(),
+            id: event.id.clone(),
+            start: event.start,
+            end: event.end,
+            title: event.title.clone(),
+            location: event.location.clone(),
+            url: Self::url(event).to_owned(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum PanelItemKey {
     ThemeHub,
     CalendarDay((i32, u8)),
+    CalendarLink(Arc<CalendarLinkTarget>),
     Clipboard(u64, usize),
     Wallpaper { path: String, favorite: bool },
     Unavailable,
+}
+
+#[derive(Clone)]
+struct SetupWizardTouch {
+    start: Point,
+    last_y: f32,
+    scrolling: bool,
 }
 
 #[derive(Clone)]
@@ -866,6 +940,7 @@ pub struct ShellGuiState {
     osd_media_player: String,
     brightness_outputs: Vec<BrightnessOutput>,
     pub overview: Overview,
+    overview_selection_lost: bool,
     pub switcher: Switcher,
     pub settings: SettingsWindow,
     pub session_menu: SessionMenu,
@@ -914,6 +989,9 @@ pub struct ShellGuiState {
     pending_power_commands: Vec<LivePowerCommand>,
     last_panel_hits: Vec<HitRegion>,
     cc_sidebar_rect: Option<Rect>,
+    cc_notification_scroll_max: Option<f32>,
+    cc_network_scroll: Option<panels::ControlCenterScrollMetrics>,
+    cc_weather_scroll: Option<panels::ControlCenterScrollMetrics>,
     rendered_panel: Option<PanelId>,
     panel_hover: Option<String>,
     panel_scroll_hover: Option<PanelScrollHover>,
@@ -923,6 +1001,7 @@ pub struct ShellGuiState {
     settings_scroll: f32,
     settings_sidebar_scroll: f32,
     settings_rail_anchor: Option<(usize, u32)>,
+    settings_rendered_size: Option<(u32, u32)>,
     settings_focus: Option<String>,
     settings_advanced: Option<bool>,
     settings_overridden_only: bool,
@@ -1075,6 +1154,7 @@ pub struct ShellGuiState {
     launcher_sort_by_usage: bool,
     clipboard_meta: Vec<ClipboardItemMeta>,
     clipboard_preview_scroll: f32,
+    rendered_clipboard_preview: Option<ClipboardPreviewIdentity>,
     clipboard_cursor: usize,
     clipboard_paused: bool,
     owned_clipboard_selection: Option<Option<String>>,
@@ -1086,12 +1166,14 @@ pub struct ShellGuiState {
     ui_started_at: Instant,
     tray_meta: Vec<LiveTrayItem>,
     tray_menu_hovered: Option<usize>,
+    tray_menu_keyboard_focus: bool,
     tray_menu_scroll: f32,
     toast_hits: HashMap<String, (u32, Vec<HitRegion>)>,
     pending_notif_actions: Vec<(u32, String, String, String)>,
     clipboard_editor: ClipboardEditorState,
     calendar_agenda_scroll: f32,
     calendar_agenda_max: f32,
+    rendered_calendar_links: HashMap<usize, Arc<CalendarLinkTarget>>,
     last_date_key: String,
     audio_initialized: bool,
     live_mode: bool,
@@ -1137,6 +1219,8 @@ pub struct ShellGuiState {
     setup_file_dialog_selected: Option<usize>,
     setup_file_dialog_grid: bool,
     setup_file_dialog_scroll: f32,
+    setup_wizard_body: parity_session::SetupWizardBodyScroll,
+    setup_wizard_touch: Option<SetupWizardTouch>,
     pending_eyedropper_capture: bool,
     eyedropper_overlay: Option<EyedropperOverlayState>,
     pending_region_capture: bool,
@@ -1197,6 +1281,7 @@ pub struct ShellGuiState {
     switcher_thumbnails: HashMap<String, kaze_render::core::Texture>,
     pending_switcher_capture: bool,
     annotation_overlay: Option<kaze_capture::annotation_overlay::AnnotationOverlay>,
+    annotation_touch_capture: bool,
     annotation_preview: Option<kaze_render::core::Texture>,
     annotation_preview_dirty: bool,
     pending_annotation_capture: bool,
@@ -1211,7 +1296,7 @@ pub struct ShellGuiState {
     active_scrollbar: Option<ActiveScrollbarDrag>,
     last_slider_commit_at: Option<Instant>,
     slider_dirty_pending: bool,
-    bar_scroll_accum: HashMap<String, f32>,
+    bar_scroll_accum: HashMap<String, BarScrollAccum>,
     primary_bar_output: Option<String>,
     bar_caches: HashMap<String, CachedBarEntry>,
     bar_hover_by_output: HashMap<String, Point>,
@@ -1269,7 +1354,9 @@ pub struct ShellGuiState {
     network_scanning: bool,
     network_scan_started_at: Option<Instant>,
     media_position_us: i64,
+    media_seek_preview_us: Option<i64>,
     media_length_us: i64,
+    media_track_id: Option<String>,
     media_art_url: Option<String>,
     media_position_synced_at: Option<Instant>,
     media_spectrum: Vec<f32>,
@@ -1347,11 +1434,12 @@ pub struct ShellGuiState {
     audio_sinks: Vec<LiveAudioDevice>,
     audio_sources: Vec<LiveAudioDevice>,
     cc_screen_time_synced_app: Option<(String, String)>,
-    avatar_dialog_query: String,
+    avatar_dialog_filter: TextInput,
     avatar_dialog_selected: Option<usize>,
     avatar_dialog_grid: bool,
     avatar_dialog_scroll: f32,
     cc_keyboard_focused_hit: Option<String>,
+    cc_tab_hits_stale: bool,
     clipboard_generation: u64,
     clipboard_revision: Option<u64>,
     clipboard_confirm_delete: Option<PendingClipboardDelete>,
@@ -1540,6 +1628,7 @@ impl ShellGuiState {
             media_volumes: HashMap::new(),
             osd_media_player: String::new(),
             brightness_outputs: Vec::new(),
+            overview_selection_lost: false,
             overview: Overview {
                 columns: 3,
                 selected: 0,
@@ -1604,6 +1693,9 @@ impl ShellGuiState {
             pending_power_commands: Vec::new(),
             last_panel_hits: Vec::new(),
             cc_sidebar_rect: None,
+            cc_notification_scroll_max: None,
+            cc_network_scroll: None,
+            cc_weather_scroll: None,
             rendered_panel: None,
             panel_hover: None,
             panel_scroll_hover: None,
@@ -1613,6 +1705,7 @@ impl ShellGuiState {
             settings_scroll: 0.0,
             settings_sidebar_scroll: 0.0,
             settings_rail_anchor: None,
+            settings_rendered_size: None,
             settings_focus: None,
             settings_advanced: None,
             settings_overridden_only: false,
@@ -1762,6 +1855,7 @@ impl ShellGuiState {
             launcher_sort_by_usage: false,
             clipboard_meta: Vec::new(),
             clipboard_preview_scroll: 0.0,
+            rendered_clipboard_preview: None,
             clipboard_cursor: 0,
             clipboard_paused: false,
             owned_clipboard_selection: None,
@@ -1773,12 +1867,14 @@ impl ShellGuiState {
             ui_started_at: Instant::now(),
             tray_meta: Vec::new(),
             tray_menu_hovered: None,
+            tray_menu_keyboard_focus: false,
             tray_menu_scroll: 0.0,
             toast_hits: HashMap::new(),
             pending_notif_actions: Vec::new(),
             clipboard_editor: ClipboardEditorState::default(),
             calendar_agenda_scroll: 0.0,
             calendar_agenda_max: 0.0,
+            rendered_calendar_links: HashMap::new(),
             last_date_key: format_local_time("%Y-%m-%d"),
             audio_initialized: false,
             live_mode: false,
@@ -1824,6 +1920,8 @@ impl ShellGuiState {
             setup_file_dialog_selected: None,
             setup_file_dialog_grid: true,
             setup_file_dialog_scroll: 0.0,
+            setup_wizard_body: parity_session::SetupWizardBodyScroll::default(),
+            setup_wizard_touch: None,
             pending_eyedropper_capture: false,
             eyedropper_overlay: None,
             pending_region_capture: false,
@@ -1883,6 +1981,7 @@ impl ShellGuiState {
             switcher_thumbnails: HashMap::new(),
             pending_switcher_capture: false,
             annotation_overlay: None,
+            annotation_touch_capture: false,
             annotation_preview: None,
             annotation_preview_dirty: false,
             pending_annotation_capture: false,
@@ -1955,7 +2054,9 @@ impl ShellGuiState {
             network_scanning: false,
             network_scan_started_at: None,
             media_position_us: 0,
+            media_seek_preview_us: None,
             media_length_us: 0,
+            media_track_id: None,
             media_art_url: None,
             media_position_synced_at: None,
             media_spectrum: Vec::new(),
@@ -2033,11 +2134,12 @@ impl ShellGuiState {
             audio_sinks: Vec::new(),
             audio_sources: Vec::new(),
             cc_screen_time_synced_app: None,
-            avatar_dialog_query: String::new(),
+            avatar_dialog_filter: TextInput::new(""),
             avatar_dialog_selected: None,
             avatar_dialog_grid: true,
             avatar_dialog_scroll: 0.0,
             cc_keyboard_focused_hit: None,
+            cc_tab_hits_stale: false,
             clipboard_generation: 0,
             clipboard_revision: None,
             clipboard_confirm_delete: None,
@@ -3021,7 +3123,30 @@ impl ShellGuiState {
         }
     }
 
+    fn media_seek_drag_active(&self) -> bool {
+        self.panel_slider
+            .as_ref()
+            .is_some_and(|hit| hit.id == "slider:media-seek")
+    }
+
     fn apply_media_net_snapshot(&mut self, snap: LiveMediaNetSnapshot) {
+        if self.media_seek_drag_active() {
+            let same_track = match (&self.media_track_id, &snap.media_track_id) {
+                (Some(previous), Some(next)) => previous == next,
+                (None, None) => {
+                    self.media_title == snap.media_title && self.media_artist == snap.media_artist
+                }
+                _ => false,
+            };
+            if !same_track
+                || self.media_player != snap.media_player
+                || self.media_length_us != snap.media_length_us
+                || snap.media_length_us <= 0
+            {
+                self.panel_slider = None;
+                self.media_seek_preview_us = None;
+            }
+        }
         let prev_wifi = self.wifi_enabled;
         let prev_bt = self.bluetooth_powered;
         let prev_title = self.media_title.clone();
@@ -3057,6 +3182,7 @@ impl ShellGuiState {
         self.media_title = snap.media_title;
         self.media_artist = snap.media_artist;
         self.media_player = snap.media_player;
+        self.media_track_id = snap.media_track_id;
         self.media_players = snap.media_players;
         self.media_volumes
             .retain(|name, _| self.media_players.contains(name));
@@ -3577,6 +3703,11 @@ impl ShellGuiState {
         }
     }
 
+    fn reset_clipboard_scroll(&mut self) {
+        self.clipboard_scroll = 0.0;
+        self.motion.reset_clipboard_scroll();
+    }
+
     fn clipboard_history_changed(&mut self) {
         if self.panel_manager.active() == Some(&PanelId::Clipboard) {
             self.cancel_panel_item_press();
@@ -3597,6 +3728,23 @@ impl ShellGuiState {
                     && self.clipboard.entries.get(index) == Some(&pending.entry)
                     && self.clipboard_meta.get(index) == pending.meta.as_ref()
             })
+    }
+
+    fn clipboard_preview_identity(&self, index: usize) -> Option<ClipboardPreviewIdentity> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let entry = self.clipboard.entries.get(index)?;
+        let meta = self.clipboard_meta.get(index);
+        if let Some(meta) = meta.filter(|meta| !meta.id.0.is_empty()) {
+            return Some(ClipboardPreviewIdentity::Mirrored(
+                meta.id.clone(),
+                meta.mime.clone(),
+            ));
+        }
+        let mut hasher = DefaultHasher::new();
+        entry.text.hash(&mut hasher);
+        meta.map(|meta| &meta.mime).hash(&mut hasher);
+        Some(ClipboardPreviewIdentity::Text(hasher.finish()))
     }
 
     fn clipboard_id(&self, index: usize) -> ClipboardId {
@@ -3983,6 +4131,9 @@ impl ShellGuiState {
             self.switcher_grid_row = 0;
             self.panel_manager.close();
         } else {
+            if index < self.switcher.selected {
+                self.switcher.selected -= 1;
+            }
             self.switcher.selected = self.switcher.selected.min(self.switcher.windows.len() - 1);
         }
         self.dirty = true;
@@ -4035,6 +4186,30 @@ impl ShellGuiState {
                 Some((idx, day_start, day_end))
             })
             .collect()
+    }
+
+    fn replace_workspace_snapshot(&mut self, workspaces: Vec<Workspace>, windows: Vec<LiveWindow>) {
+        let previous = (self.panel_manager.active() == Some(&PanelId::Overview))
+            .then(|| self.overview_workspaces_for(self.overview_capture.query()));
+        self.workspaces = workspaces;
+        self.running_windows = windows;
+        let Some(previous) = previous else {
+            return;
+        };
+        let current = self.overview_workspaces_for(self.overview_capture.query());
+        let selected = previous.get(self.overview.selected);
+        let focused = self.overview_capture.focused_window;
+        let next = selected.and_then(|old| current.iter().position(|ws| ws.id == old.id));
+        let window = focused.and_then(|i| {
+            let id = &selected?.windows.get(i)?.id;
+            current.get(next?)?.windows.iter().position(|w| &w.id == id)
+        });
+        self.overview.selected =
+            next.unwrap_or_else(|| self.overview.selected.min(current.len().saturating_sub(1)));
+        self.overview_capture.focused_window = window;
+        self.overview_selection_lost |=
+            (selected.is_some() && next.is_none()) || (focused.is_some() && window.is_none());
+        self.mark_panel_dirty();
     }
 
     pub fn sync_from_compositor(&mut self, compositor: &LiveCompositor) {
@@ -4181,9 +4356,8 @@ impl ShellGuiState {
             }
             self.window_mru
                 .retain(|id| windows.iter().any(|w| &w.id == id));
-            self.workspaces = workspaces;
+            self.replace_workspace_snapshot(workspaces, windows);
             self.active_window_title = title;
-            self.running_windows = windows;
             self.compositor_windows_synced = true;
             self.rebuild_switcher_windows();
             self.mark_bar_dirty();
@@ -5440,6 +5614,7 @@ impl ShellGuiState {
     }
 
     fn close_panel_and_sync(&mut self) {
+        self.clear_panel_press();
         let prev = self.panel_manager.active().cloned();
         self.panel_manager.close();
         self.sync_panel_lifecycle(prev.as_ref());
@@ -5482,7 +5657,16 @@ impl ShellGuiState {
         if prev == curr.as_ref() {
             return;
         }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "avatar-picker") {
+            self.avatar_dialog_filter = TextInput::new("");
+        }
+        self.cc_tab_hits_stale = curr == Some(PanelId::ControlCenter);
         self.cancel_panel_item_press();
+        self.rendered_calendar_links.clear();
+        self.overview_selection_lost = false;
+        self.cc_notification_scroll_max = None;
+        self.cc_network_scroll = None;
+        self.cc_weather_scroll = None;
         self.panel_scroll_hover = None;
         if curr.is_some() {
             self.cancel_pending_screen_capture();
@@ -5495,6 +5679,7 @@ impl ShellGuiState {
         }
         self.clear_tooltip();
         self.panel_slider = None;
+        self.media_seek_preview_us = None;
         self.active_scrollbar = None;
         self.panel_keyboard_relaxed = false;
         if prev.is_some() && curr.is_some() {
@@ -5529,8 +5714,9 @@ impl ShellGuiState {
             self.clipboard_filter = extras::ClipboardFilter::All;
             self.clipboard_preedit.clear();
             self.clipboard_editor.reset();
-            self.clipboard_scroll = 0.0;
+            self.reset_clipboard_scroll();
             self.clipboard_preview_scroll = 0.0;
+            self.rendered_clipboard_preview = None;
             self.clipboard_cursor = 0;
             self.clipboard.selected = 0;
             self.clipboard_confirm_delete = None;
@@ -5603,6 +5789,7 @@ impl ShellGuiState {
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "annotate")
         {
             self.annotation_overlay = None;
+            self.annotation_touch_capture = false;
             self.annotation_preview = None;
             self.annotation_preview_dirty = false;
         }
@@ -5610,6 +5797,7 @@ impl ShellGuiState {
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "setup-wizard")
         {
             self.setup_file_dialog_open = false;
+            self.reset_setup_wizard_body();
             self.pending_mark_setup_complete = true;
             mark_setup_complete();
         }
@@ -5646,6 +5834,7 @@ impl ShellGuiState {
             self.storage_confirm = None;
             self.settings_menu_open = false;
             self.settings_rail_anchor = None;
+            self.settings_rendered_size = None;
             self.avatar_file_dialog = None;
             self.optimizer.disarm_confirmations();
             if self.active_settings_page_index() == parity_session::SETTINGS_VM_TAB {
@@ -6411,7 +6600,18 @@ impl ShellGuiState {
         }
         self.osd_content = content;
         self.osd.value = value.clamp(0.0, 1.5);
-        if self.osd.kind != kind {
+        let binary = matches!(
+            kind,
+            OsdKind::CapsLock
+                | OsdKind::LockKeys
+                | OsdKind::Privacy
+                | OsdKind::Wifi
+                | OsdKind::Bluetooth
+                | OsdKind::Caffeine
+                | OsdKind::NightLight
+                | OsdKind::Dnd
+        );
+        if self.osd.kind != kind || binary {
             self.motion.snap_osd_level(self.osd.value);
         }
         self.osd.kind = kind;
@@ -6676,6 +6876,34 @@ impl ShellGuiState {
             .collect()
     }
 
+    fn wallpaper_grid_viewport(&self) -> Option<Rect> {
+        (self.rendered_panel.as_ref() == self.panel_manager.active())
+            .then(|| {
+                self.last_panel_hits
+                    .iter()
+                    .find(|hit| hit.id == "wallpaper-grid")
+            })
+            .flatten()
+            .map(|hit| hit.rect)
+    }
+
+    fn wallpaper_reveal_selected_row(&mut self) {
+        let config = &self.settings.config;
+        let complete_rows = self.wallpaper_grid_viewport().and_then(|viewport| {
+            let style = parity_bridge::extra_style(parity_bridge::detached_panel_style(config));
+            extras::WallpaperState::complete_caption_rows(
+                &style,
+                config.shell.panel.wallpaper_show_names,
+                viewport.height,
+            )
+        });
+        if let Some(rows) = complete_rows {
+            self.wallpaper_panel.sync_scroll_to_selection_in_rows(rows);
+        } else {
+            self.wallpaper_panel.sync_scroll_to_selection();
+        }
+    }
+
     pub(super) fn clamp_wallpaper_selection(&mut self) {
         let count = self.wallpaper_filtered_indices().len();
         if count == 0 {
@@ -6683,7 +6911,7 @@ impl ShellGuiState {
             self.wallpaper_panel.scroll_offset = 0;
         } else {
             self.wallpaper_panel.selected = self.wallpaper_panel.selected.min(count - 1);
-            self.wallpaper_panel.sync_scroll_to_selection();
+            self.wallpaper_reveal_selected_row();
         }
     }
 
@@ -6858,7 +7086,7 @@ impl ShellGuiState {
                 true
             };
             if opened {
-                self.control_center.active_tab = tab;
+                self.set_control_center_active_tab(tab);
                 self.on_cc_tab_entered(tab);
                 self.finalize_panel_open_anchor(
                     &PanelId::ControlCenter,
@@ -7225,6 +7453,7 @@ impl ShellGuiState {
         }
         self.dock_context_menu = None;
         self.tray_menu_hovered = None;
+        self.tray_menu_keyboard_focus = false;
         self.tray_menu_scroll = 0.0;
         self.tray_submenu_path.clear();
         self.tray_submenu_hovered.clear();
@@ -7339,6 +7568,7 @@ impl ShellGuiState {
         }
         self.tray_submenu_scroll
             .resize(self.tray_submenu_path.len(), 0.);
+        self.reveal_tray_keyboard_focus();
     }
 
     pub(super) fn has_pending_live_backends(&self) -> bool {

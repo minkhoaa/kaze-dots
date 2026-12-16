@@ -2,12 +2,14 @@ mod control_center;
 mod launcher;
 
 pub use self::control_center::{
-    render_control_center, render_control_center_measured, slider_fraction_for_x, AudioDevice,
-    AudioMenuTarget, AudioStream, BluetoothDevice, BluetoothDeviceState, BluetoothPairingKind,
-    BluetoothPairingPrompt, ControlCenterRenderConfig, ControlCenterRenderState, DashboardProcess,
-    HomeShortcutConfig, ModemInfo, MonitorDisplay, NetworkAccessPoint, NetworkPasswordPrompt,
-    NotificationEntry, NotificationMeta, NotificationPeriod, PeripheralBattery, ScreenTimeApp,
-    SidebarMode, SystemDisk, VpnConnection, WeatherForecastRow,
+    place_notification_reply_caret, render_control_center, render_control_center_measured,
+    render_control_center_with_metrics, slider_fraction_for_x, AudioDevice, AudioMenuTarget,
+    AudioStream, BluetoothDevice, BluetoothDeviceState, BluetoothPairingKind,
+    BluetoothPairingPrompt, ControlCenterMetrics, ControlCenterRenderConfig,
+    ControlCenterRenderState, ControlCenterScrollMetrics, DashboardProcess, HomeShortcutConfig,
+    ModemInfo, MonitorDisplay, NetworkAccessPoint, NetworkPasswordPrompt, NotificationEntry,
+    NotificationMeta, NotificationPeriod, PeripheralBattery, ScreenTimeApp, SidebarMode,
+    SystemDisk, VpnConnection, WeatherForecastRow,
 };
 pub use self::launcher::{
     launcher_layout_metrics, render_launcher, LauncherContextMenu, LauncherLayout,

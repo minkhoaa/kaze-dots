@@ -9,6 +9,32 @@ impl ShellGuiState {
         base == "scrollbar" || base == "sidebar-scrollbar" || base.ends_with("-scrollbar")
     }
 
+    pub(super) fn cc_scroll_limit(&self) -> f32 {
+        if self.panel_manager.active() == Some(&PanelId::ControlCenter)
+            && self.control_center.active_tab == ControlCenterTab::Weather
+        {
+            return self
+                .cc_weather_scroll
+                .map_or(0.0, |scroll| scroll.max_offset());
+        }
+        self.cc_network_scroll
+            .map(|scroll| scroll.max_offset())
+            .or(self.cc_notification_scroll_max)
+            .unwrap_or(2000.0)
+    }
+
+    fn wallpaper_scrollbar_geometry(&self) -> Option<(Rect, f32, f32, usize)> {
+        let viewport = self.wallpaper_grid_viewport()?;
+        let count = self.wallpaper_filtered_indices().len();
+        let scale = self.settings.config.accessibility.ui_scale;
+        let show_names = self.settings.config.shell.panel.wallpaper_show_names;
+        let extent = extras::WallpaperState::content_extent(count, scale, show_names);
+        let stride = extras::WallpaperState::row_stride(scale, show_names);
+        let last_row =
+            extras::WallpaperState::last_wheel_row(count, scale, show_names, viewport.height);
+        Some((viewport, extent, stride, last_row))
+    }
+
     pub(super) fn scrollbar_params_for(
         &self,
         hit_id: &str,
@@ -44,16 +70,7 @@ impl ShellGuiState {
                 Some((track_rect, scroll.content_extent(), scroll.offset()))
             }
             PanelId::Launcher => {
-                let cats = self.launcher_categories();
-                let max_body =
-                    self.panel_max_body_size(self.last_panel_monitor.0, self.last_panel_monitor.1);
-                let metrics = parity_bridge::launcher_metrics_for_sized(
-                    &self.settings.config,
-                    &cats,
-                    self.launcher_section,
-                    self.launcher.results().len(),
-                    Some(max_body),
-                );
+                let metrics = self.launcher_list_metrics();
                 let vp = if track_rect.height >= metrics.list_viewport.height * 0.5 {
                     track_rect
                 } else {
@@ -61,6 +78,12 @@ impl ShellGuiState {
                 };
                 Some((vp, metrics.content_extent, self.launcher.pixel_scroll))
             }
+            PanelId::ControlCenter if base_id == "network-scrollbar" => self
+                .cc_network_scroll
+                .map(|scroll| (scroll.viewport, scroll.extent, scroll.offset)),
+            PanelId::ControlCenter if base_id == "weather-scrollbar" => self
+                .cc_weather_scroll
+                .map(|scroll| (scroll.viewport, scroll.extent, scroll.offset)),
             PanelId::ControlCenter | PanelId::Notifications => {
                 if base_id == "sidebar-scrollbar" {
                     Some((
@@ -69,7 +92,11 @@ impl ShellGuiState {
                         self.cc_sidebar_scroll,
                     ))
                 } else {
-                    Some((track_rect, track_rect.height + 2000.0, self.cc_scroll))
+                    Some((
+                        track_rect,
+                        track_rect.height + self.cc_scroll_limit(),
+                        self.cc_scroll,
+                    ))
                 }
             }
             PanelId::Custom(name) if name == "settings" && base_id != "vm-hub-scrollbar" => {
@@ -103,6 +130,14 @@ impl ShellGuiState {
             )),
             PanelId::Custom(name)
                 if name == "setup-wizard"
+                    && !self.setup_file_dialog_open
+                    && base_id == "wizard-body-scrollbar" =>
+            {
+                let body = self.setup_wizard_body;
+                Some((body.viewport, body.extent, body.offset))
+            }
+            PanelId::Custom(name)
+                if name == "setup-wizard"
                     && self.setup_file_dialog_open
                     && base_id == "scrollbar" =>
             {
@@ -112,18 +147,18 @@ impl ShellGuiState {
                     .clamp(0.0, (extent - viewport.height).max(0.0));
                 Some((viewport, extent, offset))
             }
+            PanelId::Custom(name) if name == "avatar-picker" && base_id == "scrollbar" => {
+                let (viewport, extent) = self.avatar_file_scroll_geometry();
+                let offset = self
+                    .avatar_dialog_scroll
+                    .clamp(0.0, (extent - viewport.height).max(0.0));
+                Some((viewport, extent, offset))
+            }
             PanelId::Custom(name) if name == "wallpaper" => {
-                let rows = self
-                    .wallpaper_filtered_indices()
-                    .len()
-                    .div_ceil(5)
-                    .saturating_sub(1) as f32;
-                let max_scroll = rows * 120.0;
-                Some((
-                    track_rect,
-                    track_rect.height + max_scroll,
-                    self.wallpaper_panel.scroll_offset as f32 * 120.0,
-                ))
+                let (viewport, extent, stride, _) = self.wallpaper_scrollbar_geometry()?;
+                let max_offset = (extent - viewport.height).max(0.0);
+                let offset = (self.wallpaper_panel.scroll_offset as f32 * stride).min(max_offset);
+                Some((viewport, extent, offset))
             }
             PanelId::Custom(name) if name == "theme-hub" => Some((
                 track_rect,
@@ -160,16 +195,7 @@ impl ShellGuiState {
                 changed
             }
             Some(PanelId::Launcher) => {
-                let cats = self.launcher_categories();
-                let max_body =
-                    self.panel_max_body_size(self.last_panel_monitor.0, self.last_panel_monitor.1);
-                let metrics = parity_bridge::launcher_metrics_for_sized(
-                    &self.settings.config,
-                    &cats,
-                    self.launcher_section,
-                    self.launcher.results().len(),
-                    Some(max_body),
-                );
+                let metrics = self.launcher_list_metrics();
                 let max_scroll = (metrics.content_extent - metrics.list_viewport.height).max(0.0);
                 let clamped = next.clamp(0.0, max_scroll);
                 let changed = (clamped - self.launcher.pixel_scroll).abs() > 0.05;
@@ -189,7 +215,7 @@ impl ShellGuiState {
                     }
                     changed
                 } else {
-                    let clamped = next.clamp(0.0, 2000.0);
+                    let clamped = next.clamp(0.0, self.cc_scroll_limit());
                     let changed = (clamped - self.cc_scroll).abs() > 0.05;
                     self.cc_scroll = clamped;
                     if changed {
@@ -247,6 +273,13 @@ impl ShellGuiState {
             }
             Some(PanelId::Custom(name))
                 if name == "setup-wizard"
+                    && !self.setup_file_dialog_open
+                    && base_id == "wizard-body-scrollbar" =>
+            {
+                self.update_setup_wizard_body_scroll(next)
+            }
+            Some(PanelId::Custom(name))
+                if name == "setup-wizard"
                     && self.setup_file_dialog_open
                     && base_id == "scrollbar" =>
             {
@@ -259,13 +292,21 @@ impl ShellGuiState {
                 }
                 changed
             }
+            Some(PanelId::Custom(name)) if name == "avatar-picker" && base_id == "scrollbar" => {
+                self.update_avatar_file_scroll(|_| next)
+            }
             Some(PanelId::Custom(name)) if name == "wallpaper" => {
-                let rows = self
-                    .wallpaper_filtered_indices()
-                    .len()
-                    .div_ceil(5)
-                    .saturating_sub(1);
-                let next_row = ((next / 120.0).round() as usize).min(rows);
+                let Some((viewport, extent, stride, last_row)) =
+                    self.wallpaper_scrollbar_geometry()
+                else {
+                    return false;
+                };
+                let max_offset = (extent - viewport.height).max(0.0);
+                let next_row = if next >= max_offset {
+                    last_row
+                } else {
+                    ((next / stride).round() as usize).min(last_row)
+                };
                 let changed = next_row != self.wallpaper_panel.scroll_offset;
                 self.wallpaper_panel.scroll_offset = next_row;
                 if changed {
@@ -307,7 +348,8 @@ impl ShellGuiState {
     pub(super) fn try_press_scrollbar(&mut self, hit: &HitRegion, position: Point) -> bool {
         let id = match (hit.id.as_str(), self.panel_manager.active()) {
             ("scroll", Some(PanelId::Custom(name)))
-                if name == "setup-wizard" && self.setup_file_dialog_open =>
+                if name == "avatar-picker"
+                    || (name == "setup-wizard" && self.setup_file_dialog_open) =>
             {
                 "scrollbar:track"
             }
@@ -320,11 +362,15 @@ impl ShellGuiState {
         else {
             return false;
         };
-        let scale = if self.panel_manager.active() == Some(&PanelId::Clipboard) {
+        let scale = if matches!(id, "network-scrollbar" | "network-scrollbar:track") {
+            self.cc_network_scroll.map_or(1.0, |scroll| scroll.scale)
+        } else if matches!(id, "weather-scrollbar" | "weather-scrollbar:track") {
+            self.cc_weather_scroll.map_or(1.0, |scroll| scroll.scale)
+        } else if self.panel_manager.active() == Some(&PanelId::Clipboard) {
             self.clipboard_metrics.scale
         } else if matches!(
             self.panel_manager.active(),
-            Some(PanelId::Custom(name)) if name == "settings" || name == "setup-wizard"
+            Some(PanelId::Custom(name)) if matches!(name.as_str(), "settings" | "setup-wizard" | "avatar-picker")
         ) {
             1.0
         } else {
@@ -362,6 +408,7 @@ impl ShellGuiState {
             return false;
         }
         sb.press_thumb_at(position.y, current_offset, geom, reduced_motion);
+        self.clear_panel_press();
         self.active_scrollbar = Some(ActiveScrollbarDrag {
             thumb_id: hit.id.clone(),
             scrollbar: sb,
@@ -380,11 +427,6 @@ impl ShellGuiState {
 
     fn scroll_item_pointer(&self, event: &InputEvent) -> Option<PanelScrollHover> {
         let panel = self.rendered_panel.as_ref()?;
-        let viewport = match panel {
-            PanelId::Clipboard => "history",
-            PanelId::Custom(name) if name == "wallpaper" => "wallpaper-grid",
-            _ => return None,
-        };
         if self.locked
             || self.panel_manager.active() != Some(panel)
             || self.active_scrollbar.is_some()
@@ -397,6 +439,25 @@ impl ShellGuiState {
                 self.motion.panel_source_point(panel, position)?
             }
             InputEvent::Move(position) if self.panel_scroll_hover.is_some() => position,
+            _ => return None,
+        };
+        let viewport = match panel {
+            PanelId::Clipboard => "history",
+            PanelId::Custom(name) if name == "wallpaper" => "wallpaper-grid",
+            PanelId::Switcher => {
+                use kaze_config::config_types::WindowSwitcherStyle;
+                if matches!(
+                    self.settings.config.shell.window_switcher.style,
+                    WindowSwitcherStyle::Compact | WindowSwitcherStyle::Carousel
+                ) && Self::switcher_card_hit(&self.panel_hit(position)?.id)
+                {
+                    return Some(PanelScrollHover {
+                        position,
+                        in_view: position,
+                    });
+                }
+                return None;
+            }
             _ => return None,
         };
         let hit = self.panel_hit(position)?;
@@ -451,13 +512,21 @@ impl ShellGuiState {
             }
             _ => {}
         }
-        if matches!(event, InputEvent::Release { .. }) && self.active_scrollbar.is_some() {
-            if let Some(mut drag) = self.active_scrollbar.take() {
-                drag.scrollbar
-                    .release_thumb(!self.settings.config.shell.animation.enabled);
+        if self.active_scrollbar.is_some() {
+            match event {
+                InputEvent::Release {
+                    button: 1 | 0x110, ..
+                } => {
+                    if let Some(mut drag) = self.active_scrollbar.take() {
+                        drag.scrollbar
+                            .release_thumb(!self.settings.config.shell.animation.enabled);
+                    }
+                    self.mark_panel_dirty();
+                    return Some(true);
+                }
+                InputEvent::Press { .. } | InputEvent::Release { .. } => return Some(true),
+                _ => {}
             }
-            self.mark_panel_dirty();
-            return Some(true);
         }
         let position = match *event {
             InputEvent::Move(position) => Some(position),
@@ -469,7 +538,9 @@ impl ShellGuiState {
         };
         if let (Some(drag), Some(position)) = (self.active_scrollbar.as_ref(), position) {
             let position = match self.panel_manager.active() {
-                Some(panel @ PanelId::Custom(name)) if name == "setup-wizard" => {
+                Some(panel @ PanelId::Custom(name))
+                    if matches!(name.as_str(), "setup-wizard" | "avatar-picker") =>
+                {
                     self.motion.panel_drag_point(panel, position)
                 }
                 _ => position,
@@ -513,10 +584,17 @@ impl ShellGuiState {
     }
 
     pub(super) fn panel_hit(&self, position: Point) -> Option<&HitRegion> {
+        let stale_cc =
+            self.panel_manager.active() == Some(&PanelId::ControlCenter) && self.cc_tab_hits_stale;
         self.last_panel_hits
             .iter()
             .rev()
             .find(|hit| hit.rect.contains(position))
+            .filter(|hit| {
+                !stale_cc
+                    || hit.id.starts_with("tab:")
+                    || matches!(hit.id.as_str(), "close" | "settings" | "session" | "avatar")
+            })
     }
 
     pub(super) fn estimate_panel_target_center(
@@ -593,6 +671,7 @@ impl ShellGuiState {
                     let pos = ((value.clamp(0.0, 1.0) as f64) * (self.media_length_us as f64))
                         .round() as i64;
                     self.media_position_us = pos.clamp(0, self.media_length_us);
+                    self.media_seek_preview_us = Some(self.media_position_us);
                     self.media_position_synced_at = Some(Instant::now());
                     self.pending_media_net
                         .push(LiveMediaNetCommand::MediaSetPositionUs(
@@ -649,6 +728,97 @@ impl ShellGuiState {
             }
             _ => return false,
         }
+        true
+    }
+
+    pub(super) fn notification_history_period(
+        item: &Notification,
+        now_ms: i64,
+    ) -> panels::NotificationPeriod {
+        let age_ms = now_ms.saturating_sub(item.received_wall_ms);
+        if item.received_wall_ms <= 0 || age_ms < 86_400_000 {
+            panels::NotificationPeriod::Today
+        } else if age_ms < 172_800_000 {
+            panels::NotificationPeriod::Yesterday
+        } else {
+            panels::NotificationPeriod::Older
+        }
+    }
+
+    fn notification_reply_row_in_view(&self, id: u32) -> bool {
+        let active = self.panel_manager.active();
+        if !(active == Some(&PanelId::Notifications)
+            || active == Some(&PanelId::ControlCenter)
+                && self.control_center.active_tab == ControlCenterTab::Notifications)
+            || self.rendered_panel.as_ref() != active
+        {
+            return false;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let period = self.cc_notification_period;
+        let history = self.notification_history.iter().filter(|item| {
+            period == panels::NotificationPeriod::All
+                || Self::notification_history_period(item, now_ms) == period
+        });
+        let Some(item) = history.clone().find(|item| item.id == id) else {
+            return false;
+        };
+        if !item
+            .data
+            .actions
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|[key, _]| key == "inline-reply")
+        {
+            return false;
+        }
+        fn group(item: &Notification) -> &str {
+            if item.data.app_name.is_empty() {
+                "General"
+            } else {
+                &item.data.app_name
+            }
+        }
+        let group_name = group(item);
+        !self.settings.config.notification.group_by_app
+            || !self.cc_collapsed_notification_apps.contains(group_name)
+            || history
+                .filter(|item| group(item) == group_name)
+                .nth(1)
+                .is_none()
+    }
+
+    pub(super) fn visible_notification_reply_id(&self) -> Option<u32> {
+        let id = self.cc_reply_state.as_ref()?.0;
+        let painted_input = self
+            .last_panel_hits
+            .iter()
+            .any(|hit| hit.id == "notification-reply-input");
+        let painted_send = self.last_panel_hits.iter().any(|hit| {
+            hit.id
+                .strip_prefix("notification-reply-send:")
+                .and_then(|id| id.parse().ok())
+                == Some(id)
+        });
+        (painted_input && painted_send && self.notification_reply_row_in_view(id)).then_some(id)
+    }
+
+    pub(super) fn submit_visible_notification_reply(&mut self, id: u32) -> bool {
+        if self.visible_notification_reply_id() != Some(id) {
+            return false;
+        }
+        let Some((_, input, key)) = self
+            .cc_reply_state
+            .take_if(|(_, input, _)| !input.value().trim().is_empty())
+        else {
+            return false;
+        };
+        self.pending_notif_actions
+            .push((id, key, input.value().to_owned(), String::new()));
+        self.remove_notification_from_history(id);
         true
     }
 
@@ -733,7 +903,7 @@ impl ShellGuiState {
                     selected: None,
                     open: true,
                 });
-                self.avatar_dialog_query.clear();
+                self.avatar_dialog_filter = TextInput::new("");
                 self.avatar_dialog_selected = None;
                 self.avatar_dialog_scroll = 0.0;
                 self.panel_manager
@@ -933,18 +1103,15 @@ impl ShellGuiState {
                 return None;
             }
             "weather-forecast-mode:0" => {
-                self.cc_weather_forecast_mode = 0;
-                self.dirty = true;
+                self.set_weather_forecast_mode(0);
                 return None;
             }
             "weather-forecast-mode:1" => {
-                self.cc_weather_forecast_mode = 1;
-                self.dirty = true;
+                self.set_weather_forecast_mode(1);
                 return None;
             }
             "weather-forecast-mode" => {
-                self.cc_weather_forecast_mode = 1 - self.cc_weather_forecast_mode.min(1);
-                self.dirty = true;
+                self.set_weather_forecast_mode(1 - self.cc_weather_forecast_mode.min(1));
                 return None;
             }
             "bluetooth-discoverable" => {
@@ -1206,10 +1373,12 @@ impl ShellGuiState {
                     return None;
                 }
                 if id == "notification-reply-input" {
-                    let now_ms = self.motion_elapsed_ms();
-                    if let Some((_, ref mut input, _)) = self.cc_reply_state {
-                        input.focus(true, now_ms);
-                        self.mark_panel_dirty();
+                    if self.visible_notification_reply_id().is_some() {
+                        let now_ms = self.motion_elapsed_ms();
+                        if let Some((_, ref mut input, _)) = self.cc_reply_state {
+                            input.focus(true, now_ms);
+                            self.mark_panel_dirty();
+                        }
                     }
                     return None;
                 }
@@ -1217,33 +1386,14 @@ impl ShellGuiState {
                     .strip_prefix("notification-reply-send:")
                     .and_then(|s| s.parse::<u32>().ok())
                 {
-                    let matches_id = self
-                        .cc_reply_state
-                        .as_ref()
-                        .is_some_and(|(rid, _, _)| *rid == nid);
-                    if matches_id {
-                        let non_empty = self
-                            .cc_reply_state
-                            .as_ref()
-                            .is_some_and(|(_, input, _)| !input.value().trim().is_empty());
-                        if non_empty {
-                            if let Some((_, input, key)) = self.cc_reply_state.take() {
-                                self.pending_notif_actions.push((
-                                    nid,
-                                    key,
-                                    input.value().to_owned(),
-                                    String::new(),
-                                ));
-                                self.remove_notification_from_history(nid);
-                                self.mark_panel_dirty();
-                            }
-                        } else if self.cc_reply_state.is_some() {
-                            let now_ms = self.motion_elapsed_ms();
-                            if let Some((_, ref mut input, _)) = self.cc_reply_state {
-                                input.focus(true, now_ms);
-                            }
-                            self.mark_panel_dirty();
+                    if !self.submit_visible_notification_reply(nid)
+                        && self.visible_notification_reply_id() == Some(nid)
+                    {
+                        let now_ms = self.motion_elapsed_ms();
+                        if let Some((_, ref mut input, _)) = self.cc_reply_state {
+                            input.focus(true, now_ms);
                         }
+                        self.mark_panel_dirty();
                     }
                     return None;
                 }
@@ -1251,11 +1401,7 @@ impl ShellGuiState {
                     .strip_prefix("notification-reply-cancel:")
                     .and_then(|s| s.parse::<u32>().ok())
                 {
-                    if self
-                        .cc_reply_state
-                        .as_ref()
-                        .is_some_and(|(rid, _, _)| *rid == nid)
-                    {
+                    if self.visible_notification_reply_id() == Some(nid) {
                         self.cc_reply_state = None;
                         self.mark_panel_dirty();
                     }
@@ -1270,6 +1416,9 @@ impl ShellGuiState {
                                     self.mark_panel_dirty();
                                 }
                             } else if key == "inline-reply" {
+                                if !self.notification_reply_row_in_view(nid) {
+                                    return None;
+                                }
                                 let now_ms = self.motion_elapsed_ms();
                                 let mut input = TextInput::new("");
                                 input.focus(true, now_ms);
@@ -1630,11 +1779,39 @@ impl ShellGuiState {
         Some(action)
     }
 
+    fn set_weather_forecast_mode(&mut self, mode: usize) {
+        if self.cc_weather_forecast_mode != mode {
+            self.cc_weather_forecast_mode = mode;
+            self.cc_weather_scroll = None;
+            self.cc_scroll = 0.0;
+            self.motion.snap_cc_scroll(0.0);
+            self.active_scrollbar = None;
+            self.mark_panel_dirty();
+        }
+    }
+
+    pub(super) fn set_control_center_active_tab(&mut self, tab: ControlCenterTab) {
+        if self.control_center.active_tab != tab {
+            self.control_center.active_tab = tab;
+            self.cc_keyboard_focused_hit = None;
+            self.cc_tab_hits_stale = true;
+            self.cc_notification_scroll_max = None;
+            self.cc_network_scroll = None;
+            self.cc_weather_scroll = None;
+            self.cc_scroll = 0.0;
+            self.motion.snap_cc_scroll(0.0);
+            self.panel_slider = None;
+            self.media_seek_preview_us = None;
+            self.active_scrollbar = None;
+            self.clear_panel_press();
+            self.mark_panel_dirty();
+        }
+    }
+
     pub(super) fn apply_control_center_action(&mut self, action: ControlCenterAction) {
         match action {
             ControlCenterAction::SwitchTab(tab) => {
-                self.control_center.active_tab = tab;
-                self.cc_scroll = 0.0;
+                self.set_control_center_active_tab(tab);
                 self.panel_manager.set_page(Some(tab.id().to_owned()));
                 self.on_cc_tab_entered(tab);
             }
@@ -1785,7 +1962,33 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn launcher_list_metrics(&self) -> panels::LauncherLayoutMetrics {
+        let (width, height) = self.last_panel_monitor;
+        parity_bridge::launcher_metrics_for_sized(
+            &self.settings.config,
+            &self.launcher_categories(),
+            self.launcher_section,
+            self.launcher.results().len(),
+            Some(self.panel_max_body_size(width, height)),
+        )
+    }
+
+    pub(super) fn reveal_launcher_selection(&mut self) -> bool {
+        let metrics = self.launcher_list_metrics();
+        let row = self.launcher.selected() / metrics.cols.max(1);
+        let mut scroll = ScrollState::default();
+        scroll.set_extents(metrics.list_viewport.height, metrics.content_extent);
+        scroll.set_offset(self.launcher.pixel_scroll);
+        scroll.scroll_into_view(row as f32 * metrics.stride, metrics.row_height, 0.0);
+        let changed = self.launcher.pixel_scroll != scroll.offset();
+        self.launcher.pixel_scroll = scroll.offset();
+        changed
+    }
+
     pub(super) fn set_launcher_context_menu(&mut self, index: Option<usize>) {
+        if let Some(idx) = index {
+            self.launcher.select_visible_result(idx);
+        }
         self.launcher_context_menu_index = index;
         self.launcher_context_scroll = ScrollState::default();
         self.active_scrollbar
@@ -2081,7 +2284,7 @@ impl ShellGuiState {
                     self.clipboard_query = input.value().to_owned();
                     self.clipboard_cursor = input.cursor();
                     if result.changed {
-                        self.clipboard_scroll = 0.0;
+                        self.reset_clipboard_scroll();
                         self.clipboard_preview_scroll = 0.0;
                     }
                     self.mark_panel_dirty();
@@ -2120,7 +2323,7 @@ impl ShellGuiState {
                     self.clipboard_editor
                         .search_input
                         .set_selection(start, start);
-                    self.clipboard_scroll = 0.0;
+                    self.reset_clipboard_scroll();
                     self.dirty = true;
                     self.mark_panel_dirty();
                 }
@@ -2137,7 +2340,7 @@ impl ShellGuiState {
                     self.clipboard_query = self.clipboard_editor.search_input.value().to_owned();
                     self.clipboard_cursor = self.clipboard_editor.search_input.cursor();
                     if res.changed {
-                        self.clipboard_scroll = 0.0;
+                        self.reset_clipboard_scroll();
                     }
                     self.dirty = true;
                     self.mark_panel_dirty();
@@ -2270,7 +2473,7 @@ impl ShellGuiState {
                                 self.clipboard_editor.search_input.value().to_owned();
                             self.clipboard_cursor = self.clipboard_editor.search_input.cursor();
                             if res.changed {
-                                self.clipboard_scroll = 0.0;
+                                self.reset_clipboard_scroll();
                             }
                             self.dirty = true;
                             self.mark_panel_dirty();
@@ -2288,7 +2491,7 @@ impl ShellGuiState {
                             .search_input
                             .set_value(&self.clipboard_query);
                         self.clipboard_editor.search_input.set_selection(0, 0);
-                        self.clipboard_scroll = 0.0;
+                        self.reset_clipboard_scroll();
                         self.dirty = true;
                         self.mark_panel_dirty();
                     }
@@ -2311,7 +2514,7 @@ impl ShellGuiState {
                             .search_input
                             .set_value(&self.clipboard_query);
                         self.clipboard_editor.search_input.set_selection(cut, cut);
-                        self.clipboard_scroll = 0.0;
+                        self.reset_clipboard_scroll();
                         self.dirty = true;
                         self.mark_panel_dirty();
                     }
@@ -2392,7 +2595,7 @@ impl ShellGuiState {
                     self.clipboard_query = self.clipboard_editor.search_input.value().to_owned();
                     self.clipboard_cursor = self.clipboard_editor.search_input.cursor();
                     if res.changed {
-                        self.clipboard_scroll = 0.0;
+                        self.reset_clipboard_scroll();
                     }
                     self.dirty = true;
                     self.mark_panel_dirty();
@@ -2481,7 +2684,7 @@ impl ShellGuiState {
                     "Tab" | "ISO_Left_Tab" => {
                         let backward = key == "ISO_Left_Tab" || modifiers.shift;
                         self.clipboard_filter = self.clipboard_filter.cycle(!backward);
-                        self.clipboard_scroll = 0.0;
+                        self.reset_clipboard_scroll();
                         self.clipboard_preview_scroll = 0.0;
                         self.clipboard_confirm_delete = None;
                         if let Some(&first) = self.clipboard_indices().first() {
@@ -2511,14 +2714,14 @@ impl ShellGuiState {
                             self.clipboard_preedit.clear();
                             self.clipboard_editor.reset();
                             self.clipboard_cursor = 0;
-                            self.clipboard_scroll = 0.0;
+                            self.reset_clipboard_scroll();
                             self.dirty = true;
                             self.mark_panel_dirty();
                             return None;
                         }
                         if self.clipboard_filter != extras::ClipboardFilter::All {
                             self.clipboard_filter = extras::ClipboardFilter::All;
-                            self.clipboard_scroll = 0.0;
+                            self.reset_clipboard_scroll();
                             self.clipboard_preview_scroll = 0.0;
                             if let Some(&first) = self.clipboard_indices().first() {
                                 self.clipboard.selected = first;
@@ -2655,7 +2858,7 @@ impl ShellGuiState {
         if let Some(filt_name) = id.strip_prefix("clip-filter:") {
             if let Some(filt) = extras::ClipboardFilter::parse(filt_name) {
                 self.clipboard_filter = filt;
-                self.clipboard_scroll = 0.0;
+                self.reset_clipboard_scroll();
                 self.clipboard_preview_scroll = 0.0;
                 self.clipboard_confirm_delete = None;
                 if let Some(&first) = self.clipboard_indices().first() {
@@ -2811,7 +3014,7 @@ impl ShellGuiState {
                 self.clipboard_preedit.clear();
                 self.clipboard_editor.reset();
                 self.clipboard_cursor = 0;
-                self.clipboard_scroll = 0.0;
+                self.reset_clipboard_scroll();
                 self.clipboard_confirm_delete = None;
                 self.clipboard_confirm_clear = None;
                 self.dirty = true;
@@ -3343,6 +3546,46 @@ impl ShellGuiState {
         self.pending_settings_clears.extend(paths);
     }
 
+    pub(super) fn reveal_settings_focus_after_resize(&mut self, size: (u32, u32)) {
+        if self
+            .settings_rendered_size
+            .replace(size)
+            .is_none_or(|old| old == size)
+            || self.settings_menu_open
+            || self.active_scrollbar.is_some()
+            || self.settings_scrollbar_drag.active_id.is_some()
+            || self.settings_sidebar_drag.active_id.is_some()
+        {
+            return;
+        }
+        let Some(id) = self.settings_focus.as_deref() else {
+            return;
+        };
+        if id == "search"
+            || id.starts_with("tab:")
+            || !self.last_panel_hits.iter().any(|h| h.id == id)
+        {
+            return;
+        }
+        let Some((hit, Some(view))) = self
+            .with_settings_layout(parity_session::settings_focus_targets)
+            .into_iter()
+            .find(|(h, _)| h.id == id)
+        else {
+            return;
+        };
+        let max = (self.settings_content_extent() - view.height).max(0.0);
+        self.settings_scroll =
+            Self::settings_focus_offset(self.settings_scroll, hit.rect, view).min(max);
+        self.motion
+            .snap_settings_content_scroll(self.settings_scroll);
+    }
+
+    fn settings_focus_offset(offset: f32, hit: Rect, view: Rect) -> f32 {
+        let top = (hit.y - view.y).max(0.0);
+        offset.clamp((top + hit.height - view.height).max(0.0).min(top), top)
+    }
+
     fn settings_keyboard_focus(&mut self, reverse: Option<bool>) -> bool {
         let targets = self.with_settings_layout(parity_session::settings_focus_targets);
         let count = targets.len();
@@ -3367,8 +3610,7 @@ impl ShellGuiState {
             } else {
                 &mut self.settings_scroll
             };
-            let top = (hit.rect.y - view.y).max(0.0);
-            *offset = offset.clamp((top + hit.rect.height - view.height).max(0.0).min(top), top);
+            *offset = Self::settings_focus_offset(*offset, hit.rect, *view);
         }
         if reverse.is_none() {
             if hit.id == "close" {
@@ -3398,6 +3640,33 @@ impl ShellGuiState {
             self.parity_settings_press(hit.clone(), Point::default());
         }
         true
+    }
+
+    fn toggle_settings_modified_filter(&mut self) {
+        self.settings_overridden_only = !self.settings_overridden_only;
+        self.settings_scroll = 0.0;
+        if !self.settings_overridden_only || self.settings_subview != 0 {
+            return;
+        }
+        let Some(index) = self
+            .settings_focus
+            .as_deref()
+            .and_then(|id| id.strip_prefix("setting:"))
+            .and_then(|suffix| suffix.split(['-', ':']).next()?.parse().ok())
+        else {
+            return;
+        };
+        let remains_visible = parity_session::setting_resolved_path_for_bar(
+            index,
+            &self.settings.config,
+            self.settings_target_bar.as_deref(),
+        )
+        .is_some_and(|path| self.settings_overridden_paths.contains(&path));
+        if !remains_visible {
+            self.settings_focus = Some("overridden-toggle".into());
+            self.settings_text_input = None;
+            self.settings_preedit.clear();
+        }
     }
 
     pub(super) fn parity_settings_input(
@@ -3522,8 +3791,7 @@ impl ShellGuiState {
                     && !modifiers.alt
                     && matches!(key.as_str(), "o" | "O") =>
             {
-                self.settings_overridden_only = !self.settings_overridden_only;
-                self.settings_scroll = 0.0;
+                self.toggle_settings_modified_filter();
             }
             InputEvent::KeyPress { key, modifiers }
                 if !modifiers.control
@@ -4406,8 +4674,7 @@ impl ShellGuiState {
             self.settings_advanced = Some(next);
             self.settings_scroll = 0.0;
         } else if id == "overridden-toggle" {
-            self.settings_overridden_only = !self.settings_overridden_only;
-            self.settings_scroll = 0.0;
+            self.toggle_settings_modified_filter();
         } else if let Some(index) = hit_index(id, "reset:") {
             if let Some(path) = parity_session::setting_resolved_path_for_bar(
                 index,

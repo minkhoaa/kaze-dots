@@ -1,5 +1,53 @@
 use super::*;
 
+fn wrap_confirmation_body(scene: Scene, bounds: Rect) -> Scene {
+    use kaze_render::scene::graph::TextWrap;
+    use kaze_render::{text::exact::TextSpec, PaintOp};
+    let Some(mut paint) = kaze_render::scene_commands_to_paint_scene(&scene, 1.0) else {
+        return scene;
+    };
+    let Some(index) = paint.ops.iter().position(
+        |op| matches!(op, PaintOp::Text{rect,..} if rect.x == bounds.x && rect.y == bounds.y),
+    ) else {
+        return scene;
+    };
+    let PaintOp::Text { rect, payload, .. } = &mut paint.ops[index] else {
+        return scene;
+    };
+    let (fits, line_height) = kaze_render::with_exact_text(|engine| {
+        let mut spec = TextSpec {
+            text: payload.text.clone(),
+            font_family: payload.font_family.clone(),
+            font_size: payload.font_size,
+            font_weight: payload.font_weight,
+            italic: payload.italic,
+            ..TextSpec::default()
+        };
+        let natural = engine.measure_text(&spec);
+        let fits = natural.width.max(natural.ink_left + natural.ink_width) <= bounds.width
+            && natural.height <= bounds.height;
+        spec.text = "Ag".into();
+        (fits, engine.measure_text(&spec).height.max(1.0))
+    });
+    if fits {
+        return scene;
+    }
+    let area = kaze_render::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+    *rect = area;
+    payload.wrap = TextWrap::Word;
+    payload.max_lines = (bounds.height / line_height).floor().max(1.0) as u32;
+    payload.ellipsis = true;
+    paint.ops.insert(
+        index,
+        PaintOp::PushClip {
+            rect: area,
+            radius: 0.0,
+        },
+    );
+    paint.ops.insert(index + 2, PaintOp::PopClip);
+    Scene::from_paint_scene(paint)
+}
+
 impl ShellGuiState {
     pub(super) fn launcher_categories(&self) -> Vec<String> {
         let mut categories: Vec<_> = self
@@ -249,7 +297,7 @@ impl ShellGuiState {
         notifications_only: bool,
         interaction: panels::PanelInteraction<'_>,
         max_body_size: Option<(f32, f32)>,
-    ) -> (RenderedPanel, Option<Rect>) {
+    ) -> (RenderedPanel, ControlCenterMetrics) {
         self.refresh_uptime_cache(false);
         let mut model = self.control_center.clone();
         if notifications_only {
@@ -390,22 +438,12 @@ impl ShellGuiState {
             .iter()
             .rev()
             .zip(&ids)
-            .map(|(item, id)| {
-                let age_ms = now_ms.saturating_sub(item.received_wall_ms);
-                let period = if item.received_wall_ms <= 0 || age_ms < 86_400_000 {
-                    panels::NotificationPeriod::Today
-                } else if age_ms < 172_800_000 {
-                    panels::NotificationPeriod::Yesterday
-                } else {
-                    panels::NotificationPeriod::Older
-                };
-                panels::NotificationEntry {
-                    id,
-                    title: &item.data.summary,
-                    body: &item.data.body,
-                    glyph: "bell",
-                    period,
-                }
+            .map(|(item, id)| panels::NotificationEntry {
+                id,
+                title: &item.data.summary,
+                body: &item.data.body,
+                glyph: "bell",
+                period: Self::notification_history_period(item, now_ms),
             })
             .collect();
         let uptime_raw = self.uptime_cached.clone();
@@ -814,7 +852,12 @@ impl ShellGuiState {
         } else {
             String::new()
         };
-        let media_position_us = if self.media_playing && self.media_length_us > 0 {
+        let media_position_us = if let Some(preview) = self
+            .media_seek_preview_us
+            .filter(|_| self.media_seek_drag_active())
+        {
+            preview
+        } else if self.media_playing && self.media_length_us > 0 {
             let drift = self
                 .media_position_synced_at
                 .map_or(0, |t| t.elapsed().as_micros() as i64);
@@ -1312,7 +1355,7 @@ impl ShellGuiState {
             date_text: self.date_text.clone(),
             style: panel_style,
         };
-        let (mut scene, mut hits, rail) = render_control_center_measured(
+        let (mut scene, mut hits, metrics) = render_control_center_with_metrics(
             &render_config,
             &state,
             &Palette::from_theme_style(&self.style),
@@ -1368,7 +1411,7 @@ impl ShellGuiState {
             scene,
             hits,
         };
-        (panel, rail)
+        (panel, metrics)
     }
 
     fn with_vm_hub_state<T>(
@@ -1474,27 +1517,15 @@ impl ShellGuiState {
         let (_, bar) = self.popup_bar_geometry(monitor_w, monitor_h);
         let panel = match active {
             PanelId::Launcher => {
+                if self.launcher.take_selection_reveal() {
+                    self.reveal_launcher_selection();
+                }
                 let categories = self.launcher_categories();
                 let selected =
                     (!self.launcher.results().is_empty()).then_some(self.launcher.selected());
-                let cols = self.launcher.columns.max(1);
-                let row_height = if cols > 1 {
-                    116.0
-                } else if self.settings.config.shell.launcher.compact {
-                    36.0
-                } else {
-                    52.0
-                };
-                let target_scroll =
-                    if self.launcher.pixel_scroll > 0.0 || self.launcher.scroll_offset == 0 {
-                        self.launcher.pixel_scroll
-                    } else {
-                        (self.launcher.scroll_offset / cols) as f32
-                            * row_height
-                            * self.settings.config.accessibility.ui_scale
-                    };
-                let (selection_glide, scroll_offset) =
-                    self.motion.sync_launcher(selected, target_scroll);
+                let (selection_glide, scroll_offset) = self
+                    .motion
+                    .sync_launcher(selected, self.launcher.pixel_scroll);
                 let panel_input = panels::PanelInteraction {
                     hovered: self.panel_hover.as_deref(),
                     pressed: pressed_panel_hit.as_deref(),
@@ -1642,19 +1673,51 @@ impl ShellGuiState {
                     pressed: pressed_panel_hit.as_deref(),
                     focused: focused.as_deref(),
                 };
-                let (panel, mut rail) = self.render_control_center_parity(
+                let (panel, mut metrics) = self.render_control_center_parity(
                     bar,
                     *active == PanelId::Notifications,
                     panel_input,
                     max_body_size,
                 );
                 if !self.settings.config.shell.panel.shadow {
-                    if let (Some(bounds), Some((x, y, _, _))) = (&mut rail, panel.input_rect) {
-                        bounds.x += x as f32;
-                        bounds.y += y as f32;
+                    if let Some((x, y, _, _)) = panel.input_rect {
+                        if let Some(bounds) = &mut metrics.sidebar {
+                            bounds.x += x as f32;
+                            bounds.y += y as f32;
+                        }
+                        if let Some(scroll) = &mut metrics.network_scroll {
+                            scroll.viewport.x += x as f32;
+                            scroll.viewport.y += y as f32;
+                        }
+                        if let Some(scroll) = &mut metrics.weather_scroll {
+                            scroll.viewport.x += x as f32;
+                            scroll.viewport.y += y as f32;
+                        }
                     }
                 }
-                self.cc_sidebar_rect = rail;
+                self.cc_sidebar_rect = metrics.sidebar;
+                self.cc_notification_scroll_max = metrics.notification_scroll_max;
+                self.cc_network_scroll = metrics.network_scroll;
+                self.cc_weather_scroll = metrics.weather_scroll;
+                if let Some(scroll) = metrics.network_scroll {
+                    let clamped = self.cc_scroll.min(scroll.max_offset());
+                    if self.cc_scroll != clamped {
+                        self.cc_scroll = clamped;
+                        self.motion.snap_cc_scroll(clamped);
+                    }
+                } else if let Some(scroll) = metrics.weather_scroll {
+                    let clamped = self.cc_scroll.min(scroll.max_offset());
+                    if self.cc_scroll != clamped {
+                        self.cc_scroll = clamped;
+                        self.motion.snap_cc_scroll(clamped);
+                    }
+                } else if let Some(max) = metrics.notification_scroll_max {
+                    let clamped = self.cc_scroll.min(max);
+                    if self.cc_scroll != clamped {
+                        self.cc_scroll = clamped;
+                        self.motion.snap_cc_scroll(clamped);
+                    }
+                }
                 panel
             }
             PanelId::Clipboard => {
@@ -1771,8 +1834,17 @@ impl ShellGuiState {
                     .iter()
                     .position(|&index| index == self.clipboard.selected)
                     .or_else(|| (!indices.is_empty()).then_some(0));
+                let preview_index = sel_filtered.and_then(|pos| indices.get(pos).copied());
+                let preview_identity =
+                    preview_index.and_then(|index| self.clipboard_preview_identity(index));
+                if self.rendered_clipboard_preview.is_some()
+                    && self.rendered_clipboard_preview != preview_identity
+                {
+                    self.clipboard_preview_scroll = 0.0;
+                }
+                self.rendered_clipboard_preview = preview_identity;
                 let (selected_color_rgba, selected_url, selected_path, selected_multiline) =
-                    if let Some(&actual_idx) = sel_filtered.and_then(|pos| indices.get(pos)) {
+                    if let Some(actual_idx) = preview_index {
                         let is_img = self
                             .clipboard_meta
                             .get(actual_idx)
@@ -1919,6 +1991,33 @@ impl ShellGuiState {
                         ..extras::CalendarState::default()
                     },
                 );
+                self.rendered_calendar_links.retain(|index, _| {
+                    panel
+                        .hits
+                        .iter()
+                        .any(|h| hit_index(&h.id, "event-link:") == Some(*index))
+                });
+                let date = (year, month, self.calendar.selected_day);
+                for index in panel
+                    .hits
+                    .iter()
+                    .filter_map(|h| hit_index(&h.id, "event-link:"))
+                {
+                    let Some(event) = month_events
+                        .get(index)
+                        .and_then(|&(i, _, _)| self.calendar.events.get(i))
+                    else {
+                        continue;
+                    };
+                    if self
+                        .rendered_calendar_links
+                        .get(&index)
+                        .is_none_or(|key| !key.matches(date, event))
+                    {
+                        self.rendered_calendar_links
+                            .insert(index, Arc::new(CalendarLinkTarget::new(date, event)));
+                    }
+                }
                 self.calendar_agenda_max = agenda_max;
                 self.calendar_agenda_scroll = self.calendar_agenda_scroll.min(agenda_max);
                 panel
@@ -2010,6 +2109,7 @@ impl ShellGuiState {
                         selected: self.switcher.selected,
                         selection_glide,
                         grid_first_row: self.switcher_grid_row,
+                        scroll_pointer: self.panel_scroll_hover.map(|pointer| pointer.position),
                         show_count: sw_cfg.show_count,
                         show_caption: sw_cfg.show_caption,
                         scope_label: Some(self.switcher_scope_label()),
@@ -2018,9 +2118,11 @@ impl ShellGuiState {
                 )
             }
             PanelId::Custom(name) if name == "wallpaper" => {
-                let target_scroll = self.wallpaper_panel.scroll_offset as f32
-                    * 152.4
-                    * self.settings.config.accessibility.ui_scale;
+                let stride = extras::WallpaperState::row_stride(
+                    self.settings.config.accessibility.ui_scale,
+                    self.settings.config.shell.panel.wallpaper_show_names,
+                );
+                let target_scroll = self.wallpaper_panel.scroll_offset as f32 * stride;
                 let scroll_offset = self.motion.sync_wallpaper_scroll(target_scroll);
                 let config = &self.settings.config;
                 let style = &self.style;
@@ -2514,7 +2616,10 @@ impl ShellGuiState {
                         directory: dir,
                         entries: &entries,
                         mode: FilePickerMode::Open,
-                        query: &self.avatar_dialog_query,
+                        query: parity_session::FilePickerQuery::Editing {
+                            input: &self.avatar_dialog_filter,
+                            now_ms: self.motion_elapsed_ms(),
+                        },
                         selected: self.avatar_dialog_selected,
                         grid: self.avatar_dialog_grid,
                         show_hidden: false,
@@ -2560,7 +2665,8 @@ impl ShellGuiState {
                         thumbnail: thumb.as_ref(),
                     })
                     .collect();
-                let surface = parity_session::render_setup_wizard_parity(
+                let theme = parity_session::control_theme_from_config(&self.settings.config);
+                let (surface, body) = parity_session::render_setup_wizard_measured(
                     &parity_session::SetupWizardParity {
                         wallpaper: self.wallpaper_path.as_deref().unwrap_or(""),
                         theme: theme_str,
@@ -2573,13 +2679,16 @@ impl ShellGuiState {
                         entries: &entries,
                         selected_file: self.setup_file_dialog_selected,
                         file_scroll: self.setup_file_dialog_scroll,
-                        control_theme: parity_session::control_theme_from_config(
-                            &self.settings.config,
-                        ),
+                        body_scroll: self.setup_wizard_body.offset,
                         ..parity_session::SetupWizardParity::default()
                     },
                     &kaze_ui::Palette::from_theme_style(&self.style),
+                    theme,
                 );
+                self.setup_wizard_body = body;
+                if self.setup_file_dialog_open || body.max_offset() == 0.0 {
+                    self.setup_wizard_touch = None;
+                }
                 parity_bridge::RenderedPanel {
                     width: surface.0.width,
                     height: surface.0.height,
@@ -2699,7 +2808,10 @@ impl ShellGuiState {
                     anchor: Anchor::empty(),
                     margins: (0, 0, 0, 0),
                     input_rect: None,
-                    scene: ui_draw_list_to_scene(&draw, width, height),
+                    scene: wrap_confirmation_body(
+                        ui_draw_list_to_scene(&draw, width, height),
+                        ConfirmDialog::message_bounds(width, height),
+                    ),
                     hits: draw.hit_regions,
                 }
             }
@@ -2779,6 +2891,7 @@ impl ShellGuiState {
                         },
                     },
                 );
+                self.overview_selection_lost = false;
                 let top_y = (monitor_h.saturating_sub(scene.height) / 2) as i32;
                 RenderedPanel {
                     width: scene.width,
@@ -3747,6 +3860,9 @@ impl ShellGuiState {
                     Some(chrome.outer_rect),
                     Some(bar_shadow),
                 );
+                if is_primary {
+                    self.sync_rendered_bar_tooltip(&cache_key, hover_pos);
+                }
                 (
                     chrome.surface_width,
                     chrome.surface_height,
@@ -4196,6 +4312,38 @@ impl ShellGuiState {
         Some((dock_cfg, out_key, dock_auto, dock_hidden, dock_progress))
     }
 
+    fn sync_secondary_bar_tooltip(&mut self, primary_out: Option<&str>) {
+        if self.tooltip_from_dock
+            || self.locked
+            || self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+        {
+            return;
+        }
+        let Some((key, index)) = self.tooltip_hover_bar.clone() else {
+            return;
+        };
+        let Some(out) = self
+            .tooltip_output
+            .clone()
+            .filter(|out| Some(out.as_str()) != primary_out)
+        else {
+            return;
+        };
+        let Some(&(width, height)) = self.output_sizes.get(&out) else {
+            return;
+        };
+        self.append_bars_for_output(
+            Some(&out),
+            width.max(640),
+            height.max(480),
+            false,
+            Some(index),
+            &mut Vec::new(),
+        );
+        self.sync_rendered_bar_tooltip(&key, self.bar_hover_by_output.get(&key).copied());
+    }
+
     fn sync_secondary_dock_tooltip(&mut self, primary_out: Option<&str>) {
         if !self.tooltip_from_dock
             || self.locked
@@ -4446,7 +4594,11 @@ impl ShellGuiState {
             .then(|| self.panel_manager.active().cloned())
             .flatten();
         if self.rendered_panel != active {
+            self.rendered_calendar_links.clear();
             self.cc_sidebar_rect = None;
+            self.cc_notification_scroll_max = None;
+            self.cc_network_scroll = None;
+            self.cc_weather_scroll = None;
             self.panel_hover = None;
             self.panel_scroll_hover = None;
             self.panel_slider = None;
@@ -4687,6 +4839,12 @@ impl ShellGuiState {
                 self.motion.record_panel_pose(&opening_scene);
                 surfaces.push((opening_spec, opening_scene));
             } else {
+                if is_settings_toplevel {
+                    let size = self.settings_window_size.unwrap_or_else(|| {
+                        parity_session::settings_window_size(monitor_w, monitor_h)
+                    });
+                    self.reveal_settings_focus_after_resize(size);
+                }
                 self.rendered_panel = None;
                 self.last_panel_hits.clear();
                 let panel =
@@ -4697,6 +4855,9 @@ impl ShellGuiState {
                         self.render_fallback_panel(&active, monitor_w)
                     };
                 self.last_panel_hits = panel.hits;
+                if self.rendered_panel.as_ref() == Some(&PanelId::ControlCenter) {
+                    self.cc_tab_hits_stale = false;
+                }
                 if self.rendered_panel.as_ref() == Some(&PanelId::Switcher)
                     && !self.last_panel_hits.is_empty()
                 {
@@ -4950,20 +5111,7 @@ impl ShellGuiState {
             .sync_tray_menu(tray_key, tray_sync_edge, tray_depth);
         if !self.locked {
             if let Some(active_menu) = &self.active_tray_menu {
-                let menu_width = if active_menu.item_id == "__tray_drawer__" {
-                    let tray_cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(
-                        self.settings.config.widgets.get("tray"),
-                    );
-                    kaze_shell_bar::widgets_rich::compute_tray_drawer_layout(
-                        &tray_cfg,
-                        active_menu.view.items.len(),
-                    )
-                    .width
-                    .ceil()
-                    .max(180.0) as u32
-                } else {
-                    220
-                };
+                let menu_width = self.tray_level_width(active_menu, 0);
                 let root_scroll = self.motion.sync_tray_scroll(0, self.tray_menu_scroll);
                 let mut menu = TrayMenu::level_with_interaction(
                     &active_menu.view.items,
@@ -5072,7 +5220,7 @@ impl ShellGuiState {
                     let sub_scroll = self.motion.sync_tray_scroll(level_idx + 1, raw_sub_scroll);
                     let mut sub_menu = TrayMenu::level_with_interaction(
                         children,
-                        220,
+                        self.tray_level_width(active_menu, level_idx + 1),
                         &self.style,
                         sub_hovered,
                         sub_scroll,
@@ -5137,6 +5285,7 @@ impl ShellGuiState {
         {
             self.clear_tooltip();
         }
+        self.sync_secondary_bar_tooltip(primary_out.as_deref());
         self.sync_secondary_dock_tooltip(primary_out.as_deref());
         let raw_tip = (!self.locked
             && self.panel_manager.active().is_none()

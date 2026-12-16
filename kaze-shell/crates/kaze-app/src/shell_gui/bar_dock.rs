@@ -10,15 +10,49 @@ pub(super) struct CachedBarEntry {
     pub(super) layout_cache: Option<ParityBarCache>,
     pub(super) hits: Vec<ParityBarHit>,
     pub(super) hovered: Option<(usize, Option<String>)>,
+    hover_widget_since_ms: Option<u64>,
 }
 
 impl CachedBarEntry {
+    pub(super) fn set_hovered(
+        &mut self,
+        next: Option<(usize, Option<String>)>,
+        now_ms: u64,
+    ) -> bool {
+        let old_widget = self.hovered.as_ref().map(|(i, _)| *i);
+        let new_widget = next.as_ref().map(|(i, _)| *i);
+        if old_widget != new_widget {
+            self.hover_widget_since_ms = new_widget.map(|_| now_ms);
+        }
+        let changed = self.hovered != next;
+        self.hovered = next;
+        changed
+    }
+
+    fn marquee_hover_age(&self, now_ms: u64) -> u64 {
+        match (
+            &self.hovered,
+            self.hover_widget_since_ms,
+            &self.layout_cache,
+        ) {
+            (Some((i, _)), Some(since), Some(layout)) if layout.marquees.contains(i) => {
+                now_ms.saturating_sub(since)
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn hit_at(&self, position: Point) -> Option<&ParityBarHit> {
         self.hits
             .iter()
             .rev()
             .find(|hit| hit.rect.contains(position))
     }
+}
+
+pub(super) fn bar_hit_tooltip(hit: &ParityBarHit) -> Option<(&str, Rect)> {
+    let text = hit.tooltip.as_deref()?.trim();
+    (!text.is_empty()).then_some((text, hit.rect))
 }
 
 pub(super) fn bar_cache_key(output: &str, index: usize) -> String {
@@ -458,6 +492,7 @@ impl ShellGuiState {
             } else {
                 0
             },
+            marquee_hover_time_ms: None,
             notification_count: self.notification_history.len() as u32,
             notification_unread_count: self.notification_unread_count,
             notifications_panel_open: self.notification_panel_latch
@@ -696,6 +731,7 @@ impl ShellGuiState {
             .map(|(key, _, _)| key)
             .collect();
         self.bar_caches.retain(|key, _| keys.contains(key));
+        self.bar_scroll_accum.retain(|key, _| keys.contains(key));
         self.motion.retain_bar_groups(|key| keys.contains(key));
         self.bar_hover_by_output.retain(|key, _| keys.contains(key));
         self.bar_auto_hide_by_output
@@ -858,16 +894,16 @@ impl ShellGuiState {
         }
         let factory_context = self.widget_factory_context();
         let widget_configs = &self.settings.config.widgets;
-        let rebuild = match self.bar_caches.get(cache_key) {
-            Some(entry) => {
-                &entry.config != bar_cfg
-                    || &entry.widget_configs != widget_configs
-                    || entry.factory_context != factory_context
-                    || entry.size != size
-            }
-            None => true,
-        };
-        if rebuild {
+        let cached = self.bar_caches.get(cache_key);
+        let replace_widgets = cached.is_none_or(|entry| {
+            &entry.config != bar_cfg
+                || &entry.widget_configs != widget_configs
+                || entry.factory_context != factory_context
+        });
+        if replace_widgets {
+            self.bar_scroll_accum.remove(cache_key);
+        }
+        if replace_widgets || cached.is_some_and(|entry| entry.size != size) {
             self.motion.retain_bar_groups(|key| key != cache_key);
             let bar = build_configured_bar_with_context(
                 bar_cfg,
@@ -887,6 +923,7 @@ impl ShellGuiState {
                     layout_cache: None,
                     hits: Vec::new(),
                     hovered: None,
+                    hover_widget_since_ms: None,
                 },
             );
         }
@@ -903,6 +940,7 @@ impl ShellGuiState {
         let mut motion = self.motion.bar_motion();
         motion.bar_outer = bar_outer;
         motion.shadow = shadow;
+        let now_ms = self.motion_elapsed_ms();
         let entry = self
             .bar_caches
             .get_mut(cache_key)
@@ -917,7 +955,8 @@ impl ShellGuiState {
             layout.and_then(ParityBarCache::instant_accordion),
         );
         entry.bar.set_motion(motion);
-        entry.hovered = next_hovered;
+        entry.set_hovered(next_hovered, now_ms);
+        snapshot.marquee_hover_time_ms = Some(entry.marquee_hover_age(now_ms));
         render_cached_bar_entry(
             entry,
             &snapshot,
@@ -929,6 +968,38 @@ impl ShellGuiState {
             self.live_mode,
             &self.settings.config.shell.font_family,
         )
+    }
+
+    pub(super) fn sync_rendered_bar_tooltip(&mut self, cache_key: &str, hover_pos: Option<Point>) {
+        if self
+            .tooltip_hover_bar
+            .as_ref()
+            .is_none_or(|(key, _)| key != cache_key)
+            || self.tooltip_from_dock
+            || self.locked
+            || self.panel_manager.active().is_some()
+            || self.active_tray_menu.is_some()
+        {
+            return;
+        }
+        let Some((title, rect)) = hover_pos
+            .and_then(|pos| self.bar_caches.get(cache_key)?.hit_at(pos))
+            .and_then(bar_hit_tooltip)
+        else {
+            self.update_tooltip_candidate(None, false);
+            return;
+        };
+        if let Some((text, anchor, _)) = self.tooltip_candidate.as_mut() {
+            if text == title && *anchor == rect {
+                return;
+            }
+            if self.tooltip_shown.is_none() {
+                title.clone_into(text);
+                *anchor = rect;
+                return;
+            }
+        }
+        self.update_tooltip_candidate(Some((title.to_owned(), rect)), false);
     }
 
     pub(super) fn cache_is_visible(&self, key: &str) -> bool {

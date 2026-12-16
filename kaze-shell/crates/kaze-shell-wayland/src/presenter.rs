@@ -142,13 +142,14 @@ pub struct ScrollMeta {
 pub enum InputMeta {
     Scroll(ScrollMeta),
     Touch,
+    KeyRepeat,
 }
 
 impl InputMeta {
     pub fn scroll(self) -> Option<ScrollMeta> {
         match self {
             Self::Scroll(meta) => Some(meta),
-            Self::Touch => None,
+            Self::Touch | Self::KeyRepeat => None,
         }
     }
 }
@@ -1570,7 +1571,7 @@ impl WaylandPresenter {
                 key: held.key_name.clone(),
                 modifiers: self.state.modifiers,
             },
-            None,
+            Some(InputMeta::KeyRepeat),
         ));
         true
     }
@@ -5348,6 +5349,30 @@ mod unit_tests {
 
     const WALLPAPER: &str = "kaze-wallpaper";
     const OUTPUT: u32 = 5;
+
+    #[test]
+    fn key_repeat_keeps_text_delivery_and_marks_the_repeated_keypress() {
+        let (client, _peer) = UnixStream::pair().expect("local socket pair");
+        let mut presenter = WaylandPresenter::from_socket(client).expect("presenter");
+        presenter.state.repeat_rate = 25;
+        presenter.state.keyboard_focus = Some("kaze-panel".into());
+        presenter.state.held_key = Some(HeldKey {
+            keycode: 25,
+            surface_id: "kaze-panel".into(),
+            key_name: "p".into(),
+            text: "p".into(),
+            next_at: Instant::now(),
+        });
+        assert!(presenter.poll_key_repeat());
+        let events = presenter.drain_input_events_with_origin();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                (first, InputEvent::TextInput(TextEvent::Commit(text)), None),
+                (second, InputEvent::KeyPress { key, .. }, Some(InputMeta::KeyRepeat)),
+            ] if first == "kaze-panel" && second == first && text == "p" && key == "p"
+        ));
+    }
 
     #[test]
     fn touch_cancel_is_delivered_once_without_a_release() {

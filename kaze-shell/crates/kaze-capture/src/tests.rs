@@ -1104,3 +1104,92 @@ fn backdrop_nan_annotation_bounds_and_save_only_delivery_are_safe() -> Result<()
         .is_none());
     Ok(())
 }
+
+#[test]
+fn region_action_rows_keep_labels_and_input_aligned_on_narrow_outputs() {
+    use crate::annotation_document::AnnotationPoint;
+    use crate::annotation_raster::measure_bitmap_text;
+    let labels = [
+        "COPY", "SAVE", "ANNOTATE", "PIN", "OCR", "QR", "CONFIRM", "CANCEL",
+    ];
+    for (width, height, rows) in [
+        (1920, 1080, false),
+        (560, 480, false),
+        (426, 480, true),
+        (320, 480, true),
+        (280, 480, true),
+        (240, 480, true),
+    ] {
+        let output = LogicalRect {
+            x: -80,
+            y: 40,
+            width,
+            height,
+        };
+        let selection = LogicalRect {
+            x: output.x + width / 4,
+            y: output.y + height / 4,
+            width: width / 2,
+            height: height / 2,
+        };
+        let overlay = ScreenshotRegionOverlay::new(output, Some(selection), true, false);
+        let layout = overlay.layout_for_output(output);
+        let toolbar = layout.action_bar_bounds().expect("visible toolbar");
+        assert_eq!(layout.action_hits.len(), labels.len());
+        assert_eq!(toolbar.height > 42.0, rows);
+        let side_margin = if rows { 7.99 } else { 7.50 };
+        assert!(
+            toolbar.x >= side_margin
+                && toolbar.y >= 1.99
+                && toolbar.right() <= f64::from(width) - side_margin
+                && toolbar.bottom() <= f64::from(height) - if rows { 1.99 } else { 17.99 },
+            "{width}x{height}: {toolbar:?}"
+        );
+        if rows {
+            let sel = layout.local_selection.expect("painted selection");
+            let handle = AnnotationPoint::new(sel.x + sel.width * 0.5, sel.bottom());
+            assert_eq!(overlay.hit_test_action(output, handle), None);
+            assert_eq!(
+                overlay.cursor_hint_in_output(output, handle, false, false),
+                OverlayCursorHint::NsResize
+            );
+            assert!(toolbar.bottom() <= sel.y || toolbar.y >= sel.bottom());
+        }
+        for (index, (hit, label)) in layout.action_hits.iter().zip(labels).enumerate() {
+            let r = hit.rect;
+            assert_eq!(r.height, 30.0);
+            assert!(
+                r.width >= measure_bitmap_text(label, 12.0).0 + 1.99,
+                "{label} on {width}px output: {r:?}"
+            );
+            assert!(
+                toolbar.contains(AnnotationPoint::new(r.x, r.y))
+                    && toolbar.contains(AnnotationPoint::new(r.right(), r.bottom()))
+            );
+            let center = AnnotationPoint::new(r.x + r.width / 2.0, r.y + r.height / 2.0);
+            assert_eq!(overlay.hit_test_action(output, center), Some(hit.action));
+            assert_eq!(
+                overlay.cursor_hint_in_output(output, center, false, false),
+                OverlayCursorHint::Default
+            );
+            for other in &layout.action_hits[index + 1..] {
+                let q = other.rect;
+                assert!(
+                    r.right() <= q.x || q.right() <= r.x || r.bottom() <= q.y || q.bottom() <= r.y
+                );
+            }
+        }
+        assert_eq!(
+            overlay.hit_test_action(
+                output,
+                AnnotationPoint::new(toolbar.x + 1.0, toolbar.y + 1.0)
+            ),
+            None,
+            "toolbar background must not act as a button"
+        );
+        let (_raster, painted) = overlay
+            .paint_output(output, 1.25, None, true, None)
+            .expect("synthetic bitmap");
+        assert_eq!(painted.action_hits, layout.action_hits);
+    }
+}

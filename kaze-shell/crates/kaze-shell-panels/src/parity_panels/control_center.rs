@@ -12,7 +12,7 @@ use kaze_ui::kit_controls::{
     Button, ButtonVariant, ControlCanvas, ControlState, Image, Progress, ProgressBar, Slider,
     SliderMetrics, Spinner, TextInput, TextInputStyle, Toggle, ToggleSize, ValueRange,
 };
-use kaze_ui::kit_layout::{OverlayScrollbar, Style};
+use kaze_ui::kit_layout::{OverlayScrollbar, ScrollState, Style};
 use kaze_ui::{ColorRole, HitRegion, Palette, Point, Rect};
 
 use crate::control_center::{ControlCenter, ControlCenterTab};
@@ -443,6 +443,37 @@ pub fn render_control_center_measured(
     state: &ControlCenterRenderState<'_>,
     palette: &Palette,
 ) -> (Scene, Vec<HitRegion>, Option<Rect>) {
+    let (scene, hits, metrics) = render_control_center_with_metrics(config, state, palette);
+    (scene, hits, metrics.sidebar)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ControlCenterScrollMetrics {
+    pub viewport: Rect,
+    pub extent: f32,
+    pub offset: f32,
+    pub scale: f32,
+}
+
+impl ControlCenterScrollMetrics {
+    pub fn max_offset(self) -> f32 {
+        (self.extent - self.viewport.height).max(0.0)
+    }
+}
+
+#[derive(Default)]
+pub struct ControlCenterMetrics {
+    pub sidebar: Option<Rect>,
+    pub notification_scroll_max: Option<f32>,
+    pub network_scroll: Option<ControlCenterScrollMetrics>,
+    pub weather_scroll: Option<ControlCenterScrollMetrics>,
+}
+
+pub fn render_control_center_with_metrics(
+    config: &ControlCenterRenderConfig,
+    state: &ControlCenterRenderState<'_>,
+    palette: &Palette,
+) -> (Scene, Vec<HitRegion>, ControlCenterMetrics) {
     let painter = Painter {
         style: &config.style,
         interaction: state.interaction,
@@ -451,6 +482,9 @@ pub fn render_control_center_measured(
         .style
         .popup(config.width, config.height, config.shadow_enabled);
     let mut rail = None;
+    let mut notification_scroll_max = None;
+    let mut network_scroll = None;
+    let mut weather_scroll = None;
     let (scene, hits) = render_panel(
         popup,
         &config.style,
@@ -503,13 +537,19 @@ pub fn render_control_center_measured(
                 match state.model.active_tab {
                     ControlCenterTab::Home => home(canvas, painter, config, state, body_contents),
                     ControlCenterTab::Audio => audio(canvas, painter, state, body_contents),
-                    ControlCenterTab::Network => network(canvas, painter, state, body_contents),
+                    ControlCenterTab::Network => {
+                        network_scroll = Some(network(canvas, painter, state, body_contents));
+                    }
                     ControlCenterTab::Bluetooth => bluetooth(canvas, painter, state, body_contents),
                     ControlCenterTab::Power => power(canvas, painter, state, body_contents),
                     ControlCenterTab::Notifications => {
-                        notifications(canvas, painter, state, body_contents)
+                        notification_scroll_max =
+                            Some(notifications(canvas, painter, state, body_contents));
                     }
-                    tab => extra_tab(canvas, painter, config, state, tab, body_contents),
+                    tab => {
+                        weather_scroll =
+                            extra_tab(canvas, painter, config, state, tab, body_contents);
+                    }
                 }
                 if fade > 0.001 {
                     canvas.ops.push(kaze_render::PaintOp::PopOpacity);
@@ -518,7 +558,16 @@ pub fn render_control_center_measured(
             clip_hits_to_rect(canvas.hits, body_hit_start, body);
         },
     );
-    (scene, hits, rail)
+    (
+        scene,
+        hits,
+        ControlCenterMetrics {
+            sidebar: rail,
+            notification_scroll_max,
+            network_scroll,
+            weather_scroll,
+        },
+    )
 }
 
 fn tab_glyph(tab: ControlCenterTab) -> &'static str {
@@ -1300,6 +1349,69 @@ fn home_card(
     canvas.hit(id, area, state);
 }
 
+fn focus_timer_pill_layout(
+    canvas: &mut ControlCanvas<'_>,
+    painter: Painter<'_>,
+    labels: &[&str],
+    default_width: f32,
+) -> (f32, Option<f32>) {
+    let expressive = painter.tonal_expressive();
+    let required = labels
+        .iter()
+        .map(|text| {
+            kaze_ui::kit_controls::Label {
+                family: if expressive {
+                    &painter.style.font_family
+                } else {
+                    ""
+                },
+                size: painter.px(Style::FONT_SIZE_MINI),
+                weight: if expressive { 600 } else { 700 },
+                ..kaze_ui::kit_controls::Label::new(text)
+            }
+            .measure(canvas, None)
+            .width
+        })
+        .fold(0.0, f32::max);
+    let pad = if expressive {
+        painter.px(Style::SPACE_MD)
+    } else {
+        canvas.theme.px(Style::SPACE_MD)
+    };
+    let width = painter.px(default_width);
+    if required + 2.0 * pad <= width {
+        (width, None)
+    } else {
+        let snug_pad = painter.px(Style::SPACE_XS);
+        (width.max(required + 2.0 * snug_pad), Some(snug_pad))
+    }
+}
+
+fn focus_timer_countdown_reserve(
+    canvas: &mut ControlCanvas<'_>,
+    painter: Painter<'_>,
+    total_secs: u64,
+    accent: ColorRole,
+) -> f32 {
+    let digit = |canvas: &mut ControlCanvas<'_>, s| {
+        painter
+            .label(canvas, s, Style::FONT_SIZE_BODY, 700, accent)
+            .measure(canvas, None)
+            .width
+    };
+    let max_digit = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        .iter()
+        .map(|s| digit(canvas, s))
+        .fold(0.0, f32::max);
+    let minutes = total_secs / 60;
+    let minute_chars = if minutes == 0 {
+        2
+    } else {
+        2.max(minutes.ilog10() + 1)
+    };
+    max_digit * (minute_chars + 2) as f32 + digit(canvas, ":")
+}
+
 fn focus_timer_card(
     canvas: &mut ControlCanvas<'_>,
     painter: Painter<'_>,
@@ -1392,26 +1504,6 @@ fn focus_timer_card(
                 -(icon_w + gap)
             };
         }
-        let add_w = painter.px(44.0);
-        let add_fits = if canvas.rtl {
-            edge + add_w + painter.px(96.0) <= right(inner)
-        } else {
-            edge - add_w >= inner.x + painter.px(96.0)
-        };
-        if add_fits {
-            let add_x = if canvas.rtl { edge } else { edge - add_w };
-            let mut button = StyledButton::new("timer-add:5", "+5m", ButtonVariant::Tonal);
-            button.state = painter.interaction.state("timer-add:5");
-            button.font_size = Some(painter.px(Style::FONT_SIZE_MINI));
-            button.surface = SurfaceLevel::Card;
-            painter.draw_button(canvas, button, rect(add_x, btn_y, add_w, btn_h));
-            edge += if canvas.rtl {
-                add_w + gap
-            } else {
-                -(add_w + gap)
-            };
-        }
-        let glyph_s = painter.px(Style::BASE_GLYPH_SIZE);
         let accent = if state.timer_paused {
             ColorRole::Tertiary
         } else {
@@ -1420,41 +1512,72 @@ fn focus_timer_card(
         let mins = state.timer_remaining_secs / 60;
         let secs = state.timer_remaining_secs % 60;
         let readout = format!("{mins:02}:{secs:02}");
-        let label_text = if state.timer_paused {
-            "Paused"
+        let readout_label = painter.label(canvas, &readout, Style::FONT_SIZE_BODY, 700, accent);
+        let readout_width = readout_label.measure(canvas, None).width;
+        let readout_reserve =
+            focus_timer_countdown_reserve(canvas, painter, state.timer_total_secs, accent)
+                .max(readout_width);
+        let add_reserve = painter.px(96.0).max(readout_reserve);
+        let (add_w, add_pad) = focus_timer_pill_layout(canvas, painter, &["+5m"], 44.0);
+        let add_fits = if canvas.rtl {
+            edge + add_w + add_reserve + gap <= right(inner)
         } else {
-            nonempty(state.timer_label, "Focus")
+            edge - add_w >= inner.x + add_reserve + gap
         };
-        let combined = format!("{readout}  {label_text}");
-        if canvas.rtl {
-            let gx = right(inner) - glyph_s;
-            if gx >= edge {
-                canvas.glyph(
-                    rect(gx, inner.y, glyph_s, inner.height),
-                    "clock",
-                    glyph_s,
-                    canvas.color(accent),
-                );
-                let avail_w = (gx - painter.px(Style::SPACE_SM) - edge).max(0.0);
-                if avail_w > 4.0 {
-                    painter
-                        .label(canvas, &combined, Style::FONT_SIZE_BODY, 700, accent)
-                        .draw(canvas, rect(edge, inner.y, avail_w, inner.height));
-                }
-            }
-        } else if inner.x + glyph_s <= edge {
+        if add_fits {
+            let add_x = if canvas.rtl { edge } else { edge - add_w };
+            let mut button = StyledButton::new("timer-add:5", "+5m", ButtonVariant::Tonal);
+            button.state = painter.interaction.state("timer-add:5");
+            button.font_size = Some(painter.px(Style::FONT_SIZE_MINI));
+            button.padding_x = add_pad;
+            button.surface = SurfaceLevel::Card;
+            painter.draw_button(canvas, button, rect(add_x, btn_y, add_w, btn_h));
+            edge += if canvas.rtl {
+                add_w + gap
+            } else {
+                -(add_w + gap)
+            };
+        }
+        let track_x = if canvas.rtl { edge } else { inner.x };
+        let track_right = if canvas.rtl { right(inner) } else { edge };
+        let mut track = rect(
+            track_x,
+            inner.y,
+            (track_right - track_x).max(0.0),
+            inner.height,
+        );
+        let glyph_s = painter.px(Style::BASE_GLYPH_SIZE);
+        let glyph_gap = painter.px(Style::SPACE_SM);
+        if track.width >= glyph_s + glyph_gap + readout_reserve {
+            let gx = if canvas.rtl {
+                right(track) - glyph_s
+            } else {
+                track.x
+            };
             canvas.glyph(
-                rect(inner.x, inner.y, glyph_s, inner.height),
+                rect(gx, inner.y, glyph_s, inner.height),
                 "clock",
                 glyph_s,
                 canvas.color(accent),
             );
-            let text_x = inner.x + glyph_s + painter.px(Style::SPACE_SM);
-            let avail_w = (edge - text_x).max(0.0);
-            if avail_w > 4.0 {
-                painter
-                    .label(canvas, &combined, Style::FONT_SIZE_BODY, 700, accent)
-                    .draw(canvas, rect(text_x, inner.y, avail_w, inner.height));
+            track.width -= glyph_s + glyph_gap;
+            if !canvas.rtl {
+                track.x += glyph_s + glyph_gap;
+            }
+        }
+        if track.width > 4.0 {
+            let label_text = if state.timer_paused {
+                "Paused"
+            } else {
+                nonempty(state.timer_label, "Focus")
+            };
+            let combined = format!("{readout}  {label_text}");
+            let combined_label =
+                painter.label(canvas, &combined, Style::FONT_SIZE_BODY, 700, accent);
+            if combined_label.measure(canvas, None).width <= track.width {
+                combined_label.draw(canvas, track);
+            } else {
+                readout_label.draw(canvas, track);
             }
         }
     } else {
@@ -1479,8 +1602,16 @@ fn focus_timer_card(
             );
             cursor_x += if canvas.rtl { icon_w } else { -icon_w };
         }
-        let pill_w = painter.px(48.0);
-        let min_left_w = painter.px(76.0);
+        let (pill_w, pill_pad) =
+            focus_timer_pill_layout(canvas, painter, &["45m", "25m", "15m", "5m"], 48.0);
+        let available = (inner.width - icon_w).max(0.0);
+        let preferred_heading = painter.px(76.0);
+        let default_stride = painter.px(48.0) + gap;
+        let previous_count = (1..=4)
+            .take_while(|&n| n as f32 * default_stride + preferred_heading <= available)
+            .count();
+        let min_left_w =
+            (available - previous_count as f32 * (pill_w + gap)).clamp(0.0, preferred_heading);
         for (id, label) in [
             ("timer-preset:45", "45m"),
             ("timer-preset:25", "25m"),
@@ -1493,6 +1624,7 @@ fn focus_timer_card(
                     let mut button = StyledButton::new(id, label, ButtonVariant::Tonal);
                     button.state = painter.interaction.state(id);
                     button.font_size = Some(painter.px(Style::FONT_SIZE_MINI));
+                    button.padding_x = pill_pad;
                     button.surface = SurfaceLevel::Card;
                     painter.draw_button(canvas, button, rect(next_x, btn_y, pill_w, btn_h));
                     cursor_x = next_x + pill_w;
@@ -1505,6 +1637,7 @@ fn focus_timer_card(
                     let mut button = StyledButton::new(id, label, ButtonVariant::Tonal);
                     button.state = painter.interaction.state(id);
                     button.font_size = Some(painter.px(Style::FONT_SIZE_MINI));
+                    button.padding_x = pill_pad;
                     button.surface = SurfaceLevel::Card;
                     painter.draw_button(canvas, button, rect(next_x, btn_y, pill_w, btn_h));
                     cursor_x = next_x;
@@ -2689,7 +2822,7 @@ fn network(
     painter: Painter<'_>,
     state: &ControlCenterRenderState<'_>,
     body: Rect,
-) {
+) -> ControlCenterScrollMetrics {
     let pad = painter.px(Style::SPACE_MD);
     let gap = painter.px(Style::SPACE_SM);
     let button = painter.px(Style::CONTROL_HEIGHT_SM);
@@ -2756,7 +2889,12 @@ fn network(
             ),
             ColorRole::OnSurfaceVariant,
         );
-        return;
+        return ControlCenterScrollMetrics {
+            viewport: rect(body.x, y, body.width, 0.0),
+            extent: 0.0,
+            offset: 0.0,
+            scale: painter.style.scale(),
+        };
     }
     let expressive = painter.tonal_expressive();
     let row = rect(body.x, y, body.width, button);
@@ -3057,12 +3195,20 @@ fn network(
     }
     let total_extent: f32 =
         items.iter().map(|(h, _)| h + gap).sum::<f32>() - if items.is_empty() { 0.0 } else { gap };
+    let mut scroll = ScrollState::default();
+    let extent = if list.height > 0.0 {
+        total_extent.max(0.0)
+    } else {
+        0.0
+    };
+    scroll.set_extents(list.height, extent);
+    scroll.set_offset(state.scroll_offset);
     painter.scroll(
         canvas,
         "network-scrollbar",
         list,
-        total_extent.max(0.0),
-        state.scroll_offset,
+        scroll.content_extent(),
+        scroll.offset(),
         |canvas, offset| {
             let mut cy = list.y - offset;
             for (item_h, item) in items {
@@ -3185,6 +3331,12 @@ fn network(
             }
         },
     );
+    ControlCenterScrollMetrics {
+        viewport: list,
+        extent: scroll.content_extent(),
+        offset: scroll.offset(),
+        scale: painter.style.scale(),
+    }
 }
 
 fn bluetooth(
@@ -4058,7 +4210,7 @@ fn notifications(
     painter: Painter<'_>,
     state: &ControlCenterRenderState<'_>,
     body: Rect,
-) {
+) -> f32 {
     let pad = painter.px(Style::SPACE_MD);
     let gap = painter.px(Style::SPACE_SM);
     let height = painter.px(Style::CONTROL_HEIGHT);
@@ -4156,7 +4308,7 @@ fn notifications(
                     (bottom(inner) - (ty + title_h + painter.px(2.0))).max(0.0),
                 ),
             );
-            return;
+            return 0.0;
         }
         let area = rect(list.x, list.y, list.width, row_h);
         painter.card(canvas, area);
@@ -4180,7 +4332,7 @@ fn notifications(
             rect(inner.x, y, inner.width, (bottom(inner) - y).max(0.0)),
             ColorRole::OnSurfaceVariant,
         );
-        return;
+        return 0.0;
     }
     let meta_for = |id: &str| state.notification_meta.iter().find(|m| m.id == id);
     let is_replying = |id: &str| {
@@ -4857,12 +5009,7 @@ fn notifications(
                                 canvas,
                                 "notification-reply-input",
                                 reply_rect,
-                                TextInputStyle {
-                                    font_family: &painter.style.font_family,
-                                    frame_visible: !expressive,
-                                    surface_opacity: painter.style.card_opacity,
-                                    ..TextInputStyle::default()
-                                },
+                                notification_reply_text_style(painter.style),
                                 rstate,
                                 state.now_ms,
                             );
@@ -4888,6 +5035,48 @@ fn notifications(
             }
         },
     );
+    (total_extent - list.height).max(0.0)
+}
+
+fn notification_reply_text_style(style: &super::PanelRenderStyle) -> TextInputStyle<'_> {
+    TextInputStyle {
+        font_family: &style.font_family,
+        frame_visible: !style.is_tonal_expressive(),
+        surface_opacity: style.card_opacity,
+        ..TextInputStyle::default()
+    }
+}
+
+pub fn place_notification_reply_caret(
+    input: &mut TextInput,
+    bounds: Rect,
+    pointer: Point,
+    panel_style: &super::PanelRenderStyle,
+    palette: &Palette,
+    now_ms: u64,
+) -> bool {
+    let input_style = notification_reply_text_style(panel_style);
+    kaze_render::with_exact_text(|text| {
+        let mut ops = Vec::new();
+        let mut hits = Vec::new();
+        let mut canvas =
+            ControlCanvas::new(&mut ops, &mut hits, palette, panel_style.theme(), text);
+        canvas.text_scale = panel_style.scale();
+        canvas.font_family.clone_from(&panel_style.font_family);
+        canvas.rtl = panel_style.runtime.rtl;
+        input.draw(
+            &mut canvas,
+            "",
+            bounds,
+            input_style,
+            ControlState {
+                focused: true,
+                ..Default::default()
+            },
+            now_ms,
+        );
+        input.pointer_select(&mut canvas, bounds, input_style, pointer, false, 1, now_ms)
+    })
 }
 
 fn format_mm_ss(us: i64) -> String {
@@ -4992,7 +5181,7 @@ fn extra_tab(
     state: &ControlCenterRenderState<'_>,
     tab: ControlCenterTab,
     body: Rect,
-) {
+) -> Option<ControlCenterScrollMetrics> {
     let side = painter.px(Style::CONTROL_HEIGHT_LG);
     let pad = painter.px(Style::SPACE_MD);
     let gap = painter.px(Style::SPACE_SM);
@@ -6701,6 +6890,12 @@ fn extra_tab(
                         rect(rest.x, rest.y + side * 1.75, rest.width, side * 0.7),
                     );
             }
+            let mut scroll_metrics = ControlCenterScrollMetrics {
+                viewport: rect(body.x, bottom(cond_card), body.width, 0.0),
+                extent: 0.0,
+                offset: 0.0,
+                scale: painter.style.scale(),
+            };
             if !state.weather_daily.is_empty() || !state.weather_hourly.is_empty() {
                 let mode_y = bottom(cond_card) + pad;
                 let seg_h = painter.px(Style::CONTROL_HEIGHT_SM);
@@ -6720,12 +6915,23 @@ fn extra_tab(
                     state.weather_daily
                 };
                 let row_h = painter.px(Style::CONTROL_HEIGHT);
+                let extent = if list_rect.height > 0.0 {
+                    rows_extent(row_h, gap, rows.len())
+                } else {
+                    0.0
+                };
+                let mut scroll = ScrollState::default();
+                scroll.set_extents(list_rect.height, extent);
+                scroll.set_offset(state.scroll_offset);
+                scroll_metrics.viewport = list_rect;
+                scroll_metrics.extent = extent;
+                scroll_metrics.offset = scroll.offset();
                 painter.scroll(
                     canvas,
                     "weather-scrollbar",
                     list_rect,
-                    rows_extent(row_h, gap, rows.len()),
-                    state.scroll_offset,
+                    extent,
+                    scroll_metrics.offset,
                     |canvas, offset| {
                         for (idx, item) in rows.iter().enumerate() {
                             let Some(row) = visible_row(list_rect, row_h, gap, idx, offset) else {
@@ -6745,6 +6951,7 @@ fn extra_tab(
                     },
                 );
             }
+            return Some(scroll_metrics);
         }
         ControlCenterTab::ScreenTime => {
             painter.segments(
@@ -6876,11 +7083,92 @@ fn extra_tab(
         }
         _ => {}
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_numeric_controls_fit_and_mirror_in_both_directions() {
+        let palette = Palette::dark_default();
+        for expressive in [false, true] {
+            for rtl in [false, true] {
+                for active in [false, true] {
+                    let mut style = PanelRenderStyle {
+                        font_scale: 2.5,
+                        font_family: "DejaVu Sans Mono".to_owned(),
+                        ..Default::default()
+                    };
+                    style.runtime.rtl = rtl;
+                    style
+                        .runtime
+                        .set_corner_radius_scale(if expressive { 1.45 } else { 1.0 });
+                    style.runtime.button_borders = !expressive;
+                    style.runtime.card_borders = !expressive;
+                    style.runtime.popup_borders = !expressive;
+                    let config = ControlCenterRenderConfig {
+                        width: 600.0,
+                        sidebar: SidebarMode::None,
+                        style,
+                        ..Default::default()
+                    };
+                    let state = ControlCenterRenderState {
+                        timer_active: active,
+                        timer_paused: active,
+                        timer_total_secs: 86_400,
+                        timer_remaining_secs: 86_400,
+                        ..Default::default()
+                    };
+                    let (scene, hits) = render_control_center(&config, &state, &palette);
+                    let hit = |id| {
+                        hits.iter()
+                            .find(|h| h.id == id)
+                            .expect("timer control")
+                            .rect
+                    };
+                    let ops = &scene.paint_scene.as_ref().expect("timer painter").ops;
+                    let label_in = |target: Rect, caption| {
+                        ops.iter().any(|op| {
+                            matches!(op, kaze_render::PaintOp::Text { rect, payload, .. }
+                                if (rect.y - target.y).abs() < 0.01
+                                    && rect.x >= target.x - 0.01
+                                    && rect.x + rect.width <= right(target) + 0.01
+                                    && payload.text == caption
+                            )
+                        })
+                    };
+                    if active {
+                        let stop = hit("timer-stop");
+                        let toggle = hit("timer-toggle");
+                        let add = hit("timer-add:5");
+                        assert_eq!(stop.x < toggle.x, rtl);
+                        assert_eq!(toggle.x < add.x, rtl);
+                        assert!(label_in(add, "+5m"));
+                        assert!(ops.iter().any(|op| matches!(op, kaze_render::PaintOp::Text { rect, payload, .. }
+                            if (rect.y - stop.y).abs() < 0.01 && payload.text.starts_with("1440:00")
+                        )));
+                    } else {
+                        let dnd = hit("timer-dnd-toggle");
+                        let minutes = [
+                            ("timer-preset:45", "45m"),
+                            ("timer-preset:25", "25m"),
+                            ("timer-preset:15", "15m"),
+                            ("timer-preset:5", "5m"),
+                        ];
+                        let mut previous = dnd;
+                        for (id, caption) in minutes {
+                            let target = hit(id);
+                            assert_eq!(previous.x < target.x, rtl);
+                            assert!(label_in(target, caption));
+                            previous = target;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sidebar_glide_keeps_ink_on_the_painted_selection() {

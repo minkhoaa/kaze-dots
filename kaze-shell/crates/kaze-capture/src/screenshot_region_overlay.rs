@@ -53,6 +53,26 @@ pub struct RegionOverlayLayout {
     pub action_hits: Vec<RegionOverlayHit>,
 }
 
+impl RegionOverlayLayout {
+    pub fn action_bar_bounds(&self) -> Option<Rect> {
+        let first = self.action_hits.first()?.rect;
+        let (mut left, mut top, mut right, mut bottom) =
+            (first.x, first.y, first.right(), first.bottom());
+        for hit in &self.action_hits[1..] {
+            left = left.min(hit.rect.x);
+            top = top.min(hit.rect.y);
+            right = right.max(hit.rect.right());
+            bottom = bottom.max(hit.rect.bottom());
+        }
+        Some(Rect {
+            x: left - 8.0,
+            y: top - 6.0,
+            width: right - left + 16.0,
+            height: bottom - top + 12.0,
+        })
+    }
+}
+
 pub trait RegionPresentation {
     fn update(&mut self, selection: Option<Rect>, confirming: bool, gesture: DragMode);
 }
@@ -255,30 +275,80 @@ impl ScreenshotRegionOverlay {
             let raw_total: f64 = widths.iter().sum::<f64>()
                 + gap * (items.len().saturating_sub(1) as f64)
                 + 2.0 * pad;
-            if raw_total > avail_w {
-                let scale = (avail_w / raw_total).clamp(0.1, 1.0);
-                for w in &mut widths {
-                    *w = (*w * scale).max(1.0);
+            let scale = (avail_w / raw_total).clamp(0.1, 1.0);
+            let loses_label = items.iter().zip(&widths).any(|((_, label), width)| {
+                width * scale < measure_bitmap_text(label, 12.0).0 + 2.0
+            });
+            let inner_w = avail_w - 2.0 * pad;
+            let mut rows = Vec::with_capacity(4);
+            if loses_label {
+                let readable: Vec<_> = widths.iter().map(|width| (width - 8.0).max(44.0)).collect();
+                let (mut start, mut used) = (0, 0.0);
+                for (index, width) in readable.iter().copied().enumerate() {
+                    if index > start && used + gap + width > inner_w {
+                        rows.push(start..index);
+                        start = index;
+                        used = width;
+                    } else {
+                        used += width + if index > start { gap } else { 0.0 };
+                    }
+                }
+                rows.push(start..items.len());
+                let rows_h = rows.len() as f64 * btn_h + rows.len().saturating_sub(1) as f64 * 3.0;
+                if readable.iter().any(|width| *width > inner_w) || rows_h + 24.0 + 8.0 > out_h {
+                    rows.clear();
+                } else {
+                    widths = readable;
+                }
+            }
+            if rows.is_empty() {
+                for width in &mut widths {
+                    *width = (*width * scale).max(1.0);
                 }
                 gap *= scale;
                 pad *= scale;
+                rows.push(0..items.len());
             }
-            let total_w: f64 = widths.iter().sum::<f64>()
-                + gap * (items.len().saturating_sub(1) as f64)
-                + 2.0 * pad;
-            let mut x = ((out_w - total_w) * 0.5).max(8.0) + pad;
-            let y = (out_h - btn_h - 24.0).max(8.0);
-            for ((action, _), width) in items.into_iter().zip(widths) {
-                layout.action_hits.push(RegionOverlayHit {
-                    action,
-                    rect: Rect {
-                        x,
-                        y,
-                        width,
-                        height: btn_h,
-                    },
-                });
-                x += width + gap;
+            let row_gap = if rows.len() > 1 { 3.0 } else { gap };
+            let rows_h = rows.len() as f64 * btn_h + rows.len().saturating_sub(1) as f64 * row_gap;
+            let mut y = (out_h - rows_h - 24.0).max(8.0);
+            if rows.len() > 1 {
+                if let Some(selection) = local_sel {
+                    let badge = layout.dimension_badge.as_ref().map(|(r, _)| *r);
+                    let above = badge.map_or(selection.y - REGION_HANDLE_MARGIN, |r| {
+                        (selection.y - REGION_HANDLE_MARGIN).min(r.y - 6.0)
+                    });
+                    let below = badge.map_or(selection.bottom() + REGION_HANDLE_MARGIN, |r| {
+                        (selection.bottom() + REGION_HANDLE_MARGIN).max(r.bottom() + 6.0)
+                    });
+                    if y < below && y + rows_h > above {
+                        if below + rows_h + 8.0 <= out_h {
+                            y = below;
+                        } else if 8.0 + rows_h <= above {
+                            y = 8.0;
+                        }
+                    }
+                }
+            }
+            for row in rows {
+                let total_w = widths[row.clone()].iter().sum::<f64>()
+                    + gap * row.len().saturating_sub(1) as f64
+                    + 2.0 * pad;
+                let mut x = ((out_w - total_w) * 0.5).max(8.0) + pad;
+                for index in row {
+                    let width = widths[index];
+                    layout.action_hits.push(RegionOverlayHit {
+                        action: items[index].0,
+                        rect: Rect {
+                            x,
+                            y,
+                            width,
+                            height: btn_h,
+                        },
+                    });
+                    x += width + gap;
+                }
+                y += btn_h + row_gap;
             }
         }
         layout
@@ -722,14 +792,12 @@ impl ScreenshotRegionOverlay {
             );
         }
 
-        if !layout.action_hits.is_empty() {
-            let first = layout.action_hits[0].rect;
-            let last = layout.action_hits[layout.action_hits.len() - 1].rect;
+        if let Some(bounds) = layout.action_bar_bounds() {
             let bar = Rect {
-                x: (first.x - 8.0) * scale,
-                y: (first.y - 6.0) * scale,
-                width: (last.right() - first.x + 16.0) * scale,
-                height: (first.height + 12.0) * scale,
+                x: bounds.x * scale,
+                y: bounds.y * scale,
+                width: bounds.width * scale,
+                height: bounds.height * scale,
             };
             fill_rounded_rect(&mut image, bar, 10.0 * scale, Rgba([24, 26, 32, 235]));
             for hit in &layout.action_hits {

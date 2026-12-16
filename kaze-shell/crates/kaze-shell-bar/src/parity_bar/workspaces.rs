@@ -425,6 +425,7 @@ impl<'a> Layout<'a> {
             && prev_slot.is_some()
             && active_slot.is_some()
             && prev_slot.map(|s| s.workspace_id) != active_slot.map(|s| s.workspace_id);
+        let liquid_dots = liquid_glide && self.mode == Mode::Dots;
         if self.mode != Mode::Minimal {
             if self.occupied_bg {
                 let occ_fill = color(palette, self.occupied_bg_color);
@@ -489,7 +490,7 @@ impl<'a> Layout<'a> {
                 };
                 let fill = if is_hovered {
                     color(palette, ColorSpec::Role(ColorRole::Hover))
-                } else if liquid_glide && slot.morph > 0.001 {
+                } else if liquid_glide && (slot.morph > 0.001 || liquid_dots && slot.active) {
                     color(palette, slot.inactive_fill).multiply_alpha(slot.inactive_alpha)
                 } else {
                     color(palette, slot.fill).multiply_alpha(slot.alpha)
@@ -507,10 +508,16 @@ impl<'a> Layout<'a> {
                 let c0 = main + prev.start.round() + prev.len * 0.5;
                 let c1 = main + curr.start.round() + curr.len * 0.5;
                 let cx = c0 + (c1 - c0) * p_unit;
-                let pill_len = (prev.len + (curr.len - prev.len) * p_unit)
-                    .max(self.indicator)
-                    .round();
-                let pill_cross = self.indicator;
+                let (pill_len, pill_cross) = if liquid_dots {
+                    (curr.dot_size, curr.dot_size)
+                } else {
+                    (
+                        (prev.len + (curr.len - prev.len) * p_unit)
+                            .max(self.indicator)
+                            .round(),
+                        self.indicator,
+                    )
+                };
                 let min_edge = main;
                 let max_edge = main + axes.main(self.size);
                 let lo = min_edge;
@@ -521,14 +528,19 @@ impl<'a> Layout<'a> {
                     || !hi.is_finite()
                     || lo > hi
                 {
-                    ((min_edge + max_edge - pill_len) * 0.5).round()
+                    (min_edge + max_edge - pill_len) * 0.5
                 } else {
-                    (cx - pill_len * 0.5).clamp(lo, hi).round()
+                    (cx - pill_len * 0.5).clamp(lo, hi)
                 };
+                let left = if liquid_dots { left } else { left.round() };
                 if left.is_finite() && pill_len.is_finite() && pill_cross.is_finite() {
                     let liquid_rect =
                         axes.rect(left, middle - pill_cross * 0.5, pill_len, pill_cross);
-                    let radius = self.radius.unwrap_or(f32::INFINITY);
+                    let radius = if liquid_dots {
+                        pill_cross * 0.5
+                    } else {
+                        self.radius.unwrap_or(f32::INFINITY)
+                    };
                     let primary = color(palette, self.active_color);
                     pill(ops, liquid_rect, radius, primary, None);
                 }
@@ -634,6 +646,7 @@ fn readable(palette: &Palette, fill: ColorSpec) -> ColorF {
 
 #[cfg(test)]
 mod tests {
+
     use std::collections::BTreeMap;
 
     use kaze_config::config_types::{BarConfig, WidgetConfig};
@@ -643,6 +656,128 @@ mod tests {
     use crate::parity_bar::{paint_configured_bar_scene_with_motion, BarMotion};
     use crate::widget::{BarSnapshot, WorkspaceSnapshot};
     use crate::widgets_shell::create_shell_widget;
+
+    #[test]
+    fn dots_glide_keeps_one_marker_with_the_settled_dot_geometry() {
+        let theme = ThemeStyle::dark_default();
+        let renderer = kaze_render::SoftwareRenderer::new(1.0);
+        for edge in ["top", "bottom", "left", "right"] {
+            let bar = BarConfig {
+                position: edge.into(),
+                thickness: 40,
+                ..BarConfig::default()
+            };
+            let vertical = matches!(edge, "left" | "right");
+            let dims = if vertical { (40, 400) } else { (400, 40) };
+            for scale in [1.0, 1.5] {
+                let mut config = WidgetConfig::default();
+                for (key, value) in [
+                    ("style", WidgetSettingValue::String("dots".into())),
+                    ("show_labels", WidgetSettingValue::Bool(false)),
+                    (
+                        "focused_color",
+                        WidgetSettingValue::String("#ff00ff".into()),
+                    ),
+                    ("scale", WidgetSettingValue::Float(scale)),
+                ] {
+                    config.settings.insert(key.into(), value);
+                }
+                let widgets = [
+                    create_shell_widget("dots", "workspaces", &bar, Some(&config))
+                        .expect("workspace dots"),
+                ];
+                let configs = BTreeMap::from([("dots".into(), config)]);
+                for count in [2, 5] {
+                    let render = |active, prev, progress| {
+                        let snapshot = BarSnapshot {
+                            workspaces: (1..=count)
+                                .map(|id| WorkspaceSnapshot {
+                                    id,
+                                    name: id.to_string(),
+                                    active: active == id,
+                                    occupied: true,
+                                    ..WorkspaceSnapshot::default()
+                                })
+                                .collect(),
+                            ..BarSnapshot::default()
+                        };
+                        let (scene, hits) = paint_configured_bar_scene_with_motion(
+                            &bar,
+                            dims,
+                            &widgets,
+                            &[],
+                            &[],
+                            &snapshot,
+                            &theme,
+                            None,
+                            &configs,
+                            BarMotion {
+                                prev_workspace: prev,
+                                workspace_progress: progress,
+                                ..BarMotion::default()
+                            },
+                        );
+                        let raster = renderer.render(&scene, None).expect("real Kaze bar raster");
+                        let mut ink = Vec::new();
+                        for y in 0..raster.height() {
+                            for x in 0..raster.width() {
+                                let c = raster.pixel(x, y).expect("in raster");
+                                if c.red() > 220 && c.blue() > 220 && c.green() < 50 {
+                                    ink.push(if vertical { (y, x) } else { (x, y) });
+                                }
+                            }
+                        }
+                        assert!(!ink.is_empty(), "workspace indicator must be painted");
+                        let lo = ink.iter().map(|p| p.0).min().expect("marker left/top");
+                        let hi = ink.iter().map(|p| p.0).max().expect("marker right/bottom");
+                        let near = ink.iter().map(|p| p.1).min().expect("marker cross start");
+                        let far = ink.iter().map(|p| p.1).max().expect("marker cross end");
+                        let bounds = (lo, hi, near, far);
+                        let targets: Vec<_> = hits
+                            .into_iter()
+                            .filter_map(|h| h.sub_item.map(|item| (item, h.rect)))
+                            .collect();
+                        (bounds, ink.len(), targets)
+                    };
+                    let (from, from_pixels, old_hits) = render(1, None, 1.0);
+                    let (to, to_pixels, new_hits) = render(count, None, 1.0);
+                    assert_eq!(new_hits, old_hits);
+                    assert_eq!(new_hits.len(), count as usize);
+                    let same_size =
+                        |bounds: (u32, u32, u32, u32)| (bounds.1 - bounds.0, bounds.3 - bounds.2);
+                    let center_x2 = |bounds: (u32, u32, u32, u32)| bounds.0 + bounds.1;
+                    let (start, start_pixels, _) = render(count, Some(1), 0.0);
+                    assert_eq!(start, from, "{edge} {scale} dots={count} first frame");
+                    assert!(start_pixels.abs_diff(from_pixels) <= 8);
+                    let (near_end, near_end_pixels, _) = render(count, Some(1), 0.998);
+                    assert_eq!(
+                        same_size(near_end),
+                        same_size(to),
+                        "{edge} {scale} dots={count} last frame"
+                    );
+                    assert!(center_x2(near_end).abs_diff(center_x2(to)) <= 2);
+                    assert!(near_end_pixels.abs_diff(to_pixels) <= 8);
+                    let mut centers = Vec::new();
+                    for progress in [0.0005, 0.25, 0.5, 0.75, 0.95] {
+                        let (moving, pixels, hits) = render(count, Some(1), progress);
+                        assert_eq!(hits, new_hits);
+                        assert!(moving.0 >= from.0.saturating_sub(1) && moving.1 <= to.1 + 1);
+                        assert!(
+                            same_size(moving).0 <= same_size(to).0 + 1
+                                && same_size(moving).1 <= same_size(to).1 + 1
+                        );
+                        assert!(
+                            pixels <= to_pixels + 8,
+                            "one dot rather than a second highlight"
+                        );
+                        centers.push(center_x2(moving));
+                    }
+                    assert!(centers.windows(2).all(|pair| pair[0] <= pair[1]));
+                    assert!(centers[1] < centers[3], "the marker actually travels");
+                }
+            }
+        }
+    }
 
     #[test]
     fn workspace_morph_requires_two_distinct_visible_slots() {

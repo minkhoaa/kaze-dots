@@ -260,6 +260,134 @@ fn wallpaper_span_fill_mode_resolves_across_outputs() {
     assert!((span.offset_x - 1920.0).abs() < 1e-3);
 }
 
+fn bar_button_owner_fixture(edge: &str, click_on_release: bool) -> (ShellGuiState, Point) {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        enabled: true,
+        position: edge.into(),
+        thickness: 36,
+        start_widgets: Vec::new(),
+        center_widgets: vec!["clock".into()],
+        end_widgets: Vec::new(),
+        show_tooltip: false,
+        ..Default::default()
+    }];
+    state.settings.config.widgets.clear();
+    state
+        .settings
+        .config
+        .widgets
+        .entry("clock".into())
+        .or_default()
+        .tables
+        .insert(
+            "actions".into(),
+            [("middle".into(), "panel-toggle control-center home".into())].into(),
+        );
+    state.click_on_release = click_on_release;
+    state.clock_unix_seconds = 1_781_524_800;
+    let _ = state.render_surface_specs(1920, 1080);
+    let position = center_point(
+        state.bar_caches["__primary__"]
+            .hits
+            .iter()
+            .find(|h| h.widget == 0 && h.sub_item.is_none())
+            .expect("painted clock widget")
+            .rect,
+    );
+    (state, position)
+}
+
+fn bar_button_owner_press(position: Point, button: u32) -> InputEvent {
+    InputEvent::Press { position, button }
+}
+
+fn bar_button_owner_release(position: Point, button: u32) -> InputEvent {
+    InputEvent::Release { position, button }
+}
+
+#[test]
+fn bar_activates_only_the_button_that_owns_the_press() {
+    const BAR: &str = "kaze-bar";
+    for (edge, primary, other) in [
+        ("top", 0x110, 0x111),
+        ("bottom", 0x110, 0x112),
+        ("left", 1, 2),
+        ("right", 1, 3),
+    ] {
+        let (mut state, position) = bar_button_owner_fixture(edge, true);
+        assert!(state.handle_input(BAR, bar_button_owner_press(position, primary)));
+        let _ = state.handle_input(BAR, bar_button_owner_press(position, other));
+        let _ = state.handle_input(BAR, bar_button_owner_release(position, other));
+        assert!(state.panel_manager.active().is_none());
+        assert!(state
+            .pressed_target
+            .as_ref()
+            .is_some_and(|target| target.button == primary));
+        assert!(state.handle_input(BAR, bar_button_owner_release(position, primary)));
+        assert!(state.pressed_target.is_none());
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+        assert_eq!(state.control_center.active_tab, ControlCenterTab::Calendar);
+        assert!(!state.handle_input(BAR, bar_button_owner_release(position, primary)));
+    }
+
+    for release_mode in [false, true] {
+        let (mut state, position) = bar_button_owner_fixture("top", release_mode);
+        let _ = state.handle_input(BAR, bar_button_owner_press(position, 0x112));
+        let _ = state.handle_input(BAR, bar_button_owner_release(position, 0x112));
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+        assert_eq!(state.control_center.active_tab, ControlCenterTab::Home);
+    }
+}
+
+#[test]
+fn bar_partial_wheel_detents_stay_on_the_same_widget_and_pointer_visit() {
+    let mut state = ShellGuiState::new();
+    state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        start_widgets: Vec::new(),
+        center_widgets: vec!["brightness".into(), "volume".into()],
+        end_widgets: Vec::new(),
+        show_tooltip: true,
+        ..Default::default()
+    }];
+    state.settings.config.widgets.clear();
+    state.audio_volume = 24;
+    state.audio_muted = false;
+    state.brightness_percent = Some(42);
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    let at = |tip: &str| {
+        let hit = state.bar_caches["__primary__"]
+            .hits
+            .iter()
+            .find(|h| h.tooltip.as_deref() == Some(tip))
+            .expect("widget");
+        center_point(hit.rect)
+    };
+    let brightness = at("42%");
+    let volume = at("Output 24%");
+    let half_step = |state: &mut ShellGuiState, position| {
+        state.handle_input("kaze-bar", InputEvent::Move(position));
+        state.handle_input_with_meta(
+            "kaze-bar",
+            InputEvent::Scroll {
+                position,
+                dx: 0.,
+                dy: kaze_shell_wayland::presenter::normalize_scroll_delta(-60, 0, -5.),
+            },
+            Some(ScrollMeta::default()),
+        )
+    };
+    assert!(!half_step(&mut state, brightness));
+    assert!(!half_step(&mut state, volume));
+    state.handle_input("kaze-bar", InputEvent::Leave);
+    assert!(!half_step(&mut state, volume));
+    assert!(state.pending_volume.is_none());
+    assert!(half_step(&mut state, volume));
+    assert!(state.audio_volume > 24);
+    assert_eq!(state.brightness_percent, Some(42));
+}
+
 #[test]
 fn bar_scroll_accumulates_sub_detents_and_resets_on_stop() {
     let mut state = ShellGuiState::new();
@@ -279,7 +407,7 @@ fn bar_scroll_accumulates_sub_detents_and_resets_on_stop() {
     assert!(state
         .bar_scroll_accum
         .values()
-        .any(|&v| (v - 0.4).abs() < 0.01));
+        .any(|v| (v.delta - 0.4).abs() < 0.01));
     assert!(!state.handle_input_with_meta(
         "kaze-bar",
         InputEvent::Scroll {
@@ -293,6 +421,174 @@ fn bar_scroll_accumulates_sub_detents_and_resets_on_stop() {
         }),
     ));
     assert!(state.bar_scroll_accum.is_empty());
+}
+
+#[test]
+fn launcher_pin_drag_previews_only_valid_rows_and_cancels_without_reordering() {
+    let mut state = ShellGuiState::new();
+    state.settings.config.shell.launcher.layout = kaze_config::config_types::LauncherLayout::Simple;
+    let pins = vec!["alpha".to_owned(), "bravo".to_owned()];
+    state.settings.config.shell.launcher.pinned = pins.clone();
+    state.launcher.set_results(
+        pins.iter()
+            .map(|id| LauncherResult {
+                id: id.clone(),
+                title: id.clone(),
+                pinned: true,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    state.panel_manager.open(PanelId::Launcher);
+    let at = |state: &ShellGuiState, id: &str| {
+        center_point(
+            state
+                .last_panel_hits
+                .iter()
+                .find(|h| h.id == id)
+                .expect("pin hit")
+                .rect,
+        )
+    };
+    let _ = state.render_surface_specs(1920, 1080);
+    let next = at(&state, "result:1");
+    let outside = Point { x: 1.0, y: 1.0 };
+    let release = |position| InputEvent::Release {
+        position,
+        button: 0x110,
+    };
+    for end in [
+        InputEvent::TouchCancel,
+        InputEvent::Leave,
+        release(outside),
+        release(next),
+    ] {
+        let _ = state.render_surface_specs(1920, 1080);
+        let origin = matches!(end, InputEvent::TouchCancel).then_some(InputMeta::Touch);
+        let send =
+            |s: &mut ShellGuiState, event| s.handle_input_with_origin("kaze-panel", event, origin);
+        let position = at(&state, "pinned-drag:0");
+        send(&mut state, InputEvent::Move(position));
+        send(
+            &mut state,
+            InputEvent::Press {
+                position,
+                button: 0x110,
+            },
+        );
+        let _ = state.render_surface_specs(1920, 1080);
+        assert_eq!(state.panel_hit(next).expect("drop").id, "pinned-drop:1");
+        send(&mut state, InputEvent::Move(next));
+        assert_eq!(state.launcher_reorder_target, Some(1));
+        send(&mut state, InputEvent::Move(outside));
+        assert!(state.launcher_reorder_target.is_none());
+        send(&mut state, InputEvent::Move(next));
+        let reorder = matches!(&end, InputEvent::Release {position, ..} if *position == next);
+        send(&mut state, end);
+        assert!(state.launcher_drag_source.is_none());
+        assert!(state.launcher_reorder_target.is_none());
+        if reorder {
+            assert_eq!(
+                state.settings.config.shell.launcher.pinned,
+                ["bravo", "alpha"]
+            );
+            assert_eq!(state.pending_settings_patches.len(), 1);
+        } else {
+            assert_eq!(state.settings.config.shell.launcher.pinned, pins);
+            assert!(state.pending_settings_patches.is_empty());
+        }
+    }
+}
+
+#[test]
+fn launcher_end_before_first_render_reveals_last_result() {
+    let mut state = animated_cc_state();
+    state.settings.config.shell.launcher.app_grid = false;
+    state.open_or_toggle_panel(false, "launcher", None, None);
+    state.launcher.set_results(
+        (0..61)
+            .map(|i| LauncherResult {
+                id: format!("app-{i}"),
+                title: format!("App {i}"),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    assert!(state.rendered_panel.is_none());
+    assert!(state.handle_input("kaze-panel", panel_key("End", false)));
+    assert_eq!(state.launcher.selected(), 60);
+    state.render_surfaces(1280, 720, false, None);
+    assert!(state.launcher.pixel_scroll > 0.0);
+    let last = wizard_hit(&state, "result:60");
+    let full_row_height = state.launcher_list_metrics().row_height;
+    assert!((last.height - full_row_height).abs() < 0.05);
+    assert!(!state.last_panel_hits.iter().any(|hit| hit.id == "result:0"));
+}
+
+#[test]
+fn launcher_keyboard_reveals_full_rows_after_wheel_scroll() {
+    use kaze_config::config_types::LauncherLayout;
+    for (layout, grid, scale) in [
+        (LauncherLayout::Simple, false, 1.25),
+        (LauncherLayout::Full, true, 2.0),
+    ] {
+        let mut state = ShellGuiState::new();
+        state.motion.sync_config(false, 1.0, true);
+        state.settings.config.shell.launcher.layout = layout;
+        state.settings.config.shell.launcher.app_grid = grid;
+        state.settings.config.accessibility.ui_scale = scale;
+        state.launcher.columns = launcher_grid_columns(&state.settings.config);
+        state.launcher.set_results(
+            (0..61)
+                .map(|i| LauncherResult {
+                    id: format!("app-{i}"),
+                    title: format!("App {i}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        state.panel_manager.open(PanelId::Launcher);
+        let _ = state.render_surface_specs(1920, 1080);
+        let first = state
+            .last_panel_hits
+            .iter()
+            .find(|hit| hit.id == "result:0")
+            .expect("first result")
+            .rect;
+        let columns = state.launcher.columns;
+        for (dy, key, expected) in [
+            (160.0, "Home", 0),
+            (160.0, "Down", columns),
+            (-160.0, "End", 60),
+            (-160.0, "Up", 60 - columns),
+        ] {
+            let previous = state.launcher.selected();
+            state.handle_input(
+                "kaze-panel",
+                InputEvent::Scroll {
+                    position: center_point(first),
+                    dx: 0.0,
+                    dy,
+                },
+            );
+            let _ = state.render_surface_specs(1920, 1080);
+            assert_eq!(state.launcher.selected(), previous);
+            assert!(state.handle_input("kaze-panel", panel_key(key, false)));
+            let _ = state.render_surface_specs(1920, 1080);
+            assert_eq!(state.launcher.selected(), expected);
+            let id = format!("result:{expected}");
+            let actual = state
+                .last_panel_hits
+                .iter()
+                .find(|hit| hit.id == id)
+                .expect("selected result visible")
+                .rect;
+            assert!(
+                (actual.height - first.height).abs() < 0.05,
+                "{key} {actual:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -625,6 +921,71 @@ fn click_on_release_requires_release_inside_hit_rect() {
 }
 
 #[test]
+fn panel_scrollbar_keeps_primary_drag_across_secondary_clicks() {
+    let surface = "kaze-panel";
+    for (click_on_release, primary, secondary, secondary_first) in [
+        (false, 0x110, 0x111, false),
+        (true, 0x110, 0x112, false),
+        (true, 1, 3, false),
+        (true, 0x110, 0x111, true),
+    ] {
+        let mut state = ShellGuiState::new();
+        state.click_on_release = click_on_release;
+        state.motion.sync_config(false, 1.0, true);
+        for id in 1..=20 {
+            state.push_notification(id, format!("App {id}"), "Update".into(), "Body".into());
+        }
+        state.panel_manager.open(PanelId::Notifications);
+        let _ = state.render_surface_specs(1920, 1080);
+        let hit = |id: &str| {
+            state
+                .last_panel_hits
+                .iter()
+                .find(|hit| hit.id == id)
+                .expect("rendered notification scrollbar")
+                .rect
+        };
+        let position = center_point(hit("notifications-scrollbar"));
+        let track = hit("notifications-scrollbar:track");
+        let end = Point {
+            x: position.x,
+            y: track.y + track.height - 1.0,
+        };
+        let press = |button| InputEvent::Press { position, button };
+        if secondary_first {
+            state.handle_input(surface, press(secondary));
+            assert!(state.pressed_target.is_some());
+        }
+        assert!(state.handle_input(surface, press(primary)));
+        assert!(state.active_scrollbar.is_some());
+        if !secondary_first {
+            state.handle_input(surface, press(secondary));
+        }
+        state.handle_input(
+            surface,
+            InputEvent::Release {
+                position,
+                button: secondary,
+            },
+        );
+        assert!(state.active_scrollbar.is_some() && state.pressed_target.is_none());
+        assert!(state.handle_input(surface, InputEvent::Move(end)));
+        assert!(state.cc_scroll > 0.0);
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Release {
+                position: end,
+                button: primary,
+            },
+        ));
+        assert!(state.active_scrollbar.is_none());
+        let settled = state.cc_scroll;
+        state.handle_input(surface, InputEvent::Move(position));
+        assert_eq!(state.cc_scroll, settled);
+    }
+}
+
+#[test]
 fn scrollbar_thumb_drag_updates_panel_scroll_offset() {
     let mut state = ShellGuiState::new();
     state.launcher.set_results(
@@ -675,6 +1036,96 @@ fn scrollbar_thumb_drag_updates_panel_scroll_offset() {
         },
     ));
     assert!(state.active_scrollbar.is_none());
+}
+
+#[test]
+fn launcher_context_follows_right_click_for_keyboard_activation() {
+    for on_release in [false, true] {
+        let mut state = ShellGuiState::new();
+        state.click_on_release = on_release;
+        state.dmenu_active = true;
+        state.settings.config.shell.launcher.layout =
+            kaze_config::config_types::LauncherLayout::Simple;
+        state.launcher.set_results(
+            ["alpha", "beta"]
+                .map(|id| LauncherResult {
+                    id: id.into(),
+                    title: id.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        );
+        state.panel_manager.open(PanelId::Launcher);
+        let _ = state.render_surface_specs(1920, 1080);
+        let position = center_point(
+            state
+                .last_panel_hits
+                .iter()
+                .find(|h| h.id == "result:1")
+                .expect("second launcher row")
+                .rect,
+        );
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::Press {
+                position,
+                button: 0x111
+            }
+        ));
+        if on_release {
+            assert!(state.handle_input(
+                "kaze-panel",
+                InputEvent::Release {
+                    position,
+                    button: 0x111
+                }
+            ));
+        }
+        assert_eq!(state.launcher_context_menu_index, Some(1));
+        assert_eq!(state.launcher.selected(), 1);
+        assert!(state.handle_input("kaze-panel", panel_key("Return", false)));
+        assert_eq!(state.dmenu_finished, Some(Some("beta".into())));
+    }
+}
+
+#[test]
+fn launcher_context_dismisses_on_selection_and_filter_changes() {
+    let mut state = ShellGuiState::new();
+    state.settings.config.shell.readline_shortcuts = true;
+    state.launcher.set_results(
+        ["alpha", "beta"]
+            .map(|id| LauncherResult {
+                id: id.into(),
+                title: id.into(),
+                ..Default::default()
+            })
+            .to_vec(),
+    );
+    state.panel_manager.open(PanelId::Launcher);
+    let menu = InputEvent::KeyPress {
+        key: "Return".into(),
+        modifiers: kaze_ui::input::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    };
+    for event in [
+        panel_key("Down", false),
+        InputEvent::TextInput(TextEvent::Commit("beta".into())),
+        panel_key("u", true),
+        InputEvent::TextInput(TextEvent::Commit("zzzz".into())),
+    ] {
+        assert!(state.handle_input("kaze-panel", menu.clone()));
+        assert_eq!(
+            state.launcher_context_menu_index,
+            Some(state.launcher.selected())
+        );
+        assert!(state.handle_input("kaze-panel", event));
+        assert!(state.launcher_context_menu_index.is_none());
+    }
+    assert!(state.launcher.results().is_empty());
+    assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
+    assert!(state.panel_manager.active().is_none());
 }
 
 #[test]
@@ -788,6 +1239,140 @@ fn launcher_context_menu_scroll_is_modal_and_resets_on_escape() {
     assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
     assert!(state.handle_input("kaze-panel", panel_key("Next", false)));
     assert!(state.launcher.selected() > 0);
+}
+
+const CLIPBOARD_PREVIEW_FIRST: &str = "BRONZE REPORT: first line";
+const CLIPBOARD_PREVIEW_SECOND: &str = "ROSEQUARTZ NOTES: first line";
+
+fn clipboard_preview_selection_fixture(m3: bool, scale: f32) -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.accessibility.ui_scale = scale;
+    state.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    state.settings.config.shell.button_borders = !m3;
+    state.settings.config.shell.card_borders = !m3;
+    state.settings.config.shell.popup_borders = !m3;
+    state.settings.config.shell.readline_shortcuts = false;
+    state.clipboard.entries = [CLIPBOARD_PREVIEW_FIRST, CLIPBOARD_PREVIEW_SECOND]
+        .into_iter()
+        .enumerate()
+        .map(|(kind, header)| ClipboardEntry {
+            text: format!(
+                "{header}\n{}",
+                (1..=100)
+                    .map(|n| format!("Fixture {} row number {n:03}", kind + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            pinned: false,
+        })
+        .collect();
+    state.open_panel_and_sync(PanelId::Clipboard);
+    let _ = clipboard_preview_selection_frame(&mut state);
+    state
+}
+
+fn clipboard_preview_selection_frame(state: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("painted fake clipboard")
+}
+
+fn clipboard_preview_selection_page(state: &mut ShellGuiState) {
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "PageDown".into(),
+            modifiers: kaze_ui::input::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        },
+    ));
+    let _ = clipboard_preview_selection_frame(state);
+    assert!(state.clipboard_metrics.preview.offset > 100.0);
+}
+
+fn clipboard_preview_selection_query(state: &mut ShellGuiState, text: &str) {
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::Commit(text.into())),
+    ));
+}
+
+fn clipboard_preview_selection_text_top(scene: &Scene, header: &str) -> f32 {
+    scene
+        .paint_scene
+        .as_ref()
+        .expect("clipboard paint")
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            kaze_render::PaintOp::Text { rect, payload, .. }
+                if payload.text.starts_with(header) && payload.text.contains('\n') =>
+            {
+                Some(rect.y)
+            }
+            _ => None,
+        })
+        .expect("rendered multiline preview")
+}
+
+#[test]
+fn clipboard_preview_deep_scroll_is_scoped_to_the_selected_snippet() {
+    for (m3, scale) in [(false, 1.0), (true, 1.25)] {
+        let mut state = clipboard_preview_selection_fixture(m3, scale);
+        clipboard_preview_selection_page(&mut state);
+        let prior = state.clipboard_metrics.preview.offset;
+        clipboard_preview_selection_query(&mut state, "bronze");
+        let (_, scene) = clipboard_preview_selection_frame(&mut state);
+        let _ = clipboard_preview_selection_text_top(&scene, CLIPBOARD_PREVIEW_FIRST);
+        assert_eq!(state.clipboard_metrics.preview.offset, prior);
+
+        assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
+        let _ = clipboard_preview_selection_frame(&mut state);
+        clipboard_preview_selection_query(&mut state, "rosequartz");
+        let (_, scene) = clipboard_preview_selection_frame(&mut state);
+        let _ = clipboard_preview_selection_text_top(&scene, CLIPBOARD_PREVIEW_SECOND);
+        assert_eq!(state.clipboard_metrics.preview.offset, 0.0);
+        assert_eq!(state.clipboard_metrics.history.offset, 0.0);
+
+        clipboard_preview_selection_page(&mut state);
+        assert!(state.handle_input("kaze-panel", panel_key("z", true)));
+        let (_, scene) = clipboard_preview_selection_frame(&mut state);
+        let _ = clipboard_preview_selection_text_top(&scene, CLIPBOARD_PREVIEW_FIRST);
+        assert_eq!(state.clipboard_metrics.preview.offset, 0.0);
+        assert!(state.pending_clipboard_ops.is_empty());
+    }
+}
+
+#[test]
+fn clipboard_preview_scroll_survives_pin_reorder_but_not_same_index_delete() {
+    let mut state = clipboard_preview_selection_fixture(false, 1.0);
+    state.settings.config = Default::default();
+    state.settings.config.shell.clipboard_confirm_clear_history = false;
+    state.clipboard.selected = 1;
+    let _ = clipboard_preview_selection_frame(&mut state);
+    clipboard_preview_selection_page(&mut state);
+    let prior = state.clipboard_metrics.preview.offset;
+    assert!(prior > 0.0);
+
+    assert!(state.toggle_pin_clipboard_entry(1).is_some());
+    assert_eq!(state.clipboard.selected, 0);
+    let (_, scene) = clipboard_preview_selection_frame(&mut state);
+    clipboard_preview_selection_text_top(&scene, CLIPBOARD_PREVIEW_SECOND);
+    assert_eq!(state.clipboard_metrics.preview.offset, prior);
+    assert!(state.toggle_pin_clipboard_entry(0).is_some());
+    let _ = clipboard_preview_selection_frame(&mut state);
+    assert_eq!(state.clipboard_metrics.preview.offset, prior);
+
+    assert!(state.request_clipboard_delete(0, false).is_some());
+    assert_eq!(state.clipboard.selected, 0);
+    let (_, scene) = clipboard_preview_selection_frame(&mut state);
+    clipboard_preview_selection_text_top(&scene, CLIPBOARD_PREVIEW_FIRST);
+    assert_eq!(state.clipboard_metrics.preview.offset, 0.0);
 }
 
 #[test]
@@ -1022,6 +1607,56 @@ fn opening_panel_pointer_follows_the_rendered_clip_and_position() {
         state.handle_input(surface, InputEvent::TouchCancel);
         assert!(state.pressed_target.is_none());
     }
+}
+
+#[test]
+fn color_picker_numeric_click_edits_at_the_painted_caret() {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.color_picker_state = parity_session::ColorPickerState::from_color(
+        kaze_render::core::styles::ColorF::rgba(24.0 / 255.0, 83.0 / 255.0, 120.0 / 255.0, 1.0),
+    );
+    state
+        .panel_manager
+        .open(PanelId::Custom("color-picker".into()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let red = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "rgb-r")
+        .expect("red field")
+        .rect;
+    for x in [red.x + red.width - 2.0, red.x + 2.0] {
+        let position = Point {
+            x,
+            y: center_point(red).y,
+        };
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::Press {
+                position,
+                button: 0x110
+            }
+        ));
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::Release {
+                position,
+                button: 0x110
+            }
+        ));
+    }
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::Commit("1".into()))
+    ));
+    let color = state.color_picker_state.current_color();
+    assert_eq!((color.r * 255.0).round(), 124.0);
+    assert_eq!((color.g * 255.0).round(), 83.0);
+    assert_eq!((color.b * 255.0).round(), 120.0);
+    assert_eq!(color.a, 1.0);
+    assert!(state.pending_clipboard_ops.is_empty());
+    assert!(!state.pending_eyedropper_capture);
 }
 
 #[test]
@@ -1383,7 +2018,7 @@ fn animated_cc_output_and_primary_osd_preserve_overdrive() {
     state.panel_manager.open(PanelId::ControlCenter);
     state.control_center.active_tab = ControlCenterTab::Audio;
     let draw = |state: &mut ShellGuiState| {
-        let surfaces = state.render_surface_specs(1920, 1080);
+        let surfaces = state.render_surfaces(1920, 1080, false, None);
         ["kaze-panel", "kaze-osd"].map(|id| {
             let (_, scene) = surfaces.iter().find(|(s, _)| s.id == id).expect("surface");
             let paint = scene.paint_scene.as_ref().expect("paint");
@@ -1403,12 +2038,49 @@ fn animated_cc_output_and_primary_osd_preserve_overdrive() {
         state.settings.config.audio.enable_overdrive = overdrive;
         state.set_volume_live(volume);
         state.handle_action("osd-show volume").expect("output OSD");
-        let _ = state.render_surface_specs(1920, 1080);
+        assert!(state.osd.visible(Instant::now()));
+        state.osd.show_for_ms(300_000);
+        state.render_surfaces(1920, 1080, false, None);
         let start = Instant::now();
         for i in 1..=60 {
             state.motion.tick(start + Duration::from_millis(i * 16));
         }
         assert_eq!(draw(&mut state), [expected, expected]);
+    }
+}
+
+#[test]
+fn binary_osd_changes_label_immediately_while_visible() {
+    use kaze_system::lock_keys_service::LockKeysState;
+    let mut state = animated_cc_state();
+    state.apply_lock_keys_state(LockKeysState {
+        caps_lock: false,
+        num_lock: true,
+        scroll_lock: false,
+    });
+    for (num_lock, expected) in [
+        (true, "Caps Lock On"),
+        (false, "Num Lock Off"),
+        (true, "Num Lock On"),
+    ] {
+        state.apply_lock_keys_state(LockKeysState {
+            caps_lock: true,
+            num_lock,
+            scroll_lock: false,
+        });
+        let (_, scene) = state
+            .render_surface_specs(1920, 1080)
+            .into_iter()
+            .find(|(spec, _)| spec.id == "kaze-osd")
+            .expect("lock OSD");
+        let paint = scene.paint_scene.expect("OSD paint");
+        assert!(
+            paint.ops.iter().any(|op| matches!(
+                op,
+                kaze_render::PaintOp::Text { payload, .. } if payload.text == expected
+            )),
+            "expected {expected} on the first frame"
+        );
     }
 }
 
@@ -1496,8 +2168,103 @@ fn notification_page_keys_move_the_rendered_history_and_clamp_at_top() {
 }
 
 #[test]
+fn notification_history_end_wheel_and_thumb_follow_the_rendered_range() {
+    let surface = "kaze-panel";
+    let hit = |state: &ShellGuiState, id: &str| {
+        state
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == id)
+            .expect("notification hit")
+            .rect
+    };
+    for (panel, scale) in [(PanelId::Notifications, 1.0), (PanelId::ControlCenter, 1.5)] {
+        let mut state = ShellGuiState::new();
+        state.motion.sync_config(false, 1.0, true);
+        state.settings.config.accessibility.ui_scale = scale;
+        for id in 1..=40 {
+            state.push_notification(id, format!("Demo {id}"), "Update".into(), "Body".into());
+        }
+        state.panel_manager.open(panel);
+        state.control_center.active_tab = ControlCenterTab::Notifications;
+        let render = |state: &mut ShellGuiState| {
+            let _ = state.render_surface_specs(1920, 1080);
+        };
+        render(&mut state);
+        let position = center_point(hit(&state, "notifications-scrollbar"));
+        let track = hit(&state, "notifications-scrollbar:track");
+        assert!(state.handle_input(surface, panel_key("End", false)));
+        render(&mut state);
+        let bottom = hit(&state, "notification:1");
+        let max = state.cc_scroll;
+        assert!(max > 2000.0);
+        assert!(state.handle_input(surface, panel_key("Home", false)));
+        render(&mut state);
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Scroll {
+                position,
+                dx: 0.0,
+                dy: 160.0
+            }
+        ));
+        render(&mut state);
+        assert_eq!(hit(&state, "notification:1"), bottom);
+        assert!(state.handle_input(surface, panel_key("Home", false)));
+        render(&mut state);
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Press {
+                position,
+                button: 0x110
+            }
+        ));
+        assert!(state.active_scrollbar.is_some());
+        let end = Point {
+            x: position.x,
+            y: track.y + track.height - 1.0,
+        };
+        assert!(state.handle_input(surface, InputEvent::Move(end)));
+        state.handle_input(
+            surface,
+            InputEvent::Release {
+                position: end,
+                button: 0x110,
+            },
+        );
+        render(&mut state);
+        assert_eq!(hit(&state, "notification:1"), bottom);
+        state.notification_history.retain(|item| item.id <= 10);
+        render(&mut state);
+        assert!(state.cc_scroll < max);
+        let old = hit(&state, "notification:4");
+        assert!(state.handle_input(
+            surface,
+            InputEvent::KeyPress {
+                key: "PageUp".into(),
+                modifiers: kaze_ui::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            }
+        ));
+        render(&mut state);
+        assert!(hit(&state, "notification:4").y > old.y);
+        state.notification_history.clear();
+        render(&mut state);
+        assert_eq!(state.cc_scroll, 0.0);
+        assert!(state.handle_input(surface, panel_key("End", false)));
+        assert_eq!(state.cc_scroll, 0.0);
+        assert!(state.pending_notification_ops.is_empty());
+    }
+}
+
+#[test]
 fn notifications_key_navigation_scrolls_history() {
     let mut state = ShellGuiState::new();
+    for id in 1..=10 {
+        state.push_notification(id, format!("Demo {id}"), "Update".into(), "Body".into());
+    }
     state.panel_manager.open(PanelId::Notifications);
     let _ = state.render_surface_specs(1920, 1080);
     assert_eq!(state.cc_scroll, 0.0);
@@ -1555,6 +2322,7 @@ fn mirror_toast_fixture(order: &[&str]) -> ShellGuiState {
     for i in 1..=100 {
         state.motion.tick(t + Duration::from_millis(i * 16));
     }
+    mirror_toast_frame(&mut state, order);
     state
 }
 
@@ -3333,20 +4101,115 @@ fn annotation_toolbar_renders_all_controls_without_overlap() {
             assert!(hit.rect.x + hit.rect.width <= w as f32 + 0.5);
             assert!(hit.rect.y + hit.rect.height <= h as f32 + 0.5);
         }
-        for i in 0..panel.hits.len() {
-            for j in (i + 1)..panel.hits.len() {
-                let a = panel.hits[i].rect;
-                let b = panel.hits[j].rect;
+        let controls: Vec<_> = panel
+            .hits
+            .iter()
+            .filter(|hit| hit.id != "annotate:toolbar")
+            .collect();
+        assert_eq!(controls.len(), expected.len());
+        for i in 0..controls.len() {
+            for j in (i + 1)..controls.len() {
+                let a = controls[i].rect;
+                let b = controls[j].rect;
                 let overlap_x = a.x < b.x + b.width - 0.1 && a.x + a.width > b.x + 0.1;
                 let overlap_y = a.y < b.y + b.height - 0.1 && a.y + a.height > b.y + 0.1;
                 assert!(
                     !(overlap_x && overlap_y),
                     "overlap between {} and {} at {w}x{h}",
-                    panel.hits[i].id,
-                    panel.hits[j].id
+                    controls[i].id,
+                    controls[j].id
                 );
             }
         }
+    }
+}
+
+#[test]
+fn annotation_toolbar_blocks_new_marks_but_not_canvas_origin_drags() {
+    use kaze_capture::annotation_raster::BitmapText;
+
+    let surface = "kaze-panel";
+    for touch in [false, true] {
+        let mut state = annotate_gesture_test_state();
+        let hit = |id| {
+            state
+                .last_panel_hits
+                .iter()
+                .find(|h| h.id == id)
+                .expect("painted annotation control")
+                .rect
+        };
+        let l = hit("annotate:width:l");
+        let brush = hit("annotate:tool:brush");
+        let arrow = hit("annotate:tool:arrow");
+        let readout = Point {
+            x: l.x + l.width + 25.0,
+            y: l.y + l.height * 0.5,
+        };
+        let padding = Point {
+            x: l.x + 10.0,
+            y: l.y - 3.0,
+        };
+        let inter_button_gap = Point {
+            x: (brush.x + brush.width + arrow.x) * 0.5,
+            y: brush.y + brush.height * 0.5,
+        };
+        let meta = touch.then_some(InputMeta::Touch);
+        let export = |state: &mut ShellGuiState| {
+            state
+                .annotation_overlay
+                .as_mut()
+                .expect("frozen annotation overlay")
+                .export(&BitmapText)
+                .expect("in-memory output")
+                .into_raw()
+        };
+        let before = export(&mut state);
+        for anchor in [readout, padding, inter_button_gap, center_point(l)] {
+            let end = Point {
+                x: anchor.x + 38.0,
+                y: anchor.y - 170.0,
+            };
+            annotate_gesture_press(&mut state, anchor, touch);
+            let _ = state.handle_input_with_origin(surface, InputEvent::Move(end), meta);
+            let _ = state.handle_input_with_origin(
+                surface,
+                InputEvent::Release {
+                    position: end,
+                    button: 0x110,
+                },
+                meta,
+            );
+            assert!(
+                annotate_gesture_contents(&state).is_empty(),
+                "toolbar-origin stroke at {anchor:?}, touch={touch}"
+            );
+        }
+        assert!(export(&mut state) == before, "toolbar changed the export");
+        assert_eq!(
+            state
+                .annotation_overlay
+                .as_ref()
+                .expect("overlay")
+                .tools
+                .width(),
+            14.0
+        );
+
+        let start = Point {
+            x: readout.x,
+            y: readout.y - 65.0,
+        };
+        let end = Point {
+            x: readout.x,
+            y: readout.y + 65.0,
+        };
+        annotate_gesture_press(&mut state, start, touch);
+        assert!(state.handle_input_with_origin(surface, InputEvent::Move(end), meta));
+        annotate_gesture_release(&mut state, end, touch);
+        assert_eq!(annotate_gesture_contents(&state).len(), 1);
+        assert!(export(&mut state) != before, "canvas-origin stroke missing");
+        assert!(state.pending_clipboard_ops.is_empty());
     }
 }
 
@@ -3547,6 +4410,95 @@ fn make_test_keybinds_state() -> ShellGuiState {
 }
 
 #[test]
+fn keybinds_arrow_navigation_and_page_end_reveal_entire_row() {
+    let mut state = make_test_keybinds_state();
+    state.motion.sync_config(false, 1.0, true);
+    let shell = &mut state.settings.config.shell;
+    shell.button_borders = false;
+    shell.card_borders = false;
+    shell.popup_borders = false;
+    shell.corner_radius_scale = 1.25;
+    state.settings.config.accessibility.ui_scale = 1.25;
+    state.keybinds_items = (0..24)
+        .map(|i| {
+            (
+                "Windows".into(),
+                format!("Super+{i}"),
+                format!("Action {i}"),
+            )
+        })
+        .collect();
+    state
+        .keybinds_items
+        .push(("Shell".into(), "Super+A".into(), "Launcher".into()));
+    let mut navigate = |key: &str, count, expected| {
+        for _ in 0..count {
+            assert!(state.handle_input(
+                "kaze-panel",
+                InputEvent::KeyPress {
+                    key: key.into(),
+                    modifiers: Default::default(),
+                },
+            ));
+        }
+        assert_eq!(state.keybinds_selected, Some(expected));
+        let panel = state
+            .render_parity_panel(&PanelId::Custom("keybinds".into()), 1920, 1080)
+            .expect("keybinds renders");
+        let row = panel
+            .hits
+            .iter()
+            .find(|h| h.id == format!("kb-item:{expected}"))
+            .expect("selected row is visible");
+        assert_eq!(row.rect.height, 26.0 * 1.25);
+    };
+    navigate("Down", 23, 23);
+    navigate("Page_Down", 3, 23);
+    navigate("Down", 1, 24);
+    navigate("Up", 1, 23);
+}
+
+#[test]
+fn keybinds_escape_reveals_the_retained_match_or_resets_empty_results() {
+    let panel = PanelId::Custom("keybinds".into());
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Default::default(),
+    };
+    for (query, selected, restored) in [("Action 23", Some(23), 23), ("Missing", None, 0)] {
+        let mut state = make_test_keybinds_state();
+        state.motion.sync_config(false, 1.0, true);
+        state.keybinds_items = (0..24)
+            .map(|i| {
+                (
+                    "Windows".into(),
+                    format!("Super+{i}"),
+                    format!("Action {i}"),
+                )
+            })
+            .collect();
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::TextInput(TextEvent::Commit(query.into())),
+        ));
+        assert_eq!(state.keybinds_selected, selected);
+        assert_eq!(state.keybinds_scroll, 0.0);
+        assert!(state.handle_input("kaze-panel", esc.clone()));
+        assert_eq!(state.panel_manager.active(), Some(&panel));
+        assert!(state.keybinds_input.value().is_empty());
+        assert_eq!(state.keybinds_selected, Some(restored));
+        let view = state
+            .render_parity_panel(&panel, 1920, 1080)
+            .expect("keybinds");
+        let id = format!("kb-item:{restored}");
+        let hit = view.hits.iter().find(|h| h.id == id).expect("row visible");
+        assert_eq!(hit.rect.height, 26.0);
+        assert!(state.handle_input("kaze-panel", esc.clone()));
+        assert!(state.panel_manager.active().is_none());
+    }
+}
+
+#[test]
 fn keybinds_group_filter_tab_cycle_and_layered_escape() {
     use kaze_ui::input::Modifiers;
 
@@ -3742,6 +4694,50 @@ fn clipboard_delete_confirm_under_filter_removes_exact_filtered_entry() {
         .collect();
     assert_eq!(remaining, vec!["pinned-top", "alpha"]);
     assert_eq!(state.clipboard_meta.len(), 2);
+}
+
+#[test]
+fn clipboard_reopen_and_filter_reset_the_rendered_scroll() {
+    for command in ["reopen", "pinned", "query"] {
+        let mut state = ShellGuiState::new();
+        state.clipboard.entries = (0..40)
+            .map(|i| ClipboardEntry {
+                text: format!("Sample {i}"),
+                pinned: i < 18,
+            })
+            .collect();
+        state.open_panel_and_sync(PanelId::Clipboard);
+        state.rendered_panel = Some(PanelId::Clipboard);
+        state.clipboard_scroll = 1200.0;
+        assert_eq!(
+            state.motion.sync_clipboard_scroll(state.clipboard_scroll),
+            1200.0
+        );
+        state.motion.enable_live(1.0);
+        state.motion.sync_config(true, 1.0, false);
+        match command {
+            "pinned" => {
+                state.parity_clipboard_action("clip-filter:pinned");
+            }
+            "query" => {
+                assert!(state.handle_input(
+                    "kaze-panel",
+                    InputEvent::TextInput(TextEvent::Commit("Sample".into())),
+                ));
+            }
+            _ => {
+                state.close_panel_and_sync();
+                state.open_panel_and_sync(PanelId::Clipboard);
+            }
+        }
+        assert_eq!(state.clipboard_scroll, 0.0);
+        let panel = state
+            .render_parity_panel(&PanelId::Clipboard, 1920, 1080)
+            .expect("clipboard");
+        assert_eq!(state.clipboard_metrics.history.offset, 0.0, "{command}");
+        assert!(panel.hits.iter().any(|h| h.id == "entry:0"));
+        assert_eq!(state.motion.sync_clipboard_scroll(120.0), 0.0);
+    }
 }
 
 #[test]
@@ -4110,6 +5106,66 @@ fn settings_rail_assert_visible(state: &mut ShellGuiState, id: &str) -> Rect {
 }
 
 #[test]
+fn settings_resize_keeps_visible_content_focus_and_draft_without_undoing_wheel() {
+    for page in [3, 9] {
+        let mut state = ShellGuiState::new();
+        state.motion.sync_config(false, 1.0, true);
+        state.settings_window_size = Some((1080, 918));
+        state.open_panel_and_sync(PanelId::Custom("settings".into()));
+        state.select_settings_page(page);
+        let _ = state.render_surface_specs(1920, 1080);
+        assert!(state.handle_input("kaze-panel", panel_key("ISO_Left_Tab", false)));
+        let id = state.settings_focus.clone().expect("last control");
+        let row = |state: &mut ShellGuiState| {
+            let _ = state.render_surface_specs(1920, 1080);
+            state
+                .last_panel_hits
+                .iter()
+                .find(|h| h.id == id)
+                .map(|h| h.rect)
+        };
+        let initial = row(&mut state).expect("visible before shrinking");
+        if page == 9 {
+            let (path, input) = state.settings_text_input.as_mut().expect("keybind editor");
+            assert_eq!(path, "keybinds.copy");
+            input.set_value("Ctrl+test");
+            input.set_selection(2, 5);
+        }
+        for size in [(640, 480), (1080, 918), (640, 918), (640, 480)] {
+            state.settings_window_size = Some(size);
+            let hit = row(&mut state).expect("still visible");
+            let view = state.with_settings_layout(parity_session::settings_content_viewport);
+            assert_eq!(state.settings_focus.as_ref(), Some(&id));
+            assert_eq!(hit.height, initial.height);
+            assert!(hit.y >= view.y && hit.y + hit.height <= view.y + view.height);
+            assert!(state.settings_scroll <= state.settings_content_max_scroll());
+            if page == 9 {
+                let (path, input) = state.settings_text_input.as_ref().expect("editing");
+                assert_eq!(path, "keybinds.copy");
+                assert!(input.focused() && state.ime_state().0);
+                assert_eq!(input.value(), "Ctrl+test");
+                assert_eq!(input.selection(), Some(2..5));
+            }
+        }
+        let position = center_point(row(&mut state).expect("visible after resize"));
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::Scroll {
+                position,
+                dx: 0.,
+                dy: -60.
+            }
+        ));
+        assert_eq!(state.settings_scroll, 0.0);
+        assert!(row(&mut state).is_none());
+        assert!(row(&mut state).is_none());
+        state.settings_window_size = Some((700, 500));
+        let _ = row(&mut state);
+        assert_eq!(state.settings_scroll, 0.0);
+    }
+}
+
+#[test]
 fn settings_rail_reveals_keyboard_and_deep_link_after_resize() -> Result<(), String> {
     let mut state = ShellGuiState::new();
     state.settings_window_size = Some((640, 480));
@@ -4420,6 +5476,82 @@ fn region_capture_copy_queues_clipboard_png_without_host_spawn() {
         .items
         .iter()
         .any(|n| n.data.summary == "Screenshot copied"));
+}
+
+#[test]
+fn overview_keyboard_keeps_window_identity_after_compositor_changes() {
+    let surface = "kaze-panel";
+    for mode in ["prior", "reorder", "removed", "workspace", "filter"] {
+        let mut state = ShellGuiState::new();
+        state.motion.sync_config(false, 1.0, true);
+        state.workspaces = [(1, "Code"), (2, "Web")]
+            .into_iter()
+            .map(|(id, name)| Workspace {
+                id,
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        state.running_windows = ["Alpha", "Beta", "Gamma"]
+            .into_iter()
+            .map(|name| LiveWindow {
+                id: name.into(),
+                workspace: "1".into(),
+                app_id: "demo".into(),
+                title: name.into(),
+                urgent: false,
+                focused: false,
+            })
+            .collect();
+        state.open_panel_and_sync(PanelId::Overview);
+        if mode == "filter" {
+            assert!(state.handle_input(
+                surface,
+                InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("Code".into()))
+            ));
+        }
+        for _ in 0..2 {
+            assert!(state.handle_input(surface, panel_key("Tab", false)));
+        }
+        let marker = |state: &mut ShellGuiState| {
+            let _ = state.render_surface_specs(1920, 1080);
+            state
+                .last_panel_hits
+                .iter()
+                .find_map(|h| h.id.strip_prefix("overview-win-close:").map(str::to_owned))
+        };
+        assert_eq!(marker(&mut state).as_deref(), Some("Beta"));
+        state.dirty_surfaces.clear();
+        let mut windows = state.running_windows.clone();
+        let mut workspaces = state.workspaces.clone();
+        match mode {
+            "reorder" => windows.swap(0, 1),
+            "removed" => windows.retain(|w| w.id != "Beta"),
+            "workspace" => workspaces.swap(0, 1),
+            _ => windows.retain(|w| w.id != "Alpha"),
+        }
+        state.replace_workspace_snapshot(workspaces, windows);
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+        if mode == "removed" {
+            state.handle_input(surface, panel_key("w", true));
+            assert!(state.pending_close_window.is_none());
+            assert!(state.handle_input(surface, panel_key("Enter", false)));
+            assert!(
+                state.pending_workspace_switch.is_none() && state.pending_focus_window.is_none()
+            );
+            assert_eq!(marker(&mut state), None);
+            assert!(state.handle_input(surface, panel_key("Tab", false)));
+            assert!(state.handle_input(surface, panel_key("Enter", false)));
+            assert_eq!(state.pending_focus_window.as_deref(), Some("Alpha"));
+        } else if mode == "prior" || mode == "filter" {
+            assert!(state.handle_input(surface, panel_key("w", true)));
+            assert_eq!(state.pending_close_window.as_deref(), Some("Beta"));
+        } else {
+            assert_eq!(marker(&mut state).as_deref(), Some("Beta"));
+            assert!(state.handle_input(surface, panel_key("Enter", false)));
+            assert_eq!(state.pending_focus_window.as_deref(), Some("Beta"));
+        }
+    }
 }
 
 #[test]
@@ -4903,6 +6035,64 @@ fn theme_hub_filter_keyboard_nav_enter_apply_and_layered_escape() {
 }
 
 #[test]
+fn switcher_wheel_tracks_stationary_close_hover_until_leave() {
+    use kaze_config::config_types::WindowSwitcherStyle;
+    for style in [WindowSwitcherStyle::Compact, WindowSwitcherStyle::Carousel] {
+        let mut state = ShellGuiState::new();
+        state.motion.sync_config(false, 1.0, true);
+        state.settings.config.shell.window_switcher.style = style;
+        state.switcher.set_windows(
+            (0..5)
+                .map(|n| (format!("w{n}"), format!("App {n}")))
+                .collect(),
+        );
+        state.panel_manager.open(PanelId::Switcher);
+        let surface = "kaze-panel";
+        let hit = |state: &ShellGuiState, id: &str| {
+            center_point(
+                state
+                    .last_panel_hits
+                    .iter()
+                    .find(|h| h.id == id)
+                    .expect("switcher hit")
+                    .rect,
+            )
+        };
+        let _ = state.render_surface_specs(1920, 1080);
+        for id in ["window:0", "close:0"] {
+            let position = hit(&state, id);
+            assert!(state.handle_input(surface, InputEvent::Move(position)));
+            let _ = state.render_surface_specs(1920, 1080);
+        }
+        let position = hit(&state, "close:0");
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Scroll {
+                position,
+                dx: 0.0,
+                dy: 1.0
+            }
+        ));
+        let _ = state.render_surface_specs(1920, 1080);
+        assert_eq!(state.switcher.selected, 1);
+        assert_eq!(state.panel_hover.as_deref(), Some("close:1"));
+        assert_eq!(
+            state.panel_hit(position).map(|hit| hit.id.as_str()),
+            Some("close:1")
+        );
+        assert!(!state.last_panel_hits.iter().any(|h| h.id == "close:0"));
+        assert!(state.handle_input(surface, InputEvent::Leave));
+        let _ = state.render_surface_specs(1920, 1080);
+        assert!(state.panel_hover.is_none() && state.panel_scroll_hover.is_none());
+        assert!(!state
+            .last_panel_hits
+            .iter()
+            .any(|h| h.id.starts_with("close:")));
+        assert!(state.pending_close_window.is_none() && state.pending_focus_window.is_none());
+    }
+}
+
+#[test]
 fn opening_switcher_routes_only_visible_windows_and_keeps_cancel() {
     use kaze_config::config_types::WindowSwitcherStyle;
     use kaze_ui::input::Modifiers;
@@ -5289,6 +6479,113 @@ fn switcher_scope_toggle_digit_jump_close_pruning_and_five_col_grid_nav() {
 }
 
 #[test]
+fn calendar_link_release_requires_same_date_and_event() {
+    let surface = "kaze-panel";
+    let start = 1_781_520_000;
+    let event = |name: &str, days: i64| CalendarEvent {
+        id: name.into(),
+        title: name.into(),
+        web_url: format!("https://example.invalid/{name}"),
+        start: start + days * 86400,
+        end: start + days * 86400 + 3600,
+        ..Default::default()
+    };
+    for case in [
+        "pre-press",
+        "close",
+        "month",
+        "before-redraw",
+        "day",
+        "changed-url",
+        "refresh",
+        "return",
+        "reenter",
+    ] {
+        let mut state = ShellGuiState::new();
+        state.click_on_release = true;
+        state
+            .settings
+            .config
+            .control_center
+            .calendar_tab
+            .hide_past_events = false;
+        state.calendar.year = 2026;
+        state.calendar.month = 6;
+        state.calendar.selected_day = format_local_unix_time(start, "%d")
+            .parse()
+            .expect("fixture day");
+        state.calendar.events = vec![event("Alpha", 0), event("Tomorrow", 1), event("Beta", 30)];
+        state.panel_manager.open(PanelId::Calendar);
+        let _ = state.render_surface_specs(1920, 1080);
+        let position = center_point(
+            state
+                .last_panel_hits
+                .iter()
+                .find(|h| h.id == "event-link:0")
+                .expect("event link")
+                .rect,
+        );
+        if case == "pre-press" {
+            state.calendar.events[0] = event("Gamma", 0);
+        }
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Press {
+                position,
+                button: 0x110
+            }
+        ));
+        match case {
+            "pre-press" => {}
+            "close" => {
+                assert!(state.handle_input(surface, panel_key("Escape", false)));
+                assert!(state.rendered_calendar_links.is_empty());
+            }
+            "day" => {
+                assert!(state.handle_input(surface, panel_key("Right", false)));
+            }
+            "changed-url" => state.calendar.events[0].web_url.push_str("/updated"),
+            "refresh" => state.calendar.events[0] = event("Gamma", 0),
+            "reenter" => {
+                state.handle_input(surface, InputEvent::Move(Point { x: 4.0, y: 4.0 }));
+                state.handle_input(surface, InputEvent::Move(position));
+            }
+            _ => {
+                assert!(state.handle_input(surface, panel_key("PageDown", false)));
+                if case == "return" {
+                    let _ = state.render_surface_specs(1920, 1080);
+                    assert!(state.handle_input(surface, panel_key("PageUp", false)));
+                }
+            }
+        }
+        if !matches!(case, "before-redraw" | "pre-press") {
+            let _ = state.render_surface_specs(1920, 1080);
+        }
+        assert!(state.pending_clipboard_ops.is_empty());
+        state.handle_input(
+            surface,
+            InputEvent::Release {
+                position,
+                button: 0x110,
+            },
+        );
+        assert!(state.pressed_target.is_none());
+        if matches!(case, "return" | "reenter") {
+            assert!(
+                matches!(state.pending_clipboard_ops.as_slice(),[PendingClipboardOp::CopyText(url)] if url=="https://example.invalid/Alpha")
+            );
+        } else {
+            assert!(state.pending_clipboard_ops.is_empty(), "{case}");
+            assert!(!state
+                .notifications
+                .items
+                .iter()
+                .any(|n| n.data.summary == "Event link copied"));
+        }
+    }
+}
+
+#[test]
 fn calendar_release_requires_the_same_rendered_month_and_day() {
     let surface = "kaze-panel";
     let key = |key: &str| InputEvent::KeyPress {
@@ -5434,6 +6731,136 @@ fn calendar_agenda_wheel_and_thumb_reach_last_event_and_clamp_on_shrink() {
     let _ = state.render_surface_specs(1920, 1080);
     assert_eq!(state.calendar_agenda_scroll, 0.0);
     let _ = hit(&state, "event-link:0");
+}
+
+fn calendar_agenda_date_switch_fixture(
+    scale: f32,
+    expressive: bool,
+    animate: bool,
+) -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.motion.enable_live(scale);
+    state.motion.sync_config(true, 1.0, !animate);
+    state.motion.set_gpu_transitions(false);
+    state.settings.config.accessibility.ui_scale = scale;
+    state.settings.config.shell.corner_radius_scale = if expressive { 1.45 } else { 1.0 };
+    state
+        .settings
+        .config
+        .control_center
+        .calendar_tab
+        .hide_past_events = false;
+    state.open_panel_and_sync(PanelId::Calendar);
+    let start = 1_781_524_800;
+    let part = |label: &'static str, start| {
+        (1..=14).map(move |i| kaze_calendar::calendar_types::CalendarEvent {
+            id: format!("{label}-{i}"),
+            title: format!("{label} meeting {i:02}"),
+            location: "Calendar fixture".to_owned(),
+            url: format!("https://event.example.invalid/{i}"),
+            start,
+            end: start + 3_600,
+            ..Default::default()
+        })
+    };
+    state.calendar.events = part("Monday", start)
+        .chain(part("Tuesday", start + 86_400))
+        .chain(part("July", start + 30 * 86_400))
+        .collect();
+    let local = format_local_unix_time(start, "%Y-%m-%d");
+    state.calendar.year = local[..4].parse().expect("fixture year");
+    state.calendar.month = local[5..7].parse().expect("fixture month");
+    state.calendar.selected_day = local[8..].parse().expect("fixture day");
+    state.click_on_release = true;
+    let _ = calendar_agenda_date_switch_frame(&mut state);
+    state.motion.snap_all();
+    let _ = calendar_agenda_date_switch_frame(&mut state);
+    state
+}
+
+fn calendar_agenda_date_switch_frame(state: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("painted Calendar")
+}
+
+fn calendar_agenda_date_switch_hit(state: &ShellGuiState, id: &str) -> Rect {
+    state
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == id)
+        .expect("visible Calendar hit")
+        .rect
+}
+
+fn calendar_agenda_date_switch_scroll(state: &mut ShellGuiState, dy: f32) {
+    let position = center_point(calendar_agenda_date_switch_hit(state, "agenda"));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Scroll {
+            position,
+            dx: 0.0,
+            dy,
+        },
+    ));
+}
+
+#[test]
+fn calendar_agenda_starts_at_first_event_when_date_changes() {
+    for (scale, expressive, animate, change) in [
+        (1.0, false, true, "Right"),
+        (1.25, true, true, "pointer"),
+        (1.5, true, true, "PageDown"),
+        (1.0, false, false, "Right"),
+    ] {
+        let mut state = calendar_agenda_date_switch_fixture(scale, expressive, animate);
+        let first = calendar_agenda_date_switch_hit(&state, "event-link:0");
+        calendar_agenda_date_switch_scroll(&mut state, 100.0);
+        assert!(state.calendar_agenda_scroll > 200.0);
+        let _ = calendar_agenda_date_switch_frame(&mut state);
+        if animate {
+            assert_eq!(
+                calendar_agenda_date_switch_hit(&state, "event-link:0"),
+                first,
+                "wheel is still animated within the same date"
+            );
+        }
+        state.motion.snap_all();
+        let _ = calendar_agenda_date_switch_frame(&mut state);
+        assert!(state
+            .last_panel_hits
+            .iter()
+            .any(|h| h.id == "event-link:13"));
+        assert!(!state.last_panel_hits.iter().any(|h| h.id == "event-link:0"));
+        let day_before = state.calendar.selected_day;
+        let month_before = state.calendar.month;
+        if change == "pointer" {
+            let position = center_point(calendar_agenda_date_switch_hit(
+                &state,
+                &format!("day:{}", day_before + 1),
+            ));
+            avatar_scroll_click(&mut state, position);
+        } else {
+            assert!(state.handle_input("kaze-panel", panel_key(change, false)));
+        }
+        let first_id = if change == "PageDown" {
+            assert_eq!(state.calendar.month, month_before + 1);
+            "event-link:0"
+        } else {
+            assert_eq!(state.calendar.selected_day, day_before + 1);
+            "event-link:14"
+        };
+        assert_eq!(state.calendar_agenda_scroll, 0.0);
+        let _ = calendar_agenda_date_switch_frame(&mut state);
+        let new_first = calendar_agenda_date_switch_hit(&state, first_id);
+        assert!(
+            (new_first.y - first.y).abs() < 0.02,
+            "{change}: first new event {new_first:?} starts at the agenda top {first:?}"
+        );
+        assert!(state.pending_clipboard_ops.is_empty());
+    }
 }
 
 #[test]
@@ -6518,12 +7945,126 @@ fn panel_close_cleanup_cancels_dbus_prompts_countdowns_annotations_and_dialogs()
 }
 
 #[test]
+fn expressive_wallpaper_keyboard_keeps_selected_caption_in_view() {
+    let mut state = ShellGuiState::new();
+    state.settings.config = Default::default();
+    state.motion.sync_config(false, 1.0, true);
+    let shell = &mut state.settings.config.shell;
+    shell.corner_radius_scale = 1.45;
+    shell.button_borders = false;
+    shell.card_borders = false;
+    shell.panel.borders = false;
+    shell.panel.wallpaper_show_names = true;
+    state.wallpaper_panel.set_items(
+        (0..41)
+            .map(|i| kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+                path: format!("color:#{i:06x}"),
+                name: format!("Tile {i:03}"),
+                active: false,
+            })
+            .collect(),
+    );
+    state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".into()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let reveal = |state: &mut ShellGuiState, index| {
+        let (_, scene) = state
+            .render_surface_specs(1920, 1080)
+            .into_iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .expect("Wallpaper picker");
+        assert_eq!(state.wallpaper_panel.selected, index);
+        let viewport = state
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == "wallpaper-grid")
+            .expect("viewport")
+            .rect;
+        let title = format!("Tile {index:03}");
+        let bottom = scene
+            .paint_scene
+            .expect("paint")
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                kaze_render::PaintOp::Text {
+                    rect,
+                    payload,
+                    transform,
+                } if payload.text == title => Some(rect.y + rect.height + transform.m[7]),
+                _ => None,
+            })
+            .expect("selected title");
+        assert!(
+            bottom <= viewport.y + viewport.height + 0.1,
+            "caption: {bottom}; viewport: {viewport:?}"
+        );
+    };
+    for _ in 0..3 {
+        assert!(state.handle_input("kaze-panel", panel_key("Down", false)));
+    }
+    reveal(&mut state, 15);
+    for _ in 0..5 {
+        assert!(state.handle_input("kaze-panel", panel_key("Down", false)));
+    }
+    reveal(&mut state, 40);
+    assert!(state.last_panel_hits.iter().any(|h| h.id == "wallpaper:40"));
+    assert!(state.pending_wallpaper_selections.is_empty());
+}
+
+#[test]
+fn wallpaper_keyboard_reveals_hidden_caption_rows_after_scrolling_down_and_back() {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.shell.panel.wallpaper_show_names = false;
+    state.wallpaper_panel.set_items(
+        (0..151)
+            .map(|i| kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+                path: format!("color:#{i:06x}"),
+                name: format!("Tile {i}"),
+                active: false,
+            })
+            .collect(),
+    );
+    state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".into()));
+    let _ = state.render_surface_specs(1920, 1080);
+    let rect = |s: &ShellGuiState, id: &str| {
+        s.last_panel_hits
+            .iter()
+            .find(|h| h.id == id)
+            .expect("visible tile or viewport")
+            .rect
+    };
+    let first = rect(&state, "wallpaper:0");
+    let grid = rect(&state, "wallpaper-grid");
+    for _ in 0..18 {
+        state.handle_input("kaze-panel", panel_key("Down", false));
+    }
+    let _ = state.render_surface_specs(1920, 1080);
+    for _ in 0..2 {
+        state.handle_input("kaze-panel", panel_key("Up", false));
+    }
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(state.wallpaper_panel.selected, 80);
+    let selected = rect(&state, "wallpaper:80");
+    assert!((selected.height - first.height).abs() < 0.1);
+    assert!(selected.y >= grid.y && selected.y + selected.height <= grid.y + grid.height);
+}
+
+#[test]
 fn wallpaper_scrollbar_clamps_to_favorites_only_visible_indices() {
     let mut state = ShellGuiState::new();
+    state.settings.config = Default::default();
+    state.settings.config.accessibility.ui_scale = 1.25;
+    state.settings.config.shell.panel.wallpaper_show_names = true;
+    state.motion.sync_config(false, 1.0, true);
     state
         .panel_manager
         .open(PanelId::Custom("wallpaper".to_owned()));
-    state.wallpaper_panel.items = (0..16)
+    state.wallpaper_panel.items = (0..26)
         .map(|i| kaze_shell_panels::wallpaper_panel::WallpaperEntry {
             path: format!("/tmp/kaze-wp-scroll/{i}.png"),
             name: format!("{i}.png"),
@@ -6537,27 +8078,37 @@ fn wallpaper_scrollbar_clamps_to_favorites_only_visible_indices() {
     .into_iter()
     .collect();
 
-    let track = Rect {
-        x: 800.0,
-        y: 80.0,
-        width: 8.0,
-        height: 400.0,
-    };
-
     state.wallpaper_favorites_only = false;
-    let (_, extent_all, _) = state
-        .scrollbar_params_for("scrollbar", track)
+    state.render_surfaces(1920, 1080, false, None);
+    let grid = wizard_hit(&state, "wallpaper-grid");
+    let stride = wizard_hit(&state, "wallpaper:5").y - wizard_hit(&state, "wallpaper:0").y;
+    let (viewport, extent, _) = state
+        .scrollbar_params_for("wallpaper-scrollbar", Rect::default())
         .expect("wallpaper scrollbar all");
-    assert!((extent_all - (400.0 + 3.0 * 120.0)).abs() < 0.5);
-    assert!(state.apply_scrollbar_offset("scrollbar", 0.0, 360.0));
-    assert_eq!(state.wallpaper_panel.scroll_offset, 3);
+    assert_eq!(viewport, grid);
+    assert!((stride - extras::WallpaperState::row_stride(1.25, true)).abs() < 0.01);
+    assert!(state.apply_scrollbar_offset("wallpaper-scrollbar", 0.0, stride));
+    assert_eq!(state.wallpaper_panel.scroll_offset, 1);
+    let max = extent - viewport.height;
+    assert!(state.apply_scrollbar_offset("wallpaper-scrollbar", 0.0, max));
+    let last_row = extras::WallpaperState::last_wheel_row(26, 1.25, true, grid.height);
+    assert!((1..5).contains(&last_row));
+    assert_eq!(state.wallpaper_panel.scroll_offset, last_row);
+    state.render_surfaces(1920, 1080, false, None);
+    assert!(grid.contains(center_point(wizard_hit(&state, "wallpaper:25"))));
+    let (_, _, offset) = state
+        .scrollbar_params_for("wallpaper-scrollbar", Rect::default())
+        .expect("wallpaper scrollbar at bottom");
+    assert_eq!(offset, max);
 
     state.wallpaper_favorites_only = true;
-    let (_, extent_fav, _) = state
-        .scrollbar_params_for("scrollbar", track)
+    state.render_surfaces(1920, 1080, false, None);
+    let (viewport, extent, offset) = state
+        .scrollbar_params_for("wallpaper-scrollbar", Rect::default())
         .expect("wallpaper scrollbar favorites");
-    assert!((extent_fav - 400.0).abs() < 0.5);
-    assert!(state.apply_scrollbar_offset("scrollbar", 0.0, 360.0));
+    assert!(extent <= viewport.height);
+    assert_eq!(offset, 0.0);
+    assert!(state.apply_scrollbar_offset("wallpaper-scrollbar", 0.0, max));
     assert_eq!(state.wallpaper_panel.scroll_offset, 0);
 }
 
@@ -7124,6 +8675,58 @@ fn multi_monitor_bar_snapshot_filters_workspaces_per_output_when_only_monitor_en
 }
 
 #[test]
+fn network_keyboard_end_reaches_last_ap_and_wheel_reverses_after_list_shrinks() {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.shell.panel.shadow = false;
+    state.apply_media_net_snapshot(LiveMediaNetSnapshot {
+        wifi_enabled: true,
+        access_points: (0..64)
+            .map(|i| LiveAccessPoint {
+                id: format!("/fixture/ap/{i}"),
+                ssid: format!("Test Wi-Fi {i:02}"),
+                signal: 75,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    state.panel_manager.open(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Network;
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(state.handle_input("kaze-panel", panel_key("End", false)));
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(state
+        .last_panel_hits
+        .iter()
+        .any(|hit| hit.id == "ap:/fixture/ap/63"));
+    state.access_points.truncate(20);
+    let _ = state.render_surface_specs(1920, 1080);
+    let thumb = |s: &ShellGuiState| {
+        s.last_panel_hits
+            .iter()
+            .find(|h| h.id == "network-scrollbar")
+            .expect("network scrollbar")
+            .rect
+    };
+    let before = thumb(&state);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Scroll {
+            dx: 0.,
+            dy: -1.,
+            position: Point {
+                x: before.x - 80.,
+                y: center_point(before).y
+            },
+        }
+    ));
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(thumb(&state).y < before.y);
+    assert!(state.pending_media_net.is_empty());
+}
+
+#[test]
 fn wifi_password_input_never_double_types_and_saved_ap_auto_connects() {
     let mut state = ShellGuiState::new();
     state.access_points = vec![
@@ -7285,7 +8888,7 @@ fn region_cancel_rolls_back_only_accepted_touch_and_preserves_mouse() {
                 state.monitor_w = 1920;
                 state.monitor_h = 1080;
                 state.region_overlay = Some(RegionOverlayState {
-                    drag_from_touch: false,
+                    drag_owner: None,
                     overlay: ScreenshotRegionOverlay::new(desktop, remembered, confirm, false),
                     backdrop: None,
                     hovered_action: None,
@@ -7417,7 +9020,7 @@ fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
     let backdrop =
         kaze_render::core::Texture::new(frozen.width(), frozen.height(), frozen.into_raw());
     state.region_overlay = Some(RegionOverlayState {
-        drag_from_touch: false,
+        drag_owner: None,
         overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
         backdrop,
         hovered_action: None,
@@ -7470,7 +9073,7 @@ fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
         .any(|op| matches!(op, PendingClipboardOp::CopyImagePng(bytes) if !bytes.is_empty())));
 
     state.region_overlay = Some(RegionOverlayState {
-        drag_from_touch: false,
+        drag_owner: None,
         overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
         backdrop: None,
         hovered_action: None,
@@ -7517,7 +9120,7 @@ fn region_capture_gpu_scene_reuses_backdrop_arc_and_crops_exact_pixels() {
         height: 100,
     };
     state.region_overlay = Some(RegionOverlayState {
-        drag_from_touch: false,
+        drag_owner: None,
         overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
         backdrop: Some(backdrop.clone()),
         hovered_action: None,
@@ -10535,6 +12138,8 @@ fn cancelled_toast_swipe_keeps_notification_and_resumes_timeout() {
             Duration::from_secs(10),
         );
         let _ = state.render_surfaces(1920, 1080, false, None);
+        state.motion.snap_all();
+        let _ = state.render_surfaces(1920, 1080, false, None);
         let surface = "kaze-toast";
         let start = Point { x: 180.0, y: 42.0 };
         for dx in [30.0, 96.0, -140.0, 140.0] {
@@ -10597,6 +12202,8 @@ fn toast_swipe_to_dismiss_snap_back_and_flick_velocity() {
         Duration::from_secs(10),
     );
     let _ = state.render_surfaces(1920, 1080, true, None);
+    state.motion.snap_all();
+    let _ = state.render_surfaces(1920, 1080, true, None);
     assert!(state.toast_hits.contains_key("kaze-toast"));
 
     assert!(state.handle_input(
@@ -10648,6 +12255,8 @@ fn toast_swipe_to_dismiss_snap_back_and_flick_velocity() {
         "High velocity short swipe dismisses".to_owned(),
         Duration::from_secs(10),
     );
+    let _ = state.render_surfaces(1920, 1080, true, None);
+    state.motion.snap_all();
     let _ = state.render_surfaces(1920, 1080, true, None);
     assert!(state.handle_input(
         "kaze-toast",
@@ -10939,6 +12548,111 @@ fn center_point(rect: Rect) -> Point {
         x: rect.x + rect.width * 0.5,
         y: rect.y + rect.height * 0.5,
     }
+}
+
+#[test]
+fn bar_tooltip_follows_stationary_volume_during_delay_and_after_scroll() {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        show_tooltip: true,
+        start_widgets: Vec::new(),
+        center_widgets: vec!["volume".into()],
+        end_widgets: Vec::new(),
+        ..Default::default()
+    }];
+    state.settings.config.widgets.clear();
+    state.audio_volume = 24;
+    state.audio_muted = false;
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    let rect = state.bar_caches["__primary__"]
+        .hits
+        .iter()
+        .find(|hit| hit.tooltip.is_some())
+        .expect("volume")
+        .rect;
+    let position = center_point(rect);
+    state.handle_input("kaze-bar", InputEvent::Move(position));
+    let due = state.tooltip_candidate.as_ref().expect("pending").2;
+    state.audio_volume = 63;
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    assert_eq!(state.tooltip_candidate.as_ref().expect("pending").2, due);
+    assert!(state.tick_tooltip(due));
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    assert_eq!(state.tooltip_shown.as_ref().expect("shown").0, "Output 63%");
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-bar",
+        InputEvent::Scroll {
+            position,
+            dx: 0.,
+            dy: -1.
+        }
+    ));
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    assert!(state.audio_volume > 63);
+    let tip = state.motion.active_tooltip_snapshot().expect("shown");
+    assert_eq!(tip.text, format!("Output {}%", state.audio_volume));
+    assert!(state.dirty_surfaces.contains("kaze-tooltip"));
+    state.dirty_surfaces.clear();
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    assert!(!state.dirty_surfaces.contains("kaze-tooltip"));
+    state.handle_input("kaze-bar", InputEvent::Leave);
+    let _ = state.render_surfaces(1920, 1080, false, None);
+    assert!(state.tooltip_candidate.is_none() && state.tooltip_shown.is_none());
+}
+
+#[test]
+fn secondary_output_bar_updates_tooltip_in_primary_pass_only() {
+    let mut state = animated_cc_state();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        enabled: true,
+        show_tooltip: true,
+        start_widgets: Vec::new(),
+        center_widgets: vec!["volume".into()],
+        end_widgets: Vec::new(),
+        ..Default::default()
+    }];
+    state.settings.config.widgets.clear();
+    for out in ["A", "B"] {
+        state.output_sizes.insert(out.into(), (1280, 720));
+    }
+    state.audio_volume = 24;
+    state.render_surfaces(1280, 720, false, Some("A"));
+    state.render_secondary_output_surfaces("B", 1280, 720, false);
+    let position = center_point(
+        state.bar_caches["B"]
+            .hits
+            .iter()
+            .find(|hit| hit.tooltip.is_some())
+            .expect("secondary volume hit")
+            .rect,
+    );
+    state.handle_input("kaze-bar:B", InputEvent::Move(position));
+    assert!(state.tick_tooltip(Instant::now() + Duration::from_secs(1)));
+    state.audio_volume = 63;
+    state.dirty_surfaces.clear();
+    let surfaces = state.render_surfaces(1280, 720, false, Some("A"));
+    assert!(surfaces.iter().any(|(spec, _)| spec.id == "kaze-tooltip"));
+    let tooltip = state
+        .motion
+        .active_tooltip_snapshot()
+        .expect("secondary tooltip");
+    assert_eq!(tooltip.text, "Output 63%");
+    assert_eq!(tooltip.output.as_deref(), Some("B"));
+    assert!(state.dirty_surfaces.contains("kaze-tooltip"));
+
+    state.dirty = false;
+    state.dirty_surfaces.clear();
+    state.audio_volume = 65;
+    state.render_secondary_output_surfaces("B", 1280, 720, false);
+    assert!(!state.dirty);
+    assert!(state.dirty_surfaces.is_empty());
+    assert_eq!(
+        state.tooltip_shown.as_ref().expect("shown tooltip").0,
+        "Output 63%"
+    );
 }
 
 #[test]
@@ -11395,6 +13109,120 @@ fn session_panel_state() -> ShellGuiState {
         .into();
     state.open_panel_and_sync(PanelId::Custom("session".into()));
     state
+}
+
+#[test]
+fn session_large_shortcut_badge_does_not_cover_power_icon() {
+    use kaze_config::config_types::parse_key_chord_spec;
+    let mut state = session_panel_state();
+    state.settings.config.shell.session.actions[1].shortcut =
+        Some(parse_key_chord_spec("Ctrl+Shift+R").expect("session shortcut"));
+    state.settings.config.accessibility.font_scale = 1.6;
+    for expressive in [false, true] {
+        let shell = &mut state.settings.config.shell;
+        shell.corner_radius_scale = if expressive { 1.45 } else { 1.0 };
+        shell.panel.borders = !expressive;
+        shell.card_borders = !expressive;
+        shell.button_borders = !expressive;
+        let _ = state.render_surface_specs(1920, 1080);
+        assert!(state.handle_input("kaze-panel", panel_key("End", false)));
+        let (_, scene) = state
+            .render_surface_specs(1920, 1080)
+            .into_iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .expect("session panel");
+        let card = state
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == "action:1")
+            .expect("power card")
+            .rect;
+        let (mut glyph, mut badge) = (None, None);
+        for op in &scene.paint_scene.expect("session paint").ops {
+            match op {
+                kaze_render::PaintOp::Glyph {
+                    rect,
+                    payload,
+                    transform,
+                } if payload.name == "power" => glyph = Some(rect.y + transform.m[7]),
+                kaze_render::PaintOp::Rect {
+                    rect, transform, ..
+                } if (rect.y + transform.m[7] - card.y - if expressive { 8.0 } else { 4.0 })
+                    .abs()
+                    < 0.1
+                    && (rect.x + transform.m[6] + rect.width - card.x - card.width
+                        + if expressive { 8.0 } else { 4.0 })
+                    .abs()
+                        < 0.1 =>
+                {
+                    badge = Some(rect.y + transform.m[7] + rect.height);
+                }
+                _ => {}
+            }
+        }
+        assert!(badge.expect("visible hint") <= glyph.expect("power glyph box"));
+        assert_eq!(
+            state
+                .panel_hit(center_point(card))
+                .expect("center hits the power card")
+                .id,
+            "action:1"
+        );
+        assert!(state.session_countdown.is_none());
+    }
+}
+
+#[test]
+fn session_repeat_cannot_confirm_without_another_physical_press() {
+    use kaze_config::config_types::parse_key_chord_spec;
+
+    std::thread_local! {
+        static SHUTDOWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    for (key, shortcut, ctrl) in [
+        ("Return", None, false),
+        ("KP_Enter", None, false),
+        ("p", Some("P"), false),
+        ("p", Some("Ctrl+P"), true),
+    ] {
+        SHUTDOWNS.set(0);
+        let mut state = session_panel_state();
+        state.set_session_runner(|action| {
+            assert_eq!(action, SessionAction::Shutdown);
+            SHUTDOWNS.set(SHUTDOWNS.get() + 1);
+            Ok(())
+        });
+        if let Some(shortcut) = shortcut {
+            state.settings.config.shell.session.actions[1].shortcut =
+                Some(parse_key_chord_spec(shortcut).expect("session fixture shortcut"));
+        } else {
+            assert!(state.handle_input("kaze-panel", panel_key("End", false)));
+        }
+        let binding = panel_key(key, ctrl);
+        assert!(state.handle_input("kaze-panel", binding.clone()));
+        let before = state.session_countdown.expect("initial press arms");
+        for _ in 0..3 {
+            assert!(state.handle_input_with_origin(
+                "kaze-panel",
+                binding.clone(),
+                Some(InputMeta::KeyRepeat),
+            ));
+        }
+        assert_eq!(state.session_countdown, Some(before));
+        assert_eq!(SHUTDOWNS.get(), 0);
+        let _ = state.handle_input(
+            "kaze-panel",
+            InputEvent::KeyRelease {
+                key: key.into(),
+                modifiers: kaze_ui::input::Modifiers {
+                    control: ctrl,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(state.handle_input("kaze-panel", binding));
+        assert_eq!(SHUTDOWNS.get(), 1);
+    }
 }
 
 #[test]
@@ -13515,4 +15343,5006 @@ mod wave3b {
         assert!(state.parity_control_action("sys-sort:cpu").is_none());
         assert_eq!(state.top_processes[0].1, "cpu-hog-1");
     }
+}
+
+fn tray_width_state(
+    columns: i64,
+    size: f64,
+    count: usize,
+    click_on_release: bool,
+) -> ShellGuiState {
+    use kaze_config::config_types::WidgetConfig;
+    use kaze_config::widget_setting_value::WidgetSettingValue as V;
+    let mut state = ShellGuiState::new();
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(true, 1.0, true);
+    state.click_on_release = click_on_release;
+    state.tray_meta = (0..count)
+        .map(|i| LiveTrayItem {
+            id: format!("fixture-tray-{i}"),
+            title: format!("Tray Application {}", i + 1),
+            icon_name: "application-x-executable".into(),
+            icon_theme_path: String::new(),
+            attention: false,
+            icon_rgba: None,
+            attention_icon_rgba: None,
+            overlay_icon_rgba: None,
+            tooltip: String::new(),
+            has_menu: false,
+            item_is_menu: false,
+        })
+        .collect();
+    let mut tray_cfg = WidgetConfig::default();
+    tray_cfg.settings.insert("drawer".into(), V::Bool(true));
+    tray_cfg
+        .settings
+        .insert("drawer_columns".into(), V::Integer(columns));
+    tray_cfg
+        .settings
+        .insert("drawer_item_size".into(), V::Float(size));
+    state
+        .settings
+        .config
+        .widgets
+        .insert("tray".into(), tray_cfg);
+    let bar_cfg = state.settings.config.bars[0].clone();
+    state.apply_bar_event_for(
+        &bar_cfg,
+        None,
+        BarEvent::TrayActivate("__tray_drawer__".into()),
+        Some(Rect {
+            x: 340.0,
+            y: 10.0,
+            width: 30.0,
+            height: 24.0,
+        }),
+    );
+    assert_eq!(
+        state
+            .active_tray_menu
+            .as_ref()
+            .expect("drawer open")
+            .view
+            .items
+            .len(),
+        count
+    );
+    state
+}
+
+#[test]
+fn tray_drawer_pointer_hits_match_painted_width_in_both_click_modes() {
+    let surface = "kaze-tray-menu";
+    for (columns, size, width, x, expected) in [
+        (3, 24.0, 180, 172.0, true),
+        (3, 24.0, 180, 177.0, false),
+        (3, 52.0, 220, 213.0, true),
+        (5, 64.0, 420, 300.0, true),
+        (5, 64.0, 420, 413.0, true),
+        (5, 64.0, 420, 417.0, false),
+    ] {
+        for click_on_release in [false, true] {
+            let mut state = tray_width_state(columns, size, 5, click_on_release);
+            let specs = state.render_surface_specs(1920, 1080);
+            assert_eq!(
+                specs
+                    .iter()
+                    .find(|(spec, _)| spec.id == surface)
+                    .expect("rendered drawer")
+                    .0
+                    .width,
+                width
+            );
+            let position = Point { x, y: 51.0 };
+            assert_eq!(
+                state.handle_input(surface, InputEvent::Move(position)),
+                expected
+            );
+            assert_eq!(state.tray_menu_hovered, expected.then_some(1));
+            assert_eq!(
+                state.handle_input(
+                    surface,
+                    InputEvent::Press {
+                        position,
+                        button: 0x110
+                    }
+                ),
+                expected
+            );
+            assert_eq!(state.pressed_target.is_some(), expected && click_on_release);
+            assert_eq!(
+                state.pending_tray_commands.len(),
+                usize::from(expected && !click_on_release)
+            );
+            assert_eq!(
+                state.handle_input(
+                    surface,
+                    InputEvent::Release {
+                        position,
+                        button: 0x110
+                    }
+                ),
+                expected && click_on_release
+            );
+            assert!(state.pressed_target.is_none());
+            assert_eq!(state.active_tray_menu.is_none(), expected);
+            if expected {
+                assert!(matches!(state.pending_tray_commands.as_slice(),
+                    [LiveTrayCommand::Activate {id, ..}] if id == "fixture-tray-1"));
+            } else {
+                assert!(state.pending_tray_commands.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn tray_width_follows_last_drawn_geometry_across_config_change() {
+    use kaze_config::widget_setting_value::WidgetSettingValue as V;
+    let mut state = tray_width_state(5, 64.0, 5, true);
+    let surface = "kaze-tray-menu";
+    let wide = Point { x: 300.0, y: 51.0 };
+    let narrow_padding = Point { x: 177.0, y: 51.0 };
+    let common = Point { x: 100.0, y: 51.0 };
+    let press = |position| InputEvent::Press {
+        position,
+        button: 0x110,
+    };
+    let release = |position| InputEvent::Release {
+        position,
+        button: 0x110,
+    };
+    let paint = |s: &mut ShellGuiState| {
+        s.render_surface_specs(1920, 1080)
+            .into_iter()
+            .find(|(sp, _)| sp.id == surface)
+            .expect("repainted drawer")
+            .0
+            .width
+    };
+    assert_eq!(paint(&mut state), 420);
+    let mut cfg = state.settings.config.clone();
+    let tray = cfg.widgets.get_mut("tray").expect("configured drawer");
+    tray.settings.insert("drawer_columns".into(), V::Integer(2));
+    tray.settings
+        .insert("drawer_item_size".into(), V::Float(24.0));
+    state.apply_config(cfg, None);
+    let can_press_painted = state.handle_input(surface, press(wide));
+    let actual_width = paint(&mut state);
+    let can_release_padding = state.handle_input(surface, release(narrow_padding));
+    assert!(state.pressed_target.is_none());
+    assert!(state.pending_tray_commands.is_empty());
+    let can_move_padding = state.handle_input(surface, InputEvent::Move(narrow_padding));
+    let narrow_hover = state.tray_menu_hovered;
+    let can_press_common = state.handle_input(surface, press(common));
+    let can_release_common = state.handle_input(surface, release(common));
+    let activates_only_second = matches!(state.pending_tray_commands.as_slice(),[LiveTrayCommand::Activate{id,..}] if id=="fixture-tray-1");
+    assert_eq!(actual_width, 180);
+    assert!(can_press_painted);
+    assert!(!can_move_padding && !can_release_padding && narrow_hover.is_none());
+    assert!(can_press_common && can_release_common && activates_only_second);
+}
+
+fn cc_key_page_state(click_on_release: bool) -> (ShellGuiState, tempfile::TempDir) {
+    use kaze_config::config_types::ControlCenterSidebarMode::Full;
+    let temp = tempfile::tempdir().expect("scratch appliance");
+    let mut state = ShellGuiState::new();
+    state.settings.config = Default::default();
+    state.easyeffects = EasyEffectsService::with_paths(
+        temp.path().join("no-fixture-socket"),
+        Vec::new(),
+        Vec::new(),
+    );
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.control_center.sidebar_mode = Full;
+    state.settings.config.control_center.sidebar_section_mode = Full;
+    state.click_on_release = click_on_release;
+    state.audio_output_device = Some("Fixture Output".into());
+    state.audio_input_device = Some("Fixture Input".into());
+    state.audio_volume = 50;
+    state.control_center.volume = 0.5;
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Audio;
+    let _ = state.render_surface_specs(1920, 1080);
+    (state, temp)
+}
+
+#[test]
+fn control_center_keyboard_tab_cancels_volume_drag_and_repaints_notifications() {
+    let (mut state, _isolated) = cc_key_page_state(true);
+    state.settings.config.control_center.sidebar_order =
+        vec!["audio".into(), "notifications".into()];
+    state.render_surfaces(1920, 1080, false, None);
+    let slider = wizard_hit(&state, "slider:volume");
+    let position = center_point(slider);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position,
+            button: 1
+        }
+    ));
+    assert!(state.panel_slider.is_some());
+    let volume = state.audio_volume;
+    state.pending_volume = None;
+    state.dirty = false;
+    state.dirty_surfaces.clear();
+
+    assert!(state.handle_input("kaze-panel", panel_key("Tab", false)));
+    assert_eq!(
+        state.control_center.active_tab,
+        ControlCenterTab::Notifications
+    );
+    assert!(state.panel_slider.is_none());
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+    state.handle_input(
+        "kaze-panel",
+        InputEvent::Move(Point {
+            x: slider.x + slider.width - 1.0,
+            ..position
+        }),
+    );
+    assert_eq!(state.audio_volume, volume);
+    assert_eq!(state.pending_volume, None);
+}
+
+#[test]
+fn control_center_ipc_tab_switch_clears_scroll_and_metrics() {
+    let mut state = animated_cc_state();
+    state.open_or_toggle_panel(false, "control-center", Some("network"), None);
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Network);
+    let metrics = panels::ControlCenterScrollMetrics {
+        viewport: Rect {
+            height: 200.0,
+            ..Default::default()
+        },
+        extent: 600.0,
+        offset: 320.0,
+        scale: 1.0,
+    };
+    state.cc_scroll = metrics.offset;
+    state.motion.snap_cc_scroll(metrics.offset);
+    state.cc_network_scroll = Some(metrics);
+    state.cc_weather_scroll = Some(metrics);
+    state.cc_notification_scroll_max = Some(400.0);
+    state.open_or_toggle_panel(false, "control-center", Some("weather"), None);
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Weather);
+    assert_eq!(state.cc_scroll, 0.0);
+    assert_eq!(state.motion.sync_cc_scroll(0.0), 0.0);
+    assert!(state.cc_network_scroll.is_none());
+    assert!(state.cc_weather_scroll.is_none());
+    assert!(state.cc_notification_scroll_max.is_none());
+}
+
+fn cc_key_page_roving_to(state: &mut ShellGuiState, id: &str) {
+    assert!(
+        state.last_panel_hits.iter().any(|hit| hit.id == id),
+        "focus target rendered"
+    );
+    for _ in 0..state.last_panel_hits.len() {
+        assert!(state.handle_input("kaze-panel", panel_key("ArrowDown", false)));
+        if state.cc_keyboard_focused_hit.as_deref() == Some(id) {
+            return;
+        }
+    }
+    panic!("roving did not reach {id:?}");
+}
+
+fn cc_key_page_click_tab(state: &mut ShellGuiState, tab: ControlCenterTab) {
+    let target = format!("tab:{}", tab.id());
+    let hit = state
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == target)
+        .expect("rendered tab");
+    let position = center_point(hit.rect);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position,
+            button: 0x110
+        }
+    ));
+    if state.click_on_release {
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::Release {
+                position,
+                button: 0x110
+            }
+        ));
+    }
+    assert_eq!(state.control_center.active_tab, tab);
+}
+
+#[test]
+fn cc_tab_switch_clears_hidden_audio_controls_in_both_click_modes() {
+    for click_on_release in [false, true] {
+        for (id, key, destination) in [
+            ("audio-mute", "Return", ControlCenterTab::Home),
+            ("slider:volume", "ArrowRight", ControlCenterTab::Monitor),
+        ] {
+            let (mut state, _isolated) = cc_key_page_state(click_on_release);
+            cc_key_page_roving_to(&mut state, id);
+            cc_key_page_click_tab(&mut state, destination);
+            let _ = state.render_surface_specs(1920, 1080);
+            assert!(!state.last_panel_hits.iter().any(|hit| hit.id == id));
+            assert!(state.cc_keyboard_focused_hit.is_none());
+            let _ = state.handle_input("kaze-panel", panel_key(key, false));
+            assert!(!state.audio_muted && !state.pending_mute_toggle);
+            assert_eq!(state.audio_volume, 50);
+            assert!(state.pending_volume.is_none());
+        }
+    }
+}
+
+#[test]
+fn cc_tab_change_does_not_roam_old_hits_before_redraw() {
+    for mouse in [false, true] {
+        let (mut state, _isolated) = cc_key_page_state(true);
+        assert_eq!(
+            ControlCenter::roving_focus_step(&state.last_panel_hits, None, false).as_deref(),
+            Some("mic-mute")
+        );
+        if mouse {
+            cc_key_page_click_tab(&mut state, ControlCenterTab::Home);
+        } else {
+            assert!(state.handle_input("kaze-panel", panel_key("1", true)));
+            assert_eq!(state.control_center.active_tab, ControlCenterTab::Home);
+        }
+        let _ = state.handle_input("kaze-panel", panel_key("ArrowUp", false));
+        let _ = state.handle_input("kaze-panel", panel_key("Return", false));
+        assert!(state.cc_keyboard_focused_hit.is_none());
+        assert!(!state.pending_mic_mute_toggle);
+        assert_eq!(state.cc_scroll, 0.0);
+        let _ = state.render_surface_specs(1920, 1080);
+        assert!(state.handle_input("kaze-panel", panel_key("ArrowDown", false)));
+        assert_eq!(state.cc_keyboard_focused_hit.as_deref(), Some("tab:home"));
+    }
+}
+
+#[test]
+fn cc_tab_open_command_clears_focus_of_previous_tab() {
+    let (mut state, _isolated) = cc_key_page_state(true);
+    cc_key_page_roving_to(&mut state, "slider:volume");
+    state
+        .handle_action("panel-open cc monitor")
+        .expect("open the Monitor tab");
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Monitor);
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(state.cc_keyboard_focused_hit.is_none());
+    let _ = state.handle_input("kaze-panel", panel_key("ArrowRight", false));
+    assert_eq!(state.audio_volume, 50);
+    assert!(state.pending_volume.is_none());
+}
+
+fn avatar_scroll_fixture(count: usize, grid: bool, m3: bool) -> (ShellGuiState, tempfile::TempDir) {
+    let fixture = tempfile::tempdir().expect("avatar fixture");
+    for i in 0..count {
+        fs::write(
+            fixture.path().join(format!("Avatar {i:02}.png")),
+            b"fixture",
+        )
+        .expect("fake image");
+    }
+    fs::write(fixture.path().join(".hidden-avatar.png"), b"fixture").expect("fake hidden image");
+    let mut state = ShellGuiState::new();
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(false, 1.0, true);
+    state.click_on_release = true;
+    state.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    state.settings.config.shell.avatar_path = fixture
+        .path()
+        .join("unselected.png")
+        .to_string_lossy()
+        .into_owned();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let _ = state.render_surface_specs(1920, 1080);
+    let avatar = avatar_scroll_hit(&state, "avatar");
+    avatar_scroll_click(&mut state, center_point(avatar));
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("avatar-picker".into()))
+    );
+    state.avatar_dialog_grid = grid;
+    (state, fixture)
+}
+
+fn avatar_scroll_hit(s: &ShellGuiState, id: &str) -> Rect {
+    s.last_panel_hits
+        .iter()
+        .find(|hit| hit.id == id)
+        .unwrap_or_else(|| panic!("missing rendered {id}"))
+        .rect
+}
+
+fn avatar_scroll_click(s: &mut ShellGuiState, p: Point) {
+    s.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: p,
+            button: 0x110,
+        },
+    );
+    s.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: p,
+            button: 0x110,
+        },
+    );
+}
+
+#[test]
+fn avatar_scrollbar_thumb_and_track_follow_painted_picker() {
+    let surface = "kaze-panel";
+    for (grid, m3) in [(false, false), (true, true)] {
+        let (mut state, _fixture) = avatar_scroll_fixture(45, grid, m3);
+        let _ = state.render_surface_specs(1920, 1080);
+        assert!(!state.last_panel_hits.iter().any(|hit| hit.id == "file:45"));
+        let track = avatar_scroll_hit(&state, "scroll");
+        let position = center_point(avatar_scroll_hit(&state, "scrollbar"));
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Press {
+                position,
+                button: 0x110
+            }
+        ));
+        assert!(state.active_scrollbar.is_some());
+        let position = Point {
+            x: position.x,
+            y: track.y + track.height - 1.0,
+        };
+        assert!(state.handle_input(surface, InputEvent::Move(position)));
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Release {
+                position,
+                button: 0x110
+            }
+        ));
+        assert!(state.active_scrollbar.is_none() && state.pressed_target.is_none());
+        let _ = state.render_surface_specs(1920, 1080);
+        let last = avatar_scroll_hit(&state, "file:45");
+        assert_eq!(last.height, if grid { 116.0 } else { 32.0 });
+        assert!(state.avatar_dialog_selected.is_none());
+        let bottom = state.avatar_dialog_scroll;
+        assert!(bottom > 0.0);
+
+        let track = avatar_scroll_hit(&state, "scroll");
+        let jump = Point {
+            x: center_point(track).x,
+            y: track.y + track.height * 0.2,
+        };
+        avatar_scroll_click(&mut state, jump);
+        assert!(state.avatar_dialog_scroll < bottom);
+        assert!(state.active_scrollbar.is_none());
+        assert!(state.avatar_dialog_selected.is_none());
+        assert!(state.pending_accounts_avatar_sync.is_none());
+    }
+}
+
+#[test]
+fn avatar_scrollbar_wheel_reverses_after_clamping_at_bottom() {
+    let surface = "kaze-panel";
+    for grid in [false, true] {
+        let (mut state, _fixture) = avatar_scroll_fixture(45, grid, false);
+        let _ = state.render_surface_specs(1920, 1080);
+        let position = center_point(avatar_scroll_hit(&state, "file:1"));
+        let wheel = |dy| InputEvent::Scroll {
+            position,
+            dx: 0.0,
+            dy,
+        };
+        for _ in 0..40 {
+            assert!(state.handle_input(surface, wheel(1.0)));
+        }
+        let _ = state.render_surface_specs(1920, 1080);
+        let _ = avatar_scroll_hit(&state, "file:45");
+        let (viewport, extent) = state.avatar_file_scroll_geometry();
+        let bottom = state.avatar_dialog_scroll;
+        let thumb = avatar_scroll_hit(&state, "scrollbar");
+        assert_eq!(bottom, extent - viewport.height);
+        assert!(state.handle_input(surface, wheel(-1.0)));
+        let _ = state.render_surface_specs(1920, 1080);
+        assert_eq!(state.avatar_dialog_scroll, bottom - 40.0);
+        assert!(avatar_scroll_hit(&state, "scrollbar").y < thumb.y);
+    }
+}
+
+fn avatar_scroll_project(scene: &Scene, point: Point) -> Point {
+    scene.transition.as_ref().map_or(point, |tr| Point {
+        x: point.x * tr.scale_x + tr.translate_x + tr.pivot_x * (1.0 - tr.scale_x),
+        y: point.y * tr.scale_y + tr.translate_y + tr.pivot_y * (1.0 - tr.scale_y),
+    })
+}
+
+#[test]
+fn avatar_scrollbar_follows_actual_opening_pose_and_touch_cancel() {
+    let surface = "kaze-panel";
+    let (mut state, _fixture) = avatar_scroll_fixture(45, true, true);
+    state.motion.sync_config(true, 1.0, false);
+    state.motion.set_gpu_transitions(true);
+    let panel = PanelId::Custom("avatar-picker".into());
+    let render = |s: &mut ShellGuiState| {
+        s.render_surface_specs(1920, 1080)
+            .into_iter()
+            .find(|(spec, _)| spec.id == surface)
+            .expect("avatar picker layer")
+            .1
+    };
+    let _ = render(&mut state);
+    let start = Instant::now();
+    let visible = (1..=24).find_map(|step| {
+        state.motion.tick(start + Duration::from_millis(step * 16));
+        let scene = render(&mut state);
+        let thumb = center_point(avatar_scroll_hit(&state, "scrollbar"));
+        let position = avatar_scroll_project(&scene, thumb);
+        let mapped = state.motion.panel_source_point(&panel, position);
+        (scene.transition.is_some() && mapped.is_some()).then_some((step, thumb, position))
+    });
+    let (step, thumb, position) = visible.expect("visible thumb before opening settled");
+    let touch = Some(InputMeta::Touch);
+    assert!(state.handle_input_with_origin(
+        surface,
+        InputEvent::Press {
+            position,
+            button: 0x110
+        },
+        touch,
+    ));
+    assert!(state.active_scrollbar.is_some());
+    state
+        .motion
+        .tick(start + Duration::from_millis((step + 2) * 16));
+    let scene = render(&mut state);
+    let position = avatar_scroll_project(&scene, thumb);
+    assert!(state.handle_input_with_origin(surface, InputEvent::Move(position), touch));
+    assert!(state.avatar_dialog_scroll.abs() < 0.01);
+    let target = avatar_scroll_project(&scene, center_point(avatar_scroll_hit(&state, "scroll")));
+    assert!(state.handle_input_with_origin(surface, InputEvent::Move(target), touch));
+    let offset = state.avatar_dialog_scroll;
+    assert!(offset > 0.0);
+    let _ = state.handle_input_with_origin(surface, InputEvent::TouchCancel, touch);
+    assert!(state.active_scrollbar.is_none() && state.pressed_target.is_none());
+    let _ = state.handle_input(surface, InputEvent::Move(position));
+    assert_eq!(state.avatar_dialog_scroll, offset);
+    assert!(state.avatar_dialog_selected.is_none() && state.pending_accounts_avatar_sync.is_none());
+}
+
+fn media_seek_test_fixture(m3: bool, playing: bool) -> (ShellGuiState, LiveMediaNetSnapshot) {
+    let mut state = ShellGuiState::new();
+    state.settings.config.shell.animation.enabled = false;
+    if m3 {
+        let shell = &mut state.settings.config.shell;
+        shell.corner_radius_scale = 1.45;
+        shell.card_borders = false;
+        shell.button_borders = false;
+        shell.popup_borders = false;
+        shell.panel.borders = false;
+    }
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(false, 1.0, true);
+    let snapshot = LiveMediaNetSnapshot {
+        media_title: "Quiet Morning".into(),
+        media_artist: "Fixture Quartet".into(),
+        media_player: "Fixture Player".into(),
+        media_players: vec!["Fixture Player".into()],
+        media_track_id: Some("/org/mpris/MediaPlayer2/Track/fixture_a".into()),
+        media_playing: playing,
+        media_position_us: 12_000_000,
+        media_length_us: 180_000_000,
+        ..Default::default()
+    };
+    state.apply_media_net_snapshot(snapshot.clone());
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Media;
+    let _ = state.render_surface_specs(1920, 1080);
+    (state, snapshot)
+}
+
+fn media_seek_test_point(state: &ShellGuiState, fraction: f32) -> Point {
+    let seek = state
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == "slider:media-seek")
+        .expect("visible media seek slider")
+        .rect;
+    Point {
+        x: seek.x + seek.width * fraction,
+        y: seek.y + seek.height * 0.5,
+    }
+}
+
+fn media_seek_rendered_times(state: &mut ShellGuiState) -> Vec<String> {
+    let surfaces = state.render_surface_specs(1920, 1080);
+    let paint = surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("media panel")
+        .1
+        .paint_scene
+        .as_ref()
+        .expect("paint scene");
+    paint
+        .ops
+        .iter()
+        .filter_map(|op| {
+            if let kaze_render::PaintOp::Text { payload, .. } = op {
+                let bytes = payload.text.as_bytes();
+                if bytes.len() == 5
+                    && bytes[2] == b':'
+                    && bytes
+                        .iter()
+                        .enumerate()
+                        .all(|(i, byte)| i == 2 || byte.is_ascii_digit())
+                {
+                    return Some(payload.text.clone());
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+#[test]
+fn media_seek_drag_previews_pointer_without_stalling_authoritative_samples() {
+    let surface = "kaze-panel";
+    for (m3, playing) in [(false, false), (true, false), (true, true)] {
+        let (mut state, snapshot) = media_seek_test_fixture(m3, playing);
+        let start = media_seek_test_point(&state, 0.70);
+        let position = media_seek_test_point(&state, 0.77);
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Press {
+                position: start,
+                button: 0x110
+            }
+        ));
+        assert!(state.handle_input(surface, InputEvent::Move(position)));
+        assert!(state.media_seek_drag_active());
+        let target = state.media_position_us;
+        assert!((120_000_000..150_000_000).contains(&target));
+        let total_queued = state.pending_media_net.len();
+        assert!(
+            matches!(state.pending_media_net.last(), Some(LiveMediaNetCommand::MediaSetPositionUs(value)) if *value == target)
+        );
+        let before = media_seek_rendered_times(&mut state);
+        assert!(before.contains(&format!(
+            "{:02}:{:02}",
+            target / 60_000_000,
+            target / 1_000_000 % 60
+        )));
+        state.apply_media_net_snapshot(LiveMediaNetSnapshot {
+            media_position_us: 13_000_000,
+            ..snapshot.clone()
+        });
+        if playing {
+            state.media_position_synced_at = Some(Instant::now() - Duration::from_secs(8));
+        }
+        assert_eq!(state.media_position_us, 13_000_000);
+        assert_eq!(media_seek_rendered_times(&mut state), before);
+        assert_eq!(state.pending_media_net.len(), total_queued);
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Release {
+                position,
+                button: 0x110
+            }
+        ));
+        assert!(!state.media_seek_drag_active());
+        assert!(state.media_seek_preview_us.is_none());
+        state.apply_media_net_snapshot(LiveMediaNetSnapshot {
+            media_position_us: target + 2_000_000,
+            ..snapshot
+        });
+        assert_eq!(state.media_position_us, target + 2_000_000);
+    }
+}
+
+#[test]
+fn media_seek_drag_cannot_continue_on_new_track_or_player() {
+    let surface = "kaze-panel";
+    for change in ["track", "player", "unseekable"] {
+        let (mut state, mut snapshot) = media_seek_test_fixture(false, false);
+        let start = media_seek_test_point(&state, 0.70);
+        let moved = media_seek_test_point(&state, 0.83);
+        assert!(state.handle_input(
+            surface,
+            InputEvent::Press {
+                position: start,
+                button: 0x110
+            }
+        ));
+        assert!(state.media_seek_drag_active());
+        state.pending_media_net.clear();
+        match change {
+            "track" => {
+                snapshot.media_track_id = Some("/org/mpris/MediaPlayer2/Track/fixture_b".into())
+            }
+            "player" => snapshot.media_player = "Different Fixture Player".into(),
+            _ => snapshot.media_length_us = 0,
+        }
+        snapshot.media_position_us = 3_000_000;
+        state.apply_media_net_snapshot(snapshot);
+        let _ = state.render_surface_specs(1920, 1080);
+        assert!(!state.media_seek_drag_active());
+        assert!(state.media_seek_preview_us.is_none());
+        let _ = state.handle_input(surface, InputEvent::Move(moved));
+        let _ = state.handle_input(
+            surface,
+            InputEvent::Release {
+                position: moved,
+                button: 0x110,
+            },
+        );
+        assert_eq!(state.media_position_us, 3_000_000);
+        assert!(state.pending_media_net.is_empty());
+    }
+}
+
+#[test]
+fn media_seek_drag_without_track_id_and_touch_cancel() {
+    let surface = "kaze-panel";
+    let touch = Some(InputMeta::Touch);
+    let (mut state, mut snapshot) = media_seek_test_fixture(true, false);
+    snapshot.media_track_id = None;
+    state.apply_media_net_snapshot(snapshot.clone());
+    let _ = state.render_surface_specs(1920, 1080);
+    let position = media_seek_test_point(&state, 0.70);
+    assert!(state.handle_input_with_origin(
+        surface,
+        InputEvent::Press {
+            position,
+            button: 0x110
+        },
+        touch
+    ));
+    let preview = state.media_seek_preview_us;
+    snapshot.media_position_us = 13_000_000;
+    state.apply_media_net_snapshot(snapshot.clone());
+    assert!(state.media_seek_drag_active() && preview.is_some());
+    assert_eq!(state.media_seek_preview_us, preview);
+    let total_queued = state.pending_media_net.len();
+    let _ = state.handle_input_with_origin(surface, InputEvent::TouchCancel, touch);
+    assert!(state.panel_slider.is_none());
+    assert!(state.media_seek_preview_us.is_none());
+    assert!(media_seek_rendered_times(&mut state)
+        .iter()
+        .any(|time| time == "00:13"));
+    assert_eq!(state.pending_media_net.len(), total_queued);
+
+    let position = media_seek_test_point(&state, 0.70);
+    assert!(state.handle_input_with_origin(
+        surface,
+        InputEvent::Press {
+            position,
+            button: 0x110
+        },
+        touch
+    ));
+    snapshot.media_title = "New Unknown-ID Track".into();
+    state.apply_media_net_snapshot(snapshot);
+    assert!(!state.media_seek_drag_active());
+    assert!(state.media_seek_preview_us.is_none());
+}
+
+fn annotate_gesture_test_state() -> ShellGuiState {
+    let mut state = make_test_annotation_state(1920, 1080);
+    state.settings.config.shell.animation.enabled = false;
+    state.motion.sync_config(false, 1.0, true);
+    let _ = state.render_surface_specs(1920, 1080);
+    state
+}
+
+fn annotate_gesture_press(state: &mut ShellGuiState, position: Point, touch: bool) {
+    let surface = "kaze-panel";
+    let meta = touch.then_some(InputMeta::Touch);
+    if touch {
+        let _ = state.handle_input_with_origin(surface, InputEvent::Move(position), meta);
+    }
+    assert!(state.handle_input_with_origin(
+        surface,
+        InputEvent::Press {
+            position,
+            button: 0x110
+        },
+        meta,
+    ));
+}
+
+fn annotate_gesture_release(state: &mut ShellGuiState, position: Point, touch: bool) {
+    let surface = "kaze-panel";
+    let meta = touch.then_some(InputMeta::Touch);
+    assert!(state.handle_input_with_origin(
+        surface,
+        InputEvent::Release {
+            position,
+            button: 0x110
+        },
+        meta,
+    ));
+    if touch {
+        let _ = state.handle_input_with_origin(surface, InputEvent::Leave, meta);
+    }
+}
+
+fn annotate_gesture_contents(
+    state: &ShellGuiState,
+) -> &[kaze_capture::annotation_document::Annotation] {
+    state
+        .annotation_overlay
+        .as_ref()
+        .expect("annotation overlay")
+        .document
+        .annotations()
+}
+
+#[test]
+fn annotation_touch_cancel_discards_the_draft_not_committed_marks() {
+    let surface = "kaze-panel";
+    let touch = Some(InputMeta::Touch);
+    let mut state = annotate_gesture_test_state();
+    assert!(state.handle_input(surface, panel_key("2", false)));
+    let anchor = Point { x: 230.0, y: 350.0 };
+    let end = Point { x: 550.0, y: 450.0 };
+    annotate_gesture_press(&mut state, anchor, false);
+    assert!(state.handle_input(surface, InputEvent::Move(end)));
+    annotate_gesture_release(&mut state, end, false);
+    let committed = annotate_gesture_contents(&state).to_vec();
+    assert_eq!(committed.len(), 1);
+
+    let touch_start = Point { x: 810.0, y: 410.0 };
+    let touch_end = Point {
+        x: 1180.0,
+        y: 605.0,
+    };
+    annotate_gesture_press(&mut state, touch_start, true);
+    assert!(state.handle_input_with_origin(surface, InputEvent::Move(touch_end), touch));
+    assert_eq!(annotate_gesture_contents(&state).len(), 2);
+    assert!(state.handle_input_with_origin(surface, InputEvent::TouchCancel, touch));
+    assert_eq!(annotate_gesture_contents(&state), committed);
+    assert!(!state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .has_active_gesture());
+    let _ = state.handle_input(
+        surface,
+        InputEvent::Move(Point {
+            x: 1230.0,
+            y: 640.0,
+        }),
+    );
+    assert_eq!(annotate_gesture_contents(&state), committed);
+
+    annotate_gesture_press(&mut state, touch_start, true);
+    assert!(state.handle_input_with_origin(surface, InputEvent::Move(touch_end), touch));
+    annotate_gesture_release(&mut state, touch_end, true);
+    assert_eq!(annotate_gesture_contents(&state).len(), 2);
+    let document = &mut state.annotation_overlay.as_mut().expect("overlay").document;
+    assert!(document.undo());
+    assert_eq!(document.annotations(), committed);
+    assert!(document.undo());
+    assert!(document.annotations().is_empty());
+}
+
+#[test]
+fn annotation_touch_cancel_restores_a_tentatively_erased_mark() {
+    let surface = "kaze-panel";
+    let touch = Some(InputMeta::Touch);
+    let mut state = annotate_gesture_test_state();
+    assert!(state.handle_input(surface, panel_key("5", false)));
+    let start = Point { x: 260.0, y: 380.0 };
+    let end = Point { x: 560.0, y: 380.0 };
+    annotate_gesture_press(&mut state, start, false);
+    assert!(state.handle_input(surface, InputEvent::Move(end)));
+    annotate_gesture_release(&mut state, end, false);
+    let committed = annotate_gesture_contents(&state).to_vec();
+    assert_eq!(committed.len(), 1);
+    assert!(state.handle_input(surface, panel_key("9", false)));
+    annotate_gesture_press(&mut state, Point { x: 380.0, y: 380.0 }, true);
+    assert!(annotate_gesture_contents(&state).is_empty());
+    assert!(state.handle_input_with_origin(surface, InputEvent::TouchCancel, touch));
+    assert_eq!(annotate_gesture_contents(&state), committed);
+    let document = &mut state.annotation_overlay.as_mut().expect("overlay").document;
+    assert!(document.undo());
+    assert!(document.annotations().is_empty());
+    assert!(document.redo());
+    assert_eq!(document.annotations(), committed);
+}
+
+#[test]
+fn annotation_unrelated_touch_cancel_preserves_mouse_draw_and_released_text() {
+    let surface = "kaze-panel";
+    let touch = Some(InputMeta::Touch);
+    let mut state = annotate_gesture_test_state();
+    let start = Point { x: 410.0, y: 280.0 };
+    let end = Point { x: 620.0, y: 400.0 };
+    let swatch = |s: &ShellGuiState| {
+        center_point(
+            s.last_panel_hits
+                .iter()
+                .find(|h| h.id == "annotate:color:1")
+                .expect("color button")
+                .rect,
+        )
+    };
+    assert!(state.handle_input(surface, panel_key("2", false)));
+    annotate_gesture_press(&mut state, start, false);
+    assert!(state.handle_input(surface, InputEvent::Move(end)));
+    let control = swatch(&state);
+    annotate_gesture_press(&mut state, control, true);
+    let mouse_draft = annotate_gesture_contents(&state).to_vec();
+    let _ = state.handle_input_with_origin(surface, InputEvent::TouchCancel, touch);
+    assert!(state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .has_active_gesture());
+    assert_eq!(annotate_gesture_contents(&state), mouse_draft);
+    annotate_gesture_release(&mut state, end, false);
+
+    assert!(state.handle_input(surface, panel_key("7", false)));
+    annotate_gesture_press(&mut state, start, true);
+    annotate_gesture_release(&mut state, start, true);
+    assert!(state.handle_input(
+        surface,
+        InputEvent::TextInput(TextEvent::Commit("Fixture note".into()))
+    ));
+    let text = annotate_gesture_contents(&state).to_vec();
+    assert_eq!(text.last().expect("text draft").text, "Fixture note");
+    let control = swatch(&state);
+    annotate_gesture_press(&mut state, control, true);
+    let _ = state.handle_input_with_origin(surface, InputEvent::TouchCancel, touch);
+    assert!(state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .is_editing_text());
+    assert_eq!(annotate_gesture_contents(&state), text);
+    assert!(state.handle_input(surface, panel_key("Return", false)));
+    assert!(!state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .has_active_gesture());
+    assert_eq!(annotate_gesture_contents(&state), text);
+}
+
+fn vm_toolbar_fixture(m3: bool, family: &str) -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(false, 1.0, true);
+    state.click_on_release = true;
+    state.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    state.settings.config.shell.button_borders = false;
+    state.settings.config.shell.card_borders = false;
+    state.settings.config.shell.popup_borders = false;
+    state.settings.config.shell.font_family = family.into();
+    state.open_panel_and_sync(PanelId::Custom("settings".into()));
+    state.settings_page = Some((state.settings.active_tab(), parity_session::SETTINGS_VM_TAB));
+    assert!(state.vm_settings_visible());
+    state.vm_hub_items = (1..=12)
+        .map(|i| crate::live_features::VmLauncherEntry {
+            name: format!("fixture-vm-{i}"),
+            distro: "alpine".into(),
+            state: "stopped".into(),
+            ..Default::default()
+        })
+        .collect();
+    state
+}
+
+fn vm_toolbar_drawn_tabs(state: &mut ShellGuiState) -> [(Rect, String); 2] {
+    let frames = state.render_surface_specs(1920, 1080);
+    let (_, scene) = frames
+        .iter()
+        .find(|(s, _)| s.id == "kaze-panel")
+        .expect("rendered Settings surface");
+    let ops = &scene
+        .paint_scene
+        .as_ref()
+        .expect("retained Settings paint scene")
+        .ops;
+    ["vm-tab:instances", "vm-tab:create"].map(|id| {
+        let hit = state
+            .last_panel_hits
+            .iter()
+            .filter(|hit| hit.id == id)
+            .min_by(|a, b| a.rect.y.total_cmp(&b.rect.y))
+            .expect("rendered VM toolbar tab");
+        let r = hit.rect;
+        assert_eq!(
+            state.panel_hit(center_point(r)).map(|h| h.id.as_str()),
+            Some(id)
+        );
+        let mut labels = ops.iter().filter_map(|op| match op {
+            kaze_render::PaintOp::Text { rect, payload, .. }
+                if (r.y - rect.y).abs() < 0.01
+                    && rect.x >= r.x
+                    && rect.x + rect.width <= r.x + r.width + 0.01 =>
+            {
+                Some(payload.text.clone())
+            }
+            _ => None,
+        });
+        let text = labels.next().expect("visible tab label");
+        assert!(labels.next().is_none());
+        (r, text)
+    })
+}
+
+#[test]
+fn vm_toolbar_titles_remain_readable_across_supported_text_scales() {
+    for m3 in [false, true] {
+        for family in ["", "DejaVu Sans Mono"] {
+            for width in [640, 768, 1080] {
+                let mut state = vm_toolbar_fixture(m3, family);
+                state.settings_window_size = Some((width, 720));
+                for font_scale in [1.0, 1.25, 1.6, 2.0, 2.5] {
+                    state.settings.config.accessibility.font_scale = font_scale;
+                    state.vm_hub_tab = extras::VmHubTab::Instances;
+                    let labels = vm_toolbar_drawn_tabs(&mut state);
+                    let ctx = format!(
+                        "m3={m3}, family={family:?}, width={width}, font scale={font_scale}"
+                    );
+                    assert!(
+                        matches!(labels[0].1.as_str(), "Instances (12)" | "Instances" | "VMs"),
+                        "{ctx}: {}",
+                        labels[0].1
+                    );
+                    assert!(
+                        matches!(
+                            labels[1].1.as_str(),
+                            "Quick Create (5)" | "Create (5)" | "Quick Create" | "Create"
+                        ),
+                        "{ctx}: {}",
+                        labels[1].1
+                    );
+                    if family.is_empty() && font_scale == 1.0 {
+                        assert_eq!(labels[0].1, "Instances (12)", "{ctx}");
+                        assert_eq!(labels[1].1, "Quick Create (5)", "{ctx}");
+                    }
+                    state.vm_hub_tab = extras::VmHubTab::Create;
+                    assert_eq!(vm_toolbar_drawn_tabs(&mut state), labels, "{ctx}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vm_toolbar_compact_create_keeps_the_same_press_and_release_target() {
+    for m3 in [false, true] {
+        let mut state = vm_toolbar_fixture(m3, "");
+        state.settings_window_size = Some((640, 480));
+        state.settings.config.accessibility.font_scale = 2.5;
+        let labels = vm_toolbar_drawn_tabs(&mut state);
+        let position = center_point(labels[1].0);
+        let button = 0x110;
+        assert!(state.handle_input("kaze-panel", InputEvent::Press { position, button }));
+        assert_eq!(state.vm_hub_tab, extras::VmHubTab::Instances);
+        assert!(state.handle_input("kaze-panel", InputEvent::Release { position, button }));
+        assert_eq!(state.vm_hub_tab, extras::VmHubTab::Create);
+        assert_eq!(vm_toolbar_drawn_tabs(&mut state), labels);
+        assert_eq!(state.vm_hub_items.len(), 12);
+        assert!(
+            state.ime_state().0,
+            "Quick Create keeps its normal name-entry route"
+        );
+    }
+}
+
+fn avatar_filter_hit_ids(state: &ShellGuiState) -> Vec<&str> {
+    state
+        .last_panel_hits
+        .iter()
+        .filter_map(|hit| hit.id.starts_with("file:").then_some(hit.id.as_str()))
+        .collect()
+}
+
+fn avatar_filter_commit(state: &mut ShellGuiState, text: &str) -> bool {
+    state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::Commit(text.into())),
+    )
+}
+
+#[test]
+fn avatar_filter_search_edits_live_results_and_keeps_the_original_file_ids() {
+    for m3 in [false, true] {
+        for grid in [false, true] {
+            let (mut state, _folder) = avatar_scroll_fixture(45, grid, m3);
+            state.settings.config.shell.button_borders = !m3;
+            state.settings.config.shell.card_borders = !m3;
+            state.settings.config.shell.popup_borders = !m3;
+            let initial_path = state.settings.config.shell.avatar_path.clone();
+            let specs = state.render_surface_specs(1920, 1080);
+            let (spec, _) = specs
+                .iter()
+                .find(|(spec, _)| spec.id == "kaze-panel")
+                .expect("Avatar's real popup surface");
+            assert_ne!(spec.keyboard_mode, KeyboardMode::None);
+            assert!(!state.ime_state().0);
+            let old_row = center_point(avatar_scroll_hit(&state, "file:1"));
+            assert!(state.handle_input(
+                "kaze-panel",
+                InputEvent::Scroll {
+                    position: old_row,
+                    dx: 0.0,
+                    dy: 1.0
+                }
+            ));
+            assert!(state.avatar_dialog_scroll > 0.0);
+
+            let _ = state.render_surface_specs(1920, 1080);
+            let stale_rect = state
+                .last_panel_hits
+                .iter()
+                .find(|hit| hit.id.starts_with("file:"))
+                .expect("a visible result before filtering")
+                .rect;
+            let stale_point = center_point(stale_rect);
+            avatar_scroll_click(&mut state, stale_point);
+            assert!(state.avatar_dialog_selected.is_some());
+
+            let search = avatar_scroll_hit(&state, "search");
+            avatar_scroll_click(&mut state, center_point(search));
+            assert_eq!(
+                state.ime_state(),
+                (
+                    true,
+                    false,
+                    Some((
+                        search.x as i32,
+                        search.y as i32,
+                        search.width as i32,
+                        search.height as i32
+                    ))
+                )
+            );
+            assert!(state.handle_input(
+                "kaze-panel",
+                InputEvent::Press {
+                    position: stale_point,
+                    button: 0x110,
+                }
+            ));
+            assert!(state.pressed_target.is_some());
+            assert!(avatar_filter_commit(&mut state, "AVATAR 29"));
+            assert!(state.pressed_target.is_none());
+            assert!(
+                avatar_filter_hit_ids(&state).is_empty(),
+                "old hits must not survive a filter edit"
+            );
+            let _ = state.handle_input(
+                "kaze-panel",
+                InputEvent::Release {
+                    position: stale_point,
+                    button: 0x110,
+                },
+            );
+            assert!(state.avatar_dialog_selected.is_none());
+            assert_eq!(state.avatar_dialog_scroll, 0.0);
+            assert_eq!(state.ime_surrounding(), Some(("AVATAR 29", 9, 9)));
+
+            let _ = state.render_surface_specs(1920, 1080);
+            let target = state
+                .avatar_file_dialog
+                .as_ref()
+                .expect("picker still open")
+                .entries
+                .iter()
+                .position(|name| name == "Avatar 29.png")
+                .expect("unfiltered slot");
+            let matching_id = format!("file:{target}");
+            assert_eq!(avatar_filter_hit_ids(&state), [matching_id.as_str()]);
+            let result = center_point(avatar_scroll_hit(&state, &matching_id));
+            avatar_scroll_click(&mut state, result);
+            assert_eq!(state.avatar_dialog_selected, Some(target));
+            assert!(!state.ime_state().0, "clicking a result exits text edit");
+            assert!(!avatar_filter_commit(&mut state, "ignored"));
+            assert_eq!(state.settings.config.shell.avatar_path, initial_path);
+            assert!(state.pending_accounts_avatar_sync.is_none());
+        }
+    }
+}
+
+#[test]
+fn avatar_filter_overflow_click_keeps_home_and_arrow_right_visible() {
+    let (mut state, _fixture) = avatar_scroll_fixture(2, false, false);
+    let text = "Start of search ".to_owned() + &"overflow ".repeat(20) + "end";
+    state.avatar_dialog_filter.set_value(&text);
+    let paint_x = |state: &mut ShellGuiState| {
+        state
+            .render_surfaces(1920, 1080, false, None)
+            .into_iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .and_then(|(_, scene)| scene.paint_scene)
+            .expect("avatar picker paint")
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                kaze_render::PaintOp::Text {
+                    rect,
+                    payload,
+                    transform,
+                } if payload.text == text => Some(transform.transform_point(rect.x, rect.y).0),
+                _ => None,
+            })
+            .expect("search text x")
+    };
+    let start = paint_x(&mut state);
+    assert!(state.handle_input("kaze-panel", panel_key("f", true)));
+    assert!(state.handle_input("kaze-panel", panel_key("End", false)));
+    assert!(paint_x(&mut state) < start - 100.0);
+    let clear = wizard_hit(&state, "search/clear");
+    avatar_scroll_click(
+        &mut state,
+        Point {
+            x: clear.x - 10.0,
+            y: center_point(clear).y,
+        },
+    );
+    assert!(state.avatar_dialog_filter.cursor() > text.len() * 3 / 4);
+    assert!(state.handle_input("kaze-panel", panel_key("Home", false)));
+    assert!(state.handle_input("kaze-panel", panel_key("ArrowRight", false)));
+    assert_eq!(state.avatar_dialog_filter.cursor(), 1);
+    assert!((paint_x(&mut state) - start).abs() < 0.05);
+
+    let clear = center_point(wizard_hit(&state, "search/clear"));
+    avatar_scroll_click(&mut state, clear);
+    assert!(state.avatar_dialog_filter.value().is_empty());
+    assert!(state.avatar_dialog_filter.focused());
+    state.render_surfaces(1920, 1080, false, None);
+    assert_eq!(avatar_filter_hit_ids(&state).len(), 2);
+}
+
+#[test]
+fn avatar_filter_search_supports_ime_caret_and_reopen_without_applying() {
+    let (mut state, folder) = avatar_scroll_fixture(12, false, true);
+    for name in ["Cafe sample.png", "Caf\u{e9} sample.png"] {
+        fs::write(folder.path().join(name), b"synthetic file").expect("fake unicode image");
+    }
+    let album = folder.path().join("Studio");
+    fs::create_dir(&album).expect("synthetic subfolder");
+    fs::write(album.join("portrait.png"), b"fixture").expect("synthetic image in subfolder");
+    let keep_avatar = state.settings.config.shell.avatar_path.clone();
+    assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
+    let _ = state.render_surface_specs(1920, 1080);
+    let button = center_point(avatar_scroll_hit(&state, "avatar"));
+    avatar_scroll_click(&mut state, button);
+    let _ = state.render_surface_specs(1920, 1080);
+
+    assert!(state.handle_input("kaze-panel", panel_key("f", true)));
+    assert!(state.ime_state().0);
+    assert!(avatar_filter_commit(&mut state, "Caf"));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::PreeditRange {
+            text: "\u{e9}".into(),
+            cursor_begin: 0,
+            cursor_end: 2,
+        })
+    ));
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(state.ime_surrounding(), Some(("Caf", 3, 3)));
+    assert_eq!(avatar_filter_hit_ids(&state).len(), 2);
+    assert!(avatar_filter_commit(&mut state, "\u{e9}"));
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(state.ime_surrounding(), Some(("Caf\u{e9}", 5, 5)));
+    assert_eq!(avatar_filter_hit_ids(&state).len(), 1);
+
+    let search = avatar_scroll_hit(&state, "search");
+    avatar_scroll_click(
+        &mut state,
+        Point {
+            x: search.x + 2.0,
+            y: center_point(search).y,
+        },
+    );
+    assert_eq!(state.ime_surrounding(), Some(("Caf\u{e9}", 0, 0)));
+    assert!(avatar_filter_commit(&mut state, "Z"));
+    let frames = state.render_surface_specs(1920, 1080);
+    assert!(avatar_filter_hit_ids(&state).is_empty());
+    let (_, scene) = frames
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("filtered dialog");
+    assert!(scene.paint_scene.as_ref().expect("retained dialog scene").ops.iter().any(
+        |op| matches!(op, kaze_render::PaintOp::Text {payload, ..} if payload.text == "No matching files")
+    ));
+    assert!(state.handle_input("kaze-panel", panel_key("BackSpace", false)));
+    assert_eq!(state.ime_surrounding(), Some(("Caf\u{e9}", 0, 0)));
+    assert!(state.handle_input("kaze-panel", panel_key("u", true)));
+    assert_eq!(state.ime_surrounding(), Some(("", 0, 0)));
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(avatar_filter_hit_ids(&state).len() > 1);
+
+    assert!(avatar_filter_commit(&mut state, "Avatar 0"));
+    assert!(state.handle_input("kaze-panel", panel_key("Escape", false)));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+    assert!(!state.ime_state().0);
+    let _ = state.render_surface_specs(1920, 1080);
+    let button = center_point(avatar_scroll_hit(&state, "avatar"));
+    avatar_scroll_click(&mut state, button);
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(!state.ime_state().0);
+    assert!(avatar_filter_hit_ids(&state).len() > 1);
+    assert!(state.avatar_dialog_selected.is_none());
+    let search = center_point(avatar_scroll_hit(&state, "search"));
+    avatar_scroll_click(&mut state, search);
+    assert_eq!(state.ime_surrounding(), Some(("", 0, 0)));
+    assert!(avatar_filter_commit(&mut state, "Studio"));
+    let _ = state.render_surface_specs(1920, 1080);
+    let matching = avatar_filter_hit_ids(&state);
+    assert_eq!(matching.len(), 1);
+    let album_rect = avatar_scroll_hit(&state, matching[0]);
+    avatar_scroll_click(&mut state, center_point(album_rect));
+    assert!(avatar_filter_hit_ids(&state).is_empty());
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(avatar_filter_hit_ids(&state), ["file:0"]);
+    assert!(state
+        .avatar_file_dialog
+        .as_ref()
+        .expect("open fixture album")
+        .directory
+        .ends_with("/Studio"));
+    let parent = center_point(avatar_scroll_hit(&state, "parent"));
+    avatar_scroll_click(&mut state, parent);
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(avatar_filter_hit_ids(&state).len() > 1);
+    assert_eq!(state.settings.config.shell.avatar_path, keep_avatar);
+    assert!(state.pending_accounts_avatar_sync.is_none());
+}
+
+fn timer_text_fixture(m3: bool) -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.settings.config = Default::default();
+    state.settings.config.shell.panel.shadow = m3;
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    state.settings.config.shell.button_borders = !m3;
+    state.settings.config.shell.card_borders = !m3;
+    state.settings.config.shell.popup_borders = !m3;
+    state.click_on_release = true;
+    state.cc_timer_dnd = false;
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state
+}
+
+fn timer_text_frame(state: &mut ShellGuiState) -> Scene {
+    state.mark_panel_dirty();
+    state
+        .render_surfaces(1920, 1080, false, None)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("Control Center surface")
+        .1
+}
+
+fn timer_pill_caption(scene: &Scene, target: Rect) -> Option<&str> {
+    scene.paint_scene.as_ref()?.ops.iter().find_map(|op| {
+        if let kaze_render::PaintOp::Text {
+            rect,
+            payload,
+            transform,
+        } = op
+        {
+            let (left, top) = transform.transform_point(rect.x, rect.y);
+            let (right, _) = transform.transform_point(rect.x + rect.width, rect.y);
+            if (top - target.y).abs() < 0.01
+                && left >= target.x - 0.01
+                && right <= target.x + target.width + 0.01
+            {
+                return Some(payload.text.as_str());
+            }
+        }
+        None
+    })
+}
+
+#[test]
+fn focus_timer_numeric_buttons_keep_the_full_caption_in_their_hit_box() {
+    use kaze_config::config_types::ControlCenterSidebarMode;
+    let mut counts = [0; 2];
+    for m3 in [false, true] {
+        let mut state = timer_text_fixture(m3);
+        for width in [600, 720] {
+            for sidebar in [
+                ControlCenterSidebarMode::Full,
+                ControlCenterSidebarMode::None,
+            ] {
+                for font_scale in [1.0, 1.25, 1.6, 2.0, 2.5] {
+                    state.settings.config.control_center.width = width;
+                    state.settings.config.control_center.sidebar_mode = sidebar;
+                    state.settings.config.accessibility.font_scale = font_scale;
+                    state.focus_timer = FocusTimerState::Idle;
+                    let idle = state
+                        .render_parity_panel(&PanelId::ControlCenter, 1920, 1080)
+                        .expect("Control Center idle layout");
+                    for hit in idle
+                        .hits
+                        .iter()
+                        .filter(|h| h.id.starts_with("timer-preset:"))
+                    {
+                        let minutes = hit.id.trim_start_matches("timer-preset:");
+                        let expected = format!("{minutes}m");
+                        assert_eq!(
+                            timer_pill_caption(&idle.scene, hit.rect),
+                            Some(expected.as_str()),
+                            "m3={m3} width={width} sidebar={sidebar:?} font={font_scale}"
+                        );
+                        assert_eq!(
+                            idle.hits
+                                .iter()
+                                .rev()
+                                .find(|h| h.rect.contains(center_point(hit.rect)))
+                                .map(|h| h.id.as_str()),
+                            Some(hit.id.as_str())
+                        );
+                        counts[0] += 1;
+                    }
+                    state.focus_timer = FocusTimerState::Paused {
+                        remaining: Duration::from_secs(139),
+                        total_secs: 300,
+                        label: "Synthetic focus".into(),
+                        dnd_restore_off: false,
+                    };
+                    let paused = state
+                        .render_parity_panel(&PanelId::ControlCenter, 1920, 1080)
+                        .expect("Control Center paused layout");
+                    if let Some(hit) = paused.hits.iter().find(|h| h.id == "timer-add:5") {
+                        assert_eq!(timer_pill_caption(&paused.scene, hit.rect), Some("+5m"));
+                        assert_eq!(
+                            paused
+                                .hits
+                                .iter()
+                                .rev()
+                                .find(|h| h.rect.contains(center_point(hit.rect)))
+                                .map(|h| h.id.as_str()),
+                            Some("timer-add:5")
+                        );
+                        counts[1] += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "READABLE TIMER TARGETS idle={} extend={}",
+        counts[0], counts[1]
+    );
+    assert!(
+        counts[0] >= 40 && counts[1] >= 15,
+        "insufficient timer coverage: {counts:?}"
+    );
+}
+
+#[test]
+fn focus_timer_countdown_keeps_the_digits_before_decorative_text() {
+    for m3 in [false, true] {
+        let mut state = timer_text_fixture(m3);
+        state.settings.config.control_center.width = 600;
+        state.settings.config.control_center.sidebar_mode =
+            kaze_config::config_types::ControlCenterSidebarMode::Full;
+        for font_scale in [1.0, 2.0, 2.5] {
+            state.settings.config.accessibility.font_scale = font_scale;
+            let mut last_actions = None;
+            for remaining in [139u64, 138, 133] {
+                state.focus_timer = FocusTimerState::Paused {
+                    remaining: Duration::from_secs(remaining),
+                    total_secs: 300,
+                    label: "Synthetic focus".into(),
+                    dnd_restore_off: false,
+                };
+                let scene = timer_text_frame(&mut state);
+                let find = |id| {
+                    state
+                        .last_panel_hits
+                        .iter()
+                        .find(|h| h.id == id)
+                        .map(|h| h.rect)
+                };
+                let stop = find("timer-stop").expect("stop stays reachable");
+                let toggle = find("timer-toggle").expect("resume stays reachable");
+                let actions = (stop, toggle, find("timer-add:5"));
+                if let Some(old) = last_actions {
+                    assert_eq!(old, actions, "a seconds tick must not move timer actions");
+                }
+                last_actions = Some(actions);
+                let prefix = format!("02:{:02}", remaining % 60);
+                let display = scene
+                    .paint_scene
+                    .as_ref()
+                    .expect("timer text scene")
+                    .ops
+                    .iter()
+                    .find_map(|op| {
+                        if let kaze_render::PaintOp::Text {
+                            rect,
+                            payload,
+                            transform,
+                        } = op
+                        {
+                            let (_, top) = transform.transform_point(rect.x, rect.y);
+                            if (top - stop.y).abs() < 0.01 && payload.text.starts_with("02:") {
+                                return Some(payload.text.as_str());
+                            }
+                        }
+                        None
+                    });
+                assert!(
+                    display.is_some_and(|text| text.starts_with(&prefix)),
+                    "m3={m3} font={font_scale}: {display:?} does not start with {prefix}"
+                );
+                if font_scale == 1.0 {
+                    assert!(display.is_some_and(|text| text.ends_with("Paused")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn focus_timer_repainted_numeric_controls_do_not_change_their_actions() {
+    let mut state = timer_text_fixture(false);
+    state.settings.config.control_center.width = 600;
+    let idle = timer_text_frame(&mut state);
+    let named = |s: &ShellGuiState, id| {
+        s.last_panel_hits
+            .iter()
+            .find(|h| h.id == id)
+            .expect("timer target")
+            .rect
+    };
+    let preset = named(&state, "timer-preset:15");
+    assert_eq!(timer_pill_caption(&idle, preset), Some("15m"));
+    avatar_scroll_click(&mut state, center_point(preset));
+    assert_eq!(state.timer_status_snapshot(Instant::now()).total_secs, 900);
+    let running = timer_text_frame(&mut state);
+    let add = named(&state, "timer-add:5");
+    assert_eq!(timer_pill_caption(&running, add), Some("+5m"));
+    avatar_scroll_click(&mut state, center_point(add));
+    assert_eq!(state.timer_status_snapshot(Instant::now()).total_secs, 1200);
+    assert!(!state.notifications.dnd);
+}
+
+fn dock_button_fixture(
+    edge: kaze_config::config_types::DockEdge,
+) -> (ShellGuiState, tempfile::TempDir) {
+    let out = tempfile::tempdir().expect("isolated icon directory");
+    let renderer = kaze_render::SoftwareRenderer::new(1.0);
+    let mut s = ShellGuiState::new();
+    s.motion.enable_live(1.0);
+    s.motion.sync_config(false, 1.0, true);
+    s.click_on_release = true;
+    s.dock_visible = true;
+    s.running_windows.clear();
+    s.desktop_entries.clear();
+    s.pinned_apps.clear();
+    s.icon_paths.clear();
+    for (index, rgba) in [
+        [245, 80, 106, 255],
+        [99, 204, 148, 255],
+        [103, 154, 243, 255],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("fixture-pin-{index}");
+        let path = PathBuf::from(format!("/fixture/{name}.desktop"));
+        let image = out.path().join(format!("pin-{index}.png"));
+        let mut pixels = renderer
+            .render(&Scene::new(24, 24), None)
+            .expect("fixture icon");
+        pixels.data_mut().copy_from_slice(&rgba.repeat(24 * 24));
+        pixels.save_png(&image).expect("fixture icon file");
+        s.icon_paths.insert(
+            path.to_string_lossy().into_owned(),
+            image.to_string_lossy().into_owned(),
+        );
+        s.pinned_apps.push(name.clone());
+        s.desktop_entries.push(DesktopEntry {
+            id: name.clone(),
+            name,
+            path,
+            ..Default::default()
+        });
+    }
+    let cfg = &mut s.settings.config.dock;
+    cfg.enabled = true;
+    cfg.auto_hide = false;
+    cfg.smart_auto_hide = false;
+    cfg.show_running = false;
+    cfg.magnification = false;
+    cfg.position = edge;
+    cfg.pinned = s.pinned_apps.clone();
+    (s, out)
+}
+
+fn dock_button_icon(s: &ShellGuiState, index: usize) -> Rect {
+    let mut dock = s.build_dock_for_output(Some("__primary__"));
+    dock.draw_list(&s.style)
+        .commands
+        .into_iter()
+        .find_map(|cmd| {
+            if let kaze_ui::DrawCommand::Image { rect, source } = cmd {
+                source
+                    .ends_with(&format!("pin-{index}.png"))
+                    .then_some(rect)
+            } else {
+                None
+            }
+        })
+        .expect("real dock icon")
+}
+
+fn dock_button_armed(s: &mut ShellGuiState, vertical: bool) -> Point {
+    let start = center_point(dock_button_icon(s, 0));
+    let mut end = center_point(dock_button_icon(s, 2));
+    if vertical {
+        end.y -= 8.0;
+    } else {
+        end.x -= 8.0;
+    }
+    assert!(s.handle_input(
+        "kaze-dock",
+        InputEvent::Press {
+            position: start,
+            button: 0x110
+        }
+    ));
+    let press = s.dock_drag_press.as_mut().expect("held primary button");
+    press.hold_deadline = Instant::now() - Duration::from_millis(1);
+    assert!(press.active.is_none());
+    assert!(s.handle_input("kaze-dock", InputEvent::Move(end)));
+    assert_eq!(
+        s.dock_drag_press
+            .as_ref()
+            .and_then(|d| d.active.as_ref())
+            .map(|d| d.target_index),
+        Some(2)
+    );
+    end
+}
+
+fn dock_pending_pin_writes(s: &ShellGuiState) -> usize {
+    s.pending_settings_patches
+        .iter()
+        .filter(|p| p.path == "dock.pinned")
+        .count()
+}
+
+#[test]
+fn dock_only_primary_release_finishes_the_pinned_drag() {
+    use kaze_config::config_types::DockEdge;
+    for (edge, vertical) in [(DockEdge::Bottom, false), (DockEdge::Left, true)] {
+        for other in [0x111, 0x112] {
+            let (mut s, _dir) = dock_button_fixture(edge);
+            let original = s.pinned_apps.clone();
+            let position = dock_button_armed(&mut s, vertical);
+            assert_eq!(
+                s.pressed_target.as_ref().map(|target| target.button),
+                Some(0x110)
+            );
+            let _ = s.handle_input(
+                "kaze-dock",
+                InputEvent::Press {
+                    position,
+                    button: other,
+                },
+            );
+            let _ = s.handle_input(
+                "kaze-dock",
+                InputEvent::Release {
+                    position,
+                    button: other,
+                },
+            );
+            assert_eq!(
+                s.pinned_apps, original,
+                "secondary release must not persist a reorder"
+            );
+            assert_eq!(s.settings.config.dock.pinned, original);
+            assert_eq!(dock_pending_pin_writes(&s), 0);
+            assert_eq!(
+                s.pressed_target.as_ref().map(|target| target.button),
+                Some(0x110)
+            );
+            assert_eq!(
+                s.dock_drag_press
+                    .as_ref()
+                    .and_then(|d| d.active.as_ref())
+                    .map(|d| d.target_index),
+                Some(2)
+            );
+            assert!(s.active_tray_menu.is_none() && s.pending_close_window.is_none());
+
+            assert!(s.handle_input(
+                "kaze-dock",
+                InputEvent::Release {
+                    position,
+                    button: 0x110
+                }
+            ));
+            assert_eq!(
+                s.pinned_apps,
+                [
+                    original[1].clone(),
+                    original[2].clone(),
+                    original[0].clone()
+                ]
+            );
+            assert_eq!(dock_pending_pin_writes(&s), 1);
+            assert!(s.dock_drag_press.is_none() && s.pressed_target.is_none());
+            assert!(s.pending_focus_window.is_none());
+        }
+    }
+}
+
+#[test]
+fn dock_primary_tap_and_secondary_context_menu_work_without_drag() {
+    use kaze_config::config_types::DockEdge;
+    let (mut s, _dir) = dock_button_fixture(DockEdge::Bottom);
+    s.running_windows = vec![LiveWindow {
+        id: "local-synthetic-window".into(),
+        title: "fixture-pin-0".into(),
+        app_id: "fixture-pin-0".into(),
+        workspace: "1".into(),
+        focused: false,
+        urgent: false,
+    }];
+    let position = center_point(dock_button_icon(&s, 0));
+    assert!(s.handle_input(
+        "kaze-dock",
+        InputEvent::Press {
+            position,
+            button: 0x110
+        }
+    ));
+    assert!(s.handle_input(
+        "kaze-dock",
+        InputEvent::Release {
+            position,
+            button: 0x110
+        }
+    ));
+    assert_eq!(
+        s.pending_focus_window.as_deref(),
+        Some("local-synthetic-window")
+    );
+    assert!(s.dock_drag_press.is_none());
+    assert_eq!(dock_pending_pin_writes(&s), 0);
+
+    assert!(s.handle_input(
+        "kaze-dock",
+        InputEvent::Press {
+            position,
+            button: 0x111
+        }
+    ));
+    assert!(s.handle_input(
+        "kaze-dock",
+        InputEvent::Release {
+            position,
+            button: 0x111
+        }
+    ));
+    assert!(s.active_tray_menu.as_ref().is_some_and(|m| m.from_dock));
+    assert_eq!(dock_pending_pin_writes(&s), 0);
+}
+
+#[test]
+fn dock_touch_cancel_discards_drag_preview_without_queueing_a_reorder() {
+    let (mut s, _dir) = dock_button_fixture(kaze_config::config_types::DockEdge::Bottom);
+    let original = s.pinned_apps.clone();
+    let start = center_point(dock_button_icon(&s, 0));
+    let target = center_point(dock_button_icon(&s, 2));
+    let origin = Some(InputMeta::Touch);
+    assert!(s.handle_input_with_origin(
+        "kaze-dock",
+        InputEvent::Press {
+            position: start,
+            button: 0x110
+        },
+        origin
+    ));
+    s.dock_drag_press
+        .as_mut()
+        .expect("touch long-press")
+        .hold_deadline = Instant::now() - Duration::from_millis(1);
+    assert!(s.handle_input_with_origin("kaze-dock", InputEvent::Move(target), origin));
+    assert!(s
+        .dock_drag_press
+        .as_ref()
+        .is_some_and(|d| d.active.is_some()));
+    assert!(s.handle_input_with_origin("kaze-dock", InputEvent::TouchCancel, origin));
+    assert_eq!(s.pinned_apps, original);
+    assert_eq!(dock_pending_pin_writes(&s), 0);
+    assert!(s.dock_drag_press.is_none() && s.pressed_target.is_none());
+    assert!(s.pending_focus_window.is_none());
+}
+
+fn toast_pose_fixture(position: &str, m3: bool) -> ShellGuiState {
+    let mut s = ShellGuiState::new();
+    s.motion.enable_live(1.0);
+    s.motion.sync_config(true, 1.0, false);
+    s.motion.set_gpu_transitions(false);
+    s.settings.config.notification.position = position.into();
+    s.settings.config.notification.follow_focused_output = false;
+    s.settings.config.notification.show_progress_bar = false;
+    s.settings.config.notification.group_by_app = false;
+    s.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    s.settings.config.shell.card_borders = !m3;
+    s.settings.config.shell.button_borders = !m3;
+    s.settings.config.shell.popup_borders = !m3;
+    s.push_transient_notification(
+        9741,
+        "Fixture".into(),
+        "Example toast".into(),
+        "Synthetic notification for the close control".into(),
+        Duration::from_secs(60),
+    );
+    s
+}
+
+fn toast_pose_frame(s: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    s.render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(sp, _)| sp.id == "kaze-toast")
+        .expect("actual toast surface")
+}
+
+fn toast_pose_close(s: &ShellGuiState) -> Rect {
+    s.toast_hits
+        .get("kaze-toast")
+        .expect("toast hit list")
+        .1
+        .iter()
+        .find(|h| h.id == "close")
+        .expect("close control")
+        .rect
+}
+
+fn toast_pose_point(scene: &Scene, p: Point) -> Point {
+    let t = scene.transition.as_ref().expect("moving toast");
+    Point {
+        x: t.pivot_x + (p.x - t.pivot_x) * t.scale_x + t.translate_x,
+        y: t.pivot_y + (p.y - t.pivot_y) * t.scale_y + t.translate_y,
+    }
+}
+
+fn toast_pose_press(s: &mut ShellGuiState, p: Point, button: u32) -> bool {
+    s.handle_input(
+        "kaze-toast",
+        InputEvent::Press {
+            position: p,
+            button,
+        },
+    )
+}
+
+fn toast_pose_exists(s: &ShellGuiState) -> bool {
+    s.notifications.items.iter().any(|n| n.id == 9741)
+}
+
+fn toast_pose_advance(s: &mut ShellGuiState) {
+    assert!(s.motion.prepare_animation_frame());
+    assert!(s.motion.tick(Instant::now() + Duration::from_millis(100)));
+}
+
+#[test]
+fn toast_entry_clicks_require_visible_geometry_and_use_the_painted_button() {
+    for m3 in [false, true] {
+        for gpu_transition_source in [false, true] {
+            let mut state = toast_pose_fixture("top_left", m3);
+            state.motion.set_gpu_transitions(gpu_transition_source);
+            let (_, invisible) = toast_pose_frame(&mut state);
+            let renderer = kaze_render::SoftwareRenderer::new(1.0);
+            let frame = renderer
+                .render(&invisible, None)
+                .expect("opening toast raster");
+            assert!(frame.data().as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+            let nominal = center_point(toast_pose_close(&state));
+            for button in [0x110, 0x111, 0x112] {
+                assert!(!toast_pose_press(&mut state, nominal, button));
+                assert!(
+                    toast_pose_exists(&state),
+                    "invisible start must not dismiss"
+                );
+                assert!(state.pending_notification_ops.is_empty());
+                assert!(state.toast_drag.is_none());
+                assert!(state.toast_paused_remaining.is_empty());
+            }
+
+            toast_pose_advance(&mut state);
+            let (_, moving) = toast_pose_frame(&mut state);
+            let raw = toast_pose_close(&state);
+            let actual = toast_pose_point(&moving, center_point(raw));
+            let frame = renderer.render(&moving, None).expect("painted close");
+            assert!(!raw.contains(actual));
+            assert!(
+                frame
+                    .pixel(actual.x as u32, actual.y as u32)
+                    .expect("button pixel")
+                    .alpha()
+                    > 0
+            );
+            assert!(toast_pose_press(&mut state, actual, 0x110));
+            assert!(!toast_pose_exists(&state));
+            assert!(matches!(
+                state.pending_notification_ops.as_slice(),
+                [NotificationSyncOp::Dismiss(9741)]
+            ));
+        }
+    }
+}
+
+#[test]
+fn toast_snap_back_keeps_swipe_delta_and_the_moving_close_target() {
+    let mut state = toast_pose_fixture("top_left", true);
+    let _ = toast_pose_frame(&mut state);
+    state.motion.snap_all();
+    let (_, settled) = toast_pose_frame(&mut state);
+    assert!(settled.transition.is_none());
+    let start = Point { x: 160.0, y: 70.0 };
+    assert!(toast_pose_press(&mut state, start, 0x110));
+    state.toast_drag.as_mut().expect("body capture").last_time =
+        Instant::now() - Duration::from_millis(300);
+    let end = Point {
+        x: start.x - 50.0,
+        ..start
+    };
+    assert!(state.handle_input("kaze-toast", InputEvent::Move(end)));
+    assert_eq!(state.motion.toast_swipe_offset(9741), -50.0);
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: end,
+            button: 0x110
+        }
+    ));
+    assert!(toast_pose_exists(&state));
+    assert!(state.toast_drag.is_none());
+    let (_, snapshot) = toast_pose_frame(&mut state);
+    assert!(
+        (snapshot
+            .transition
+            .as_ref()
+            .expect("return pose")
+            .translate_x
+            + 50.0)
+            .abs()
+            < 0.001
+    );
+    let raw = toast_pose_close(&state);
+    let actual = toast_pose_point(&snapshot, center_point(raw));
+    assert!(!raw.contains(actual));
+    assert!(toast_pose_press(&mut state, actual, 0x110));
+    assert!(!toast_pose_exists(&state));
+    assert!(matches!(
+        state.pending_notification_ops.as_slice(),
+        [NotificationSyncOp::Dismiss(9741)]
+    ));
+}
+
+#[test]
+fn toast_body_press_does_not_activate_on_release_outside_the_moving_card() {
+    let mut state = toast_pose_fixture("top_left", false);
+    let _ = toast_pose_frame(&mut state);
+    toast_pose_advance(&mut state);
+    let (_, frame) = toast_pose_frame(&mut state);
+    let visible = toast_pose_point(&frame, Point { x: 160.0, y: 70.0 });
+    assert!(toast_pose_press(&mut state, visible, 0x110));
+    assert_eq!(
+        state
+            .toast_drag
+            .as_ref()
+            .and_then(|d| d.initial_hit.as_deref()),
+        Some("toast")
+    );
+    let outside = Point { y: 1.0, ..visible };
+    let render = kaze_render::SoftwareRenderer::new(1.0)
+        .render(&frame, None)
+        .expect("opening toast raster");
+    let rgba_offset = ((outside.y as usize * frame.width as usize) + outside.x as usize) * 4;
+    assert_eq!(render.data()[rgba_offset + 3], 0);
+    let _ = state.handle_input("kaze-toast", InputEvent::Move(outside));
+    assert!(!state.toast_drag.as_ref().expect("pressed body").dragging);
+    assert!(state.toast_paused_remaining.contains_key(&9741));
+    assert!(state.handle_input(
+        "kaze-toast",
+        InputEvent::Release {
+            position: outside,
+            button: 0x110
+        }
+    ));
+    assert!(toast_pose_exists(&state));
+    assert!(state.toast_drag.is_none());
+    assert!(state.pending_notification_ops.is_empty());
+    assert!(state.toast_paused_remaining.is_empty());
+    assert_eq!(state.hovered_toast_id, None);
+    assert!(state.toast_hover_hit.is_none());
+}
+
+#[test]
+fn setup_wizard_body_scroll_keeps_footer_and_modal_independent() {
+    for m3 in [false, true] {
+        for (w, h) in [(1920, 1080), (1280, 720)] {
+            for font_scale in [1.0, 2.0, 2.5] {
+                let mut state = wizard_scrollbar_fixture(false);
+                state.motion.sync_config(false, 1.0, true);
+                state.settings.config.accessibility.font_scale = font_scale;
+                let shell = &mut state.settings.config.shell;
+                shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+                shell.button_borders = !m3;
+                shell.card_borders = !m3;
+                shell.popup_borders = !m3;
+                state.setup_file_dialog_open = false;
+                state.wizard_wallpaper_colors = true;
+                let render = |s: &mut ShellGuiState| {
+                    let (sp, scene) = s
+                        .render_surface_specs(w, h)
+                        .into_iter()
+                        .find(|(sp, _)| sp.id == "kaze-panel")
+                        .expect("setup wizard surface");
+                    assert!(sp.height <= h && sp.width <= w);
+                    assert_eq!((sp.width, sp.height), (scene.width, scene.height));
+                };
+                render(&mut state);
+                let start = wizard_hit(&state, "apply");
+                let body = state.setup_wizard_body;
+                let footer = center_point(start);
+                assert_eq!(
+                    state.panel_hit(footer).map(|h| h.id.as_str()),
+                    Some("apply")
+                );
+                let wheel = |position, dy| InputEvent::Scroll {
+                    position,
+                    dx: 0.0,
+                    dy,
+                };
+                assert!(!state.handle_input("kaze-panel", wheel(footer, 1.0)));
+                assert_eq!(state.setup_wizard_body.offset, 0.0);
+                if font_scale == 1.0 {
+                    assert_eq!(body.max_offset(), 0.0);
+                    continue;
+                }
+                assert!(body.max_offset() > 0.0);
+                assert!(state.handle_input("kaze-panel", wheel(center_point(body.viewport), 1.0)));
+                assert!(state.setup_wizard_body.offset > 0.0);
+                assert!(!state
+                    .last_panel_hits
+                    .iter()
+                    .any(|hit| hit.id.starts_with("palette:")));
+                render(&mut state);
+                assert_eq!(wizard_hit(&state, "apply"), start);
+                assert!(state.handle_input("kaze-panel", wheel(center_point(body.viewport), 100.0)));
+                render(&mut state);
+                let end = wizard_hit(&state, "scheme:m3-monochrome");
+                assert!(
+                    end.y >= body.viewport.y
+                        && end.y + end.height <= body.viewport.y + body.viewport.height
+                );
+                assert_eq!(
+                    state.panel_hit(center_point(end)).map(|h| h.id.as_str()),
+                    Some("scheme:m3-monochrome")
+                );
+                assert_eq!(state.setup_wizard_body.offset, body.max_offset());
+                let stored_body = state.setup_wizard_body.offset;
+                state.setup_file_dialog_open = true;
+                render(&mut state);
+                let modal_point = center_point(state.setup_file_scroll_geometry().0);
+                assert!(state.handle_input("kaze-panel", wheel(modal_point, 3.0)));
+                assert_eq!(state.setup_wizard_body.offset, stored_body);
+                assert_eq!(state.setup_file_dialog_scroll, 120.0);
+                state.setup_file_dialog_open = false;
+                render(&mut state);
+                assert_eq!(wizard_hit(&state, "apply"), start);
+                assert_eq!(wizard_hit(&state, "scheme:m3-monochrome"), end);
+                let track = wizard_hit(&state, "wizard-body-scrollbar:track");
+                let toward_top = Point {
+                    y: track.y + 2.0,
+                    ..center_point(track)
+                };
+                let _ = state.handle_input(
+                    "kaze-panel",
+                    InputEvent::Press {
+                        position: toward_top,
+                        button: 0x110,
+                    },
+                );
+                assert!(state.setup_wizard_body.offset < stored_body);
+            }
+        }
+    }
+}
+
+#[test]
+fn setup_wizard_body_touch_defers_tap_and_never_activates_a_drag_source() {
+    let mut state = wizard_scrollbar_fixture(false);
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.accessibility.font_scale = 2.5;
+    state.click_on_release = false;
+    state.setup_file_dialog_open = false;
+    state.wizard_wallpaper_colors = true;
+    let frame = |s: &mut ShellGuiState| {
+        let _ = s.render_surface_specs(1920, 1080);
+    };
+    frame(&mut state);
+    let pos = center_point(wizard_hit(&state, "mode:light"));
+    let touch = Some(InputMeta::Touch);
+    let send =
+        |s: &mut ShellGuiState, event| s.handle_input_with_origin("kaze-panel", event, touch);
+    let press = |position| InputEvent::Press {
+        position,
+        button: 0x110,
+    };
+    let release = |position| InputEvent::Release {
+        position,
+        button: 0x110,
+    };
+    let move_up = Point {
+        x: pos.x,
+        y: pos.y - 70.0,
+    };
+    assert!(send(&mut state, press(pos)));
+    assert!(state.pending_settings_patches.is_empty());
+    assert!(send(&mut state, InputEvent::Move(move_up)));
+    assert_eq!(state.setup_wizard_body.offset, 70.0);
+    frame(&mut state);
+    assert!(send(&mut state, release(move_up)));
+    assert!(state.pending_settings_patches.is_empty() && state.setup_wizard_touch.is_none());
+    assert!(state.update_setup_wizard_body_scroll(0.0));
+    frame(&mut state);
+    assert!(send(&mut state, press(pos)));
+    assert!(send(&mut state, release(pos)));
+    assert_eq!(
+        state
+            .pending_settings_patches
+            .iter()
+            .filter(|p| p.path == "theme.mode")
+            .count(),
+        1
+    );
+    frame(&mut state);
+    assert!(send(&mut state, press(pos)));
+    let _ = send(&mut state, InputEvent::TouchCancel);
+    assert!(state.setup_wizard_touch.is_none() && state.pressed_target.is_none());
+    let _ = send(&mut state, release(pos));
+    assert_eq!(
+        state
+            .pending_settings_patches
+            .iter()
+            .filter(|p| p.path == "theme.mode")
+            .count(),
+        1
+    );
+    frame(&mut state);
+    let footer = center_point(wizard_hit(&state, "apply"));
+    assert!(send(&mut state, press(footer)));
+    assert!(state.setup_wizard.completed());
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn setup_wizard_close_and_release_outside_opening_pose_clear_touch() {
+    let panel = PanelId::Custom("setup-wizard".into());
+    let mut state = wizard_scrollbar_fixture(false);
+    state.settings.config = Default::default();
+    state.settings.config.accessibility.font_scale = 2.5;
+    state.motion.sync_config(false, 1.0, true);
+    state.setup_file_dialog_open = false;
+    state.wizard_wallpaper_colors = true;
+    let send = |state: &mut ShellGuiState, event| {
+        state.handle_input_with_origin("kaze-panel", event, Some(InputMeta::Touch))
+    };
+    let press = |position| InputEvent::Press {
+        position,
+        button: 1,
+    };
+    state.render_surfaces(1920, 1080, false, None);
+    let position = center_point(wizard_hit(&state, "mode:light"));
+    assert!(send(&mut state, press(position)));
+    assert!(state.setup_wizard_touch.is_some());
+    assert!(state
+        .pressed_target
+        .as_ref()
+        .is_some_and(|target| target.panel_item.is_none()));
+    state.close_panel_and_sync();
+    assert!(state.setup_wizard_touch.is_none() && state.pressed_target.is_none());
+    state.render_surfaces(1920, 1080, false, None);
+
+    state.motion.enable_live(1.0);
+    state.motion.sync_config(true, 1.0, false);
+    state.motion.set_gpu_transitions(true);
+    state.open_panel_and_sync(panel.clone());
+    let (_, mut scene) = state
+        .render_surfaces(1920, 1080, false, None)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("opening wizard");
+    let button = wizard_hit(&state, "mode:light");
+    scene.transition = Some(kaze_render::scene::SurfaceTransition {
+        clip_rect: Some(kaze_render::Rect::new(
+            button.x,
+            button.y,
+            button.width,
+            button.height,
+        )),
+        ..Default::default()
+    });
+    state.motion.record_panel_pose(&scene);
+    assert!(send(&mut state, press(center_point(button))));
+    assert!(state.setup_wizard_touch.is_some());
+    let outside = Point {
+        x: button.x,
+        y: button.y - 2.0,
+    };
+    assert!(state.motion.panel_button_point(&panel, outside).is_none());
+    assert!(send(
+        &mut state,
+        InputEvent::Release {
+            position: outside,
+            button: 1
+        }
+    ));
+    assert!(state.setup_wizard_touch.is_none() && state.pressed_target.is_none());
+    assert!(state.pending_settings_patches.is_empty());
+}
+
+#[test]
+fn confirm_wraps_the_body_without_moving_buttons_or_triggering_actions() {
+    let msg="Continue with this preview using the theme and animation settings you selected? Check the summary before choosing Confirm; nothing will be saved yet.";
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.panel_manager.open(PanelId::Custom("confirm".into()));
+    state.confirm_dialog = Some((ConfirmDialog::new("Preview settings", msg), String::new()));
+    let (spec, scene) = state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(sp, _)| sp.id == "kaze-panel")
+        .expect("visible confirm popup");
+    let buttons = state.last_panel_hits.clone();
+    let bounds = ConfirmDialog::message_bounds(spec.width, spec.height);
+    let paint = scene
+        .paint_scene
+        .as_ref()
+        .expect("wrapped confirmation text");
+    let (body, payload) = paint
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            kaze_render::PaintOp::Text { rect, payload, .. } if payload.text == msg => {
+                Some((rect, payload))
+            }
+            _ => None,
+        })
+        .expect("full message is retained");
+    assert_eq!(
+        (body.x, body.y, body.width, body.height),
+        (bounds.x, bounds.y, bounds.width, bounds.height)
+    );
+    assert!(payload.max_lines > 1);
+    let fit = kaze_render::with_exact_text(|engine| {
+        engine.measure_text(&kaze_render::text::exact::TextSpec {
+            text: payload.text.clone(),
+            font_family: payload.font_family.clone(),
+            font_weight: payload.font_weight,
+            font_size: payload.font_size,
+            max_width: Some(body.width),
+            wrap: true,
+            word_wrap: true,
+            ..kaze_render::text::exact::TextSpec::default()
+        })
+    });
+    assert!(fit.line_count >= 2 && fit.line_count <= payload.max_lines as usize);
+    let focus_before = state
+        .confirm_dialog
+        .as_ref()
+        .expect("dialog")
+        .0
+        .selected
+        .clone();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".into(),
+            modifiers: Default::default()
+        }
+    ));
+    assert_ne!(
+        state
+            .confirm_dialog
+            .as_ref()
+            .expect("dialog remains open")
+            .0
+            .selected,
+        focus_before
+    );
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(state.last_panel_hits, buttons);
+    assert!(state.pending_bar_exec_commands.is_empty());
+}
+
+fn osd_fade_fixture(m3: bool, direct_scene: bool) -> ShellGuiState {
+    let mut s = ShellGuiState::new();
+    s.settings.config = Default::default();
+    s.settings.config.osd.enabled = true;
+    s.settings.config.osd.hide_delay_ms = 10_000;
+    s.settings.config.island.absorb_osd = Some(false);
+    s.settings.config.osd.kinds.brightness = true;
+    s.settings.config.osd.position = "bottom_center".into();
+    s.settings.config.osd.follow_focused_output = false;
+    s.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    s.settings.config.shell.button_borders = !m3;
+    s.settings.config.shell.card_borders = !m3;
+    s.settings.config.shell.popup_borders = !m3;
+    s.motion.enable_live(1.0);
+    s.motion.sync_config(true, 1.0, false);
+    s.motion.set_gpu_transitions(direct_scene);
+    s
+}
+
+fn osd_fade_proof_frame(state: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    state
+        .render_surfaces(1920, 1080, false, None)
+        .into_iter()
+        .find(|(sp, _)| sp.id == "kaze-osd")
+        .expect("visible synthetic OSD")
+}
+
+const OSD_PROGRESS_LONG_CAPTION: &str =
+    "Installing downloaded language packages for offline speech recognition";
+
+fn osd_progress_caption_fixture(m3: bool, scale: f32) -> ShellGuiState {
+    let mut state = osd_fade_fixture(m3, false);
+    state.motion.sync_config(true, 1.0, true);
+    state.settings.config.osd.kinds.custom = true;
+    state.settings.config.accessibility.ui_scale = scale;
+    state
+}
+
+fn osd_progress_caption_frame(
+    state: &mut ShellGuiState,
+    caption: &str,
+    progress: f32,
+) -> (SurfaceSpec, Scene) {
+    let payload = serde_json::json!({"icon": "star", "text": caption, "progress": progress});
+    state
+        .handle_action(&format!("osd-show {payload}"))
+        .expect("fixture custom OSD JSON");
+    assert!(state.osd_content.is_some());
+    state.osd.show_for_ms(300_000);
+    osd_fade_proof_frame(state)
+}
+
+fn osd_progress_caption_geometry(scene: &Scene) -> (f32, f32, f32, Option<(f32, f32)>, String) {
+    use kaze_render::PaintOp;
+    let ops = &scene.paint_scene.as_ref().expect("OSD operations").ops;
+    let glyph = ops
+        .iter()
+        .find_map(|op| match op {
+            PaintOp::Glyph { rect, payload, .. } if payload.name == "star" => Some(rect),
+            _ => None,
+        })
+        .expect("custom status glyph");
+    let (label, text) = ops
+        .iter()
+        .find_map(|op| match op {
+            PaintOp::Text { rect, payload, .. } => Some((rect, payload.text.clone())),
+            _ => None,
+        })
+        .expect("custom status label");
+    let icon_right = glyph.x + glyph.width;
+    let track = ops
+        .iter()
+        .filter_map(|op| match op {
+            PaintOp::Rect { rect, .. }
+                if rect.x >= icon_right
+                    && rect.height <= glyph.height * 0.6
+                    && (rect.y + rect.height * 0.5 - glyph.y - glyph.height * 0.5).abs() <= 1.0
+                    && rect.width > 0.0 =>
+            {
+                Some((rect.x, rect.x + rect.width))
+            }
+            _ => None,
+        })
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+    (icon_right, label.x, label.x + label.width, track, text)
+}
+
+#[test]
+fn custom_osd_progress_keeps_track_and_caption_disjoint() {
+    let renderer = kaze_render::SoftwareRenderer::new(1.0);
+    for (m3, scale) in [(false, 1.0), (true, 1.5)] {
+        let mut state = osd_progress_caption_fixture(m3, scale);
+        for (input, truncated) in [("Installing", false), (OSD_PROGRESS_LONG_CAPTION, true)] {
+            let (first_spec, first) = osd_progress_caption_frame(&mut state, input, 0.22);
+            let (last_spec, last) = osd_progress_caption_frame(&mut state, input, 0.78);
+            let (icon_right, text_x, text_right, track, text) =
+                osd_progress_caption_geometry(&last);
+            let (track_start, track_end) = track.expect("track is visible regardless of caption");
+            assert_eq!(first_spec, last_spec);
+            assert!(
+                track_start > icon_right && track_end < text_x && text_right < last.width as f32
+            );
+            assert!(track_end - track_start >= 47.0 * scale);
+            if truncated {
+                assert!(
+                    text.ends_with('\u{2026}')
+                        && input.starts_with(text.trim_end_matches('\u{2026}'))
+                );
+            } else {
+                assert_eq!(text, input);
+            }
+            let low = renderer.render(&first, None).expect("progress at 22%");
+            let high = renderer.render(&last, None).expect("progress at 78%");
+            assert_ne!(low.data(), high.data(), "progress changes visible pixels");
+        }
+    }
+}
+
+fn osd_fade_proof_step(state: &mut ShellGuiState, dt: Duration) {
+    assert!(state.motion.prepare_animation_frame());
+    assert!(state.motion.tick(Instant::now() + dt));
+}
+
+#[test]
+fn interrupted_osd_fades_keep_opacity_and_motion_at_direction_change() {
+    for m3 in [false, true] {
+        for direct in [false, true] {
+            for enter in [false, true] {
+                let mut state = osd_fade_fixture(m3, direct);
+                let show = |state: &mut ShellGuiState| {
+                    state.show_osd(OsdKind::Brightness, 0.52, false);
+                    state.osd.show_for_ms(300_000);
+                };
+                show(&mut state);
+                let _ = osd_fade_proof_frame(&mut state);
+                if !enter {
+                    state.motion.snap_all();
+                    let _ = osd_fade_proof_frame(&mut state);
+                    state.hide_osd();
+                    let _ = osd_fade_proof_frame(&mut state);
+                }
+                osd_fade_proof_step(&mut state, Duration::from_millis(35));
+                let (spec, pre) = osd_fade_proof_frame(&mut state);
+                if enter {
+                    state.hide_osd();
+                } else {
+                    show(&mut state);
+                }
+                let (same_spec, post) = osd_fade_proof_frame(&mut state);
+                let start = pre.transition.as_ref().expect("moving fade");
+                let end = post.transition.as_ref().expect("reversed fade");
+                assert_eq!(spec, same_spec);
+                assert_eq!(start.scale_x, end.scale_x);
+                assert_eq!(start.translate_y, end.translate_y);
+                assert!(
+                    (start.opacity - end.opacity).abs() <= f32::EPSILON,
+                    "alpha jumped for M3={m3} direct={direct} was_opening={enter}: {} -> {}",
+                    start.opacity,
+                    end.opacity
+                );
+                assert!(end.opacity > 0.10 && end.opacity < 1.0);
+                let renderer = kaze_render::SoftwareRenderer::new(1.0);
+                let previous = renderer.render(&pre, None).expect("before reversal");
+                let next = renderer
+                    .render(&post, None)
+                    .expect("same paint at reversal");
+                assert_eq!(
+                    previous.data(),
+                    next.data(),
+                    "unchanged content and pose must not flash"
+                );
+                let now = Instant::now();
+                for i in 1..=80 {
+                    state.motion.tick(now + Duration::from_millis(i * 16));
+                }
+                let end = state
+                    .render_surfaces(1920, 1080, false, None)
+                    .into_iter()
+                    .find(|(sp, _)| sp.id == "kaze-osd");
+                if enter {
+                    assert!(end.is_none());
+                } else {
+                    assert!(end
+                        .expect("reversed opening settles visibly")
+                        .1
+                        .transition
+                        .is_none());
+                }
+            }
+        }
+    }
+}
+
+fn tray_reload_entry(id: i32, text: &str, children: Vec<TrayMenuItem>) -> TrayMenuItem {
+    TrayMenuItem::Entry {
+        id,
+        label: text.into(),
+        enabled: true,
+        checked: None,
+        children,
+    }
+}
+
+fn tray_reload_key(s: &mut ShellGuiState, key: &str) -> bool {
+    s.handle_input(
+        "kaze-tray-menu",
+        InputEvent::KeyPress {
+            key: key.into(),
+            modifiers: Default::default(),
+        },
+    )
+}
+
+fn tray_reload_fixture() -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.motion.enable_live(1.0);
+    let chosen = tray_reload_entry(42, "Keep this selected", Vec::new());
+    let first_children = std::iter::once(chosen)
+        .chain((100..132).map(|id| tray_reload_entry(id, &format!("Item {id}"), Vec::new())))
+        .collect();
+    assert!(state.apply_live_events(
+        vec![LiveBackendEvent::TrayMenuLoaded {
+            item_id: "mock-tray".into(),
+            menu_path: "/SyntheticMenu".into(),
+            anchor_x: 230,
+            anchor_y: 46,
+            local_anchor_rect: None,
+            serial: Some(42),
+            items: vec![tray_reload_entry(2, "Actions", first_children)],
+        }],
+        None,
+        &mut HashMap::new(),
+    ));
+    state
+}
+
+fn tray_reload_refresh(state: &mut ShellGuiState, selected_last: bool) {
+    let mut new_children: Vec<_> = (100..132)
+        .map(|id| tray_reload_entry(id, &format!("Item {id}"), Vec::new()))
+        .collect();
+    let chosen = tray_reload_entry(42, "Keep this selected", Vec::new());
+    new_children.insert(if selected_last { new_children.len() } else { 0 }, chosen);
+    assert!(state.apply_live_events(
+        vec![LiveBackendEvent::TraySubmenuRefreshed {
+            item_id: "mock-tray".into(),
+            menu_path: "/SyntheticMenu".into(),
+            parent_menu_item_id: 2,
+            items: new_children,
+        }],
+        None,
+        &mut HashMap::new(),
+    ));
+}
+
+fn tray_reload_paint(state: &mut ShellGuiState) -> Vec<(SurfaceSpec, Scene)> {
+    let _ = state.render_surface_specs(1920, 1080);
+    state.motion.snap_all();
+    state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .filter(|(spec, _)| {
+            spec.id == "kaze-tray-menu" || spec.id.starts_with("kaze-tray-submenu-")
+        })
+        .collect()
+}
+
+fn tray_reload_row_is_painted(layers: &[(SurfaceSpec, Scene)], label: &str) -> bool {
+    let (spec, scene) = layers
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-tray-submenu-1")
+        .expect("open submenu");
+    scene
+        .paint_scene
+        .as_ref()
+        .expect("tray paint")
+        .ops
+        .iter()
+        .any(|op| {
+            matches!(op, kaze_render::PaintOp::Text{rect, payload,..}
+            if payload.text == label && rect.y >= 2.0 && rect.bottom() <= spec.height as f32 - 2.0)
+        })
+}
+
+#[test]
+fn tray_keyboard_focus_stays_visible_on_async_submenu_refresh() {
+    let mut state = tray_reload_fixture();
+    assert!(tray_reload_key(&mut state, "Home"));
+    assert!(tray_reload_key(&mut state, "Right"));
+    assert_eq!(state.tray_submenu_hovered, [Some(0)]);
+    let before = tray_reload_paint(&mut state);
+    assert!(tray_reload_row_is_painted(&before, "Keep this selected"));
+    assert!(state.pending_tray_commands.iter().any(|cmd| matches!(
+        cmd,
+        LiveTrayCommand::AboutToShow {
+            menu_item_id: 2,
+            ..
+        }
+    )));
+    tray_reload_refresh(&mut state, true);
+    let after = tray_reload_paint(&mut state);
+    assert_eq!(state.tray_submenu_hovered, [Some(32)]);
+    eprintln!(
+        "submenu focus index={:?}, scroll={:?}, selection painted={}",
+        state.tray_submenu_hovered,
+        state.tray_submenu_scroll,
+        tray_reload_row_is_painted(&after, "Keep this selected")
+    );
+    assert!(tray_reload_row_is_painted(&after, "Keep this selected"));
+    tray_reload_refresh(&mut state, false);
+    let back_at_top = tray_reload_paint(&mut state);
+    assert_eq!(state.tray_submenu_hovered, [Some(0)]);
+    assert!(tray_reload_row_is_painted(
+        &back_at_top,
+        "Keep this selected"
+    ));
+    assert!(tray_reload_key(&mut state, "Enter"));
+    assert!(state.active_tray_menu.is_none());
+    assert!(state.pending_tray_commands.iter().any(|cmd| matches!(
+        cmd,
+        LiveTrayCommand::ClickMenuItem {
+            menu_item_id: 42,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn tray_focus_refresh_does_not_displace_mouse_or_wheel_scroll() {
+    let submenu = "kaze-tray-submenu-1";
+    for wheel in [false, true] {
+        let mut state = tray_reload_fixture();
+        assert!(tray_reload_key(&mut state, "Home"));
+        assert!(tray_reload_key(&mut state, "Right"));
+        let _ = tray_reload_paint(&mut state);
+        let position = Point { x: 36.0, y: 20.0 };
+        if wheel {
+            assert!(state.handle_input(
+                submenu,
+                InputEvent::Scroll {
+                    dx: 0.0,
+                    dy: 1.0,
+                    position,
+                }
+            ));
+        } else {
+            assert!(state.handle_input(submenu, InputEvent::Move(Point { x: 36.0, y: 51.0 })));
+            assert!(state.handle_input(submenu, InputEvent::Move(position)));
+        }
+        assert_eq!(state.tray_submenu_hovered, [Some(0)]);
+        let initial = state.tray_submenu_scroll[0];
+        assert_eq!(initial, if wheel { 30.0 } else { 0.0 });
+        tray_reload_refresh(&mut state, true);
+        let layers = tray_reload_paint(&mut state);
+        assert_eq!(state.tray_submenu_scroll, [initial]);
+        assert_eq!(state.tray_submenu_hovered, [Some(32)]);
+        assert!(!tray_reload_row_is_painted(&layers, "Keep this selected"));
+        assert!(!state
+            .pending_tray_commands
+            .iter()
+            .any(|command| matches!(command, LiveTrayCommand::ClickMenuItem { .. })));
+    }
+}
+
+#[test]
+fn tray_keyboard_focus_refresh_reveals_moved_parent_and_keeps_child() {
+    let mut state = tray_reload_fixture();
+    assert!(tray_reload_key(&mut state, "Home"));
+    assert!(tray_reload_key(&mut state, "Right"));
+    let first = tray_reload_paint(&mut state);
+    assert!(tray_reload_row_is_painted(&first, "Keep this selected"));
+    let action = state
+        .active_tray_menu
+        .as_ref()
+        .expect("tray remains open")
+        .view
+        .items[0]
+        .clone();
+    let items = (100..132)
+        .map(|id| tray_reload_entry(id, &format!("Item {id}"), Vec::new()))
+        .chain(std::iter::once(action))
+        .collect();
+    assert!(state.apply_live_events(
+        vec![LiveBackendEvent::TrayMenuLoaded {
+            item_id: "mock-tray".into(),
+            menu_path: "/SyntheticMenu".into(),
+            anchor_x: 0,
+            anchor_y: 0,
+            local_anchor_rect: None,
+            serial: None,
+            items,
+        }],
+        None,
+        &mut HashMap::new(),
+    ));
+    let layers = tray_reload_paint(&mut state);
+    assert_eq!(state.tray_submenu_path, [32]);
+    assert_eq!(state.tray_submenu_hovered, [Some(0)]);
+    assert!(tray_reload_row_is_painted(&layers, "Keep this selected"));
+    let (spec, scene) = layers
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-tray-menu")
+        .expect("root tray");
+    assert!(scene.paint_scene.as_ref().expect("tray paint").ops.iter().any(|op|
+        matches!(op, kaze_render::PaintOp::Text {rect,payload,..}
+            if payload.text == "Actions" && rect.y >= 2.0 && rect.bottom() <= spec.height as f32 - 2.0)));
+    assert!(tray_reload_key(&mut state, "Left"));
+    assert!(state.tray_submenu_path.is_empty());
+    assert_eq!(state.tray_menu_hovered, Some(32));
+    assert!(tray_reload_key(&mut state, "Escape"));
+    assert!(state.active_tray_menu.is_none());
+    assert!(!state.tray_menu_keyboard_focus);
+}
+
+#[test]
+fn tray_keyboard_focus_refresh_without_layout_change_keeps_exact_pixels() {
+    let mut state = tray_reload_fixture();
+    assert!(tray_reload_key(&mut state, "Home"));
+    assert!(tray_reload_key(&mut state, "Right"));
+    let before = tray_reload_paint(&mut state);
+    tray_reload_refresh(&mut state, false);
+    let after = tray_reload_paint(&mut state);
+    assert_eq!(state.tray_submenu_scroll, [0.0]);
+    assert_eq!(before.len(), after.len());
+    let renderer = kaze_render::SoftwareRenderer::new(1.0);
+    for ((before_spec, old), (after_spec, refreshed)) in before.iter().zip(&after) {
+        assert_eq!(before_spec, after_spec);
+        assert_eq!(
+            renderer
+                .render(old, None)
+                .expect("original tray frame")
+                .data(),
+            renderer
+                .render(refreshed, None)
+                .expect("updated tray frame")
+                .data(),
+        );
+    }
+}
+
+const MARQUEE_FIXTURE_TITLE: &str =
+    "First part: File Browser \u{2013} Activity \u{2013} Documents \u{2013} Terminal \u{2013} Archive \u{2013} Window details";
+
+fn bar_hover_marquee_fixture(mode: &str, edge: &str, uptime_ms: u64) -> ShellGuiState {
+    use kaze_config::config_types::{BarConfig, WidgetConfig};
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+    let mut state = ShellGuiState::new();
+    state.ui_started_at = Instant::now() - Duration::from_millis(uptime_ms);
+    state.active_window_title = MARQUEE_FIXTURE_TITLE.into();
+    state.settings.config.bars = vec![BarConfig {
+        position: edge.into(),
+        start_widgets: vec!["active_window".into()],
+        center_widgets: Vec::new(),
+        end_widgets: Vec::new(),
+        ..Default::default()
+    }];
+    state.settings.config.widgets.insert(
+        "active_window".into(),
+        WidgetConfig {
+            settings: [
+                (
+                    "title_scroll".into(),
+                    WidgetSettingValue::String(mode.into()),
+                ),
+                ("max_length".into(), WidgetSettingValue::Integer(144)),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    state
+}
+
+fn bar_hover_marquee_frame(state: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    state
+        .render_surfaces(1920, 1080, false, None)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-bar")
+        .expect("rendered primary bar")
+}
+
+fn bar_hover_marquee_enter_widget(state: &mut ShellGuiState, index: usize) {
+    let cache = state.bar_caches.values().next().expect("primary bar cache");
+    let hit = cache
+        .hits
+        .iter()
+        .find(|hit| hit.widget == index && hit.sub_item.is_none())
+        .expect("title hit target");
+    let position = center_point(hit.rect);
+    assert!(state.handle_input("kaze-bar", InputEvent::Move(position)));
+}
+
+fn bar_hover_marquee_enter(state: &mut ShellGuiState) {
+    bar_hover_marquee_enter_widget(state, 0);
+}
+
+fn bar_hover_marquee_label_x(scene: &Scene, title: &str) -> f32 {
+    scene
+        .paint_scene
+        .as_ref()
+        .expect("bar renderer paint")
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            kaze_render::PaintOp::Text { rect, payload, .. } if payload.text == title => {
+                Some(rect.x)
+            }
+            _ => None,
+        })
+        .expect("scrolling title")
+}
+
+fn bar_hover_marquee_title_x(scene: &Scene) -> f32 {
+    bar_hover_marquee_label_x(scene, MARQUEE_FIXTURE_TITLE)
+}
+
+#[test]
+fn bar_on_hover_marquee_does_not_inherit_shell_uptime() {
+    let mut s = bar_hover_marquee_fixture("on_hover", "top", 1_800);
+    let _idle = bar_hover_marquee_frame(&mut s);
+    bar_hover_marquee_enter(&mut s);
+    let (_, first) = bar_hover_marquee_frame(&mut s);
+    let (_, second) = bar_hover_marquee_frame(&mut s);
+    let ox = bar_hover_marquee_title_x(&first);
+    let nx = bar_hover_marquee_title_x(&second);
+    eprintln!(
+        "first title x={ox}, following immediate frame x={nx}, shell clock={}",
+        s.motion_elapsed_ms()
+    );
+    assert_eq!(ox, nx, "the title should stay still for its opening pause");
+    let renderer = kaze_render::SoftwareRenderer::new(1.0);
+    assert_eq!(
+        renderer
+            .render(&first, None)
+            .expect("first hover image")
+            .data(),
+        renderer
+            .render(&second, None)
+            .expect("next hover image")
+            .data()
+    );
+    assert!(s.bar_has_active_marquee());
+}
+
+fn bar_hover_marquee_inline_offset(scene: &Scene, edge: &str) -> f32 {
+    if matches!(edge, "top" | "bottom") {
+        return bar_hover_marquee_title_x(scene);
+    }
+    scene
+        .paint_scene
+        .as_ref()
+        .expect("bar renderer paint")
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            kaze_render::PaintOp::Image { rect, .. } if rect.height > 200.0 => Some(rect.y),
+            _ => None,
+        })
+        .expect("rotated overflowing title")
+}
+
+#[test]
+fn bar_on_hover_marquee_dwell_repeat_and_leave_match_all_edges() {
+    for edge in ["top", "bottom", "left", "right"] {
+        let mut s = bar_hover_marquee_fixture("on_hover", edge, 2300);
+        let _ = bar_hover_marquee_frame(&mut s);
+        bar_hover_marquee_enter(&mut s);
+        let (_, at_entry) = bar_hover_marquee_frame(&mut s);
+        let (_, during_pause) = bar_hover_marquee_frame(&mut s);
+        let x0 = bar_hover_marquee_inline_offset(&at_entry, edge);
+        assert_eq!(
+            x0,
+            bar_hover_marquee_inline_offset(&during_pause, edge),
+            "{edge}"
+        );
+        assert!(s.bar_has_active_marquee(), "{edge}");
+
+        s.ui_started_at -= Duration::from_millis(1200);
+        let (_, in_motion) = bar_hover_marquee_frame(&mut s);
+        assert!(
+            (bar_hover_marquee_inline_offset(&in_motion, edge) - x0).abs() > 10.0,
+            "{edge}"
+        );
+        let hit = s
+            .bar_caches
+            .values()
+            .next()
+            .expect("cache")
+            .hits
+            .iter()
+            .find(|hit| hit.widget == 0 && hit.sub_item.is_none())
+            .expect("title hit");
+        let mut position = center_point(hit.rect);
+        position.x += 1.0;
+        let _ = s.handle_input("kaze-bar", InputEvent::Move(position));
+        let (_, still_moving) = bar_hover_marquee_frame(&mut s);
+        assert!(
+            (bar_hover_marquee_inline_offset(&still_moving, edge) - x0).abs() > 10.0,
+            "{edge}"
+        );
+
+        assert!(s.handle_input("kaze-bar", InputEvent::Leave));
+        let _ = bar_hover_marquee_frame(&mut s);
+        assert!(!s.bar_has_active_marquee(), "{edge}");
+        bar_hover_marquee_enter(&mut s);
+        let (_, on_reenter) = bar_hover_marquee_frame(&mut s);
+        assert_eq!(
+            bar_hover_marquee_inline_offset(&on_reenter, edge),
+            x0,
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn bar_marquee_always_and_none_keep_existing_behavior_on_hover() {
+    for mode in ["always", "none"] {
+        let mut s = bar_hover_marquee_fixture(mode, "top", 1800);
+        let _ = bar_hover_marquee_frame(&mut s);
+        s.ui_started_at = Instant::now() - Duration::from_millis(1800);
+        let (_, base) = bar_hover_marquee_frame(&mut s);
+        let first_x = bar_hover_marquee_title_x(&base);
+        bar_hover_marquee_enter(&mut s);
+        s.ui_started_at = Instant::now() - Duration::from_millis(1800);
+        let (_, entered) = bar_hover_marquee_frame(&mut s);
+        assert!(
+            (first_x - bar_hover_marquee_title_x(&entered)).abs() <= 2.0,
+            "{mode}"
+        );
+
+        s.ui_started_at -= Duration::from_millis(1200);
+        let (_, later) = bar_hover_marquee_frame(&mut s);
+        let shift = (first_x - bar_hover_marquee_title_x(&later)).abs();
+        if mode == "always" {
+            assert!(s.bar_has_active_marquee());
+            assert!(shift > 30.0);
+        } else {
+            assert!(!s.bar_has_active_marquee());
+            assert_eq!(shift, 0.0);
+        }
+    }
+}
+
+#[test]
+fn bar_on_hover_marquee_transfer_starts_media_at_its_own_pause() {
+    let media_label = "Live recording: long sample title from a mock player around the city";
+    let mut state = bar_hover_marquee_fixture("on_hover", "top", 1800);
+    state.settings.config.widgets.insert(
+        "media".into(),
+        state.settings.config.widgets["active_window"].clone(),
+    );
+    state.settings.config.bars[0]
+        .start_widgets
+        .push("media".into());
+    state.media_title = media_label.into();
+    let _ = bar_hover_marquee_frame(&mut state);
+    bar_hover_marquee_enter_widget(&mut state, 0);
+    let (_, window_started) = bar_hover_marquee_frame(&mut state);
+    state.ui_started_at -= Duration::from_millis(1200);
+    let (_, window_moving) = bar_hover_marquee_frame(&mut state);
+    assert!(
+        bar_hover_marquee_title_x(&window_started) - bar_hover_marquee_title_x(&window_moving)
+            > 10.0
+    );
+
+    bar_hover_marquee_enter_widget(&mut state, 1);
+    let (_, media_start) = bar_hover_marquee_frame(&mut state);
+    let (_, media_pause) = bar_hover_marquee_frame(&mut state);
+    let media_x = bar_hover_marquee_label_x(&media_start, media_label);
+    assert_eq!(
+        media_x,
+        bar_hover_marquee_label_x(&media_pause, media_label)
+    );
+
+    state.ui_started_at -= Duration::from_millis(1200);
+    let (_, media_moving) = bar_hover_marquee_frame(&mut state);
+    assert!(media_x - bar_hover_marquee_label_x(&media_moving, media_label) > 10.0);
+    assert!(state.pending_media_net.is_empty());
+}
+
+fn audio_panel_drag_fixture(click_release: bool) -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.settings.config.shell.animation.enabled = false;
+    state.click_on_release = click_release;
+    state.audio_streams = vec![
+        LiveAudioStream {
+            id: 77,
+            title: "Fixture Browser".into(),
+            volume: 0.5,
+            muted: false,
+        },
+        LiveAudioStream {
+            id: 78,
+            title: "Fixture Music".into(),
+            volume: 0.5,
+            muted: false,
+        },
+    ];
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Audio;
+    let _ = audio_panel_drag_frame(&mut state);
+    state
+}
+
+fn audio_panel_drag_frame(state: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("rendered audio panel")
+}
+
+fn audio_panel_drag_point(state: &ShellGuiState, id: u32, fraction: f32) -> Point {
+    let row = state
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == format!("slider:app:{id}"))
+        .expect("visible synthetic stream slider")
+        .rect;
+    Point {
+        x: row.x + row.width * fraction,
+        y: row.y + row.height * 0.5,
+    }
+}
+
+#[test]
+fn audio_panel_drag_survives_unrelated_button_release() {
+    const PANEL: &str = "kaze-panel";
+    for click_release in [false, true] {
+        for foreign_button in [0x111, 0x112] {
+            let mut s = audio_panel_drag_fixture(click_release);
+            let start = audio_panel_drag_point(&s, 77, 0.22);
+            let continue_to = audio_panel_drag_point(&s, 77, 0.78);
+            assert!(s.handle_input(
+                PANEL,
+                InputEvent::Press {
+                    position: start,
+                    button: 0x110
+                }
+            ));
+            assert!(s.panel_slider.is_some());
+            let volume_at_start = s.audio_streams[0].volume;
+            let _ = s.handle_input(
+                PANEL,
+                InputEvent::Press {
+                    position: start,
+                    button: foreign_button,
+                },
+            );
+            let _ = s.handle_input(
+                PANEL,
+                InputEvent::Release {
+                    position: start,
+                    button: foreign_button,
+                },
+            );
+            let drag_survives = s.panel_slider.is_some();
+            let _ = s.handle_input(PANEL, InputEvent::Move(continue_to));
+            eprintln!(
+                "release_mode={click_release}, foreign_button=0x{foreign_button:x}, drag_survives={drag_survives}, volume {volume_at_start:.3}->{:.3}",
+                s.audio_streams[0].volume
+            );
+            assert!(drag_survives);
+            assert!(s.audio_streams[0].volume > 0.68);
+            assert_eq!(s.audio_streams[1].volume, 0.5);
+            assert!(
+                matches!(s.pending_audio_ops.last(), Some(PendingAudioOp::StreamVolume(77, v)) if *v > 0.68)
+            );
+            assert!(s.handle_input(
+                PANEL,
+                InputEvent::Release {
+                    position: continue_to,
+                    button: 0x110
+                }
+            ));
+            assert!(s.panel_slider.is_none());
+            let settled = s.audio_streams[0].volume;
+            let _ = s.handle_input(PANEL, InputEvent::Move(start));
+            assert_eq!(s.audio_streams[0].volume, settled);
+        }
+    }
+}
+
+#[test]
+fn audio_panel_drag_clears_pending_same_panel_secondary_click() {
+    const PANEL: &str = "kaze-panel";
+    let mut state = audio_panel_drag_fixture(true);
+    let mute_point = center_point(
+        state
+            .last_panel_hits
+            .iter()
+            .find(|hit| hit.id == "app-mute:78")
+            .expect("visible mute button")
+            .rect,
+    );
+    let position = audio_panel_drag_point(&state, 77, 0.43);
+    assert!(state.handle_input(
+        PANEL,
+        InputEvent::Press {
+            position: mute_point,
+            button: 3
+        }
+    ));
+    assert!(state
+        .pressed_target
+        .as_ref()
+        .is_some_and(|target| target.hit_id == "app-mute:78"));
+    assert!(state.handle_input(
+        PANEL,
+        InputEvent::Press {
+            position,
+            button: 1
+        }
+    ));
+    assert!(state.panel_slider.is_some());
+    assert!(state.pressed_target.is_none());
+    assert!(state.handle_input(
+        PANEL,
+        InputEvent::Release {
+            position,
+            button: 1
+        }
+    ));
+    let _ = state.handle_input(
+        PANEL,
+        InputEvent::Release {
+            position: mute_point,
+            button: 3,
+        },
+    );
+    assert!(state.panel_slider.is_none());
+    assert!(!state.audio_streams[1].muted);
+    assert!(state
+        .pending_audio_ops
+        .iter()
+        .all(|op| matches!(op, PendingAudioOp::StreamVolume(77, _))));
+}
+
+#[test]
+fn audio_panel_finger_drag_release_and_cancel_still_end_drag() {
+    const PANEL: &str = "kaze-panel";
+    let touch = Some(InputMeta::Touch);
+    for cancel in [false, true] {
+        let mut state = audio_panel_drag_fixture(true);
+        let down = audio_panel_drag_point(&state, 77, 0.26);
+        let moved = audio_panel_drag_point(&state, 77, 0.63);
+        assert!(state.handle_input_with_origin(
+            PANEL,
+            InputEvent::Press {
+                position: down,
+                button: 0x110
+            },
+            touch
+        ));
+        assert!(state.handle_input_with_origin(PANEL, InputEvent::Move(moved), touch));
+        assert!(state.panel_slider.is_some());
+        let volume = state.audio_streams[0].volume;
+        assert!((0.58..0.68).contains(&volume));
+        let _ = state.handle_input_with_origin(
+            PANEL,
+            if cancel {
+                InputEvent::TouchCancel
+            } else {
+                InputEvent::Release {
+                    position: moved,
+                    button: 0x110,
+                }
+            },
+            touch,
+        );
+        assert!(state.panel_slider.is_none());
+        let _ = state.handle_input_with_origin(PANEL, InputEvent::Move(down), touch);
+        assert_eq!(state.audio_streams[0].volume, volume);
+    }
+}
+
+fn cc_weather_scroll_fixture(hourly: bool) -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.settings.config.weather.enabled = true;
+    state.settings.config.shell.animation.enabled = false;
+    state.click_on_release = false;
+    state.cc_weather_temp = "22\u{b0}C".into();
+    state.cc_weather_desc = "Partly cloudy".into();
+    state.cc_weather_location = "Fixture weather".into();
+    state.cc_weather_feels_like = "21\u{b0}C".into();
+    state.cc_weather_humidity = "54%".into();
+    state.cc_weather_wind = "8 km/h".into();
+    state.cc_weather_daily = (15..=21)
+        .map(|day| {
+            (
+                format!("2026-12-{day:02}"),
+                "weather-sunny".into(),
+                "22/18\u{b0}C".into(),
+                "Clear".into(),
+            )
+        })
+        .collect();
+    state.cc_weather_hourly = (0..24)
+        .map(|hour| {
+            (
+                format!("{hour:02}:00"),
+                "weather-cloud-sun".into(),
+                "22\u{b0}C".into(),
+                "20%".into(),
+            )
+        })
+        .collect();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Weather;
+    state.cc_weather_forecast_mode = usize::from(hourly);
+    state
+}
+
+fn cc_weather_scroll_frame(s: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    s.render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("actual 1080p Weather panel")
+}
+
+fn cc_weather_scroll_rows(scene: &Scene, hourly: bool) -> Vec<String> {
+    scene
+        .paint_scene
+        .as_ref()
+        .expect("paint scene")
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            kaze_render::PaintOp::Text { payload, .. }
+                if if hourly {
+                    payload.text.len() == 5 && payload.text.ends_with(":00")
+                } else {
+                    payload.text.starts_with("2026-12-")
+                } =>
+            {
+                Some(payload.text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn cc_weather_scroll_key(s: &mut ShellGuiState, key: &str, shift: bool) -> bool {
+    s.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: key.into(),
+            modifiers: kaze_ui::input::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        },
+    )
+}
+
+fn cc_weather_mode_click(s: &mut ShellGuiState, mode: usize) {
+    let segment = s
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == format!("weather-forecast-mode:{mode}"))
+        .expect("painted forecast segment")
+        .rect;
+    let _ = s.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: center_point(segment),
+            button: 0x110,
+        },
+    );
+    assert_eq!(s.cc_weather_forecast_mode, mode);
+}
+
+#[test]
+fn cc_weather_forecast_end_then_reverse_page_actually_moves_visible_rows() {
+    let mut s = cc_weather_scroll_fixture(false);
+    let (_, first) = cc_weather_scroll_frame(&mut s);
+    assert!(cc_weather_scroll_rows(&first, false)
+        .iter()
+        .any(|row| row == "2026-12-15"));
+    assert!(cc_weather_scroll_key(&mut s, "End", false));
+    let (_, at_end) = cc_weather_scroll_frame(&mut s);
+    let bottom = cc_weather_scroll_rows(&at_end, false);
+    assert!(bottom.iter().any(|row| row == "2026-12-21"));
+    let end_offset = s.cc_scroll;
+    assert!(cc_weather_scroll_key(&mut s, "Page_Up", true));
+    let (_, up) = cc_weather_scroll_frame(&mut s);
+    let above = cc_weather_scroll_rows(&up, false);
+    eprintln!(
+        "End offset {end_offset}, Shift+PageUp offset {}: {bottom:?} -> {above:?}",
+        s.cc_scroll
+    );
+    assert_ne!(bottom, above, "one reverse page should visibly scroll");
+}
+
+#[test]
+fn cc_weather_forecast_mode_switch_starts_at_first_day() {
+    let mut s = cc_weather_scroll_fixture(true);
+    let _ = cc_weather_scroll_frame(&mut s);
+    assert!(cc_weather_scroll_key(&mut s, "End", false));
+    let (_, hour_end) = cc_weather_scroll_frame(&mut s);
+    assert!(cc_weather_scroll_rows(&hour_end, true)
+        .iter()
+        .any(|row| row == "23:00"));
+    cc_weather_mode_click(&mut s, 0);
+    let (_, day_beginning) = cc_weather_scroll_frame(&mut s);
+    let days = cc_weather_scroll_rows(&day_beginning, false);
+    eprintln!(
+        "Hourly End \u{2192} Daily offset {} visible {days:?}",
+        s.cc_scroll
+    );
+    assert!(
+        days.iter().any(|day| day == "2026-12-15"),
+        "the first Daily view should show today's row"
+    );
+}
+
+#[test]
+fn cc_weather_forecast_wheel_thumb_and_shrinking_rows_share_the_viewport() {
+    const SURFACE: &str = "kaze-panel";
+    for expressive in [false, true] {
+        let mut s = cc_weather_scroll_fixture(false);
+        s.settings.config.shell.corner_radius_scale = if expressive { 1.45 } else { 1.0 };
+        s.settings.config.shell.button_borders = !expressive;
+        s.settings.config.shell.card_borders = !expressive;
+        s.settings.config.shell.popup_borders = !expressive;
+        s.settings.config.shell.panel.shadow = !expressive;
+        s.settings.config.accessibility.ui_scale = if expressive { 1.5 } else { 1.0 };
+        let _ = cc_weather_scroll_frame(&mut s);
+        s.cc_weather_refresh_requested = false;
+        assert!(cc_weather_scroll_key(&mut s, "End", false));
+        let (_, bottom) = cc_weather_scroll_frame(&mut s);
+        let measured = s.cc_weather_scroll.expect("measured Weather viewport");
+        let max = measured.max_offset();
+        assert_eq!(s.cc_scroll, max);
+        assert!(max > 48.0);
+
+        cc_weather_mode_click(&mut s, 0);
+        assert_eq!(s.cc_scroll, max);
+        assert!(s.handle_input(
+            SURFACE,
+            InputEvent::Scroll {
+                position: center_point(measured.viewport),
+                dx: 0.0,
+                dy: -1.0
+            }
+        ));
+        let (_, reversed) = cc_weather_scroll_frame(&mut s);
+        assert_eq!(s.cc_scroll, max - 48.0);
+        let renderer = kaze_render::SoftwareRenderer::new(1.0);
+        assert_ne!(
+            renderer.render(&bottom, None).expect("end raster").data(),
+            renderer
+                .render(&reversed, None)
+                .expect("wheel reversal raster")
+                .data()
+        );
+
+        assert!(cc_weather_scroll_key(&mut s, "Home", false));
+        let _ = cc_weather_scroll_frame(&mut s);
+        let thumb = s
+            .last_panel_hits
+            .iter()
+            .find(|hit| hit.id == "weather-scrollbar")
+            .expect("painted thumb")
+            .rect;
+        let thumb_point = center_point(thumb);
+        assert!(s.handle_input(
+            SURFACE,
+            InputEvent::Press {
+                position: thumb_point,
+                button: 0x110
+            }
+        ));
+        assert!(s.active_scrollbar.as_ref().is_some_and(|drag| drag.thumb_id
+            == "weather-scrollbar"
+            && (drag.max_offset - max).abs() < 0.05));
+        let far_end = Point {
+            x: thumb_point.x,
+            y: measured.viewport.y + measured.viewport.height,
+        };
+        assert!(s.handle_input(SURFACE, InputEvent::Move(far_end)));
+        assert!(s.handle_input(
+            SURFACE,
+            InputEvent::Release {
+                position: far_end,
+                button: 0x110
+            }
+        ));
+        assert!((s.cc_scroll - max).abs() < 0.05);
+        assert!(s.active_scrollbar.is_none());
+
+        s.cc_weather_daily.truncate(2);
+        let (_, short_list) = cc_weather_scroll_frame(&mut s);
+        assert_eq!(s.cc_scroll_limit(), 0.0);
+        assert_eq!(s.cc_scroll, 0.0);
+        assert!(cc_weather_scroll_rows(&short_list, false)
+            .iter()
+            .any(|r| r == "2026-12-15"));
+        assert!(!s
+            .last_panel_hits
+            .iter()
+            .any(|hit| hit.id == "weather-scrollbar"));
+        assert!(!s.cc_weather_refresh_requested);
+    }
+}
+
+#[test]
+fn cc_weather_forecast_switches_reset_a_settled_scroll_spring_before_paint() {
+    let mut s = cc_weather_scroll_fixture(true);
+    s.settings.config.shell.animation.enabled = true;
+    s.motion.enable_live(1.0);
+    s.motion.sync_config(true, 1.0, false);
+    let _ = cc_weather_scroll_frame(&mut s);
+    s.motion.snap_all();
+    for (old_hourly, new, expected) in [(true, 0, "2026-12-15"), (false, 1, "00:00")] {
+        let _ = cc_weather_scroll_frame(&mut s);
+        assert!(cc_weather_scroll_key(&mut s, "End", false));
+        let _ = cc_weather_scroll_frame(&mut s);
+        s.motion.snap_all();
+        let (_, bottom) = cc_weather_scroll_frame(&mut s);
+        let top_old = if old_hourly { "00:00" } else { "2026-12-15" };
+        assert!(!cc_weather_scroll_rows(&bottom, old_hourly)
+            .iter()
+            .any(|r| r == top_old));
+
+        cc_weather_mode_click(&mut s, new);
+        let (_, first) = cc_weather_scroll_frame(&mut s);
+        assert!(cc_weather_scroll_rows(&first, new == 1)
+            .iter()
+            .any(|row| row == expected));
+        assert_eq!(s.cc_scroll, 0.0);
+        assert_eq!(s.motion.sync_cc_scroll(0.0), 0.0);
+    }
+}
+
+fn notification_reply_press(s: &mut ShellGuiState, id: &str, x: f32) {
+    let rect = s
+        .last_panel_hits
+        .iter()
+        .find(|hit| hit.id == id)
+        .unwrap_or_else(|| panic!("visible hit: {id}"))
+        .rect;
+    let pos = Point {
+        x: rect.x + rect.width * x,
+        y: rect.y + rect.height / 2.0,
+    };
+    let _ = s.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: pos,
+            button: 0x110,
+        },
+    );
+    let _ = s.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: pos,
+            button: 0x110,
+        },
+    );
+}
+
+fn notification_reply_frame(state: &mut ShellGuiState) -> (SurfaceSpec, Scene) {
+    state
+        .render_surface_specs(1920, 1080)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .expect("actual notification panel")
+}
+
+fn notification_reply_commit(state: &mut ShellGuiState, value: &str) {
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::Commit(value.into()))
+    ));
+}
+
+fn notification_reply_fixture(
+    panel: PanelId,
+    m3: bool,
+    click_release: bool,
+    draft: &str,
+) -> ShellGuiState {
+    let mut s = ShellGuiState::new();
+    s.settings.config.shell.animation.enabled = false;
+    s.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+    s.settings.config.shell.button_borders = !m3;
+    s.settings.config.shell.card_borders = !m3;
+    s.settings.config.shell.popup_borders = !m3;
+    s.settings.config.shell.panel.shadow = !m3;
+    s.settings.config.shell.font_family = "DejaVu Sans".into();
+    s.settings.config.accessibility.ui_scale = if m3 { 1.25 } else { 1.0 };
+    s.settings.config.accessibility.font_scale = if m3 { 1.5 } else { 1.0 };
+    s.click_on_release = click_release;
+    s.push_notification(
+        7701,
+        "Mock Chat".into(),
+        "A fixture message".into(),
+        "No backend connected".into(),
+    );
+    s.notification_history
+        .last_mut()
+        .expect("mock history row")
+        .data
+        .actions = vec!["inline-reply".into(), "Reply".into()];
+    s.cc_expanded_notifications.insert(7701);
+    s.open_panel_and_sync(panel);
+    s.control_center.active_tab = ControlCenterTab::Notifications;
+    let _ = notification_reply_frame(&mut s);
+    notification_reply_press(&mut s, "notification-action:7701:inline-reply", 0.5);
+    assert!(s
+        .cc_reply_state
+        .as_ref()
+        .is_some_and(|(id, ti, _)| *id == 7701 && ti.focused()));
+    let _ = notification_reply_frame(&mut s);
+    notification_reply_commit(&mut s, draft);
+    let _ = notification_reply_frame(&mut s);
+    s
+}
+
+#[test]
+fn notification_reply_waits_for_its_row_to_be_visible_before_sending() {
+    const DRAFT: &str = "Synthetic draft marker";
+    const GROUP: &str = "notification-group:Mock Chat";
+    const SEND: &str = "notification-reply-send:7701";
+    for panel in [PanelId::Notifications, PanelId::ControlCenter] {
+        for click_release in [false, true] {
+            for (hide, show) in [
+                (GROUP, GROUP),
+                ("notification-filter:3", "notification-filter:0"),
+            ] {
+                let mut s =
+                    notification_reply_fixture(panel.clone(), click_release, click_release, DRAFT);
+                s.push_notification(
+                    7702,
+                    "Mock Chat".into(),
+                    "Second fixture".into(),
+                    "Synthetic only".into(),
+                );
+                let _ = notification_reply_frame(&mut s);
+                assert_eq!(s.visible_notification_reply_id(), Some(7701));
+                assert!(s.ime_state().0);
+                notification_reply_press(&mut s, hide, 0.22);
+
+                assert!(
+                    s.last_panel_hits.iter().any(|hit| hit.id == SEND),
+                    "stale source frame retained"
+                );
+                assert!(!s.ime_state().0);
+                assert!(s.ime_surrounding().is_none());
+                notification_reply_press(&mut s, SEND, 0.5);
+                let _ = s.handle_input("kaze-panel", panel_key("Return", false));
+                let _ = s.handle_input(
+                    "kaze-panel",
+                    InputEvent::TextInput(TextEvent::Paste(" should not edit".into())),
+                );
+                assert!(s.pending_notif_actions.is_empty());
+                assert_eq!(
+                    s.cc_reply_state
+                        .as_ref()
+                        .expect("preserved draft")
+                        .1
+                        .value(),
+                    DRAFT
+                );
+
+                let _ = notification_reply_frame(&mut s);
+                assert!(s.last_panel_hits.iter().all(|hit| hit.id != SEND));
+                notification_reply_press(&mut s, show, 0.22);
+                let _ = s.handle_input("kaze-panel", panel_key("Return", false));
+                assert!(s.pending_notif_actions.is_empty());
+
+                let _ = notification_reply_frame(&mut s);
+                assert_eq!(s.visible_notification_reply_id(), Some(7701));
+                if click_release {
+                    notification_reply_press(&mut s, SEND, 0.5);
+                } else {
+                    assert!(s.handle_input("kaze-panel", panel_key("Return", false)));
+                }
+                assert!(matches!(
+                    s.pending_notif_actions.as_slice(),
+                    [(7701, key, text, _)] if key == "inline-reply" && text == DRAFT
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn notification_reply_in_a_single_remaining_row_can_still_send() {
+    let mut s = notification_reply_fixture(PanelId::Notifications, false, true, "Fixture draft");
+    s.push_notification(7702, "Mock Chat".into(), "Second fixture".into(), "".into());
+    let _ = notification_reply_frame(&mut s);
+    notification_reply_press(&mut s, "notification-group:Mock Chat", 0.22);
+    let _ = notification_reply_frame(&mut s);
+    assert!(s.visible_notification_reply_id().is_none());
+    s.remove_notification_from_history(7702);
+    let _ = notification_reply_frame(&mut s);
+    assert_eq!(s.visible_notification_reply_id(), Some(7701));
+    notification_reply_press(&mut s, "notification-reply-send:7701", 0.5);
+    assert_eq!(s.pending_notif_actions.len(), 1);
+}
+
+#[test]
+fn notification_reply_caret_click_then_type_edits_the_visible_insertion_point() {
+    let mut s = notification_reply_fixture(PanelId::Notifications, false, true, "Draft marker");
+    assert_eq!(
+        s.cc_reply_state.as_ref().expect("open reply").1.cursor(),
+        "Draft marker".len()
+    );
+    let opening_ops = s.pending_notification_ops.len();
+    notification_reply_press(&mut s, "notification-reply-input", 0.005);
+    let cursor = s
+        .cc_reply_state
+        .as_ref()
+        .expect("unchanged reply id")
+        .1
+        .cursor();
+    notification_reply_commit(&mut s, "X");
+    let answer = s.cc_reply_state.as_ref().expect("unsent reply").1.value();
+    eprintln!("left field click moved caret to {cursor}, typed X produced {answer:?}");
+    assert_eq!(answer, "XDraft marker");
+    assert!(s.pending_notif_actions.is_empty());
+    assert_eq!(s.pending_notification_ops.len(), opening_ops);
+}
+
+fn notification_reply_painted_caret(scene: &Scene, input: Rect) -> f32 {
+    let mut caret = scene
+        .paint_scene
+        .as_ref()
+        .expect("reply paint")
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            kaze_render::PaintOp::Rect {
+                rect, transform, ..
+            } if (0.8..=3.5).contains(&rect.width) && rect.height > 6.0 => {
+                let (x, y) = transform.transform_point(rect.x, rect.y + rect.height * 0.5);
+                input.contains(Point { x, y }).then_some(x)
+            }
+            _ => None,
+        });
+    let x = caret.next().expect("visible caret in reply field");
+    assert!(caret.next().is_none(), "unique caret in reply field");
+    x
+}
+
+#[test]
+fn notification_reply_caret_matches_painted_unicode_position_at_both_scales() {
+    let text = "\u{110}\u{e3} s\u{1eed}a r\u{1ed3}i";
+    let boundary = "\u{110}\u{e3} ".len();
+    for panel in [PanelId::Notifications, PanelId::ControlCenter] {
+        for m3 in [false, true] {
+            for release in [false, true] {
+                let mut s = notification_reply_fixture(panel.clone(), m3, release, text);
+                assert!(s.handle_input("kaze-panel", panel_key("Home", false)));
+                for _ in 0..3 {
+                    assert!(s.handle_input("kaze-panel", panel_key("Right", false)));
+                }
+                assert_eq!(
+                    s.cc_reply_state.as_ref().expect("draft").1.cursor(),
+                    boundary
+                );
+                let (_, reference) = notification_reply_frame(&mut s);
+                let input = s
+                    .last_panel_hits
+                    .iter()
+                    .find(|hit| hit.id == "notification-reply-input")
+                    .expect("painted reply field")
+                    .rect;
+                let expected_x = notification_reply_painted_caret(&reference, input);
+                assert!(s.handle_input("kaze-panel", panel_key("End", false)));
+                let _ = notification_reply_frame(&mut s);
+                notification_reply_press(
+                    &mut s,
+                    "notification-reply-input",
+                    (expected_x - input.x) / input.width,
+                );
+                assert_eq!(
+                    s.cc_reply_state.as_ref().expect("draft").1.cursor(),
+                    boundary,
+                    "{panel:?} M3={m3} click-release={release}"
+                );
+                let (_, clicked) = notification_reply_frame(&mut s);
+                assert_eq!(
+                    notification_reply_painted_caret(&clicked, input),
+                    expected_x
+                );
+                notification_reply_commit(&mut s, "\u{111}\u{e3} ");
+                assert_eq!(
+                    s.cc_reply_state.as_ref().expect("draft").1.value(),
+                    "\u{110}\u{e3} \u{111}\u{e3} s\u{1eed}a r\u{1ed3}i"
+                );
+                assert!(s.pending_notif_actions.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn notification_reply_caret_accounts_for_horizontally_scrolled_draft() {
+    let draft = "a long draft with proportional glyphs. ".repeat(12);
+    for m3 in [false, true] {
+        let mut s = notification_reply_fixture(PanelId::Notifications, m3, true, &draft);
+        let (_, before) = notification_reply_frame(&mut s);
+        let input = s
+            .last_panel_hits
+            .iter()
+            .find(|hit| hit.id == "notification-reply-input")
+            .expect("painted reply field")
+            .rect;
+        let shown_text_left = before
+            .paint_scene
+            .as_ref()
+            .expect("reply paint")
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                kaze_render::PaintOp::Text {
+                    rect,
+                    payload,
+                    transform,
+                } if payload.text == draft => Some(transform.transform_point(rect.x, rect.y).0),
+                _ => None,
+            })
+            .expect("full draft is painted into a viewport");
+        assert!(shown_text_left < input.x - 60.0);
+        let started = Instant::now();
+        notification_reply_press(&mut s, "notification-reply-input", 0.53);
+        eprintln!(
+            "{}-byte scrolled draft click: {:?} (M3={m3})",
+            draft.len(),
+            started.elapsed()
+        );
+        let at = s.cc_reply_state.as_ref().expect("draft").1.cursor();
+        assert!(at > draft.len() / 2 && at < draft.len());
+        let (_, after) = notification_reply_frame(&mut s);
+        let visible_cursor = notification_reply_painted_caret(&after, input);
+        assert!((visible_cursor - (input.x + input.width * 0.53)).abs() < 12.0);
+        notification_reply_commit(&mut s, "X");
+        let expected = format!("{}X{}", &draft[..at], &draft[at..]);
+        assert_eq!(
+            s.cc_reply_state.as_ref().expect("unsent draft").1.value(),
+            expected
+        );
+        assert!(s.pending_notif_actions.is_empty());
+        assert!(s.pending_clipboard_ops.is_empty());
+    }
+}
+
+fn desktop_retarget_fixture(x: f32, y: f32) -> ShellGuiState {
+    let mut s = ShellGuiState::new();
+    s.clock_text = "12:34".into();
+    s.desktop_widgets.add_builtin(
+        DesktopWidgetKind::Clock,
+        "fixture-output",
+        Rect {
+            x,
+            y,
+            width: 240.0,
+            height: 112.0,
+        },
+    );
+    s.desktop_widgets.set_edit_mode(true);
+    s
+}
+
+fn desktop_retarget_frame(state: &mut ShellGuiState, w: u32, h: u32) -> (SurfaceSpec, Scene) {
+    state.monitor_w = w;
+    state.monitor_h = h;
+    state
+        .render_surface_specs(w, h)
+        .into_iter()
+        .find(|(spec, _)| spec.id == "kaze-desktop-widgets")
+        .expect("actual desktop widget surface")
+}
+
+fn desktop_retarget_card(scene: &Scene) -> kaze_render::Rect {
+    scene
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            kaze_render::RenderCommand::RoundedRect { rect, .. }
+                if rect.width == 240.0 && rect.height == 112.0 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("painted clock bounds")
+}
+
+#[test]
+fn desktop_widget_drag_targets_the_card_visible_on_a_smaller_output() {
+    let mut s = desktop_retarget_fixture(2256.0, 1232.0);
+    let (_, full) = desktop_retarget_frame(&mut s, 2560, 1440);
+    let stored = s.desktop_widgets.cards()[0].rect;
+    let card_full = desktop_retarget_card(&full);
+    assert_eq!((card_full.x, card_full.y), (stored.x, stored.y));
+    let (spec, small) = desktop_retarget_frame(&mut s, 1920, 1080);
+    assert_eq!((spec.width, spec.height), (1920, 1080));
+    let visible = desktop_retarget_card(&small);
+    assert_eq!((visible.x, visible.y), (1680.0, 968.0));
+    assert_eq!(s.desktop_widgets.cards()[0].rect, stored);
+    let grab = Point {
+        x: visible.x + 48.0,
+        y: visible.y + 32.0,
+    };
+    let frame = kaze_render::SoftwareRenderer::new(1.0)
+        .render(&small, None)
+        .expect("1080p raster");
+    assert!(
+        frame
+            .pixel(grab.x as u32, grab.y as u32)
+            .expect("visible card")
+            .alpha()
+            > 0
+    );
+    let started = s.handle_input(
+        "kaze-desktop-widgets",
+        InputEvent::Press {
+            position: grab,
+            button: 0x110,
+        },
+    );
+    let moved = s.handle_input(
+        "kaze-desktop-widgets",
+        InputEvent::Move(Point {
+            x: 1360.0,
+            y: 848.0,
+        }),
+    );
+    let (_, later) = desktop_retarget_frame(&mut s, 1920, 1080);
+    let painted = desktop_retarget_card(&later);
+    eprintln!(
+        "visible-before=({},{}) press={started} move={moved} visible-after=({},{})",
+        visible.x, visible.y, painted.x, painted.y
+    );
+    assert!(started && moved);
+    assert_eq!((painted.x, painted.y), (1312.0, 816.0));
+    assert!(s.handle_input(
+        "kaze-desktop-widgets",
+        InputEvent::Release {
+            position: Point {
+                x: 1360.0,
+                y: 848.0
+            },
+            button: 0x110
+        }
+    ));
+    assert!(!s.handle_input("kaze-desktop-widgets", InputEvent::Move(grab)));
+    assert_eq!(
+        (
+            s.desktop_widgets.cards()[0].rect.x,
+            s.desktop_widgets.cards()[0].rect.y
+        ),
+        (1312.0, 816.0)
+    );
+}
+
+#[test]
+fn desktop_widget_retarget_noop_and_resize_restore_the_existing_placement() {
+    let mut state = desktop_retarget_fixture(1552.0, 848.0);
+    let (_, original) = desktop_retarget_frame(&mut state, 1920, 1080);
+    let saved = state.desktop_widgets.cards()[0].clone();
+    for (w, h) in [(1367, 733), (1280, 720)] {
+        let (_, short) = desktop_retarget_frame(&mut state, w, h);
+        let displayed = desktop_retarget_card(&short);
+        assert_eq!(
+            (displayed.x, displayed.y),
+            (w as f32 - 240.0, h as f32 - 112.0)
+        );
+        assert_eq!(state.desktop_widgets.cards()[0], saved);
+        let pos = Point {
+            x: displayed.x + 37.25,
+            y: displayed.y + 18.75,
+        };
+        assert!(state.handle_input(
+            "kaze-desktop-widgets",
+            InputEvent::Press {
+                position: pos,
+                button: 1
+            }
+        ));
+        assert!(state.handle_input("kaze-desktop-widgets", InputEvent::Move(pos)));
+        assert!(state.handle_input(
+            "kaze-desktop-widgets",
+            InputEvent::Release {
+                position: pos,
+                button: 1
+            }
+        ));
+        assert_eq!(state.desktop_widgets.cards()[0], saved);
+        assert_eq!(
+            state
+                .desktop_widgets
+                .placements_for_output("fixture-output")[0]
+                .rect,
+            saved.rect
+        );
+    }
+
+    let (_, restored) = desktop_retarget_frame(&mut state, 1920, 1080);
+    assert_eq!(
+        desktop_retarget_card(&original),
+        desktop_retarget_card(&restored)
+    );
+    let software = kaze_render::SoftwareRenderer::new(1.0);
+    assert_eq!(
+        software
+            .render(&original, None)
+            .expect("original clock pixels")
+            .data(),
+        software
+            .render(&restored, None)
+            .expect("restored clock pixels")
+            .data()
+    );
+    state.desktop_widgets.set_edit_mode(false);
+    let visible = desktop_retarget_card(&restored);
+    let point = Point {
+        x: visible.x + 48.0,
+        y: visible.y + 32.0,
+    };
+    assert!(!state.handle_input(
+        "kaze-desktop-widgets",
+        InputEvent::Press {
+            position: point,
+            button: 1
+        }
+    ));
+    assert_eq!(state.desktop_widgets.cards()[0], saved);
+}
+
+#[test]
+fn desktop_widget_retarget_uses_the_topmost_visible_card() {
+    let mut s = desktop_retarget_fixture(1552.0, 848.0);
+    let bottom = s.desktop_widgets.cards()[0].clone();
+    let top_id = s.desktop_widgets.add_builtin(
+        DesktopWidgetKind::Notes,
+        "fixture-output",
+        Rect {
+            x: 1664.0,
+            y: 896.0,
+            width: 240.0,
+            height: 112.0,
+        },
+    );
+    let _ = desktop_retarget_frame(&mut s, 1280, 720);
+    let grab = Point {
+        x: 1088.0,
+        y: 640.0,
+    };
+    let drop = Point { x: 896.0, y: 544.0 };
+    assert!(s.handle_input(
+        "kaze-desktop-widgets",
+        InputEvent::Press {
+            position: grab,
+            button: 0x110
+        }
+    ));
+    assert!(s.handle_input("kaze-desktop-widgets", InputEvent::Move(drop)));
+    assert!(s.handle_input(
+        "kaze-desktop-widgets",
+        InputEvent::Release {
+            position: drop,
+            button: 0x110
+        }
+    ));
+    assert_eq!(s.desktop_widgets.cards()[0], bottom);
+    let top = &s.desktop_widgets.cards()[1];
+    assert_eq!(top.id, top_id);
+    assert_eq!((top.rect.x, top.rect.y), (848.0, 512.0));
+    let placements = s.desktop_widgets.placements_for_output("fixture-output");
+    assert_eq!(placements[0].rect, bottom.rect);
+    assert_eq!(placements[1].rect, top.rect);
+}
+
+#[test]
+fn launcher_ctrl_backtab_cycles_sections_by_keysym() {
+    let mut state = ShellGuiState::new();
+    state.motion.sync_config(false, 1.0, true);
+    state.settings.config.shell.launcher.layout = kaze_config::config_types::LauncherLayout::Full;
+    state.panel_manager.open(PanelId::Launcher);
+    let _ = state.render_surface_specs(1920, 1080);
+    let key = |key: &str, control: bool, shift: bool| InputEvent::KeyPress {
+        key: key.into(),
+        modifiers: kaze_ui::input::Modifiers {
+            control,
+            shift,
+            ..Default::default()
+        },
+    };
+    assert!(state.handle_input("kaze-panel", key("Tab", true, false)));
+    assert_eq!(state.launcher_section, 1);
+    for name in ["Tab", "ISO_Left_Tab"] {
+        state.handle_input("kaze-panel", key(name, false, true));
+        assert_eq!(state.launcher_section, 1);
+    }
+    for (name, shift, section) in [
+        ("ISO_Left_Tab", true, 0),
+        ("ISO_Left_Tab", false, 2),
+        ("Tab", true, 1),
+        ("Tab", false, 2),
+        ("Tab", false, 0),
+    ] {
+        state.dirty = false;
+        assert!(state.handle_input("kaze-panel", key(name, true, shift)));
+        assert!(state.dirty);
+        assert_eq!(state.launcher_section, section);
+        assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+    }
+}
+
+#[test]
+fn overview_click_keeps_rendered_current_window_identity() {
+    let surface = "kaze-panel";
+    let mut failures = 0;
+    for (mode, id, valid, redraw) in [
+        ("remove-pending", "overview-win:alpha", false, false),
+        ("remove-drawn", "overview-win:alpha", false, true),
+        ("reorder-drawn", "overview-win:alpha", false, true),
+        ("reorder-pending", "overview-win:alpha", true, false),
+        ("title-changed", "overview-win:alpha", true, true),
+        ("filter-pending", "overview-win:alpha", false, false),
+        ("workspace-removed", "overview-ws:1", false, false),
+        ("workspace-stable", "overview-ws:1", true, true),
+        ("close-pending", "overview-win-close:alpha", false, false),
+        ("close-stable", "overview-win-close:alpha", true, true),
+        ("instant-pending", "overview-win:alpha", false, false),
+        ("instant-stable", "overview-win:alpha", true, false),
+        ("middle-pending", "overview-win:alpha", false, false),
+        ("middle-stable", "overview-win:alpha", true, false),
+    ] {
+        let mut s = ShellGuiState::new();
+        s.motion.sync_config(false, 1.0, true);
+        s.click_on_release = !mode.starts_with("instant");
+        s.workspaces = [(1, "Code"), (2, "Web")]
+            .into_iter()
+            .map(|(id, name)| Workspace {
+                id,
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        s.running_windows = [
+            ("alpha", "Alpha Editor", "1"),
+            ("beta", "Beta Terminal", "1"),
+            ("gamma", "Gamma Browser", "2"),
+        ]
+        .into_iter()
+        .map(|(id, title, workspace)| LiveWindow {
+            id: id.into(),
+            title: title.into(),
+            workspace: workspace.into(),
+            app_id: "fixture".into(),
+            focused: false,
+            urgent: false,
+        })
+        .collect();
+        s.open_panel_and_sync(PanelId::Overview);
+        if id.starts_with("overview-win-close:") {
+            s.handle_input(surface, panel_key("Tab", false));
+        }
+        let _ = s.render_surface_specs(1920, 1080);
+        let target = s
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == id)
+            .expect("initial hit");
+        let position = if id == "overview-ws:1" {
+            Point {
+                x: target.rect.x + target.rect.width / 2.0,
+                y: target.rect.y + 8.0,
+            }
+        } else {
+            center_point(target.rect)
+        };
+        assert_eq!(
+            s.panel_hit(position).map(|h| h.id.as_str()),
+            Some(id),
+            "{mode}"
+        );
+        let press = |button| InputEvent::Press { position, button };
+        let release = |button| InputEvent::Release { position, button };
+        let deferred = !mode.starts_with("middle") && !mode.starts_with("instant");
+        if deferred {
+            assert!(s.handle_input(surface, press(1)));
+            assert_eq!(
+                s.pressed_target.as_ref().map(|r| r.hit_id.as_str()),
+                Some(id)
+            );
+        }
+        let mut windows = s.running_windows.clone();
+        let mut workspaces = s.workspaces.clone();
+        match mode {
+            "remove-pending" | "remove-drawn" | "close-pending" | "middle-pending"
+            | "instant-pending" => windows.retain(|w| w.id != "alpha"),
+            "reorder-drawn" | "reorder-pending" => windows.swap(0, 1),
+            "title-changed" => windows[0].title = "Updated Editor".into(),
+            "workspace-removed" => workspaces.retain(|w| w.id != 1),
+            "filter-pending" => {
+                assert!(s.handle_input(
+                    surface,
+                    InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("Web".into()))
+                ));
+            }
+            _ => {}
+        }
+        s.replace_workspace_snapshot(workspaces, windows);
+        if redraw {
+            let _ = s.render_surface_specs(1920, 1080);
+        }
+        if deferred {
+            s.handle_input(surface, release(1));
+        } else {
+            s.handle_input(
+                surface,
+                press(if mode.starts_with("middle") { 2 } else { 1 }),
+            );
+        }
+        let stays = s.panel_manager.active() == Some(&PanelId::Overview);
+        let (focus, close, ws, expected_stays) = if !valid {
+            (None, None, None, true)
+        } else if id.starts_with("overview-win-close:") || mode.starts_with("middle") {
+            (None, Some("alpha"), None, true)
+        } else if id.starts_with("overview-ws:") {
+            (None, None, Some("1"), false)
+        } else {
+            (Some("alpha"), None, None, false)
+        };
+        let pass = (
+            s.pending_focus_window.as_deref(),
+            s.pending_close_window.as_deref(),
+            s.pending_workspace_switch.as_deref(),
+            stays,
+        ) == (focus, close, ws, expected_stays);
+        failures += usize::from(!pass);
+        eprintln!(
+            "OV mode={mode} focus={:?} close={:?} workspace={:?} stays={stays} pass={pass}",
+            s.pending_focus_window, s.pending_close_window, s.pending_workspace_switch
+        );
+    }
+    assert_eq!(failures, 0);
+}
+
+#[test]
+fn switcher_closing_neighbor_preserves_selected_window() {
+    use kaze_config::config_types::WindowSwitcherStyle;
+
+    let surface = "kaze-panel";
+    let mut failures = 0;
+    for style in [
+        WindowSwitcherStyle::Compact,
+        WindowSwitcherStyle::Carousel,
+        WindowSwitcherStyle::Grid,
+        WindowSwitcherStyle::Icons,
+    ] {
+        for (mode, selected, target, names, expected) in [
+            ("earlier", 1, 0, 3, Some("beta")),
+            ("earlier-deep", 2, 1, 4, Some("gamma")),
+            ("later", 0, 1, 4, Some("alpha")),
+            ("selected-middle", 1, 1, 4, Some("gamma")),
+            ("selected-last", 3, 3, 4, Some("gamma")),
+            ("selected-only", 0, 0, 1, None),
+        ] {
+            let mut s = ShellGuiState::new();
+            s.motion.sync_config(false, 1.0, true);
+            s.settings.config.shell.window_switcher.style = style;
+            s.settings.config.shell.window_switcher.mru = false;
+            s.settings.config.shell.window_switcher.show_caption = true;
+            s.switcher_scope = "all".into();
+            let apps = [
+                ("alpha", "Alpha Editor"),
+                ("beta", "Beta Terminal"),
+                ("gamma", "Gamma Browser"),
+                ("delta", "Delta Viewer"),
+            ];
+            s.running_windows = apps[..names]
+                .iter()
+                .map(|(id, title)| LiveWindow {
+                    id: (*id).into(),
+                    title: (*title).into(),
+                    app_id: (*id).into(),
+                    workspace: "1".into(),
+                    focused: false,
+                    urgent: false,
+                })
+                .collect();
+            s.open_panel_and_sync(PanelId::Switcher);
+            s.switcher.selected = selected;
+            let _ = s.render_surface_specs(1920, 1080);
+            let hit_id = format!("window:{target}");
+            let Some(hit) = s.last_panel_hits.iter().find(|h| h.id == hit_id) else {
+                panic!("style={style:?} mode={mode} target={hit_id} missing");
+            };
+            let position = center_point(hit.rect);
+            assert_eq!(
+                s.panel_hit(position).map(|h| h.id.as_str()),
+                Some(hit_id.as_str())
+            );
+            assert!(s.handle_input(
+                surface,
+                InputEvent::Press {
+                    position,
+                    button: 0x112
+                }
+            ));
+            assert_eq!(s.pending_close_window.as_deref(), Some(apps[target].0));
+            let highlighted = s
+                .switcher
+                .windows
+                .get(s.switcher.selected)
+                .map(|w| w.0.clone());
+            let active = s.panel_manager.active() == Some(&PanelId::Switcher);
+            if active {
+                let _ = s.render_surface_specs(1920, 1080);
+                assert!(s.handle_input(surface, panel_key("Return", false)));
+            }
+            let queued = s.pending_focus_window.as_deref();
+            let pass = highlighted.as_deref() == expected
+                && queued == expected
+                && active == expected.is_some();
+            failures += usize::from(!pass);
+            eprintln!("SWITCHER style={style:?} mode={mode} focused={highlighted:?} expected={expected:?} return={queued:?} pass={pass}");
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+#[test]
+fn vm_name_pointer_places_caret_in_quick_create() {
+    let surface = "kaze-panel";
+    for (m3, font_scale, (width, height)) in [
+        (false, 1.0, (980, 680)),
+        (true, 1.25, (980, 680)),
+        (true, 2.0, (640, 480)),
+    ] {
+        for release in [true, false] {
+            for (mode, expected) in [
+                ("left", "Xalpha"),
+                ("right", "alphaX"),
+                ("clear", "X"),
+                ("middle", "alXpha"),
+            ] {
+                let mut s = ShellGuiState::new();
+                s.motion.sync_config(false, 1.0, true);
+                s.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+                s.settings.config.shell.popup_borders = !m3;
+                s.settings.config.shell.card_borders = !m3;
+                s.settings.config.shell.button_borders = !m3;
+                s.settings.config.accessibility.font_scale = font_scale;
+                s.click_on_release = release;
+                s.panel_manager.open(PanelId::Custom("settings".into()));
+                s.settings_page = Some((s.settings.active_tab(), parity_session::SETTINGS_VM_TAB));
+                assert!(s.vm_settings_visible());
+                s.settings_window_size = Some((width, height));
+                s.vm_hub_tab = extras::VmHubTab::Create;
+                let text = |value: &str| InputEvent::TextInput(TextEvent::Commit(value.into()));
+                let _ = s.render_surface_specs(1920, 1080);
+                assert!(s.handle_input(surface, text("alpha")));
+                assert_eq!(s.vm_hub_name_input.value(), "alpha");
+                let painted_caret = if mode == "middle" {
+                    assert!(s.handle_input(surface, panel_key("Home", false)));
+                    for _ in 0..2 {
+                        assert!(s.handle_input(surface, panel_key("Right", false)));
+                    }
+                    assert_eq!(s.vm_hub_name_input.cursor(), 2);
+                    let reference = s.render_surface_specs(1920, 1080);
+                    let (_, scene) = reference
+                        .iter()
+                        .find(|(p, _)| p.id == surface)
+                        .expect("Settings");
+                    let input = s
+                        .last_panel_hits
+                        .iter()
+                        .find(|h| h.id == "filter")
+                        .expect("VM name")
+                        .rect;
+                    let offset = scene
+                        .paint_scene
+                        .as_ref()
+                        .expect("Settings paint")
+                        .ops
+                        .iter()
+                        .find_map(|op| match op {
+                            kaze_render::PaintOp::Rect {
+                                rect, transform, ..
+                            } if (0.8..=3.5).contains(&rect.width) && rect.height > 6.0 => {
+                                let (x, y) =
+                                    transform.transform_point(rect.x, rect.y + rect.height * 0.5);
+                                input.contains(Point { x, y }).then_some(x)
+                            }
+                            _ => None,
+                        })
+                        .expect("painted caret");
+                    assert!(s.handle_input(surface, panel_key("End", false)));
+                    Some(offset)
+                } else {
+                    None
+                };
+                let _ = s.render_surface_specs(1920, 1080);
+                assert_eq!(s.vm_hub_name_input.cursor(), 5);
+                let id = if mode == "clear" {
+                    "filter/clear"
+                } else {
+                    "filter"
+                };
+                let target = s
+                    .last_panel_hits
+                    .iter()
+                    .find(|h| h.id == id)
+                    .expect("painted VM field");
+                let mut position = center_point(target.rect);
+                if mode == "left" {
+                    position.x = target.rect.x + 3.0;
+                } else if let Some(x) = painted_caret {
+                    position.x = x;
+                }
+                assert_eq!(s.panel_hit(position).map(|h| h.id.as_str()), Some(id));
+                assert!(s.handle_input(
+                    surface,
+                    InputEvent::Press {
+                        position,
+                        button: 0x110
+                    }
+                ));
+                let _ = s.handle_input(
+                    surface,
+                    InputEvent::Release {
+                        position,
+                        button: 0x110,
+                    },
+                );
+                let caret = s.vm_hub_name_input.cursor();
+                assert!(s.handle_input(surface, text("X")));
+                assert_eq!(
+                s.vm_hub_name_input.value(), expected,
+                "mode={mode} M3={m3} fs={font_scale} size={width}x{height}, release={release}, caret={caret}"
+            );
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_modified_filter_never_edits_a_hidden_field() {
+    let surface = "kaze-panel";
+    for (m3, (width, height), font_scale) in [(false, (1080, 918), 1.0), (true, (980, 680), 1.25)] {
+        for (mode, overridden, start_filtered, expected) in [
+            ("hide", false, false, "search"),
+            ("retain", true, false, "font"),
+            ("show", true, true, "font"),
+        ] {
+            let mut s = ShellGuiState::new();
+            s.motion.sync_config(false, 1.0, true);
+            s.settings.config.shell.font_family = "DejaVu Sans".into();
+            s.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+            s.settings.config.shell.popup_borders = !m3;
+            s.settings.config.shell.card_borders = !m3;
+            s.settings.config.shell.button_borders = !m3;
+            s.settings.config.accessibility.font_scale = font_scale;
+            s.click_on_release = true;
+            s.panel_manager.open(PanelId::Custom("settings".into()));
+            s.settings_window_size = Some((width, height));
+            s.settings_page = Some((s.settings.active_tab(), 0));
+            s.settings_subtab = 1;
+            s.settings_expanded_groups = Some(vec![1]);
+            s.settings_advanced = Some(true);
+            s.settings_overridden_only = start_filtered;
+            if overridden {
+                s.settings_overridden_paths = vec!["shell.font_family".into()];
+            }
+            let render = |s: &mut ShellGuiState| {
+                s.render_surface_specs(1920, 1080)
+                    .into_iter()
+                    .find(|(spec, _)| spec.id == surface)
+                    .expect("settings panel")
+            };
+            let _ = render(&mut s);
+            let row = s
+                .last_panel_hits
+                .iter()
+                .find(|hit| {
+                    hit.id
+                        .strip_prefix("setting:")
+                        .and_then(|rest| rest.parse::<usize>().ok())
+                        .and_then(|index| {
+                            parity_session::setting_resolved_path_for_bar(
+                                index,
+                                &s.settings.config,
+                                None,
+                            )
+                        })
+                        .as_deref()
+                        == Some("shell.font_family")
+                })
+                .expect("printed Font Family")
+                .clone();
+            let pos = center_point(row.rect);
+            assert_eq!(
+                s.panel_hit(pos).map(|h| h.id.as_str()),
+                Some(row.id.as_str())
+            );
+            assert!(s.handle_input(
+                surface,
+                InputEvent::Press {
+                    position: pos,
+                    button: 0x110
+                }
+            ));
+            assert!(s.handle_input(
+                surface,
+                InputEvent::Release {
+                    position: pos,
+                    button: 0x110
+                }
+            ));
+            assert_eq!(
+                s.settings_text_input.as_ref().expect("editor").0,
+                "shell.font_family"
+            );
+            assert_eq!(s.settings_focus.as_deref(), Some(row.id.as_str()));
+            assert!(s.handle_input(
+                surface,
+                InputEvent::TextInput(TextEvent::Preedit("draft".into())),
+            ));
+            assert!(s
+                .settings_text_input
+                .as_ref()
+                .expect("editor")
+                .1
+                .preedit_cursor_range()
+                .is_some());
+            assert!(s.handle_input(surface, panel_key("o", true)));
+            if expected == "font" {
+                assert!(s
+                    .settings_text_input
+                    .as_ref()
+                    .expect("editor")
+                    .1
+                    .preedit_cursor_range()
+                    .is_some());
+                assert_eq!(s.settings_focus.as_deref(), Some(row.id.as_str()));
+            } else {
+                assert_eq!(s.settings_focus.as_deref(), Some("overridden-toggle"));
+                assert!(s.settings_text_input.is_none());
+            }
+            assert_eq!(s.settings_overridden_only, !start_filtered);
+            let _ = render(&mut s);
+            let visible = s.last_panel_hits.iter().any(|hit| hit.id == row.id);
+            assert_eq!(visible, expected == "font");
+            let hidden_editor = s.settings_text_input.is_some() && !visible;
+            let ime = s.ime_state().0;
+            assert!(s.handle_input(
+                surface,
+                InputEvent::TextInput(TextEvent::Commit("X".into()))
+            ));
+            let written = s
+                .pending_settings_patches
+                .iter()
+                .any(|p| p.path == "shell.font_family");
+            let search = s.settings.query();
+            if expected == "font" {
+                assert!(written && search.is_empty() && ime, "mode={mode} M3={m3}");
+            } else {
+                assert_eq!(s.settings.config.shell.font_family, "DejaVu Sans");
+                assert!(!hidden_editor && !ime && !written, "mode={mode} M3={m3}");
+                assert_eq!(search, "X");
+            }
+        }
+    }
+}
+
+#[test]
+fn wallpaper_wheel_reverses_immediately_at_the_painted_bottom() {
+    let surface = "kaze-panel";
+    for (m3, scale, show_names, count) in [
+        (false, 1.0, true, 35usize),
+        (true, 1.25, true, 35),
+        (true, 1.25, false, 35),
+        (false, 1.0, false, 4),
+    ] {
+        let mut state = ShellGuiState::new();
+        state.motion.sync_config(false, 1.0, true);
+        state.settings.config.shell.corner_radius_scale = if m3 { 1.45 } else { 1.0 };
+        state.settings.config.shell.popup_borders = !m3;
+        state.settings.config.shell.card_borders = !m3;
+        state.settings.config.shell.button_borders = !m3;
+        state.settings.config.accessibility.ui_scale = scale;
+        state.settings.config.shell.panel.wallpaper_show_names = show_names;
+        state.wallpaper_panel.set_items(
+            (0..count)
+                .map(|idx| {
+                    let r = 60 + 67 * idx % 150;
+                    let g = 95 + 31 * idx % 130;
+                    let b = 114 + 23 * idx % 120;
+                    kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+                        path: format!("color:#{r:02x}{g:02x}{b:02x}"),
+                        name: format!("Sample {idx}"),
+                        active: false,
+                    }
+                })
+                .collect(),
+        );
+        state
+            .panel_manager
+            .open(PanelId::Custom("wallpaper".into()));
+        let frame = |s: &mut ShellGuiState| {
+            s.render_surface_specs(1920, 1080)
+                .into_iter()
+                .find(|(sp, _)| sp.id == surface)
+                .expect("wallpaper popup")
+        };
+        let _ = frame(&mut state);
+        let grid = state
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == "wallpaper-grid")
+            .expect("wallpaper-grid")
+            .rect;
+        let place = center_point(grid);
+        let scroll = |dy| InputEvent::Scroll {
+            position: place,
+            dx: 0.0,
+            dy,
+        };
+        let rows = |s: &ShellGuiState| {
+            s.last_panel_hits
+                .iter()
+                .filter(|h| h.id.starts_with("wallpaper:"))
+                .map(|h| (h.id.clone(), h.rect.y, h.rect.height))
+                .collect::<Vec<_>>()
+        };
+        let top = rows(&state);
+        assert!(top.iter().any(|(id, _, _)| id == "wallpaper:0"));
+        for _ in 0..12 {
+            state.handle_input(surface, scroll(1.0));
+        }
+        let _ = frame(&mut state);
+        let bottom = rows(&state);
+        assert!(bottom
+            .iter()
+            .any(|(id, _, _)| id == &format!("wallpaper:{}", count - 1)));
+        let bottom_logical = state.wallpaper_panel.scroll_offset;
+        state.handle_input(surface, scroll(-1.0));
+        let _ = frame(&mut state);
+        let reversed = rows(&state);
+        let moved = bottom != reversed;
+        let pass = if count > 4 {
+            top != bottom && moved
+        } else {
+            top == bottom && !moved
+        };
+        assert!(pass,"M3={m3} scale={scale} names={show_names} count={count} logical={bottom_logical}->{} painted_moved={moved}",state.wallpaper_panel.scroll_offset);
+        if count > 4 {
+            state.wallpaper_panel.scroll_offset = count.div_ceil(5) - 1;
+            let _ = frame(&mut state);
+            assert_eq!(rows(&state), bottom);
+            state.handle_input(surface, scroll(-1.0));
+            let _ = frame(&mut state);
+            assert_eq!(rows(&state), reversed);
+        }
+    }
+}
+
+#[test]
+fn region_mouse_drag_waits_for_its_own_button_on_both_surface_routes() {
+    use kaze_capture::screenshot_geometry::LogicalRect as CapRect;
+    use kaze_capture::screenshot_region_gesture::DragMode;
+    use kaze_capture::ScreenshotRegionOverlay;
+
+    let original = CapRect {
+        x: 430,
+        y: 330,
+        width: 460,
+        height: 285,
+    };
+    for (surface, offset_x) in [("kaze-panel", 0), ("kaze-region-capture:DP-fixture", 1920)] {
+        for (selection, mode, start, first, end, expected) in [
+            (
+                None,
+                DragMode::NewSelection,
+                (390., 295.),
+                (690., 485.),
+                (1010., 650.),
+                (390, 295, 620, 355),
+            ),
+            (
+                Some(original),
+                DragMode::Move,
+                (670., 465.),
+                (725., 518.),
+                (840., 625.),
+                (600, 490, 460, 285),
+            ),
+            (
+                Some(original),
+                DragMode::RightEdge,
+                (890., 465.),
+                (970., 465.),
+                (1110., 465.),
+                (430, 330, 680, 285),
+            ),
+        ] {
+            for other_button in [None, Some(0x111), Some(0x112)] {
+                let mut state = ShellGuiState::new();
+                state.monitor_w = 1920;
+                state.monitor_h = 1080;
+                if offset_x != 0 {
+                    state.all_output_rects.push((
+                        "DP-fixture".into(),
+                        OutputRect {
+                            x: offset_x,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        },
+                    ));
+                }
+                state.region_overlay = Some(RegionOverlayState {
+                    overlay: ScreenshotRegionOverlay::new(
+                        CapRect {
+                            x: 0,
+                            y: 0,
+                            width: 1920 + offset_x,
+                            height: 1080,
+                        },
+                        selection.map(|r| CapRect {
+                            x: r.x + offset_x,
+                            ..r
+                        }),
+                        true,
+                        false,
+                    ),
+                    backdrop: None,
+                    drag_owner: None,
+                    hovered_action: None,
+                });
+                state.open_panel_and_sync(PanelId::Custom("region-capture".into()));
+                let pos = |(x, y)| Point { x, y };
+                let press = |at, button| InputEvent::Press {
+                    position: pos(at),
+                    button,
+                };
+                let release = |at, button| InputEvent::Release {
+                    position: pos(at),
+                    button,
+                };
+
+                assert!(state.handle_input(surface, press(start, 0x110)));
+                assert!(state.handle_input(surface, InputEvent::Move(pos(first))));
+                let first_rect = state
+                    .region_overlay
+                    .as_ref()
+                    .expect("region remains open")
+                    .overlay
+                    .valid_selection();
+                if let Some(button) = other_button {
+                    state.handle_input(surface, press(first, button));
+                    state.handle_input(surface, release(first, button));
+                }
+                let overlay = &state
+                    .region_overlay
+                    .as_ref()
+                    .expect("region remains open")
+                    .overlay;
+                assert_eq!(overlay.valid_selection(), first_rect);
+                assert_eq!(overlay.drag_mode(), mode);
+                assert!(
+                    !overlay.confirming(),
+                    "{surface}, {mode:?}, {other_button:?}"
+                );
+                assert!(state.handle_input(surface, InputEvent::Move(pos(end))));
+                assert!(state.handle_input(surface, release(end, 1)));
+                let region = state.region_overlay.as_ref().expect("region remains open");
+                assert!(region.drag_owner.is_none());
+                assert!(region.overlay.confirming());
+                let (x, y, width, height) = expected;
+                assert_eq!(
+                    region.overlay.valid_selection(),
+                    Some(CapRect {
+                        x: x + offset_x,
+                        y,
+                        width,
+                        height
+                    })
+                );
+
+                let key = |key: &str, shift, control| InputEvent::KeyPress {
+                    key: key.into(),
+                    modifiers: kaze_ui::input::Modifiers {
+                        shift,
+                        control,
+                        ..Default::default()
+                    },
+                };
+                assert!(state.handle_input(surface, key("Right", true, false)));
+                assert!(state.handle_input(surface, key("Down", false, true)));
+                assert_eq!(
+                    state
+                        .region_overlay
+                        .as_ref()
+                        .expect("region remains open")
+                        .overlay
+                        .valid_selection(),
+                    Some(CapRect {
+                        x: x + offset_x + 10,
+                        y,
+                        width,
+                        height: height + 1,
+                    })
+                );
+                assert!(state.handle_input(surface, key("Delete", false, false)));
+                assert!(state
+                    .region_overlay
+                    .as_ref()
+                    .expect("region remains open")
+                    .overlay
+                    .valid_selection()
+                    .is_none());
+                assert!(state.handle_input(surface, key("Escape", false, false)));
+                assert!(state.region_overlay.is_none());
+                assert!(state.pending_clipboard_ops.is_empty());
+                assert!(state.last_region_rect.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn region_non_confirmation_and_escape_keep_distinct_from_button_release() {
+    use kaze_capture::screenshot_geometry::LogicalRect as CapRect;
+    use kaze_capture::ScreenshotRegionOverlay;
+    use std::sync::mpsc::{channel, TryRecvError};
+
+    let desktop = CapRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let a = Point { x: 390., y: 295. };
+    let b = Point { x: 690., y: 485. };
+    let c = Point { x: 1010., y: 650. };
+    let press = |position, button| InputEvent::Press { position, button };
+    let release = |position, button| InputEvent::Release { position, button };
+    let expected = CapRect {
+        x: 390,
+        y: 295,
+        width: 620,
+        height: 355,
+    };
+    for cancel in [false, true] {
+        let mut state = ShellGuiState::new();
+        let (tx, rx) = channel();
+        state.monitor_w = 1920;
+        state.monitor_h = 1080;
+        state.all_output_rects.push((
+            "DP-fixture".into(),
+            OutputRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ));
+        state.region_overlay = Some(RegionOverlayState {
+            overlay: ScreenshotRegionOverlay::new(desktop, None, false, false),
+            backdrop: None,
+            drag_owner: None,
+            hovered_action: None,
+        });
+        state.open_panel_and_sync(PanelId::Custom("region-capture".into()));
+        state.pending_region_geom_tx = Some(tx);
+        let surface = "kaze-region-capture:DP-fixture";
+        assert!(state.handle_input(surface, press(a, 1)));
+        assert!(state.handle_input(surface, InputEvent::Move(b)));
+        state.handle_input(surface, press(b, 3));
+        state.handle_input(surface, release(b, 0x111));
+        assert!(state.region_overlay.is_some());
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(state.handle_input(surface, InputEvent::Move(c)));
+        if cancel {
+            assert!(state.handle_input(
+                surface,
+                InputEvent::KeyPress {
+                    key: "Escape".into(),
+                    modifiers: Default::default(),
+                }
+            ));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            assert!(state.last_region_rect.is_none());
+        } else {
+            assert!(state.handle_input(surface, release(c, 0x110)));
+            assert_eq!(
+                rx.try_recv().as_deref(),
+                Ok("390,295 620x355\nDP-fixture\n")
+            );
+            assert_eq!(state.last_region_rect, Some(expected));
+        }
+        assert!(state.region_overlay.is_none());
+        assert!(state.panel_manager.active().is_none());
+        assert!(state.pending_clipboard_ops.is_empty());
+    }
+}
+
+#[test]
+fn region_right_button_keeps_its_existing_drag_and_cancel_behaviors() {
+    use kaze_capture::screenshot_geometry::LogicalRect as CapRect;
+    use kaze_capture::screenshot_region_gesture::DragMode;
+    use kaze_capture::ScreenshotRegionOverlay;
+
+    let desktop = CapRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let remembered = CapRect {
+        x: 430,
+        y: 330,
+        width: 460,
+        height: 285,
+    };
+    let inside = Point { x: 620., y: 460. };
+    let moved = Point { x: 655., y: 486. };
+    let press = |position, button| InputEvent::Press { position, button };
+    let release = |position, button| InputEvent::Release { position, button };
+    let surface = "kaze-panel";
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 1920;
+    state.monitor_h = 1080;
+    for selection in [None, Some(remembered)] {
+        state.region_overlay = Some(RegionOverlayState {
+            overlay: ScreenshotRegionOverlay::new(desktop, selection, true, false),
+            backdrop: None,
+            drag_owner: None,
+            hovered_action: None,
+        });
+        state.open_panel_and_sync(PanelId::Custom("region-capture".into()));
+        assert!(state.handle_input(surface, press(inside, 3)));
+        if selection.is_none() {
+            assert!(state.region_overlay.is_none());
+            continue;
+        }
+        assert!(state.handle_input(surface, InputEvent::Move(moved)));
+        state.handle_input(surface, press(moved, 0x110));
+        state.handle_input(surface, release(moved, 0x110));
+        assert_eq!(
+            state
+                .region_overlay
+                .as_ref()
+                .expect("region remains open")
+                .overlay
+                .drag_mode(),
+            DragMode::Move
+        );
+        assert!(state.handle_input(surface, release(moved, 0x111)));
+        let overlay = &state
+            .region_overlay
+            .as_ref()
+            .expect("region remains open")
+            .overlay;
+        assert!(overlay.confirming());
+        assert_eq!(
+            overlay.valid_selection(),
+            Some(CapRect {
+                x: 465,
+                y: 356,
+                ..remembered
+            })
+        );
+    }
+    assert!(state.pending_clipboard_ops.is_empty());
+    assert!(state.last_region_rect.is_none());
+}
+
+#[test]
+fn classic_wallpaper_keyboard_reveal_keeps_selected_caption_unclipped() {
+    for scale in [1.0, 1.5] {
+        let mut state = ShellGuiState::new();
+        state.settings.config = Default::default();
+        state.motion.sync_config(false, 1.0, true);
+        state.settings.config.shell.corner_radius_scale = 1.0;
+        state.settings.config.shell.popup_borders = true;
+        state.settings.config.shell.card_borders = true;
+        state.settings.config.shell.button_borders = true;
+        state.settings.config.accessibility.ui_scale = scale;
+        state.settings.config.shell.panel.wallpaper_show_names = true;
+        state.wallpaper_panel.set_items(
+            (0..25)
+                .map(|idx| kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+                    path: format!("color:#{:02x}8080", 40 + idx * 5),
+                    name: format!("Wall {idx}"),
+                    active: false,
+                })
+                .collect(),
+        );
+        state.open_panel_and_sync(PanelId::Custom("wallpaper".into()));
+        let _ = state.render_surface_specs(1920, 1080);
+        let first_h = state
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == "wallpaper:0")
+            .expect("first tile")
+            .rect
+            .height;
+        for _ in 0..3 {
+            assert!(state.handle_input("kaze-panel", panel_key("ArrowDown", false)));
+        }
+        assert!(state.wallpaper_panel.scroll_offset >= 1);
+        let _ = state.render_surface_specs(1920, 1080);
+        let selected_h = state
+            .last_panel_hits
+            .iter()
+            .find(|h| h.id == "wallpaper:15")
+            .expect("row 3 tile")
+            .rect
+            .height;
+        assert!(
+            (selected_h - first_h).abs() < 0.01,
+            "scale={scale}: selected_h={selected_h} first_h={first_h}"
+        );
+    }
+}
+
+#[test]
+fn stale_cc_tab_blocks_fresh_pointer_hits_on_hidden_tab_controls() {
+    let (mut state, _temp) = cc_key_page_state(false);
+    let slider = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "slider:volume")
+        .expect("volume slider")
+        .rect;
+    let home_tab = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "tab:home")
+        .expect("home tab")
+        .rect;
+    let slider_pt = Point {
+        x: slider.x + slider.width * 0.9,
+        y: slider.y + slider.height * 0.5,
+    };
+    state
+        .handle_action("panel-open cc network")
+        .expect("switch to network via ipc");
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Network);
+    assert!(state.cc_tab_hits_stale);
+    assert!(state.panel_hit(slider_pt).is_none());
+    let before_vol = state.audio_volume;
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: slider_pt,
+            button: 0x110,
+        },
+    );
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::Scroll {
+            position: slider_pt,
+            dx: 0.0,
+            dy: -1.0,
+        },
+    );
+    assert_eq!(state.audio_volume, before_vol);
+    assert!(state.panel_slider.is_none());
+    assert_eq!(
+        state
+            .panel_hit(center_point(home_tab))
+            .map(|h| h.id.as_str()),
+        Some("tab:home")
+    );
 }

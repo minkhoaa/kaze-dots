@@ -37,6 +37,7 @@ pub struct LauncherPanel {
     pub clipboard_output: Option<String>,
     pub pending_context_menu: Option<usize>,
     pub pending_category_step: isize,
+    pending_selection_reveal: bool,
     results: Vec<LauncherResult>,
     source_results: Vec<LauncherResult>,
     extra_results: Vec<LauncherResult>,
@@ -64,6 +65,7 @@ impl Default for LauncherPanel {
             clipboard_output: None,
             pending_context_menu: None,
             pending_category_step: 0,
+            pending_selection_reveal: false,
             results: Vec::new(),
             source_results: Vec::new(),
             extra_results: Vec::new(),
@@ -108,6 +110,11 @@ impl LauncherPanel {
     }
     pub fn selected(&self) -> usize {
         self.selected
+    }
+    pub fn select_visible_result(&mut self, index: usize) {
+        if index < self.results.len() {
+            self.selected = index;
+        }
     }
     pub fn max_visible_rows(&self) -> usize {
         if self.visible_rows == 0 {
@@ -161,6 +168,9 @@ impl LauncherPanel {
     }
     pub fn take_context_menu(&mut self) -> Option<usize> {
         self.pending_context_menu.take()
+    }
+    pub fn take_selection_reveal(&mut self) -> bool {
+        std::mem::take(&mut self.pending_selection_reveal)
     }
     pub fn take_category_step(&mut self) -> isize {
         std::mem::take(&mut self.pending_category_step)
@@ -280,6 +290,7 @@ impl LauncherPanel {
         self.clipboard_output = None;
         self.pending_context_menu = None;
         self.pending_category_step = 0;
+        self.pending_selection_reveal = false;
         self.cursor = 0;
         self.selected = 0;
         self.scroll_offset = 0;
@@ -380,6 +391,7 @@ impl LauncherPanel {
     fn move_selection(&mut self, selected: usize) {
         if !self.results.is_empty() {
             self.selected = selected.min(self.results.len() - 1);
+            self.pending_selection_reveal = true;
             self.sync_viewport();
         }
     }
@@ -759,14 +771,14 @@ impl LauncherPanel {
             InputEvent::Scroll { .. } => None,
             InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
                 let index = self.pointer_row_index(position, bounds)?;
-                self.selected = index;
+                self.select_visible_result(index);
                 self.results
                     .get(index)
                     .map(|item| LauncherAction::Activate(item.id.clone()))
             }
             InputEvent::Press { position, button } if button == 3 || button == 0x111 => {
                 if let Some(index) = self.pointer_row_index(position, bounds) {
-                    self.selected = index;
+                    self.select_visible_result(index);
                     self.pending_context_menu = Some(index);
                 }
                 None

@@ -356,19 +356,35 @@ impl ConfirmDialog {
             pressed_hit: None,
         }
     }
+    fn panel_bounds(width: u32, height: u32) -> Rect {
+        let panel_width = (width as f32 - 48.0).clamp(280.0, 520.0).min(width as f32);
+        let panel_height = 220.0_f32.min(height as f32);
+        Rect {
+            x: (width as f32 - panel_width) / 2.0,
+            y: (height as f32 - panel_height) / 2.0,
+            width: panel_width,
+            height: panel_height,
+        }
+    }
+
+    const BUTTON_ROW_FROM_BOTTOM: f32 = 56.0;
+
+    pub fn message_bounds(width: u32, height: u32) -> Rect {
+        let panel = Self::panel_bounds(width, height);
+        Rect {
+            x: panel.x + 24.0,
+            y: panel.y + 82.0,
+            width: (panel.width - 48.0).max(0.0),
+            height: (panel.height - Self::BUTTON_ROW_FROM_BOTTOM - 82.0 - 12.0).max(0.0),
+        }
+    }
+
     pub fn paint_styled(&self, style: &ThemeStyle, width: u32, height: u32) -> DrawList {
         let mut draw = DrawList::new();
         if !self.open {
             return draw;
         }
-        let panel_width = (width as f32 - 48.0).clamp(280.0, 520.0).min(width as f32);
-        let panel_height = 220.0_f32.min(height as f32);
-        let panel = Rect {
-            x: (width as f32 - panel_width) / 2.0,
-            y: (height as f32 - panel_height) / 2.0,
-            width: panel_width,
-            height: panel_height,
-        };
+        let panel = Self::panel_bounds(width, height);
         draw.push(DrawCommand::FillRect {
             rect: Rect {
                 x: 0.0,
@@ -406,16 +422,17 @@ impl ConfirmDialog {
             color: style.text,
             size: 20.0,
         });
+        let message = Self::message_bounds(width, height);
         draw.push(DrawCommand::Text {
             origin: Point {
-                x: panel.x + 24.0,
-                y: panel.y + 82.0,
+                x: message.x,
+                y: message.y,
             },
             text: self.message.clone(),
             color: style.muted,
             size: 14.0,
         });
-        let button_y = panel.y + panel.height - 56.0;
+        let button_y = panel.y + panel.height - Self::BUTTON_ROW_FROM_BOTTOM;
         let cancel = Rect {
             x: panel.x + panel.width - 208.0,
             y: button_y,
